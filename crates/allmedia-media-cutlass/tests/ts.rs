@@ -560,6 +560,41 @@ fn wherever_bytes_are_missing_nothing_comes_out_in_part() {
 }
 
 #[test]
+fn a_slide_alone_in_its_piece_is_shown_when_it_says() {
+    // Four seconds of a moving picture and slides that stand for twelve, each
+    // slide in a piece of its own. How much of the sound is written before one
+    // of them differs from run to run of one encoder.
+    let mut pictures: Vec<f64> = (0..100).map(|at| f64::from(at) / 25.0).collect();
+    pictures.extend([16.0, 28.0, 40.0]);
+    for fixture in ["plain", "h264"] {
+        let mut whole = Pieces::paced(fixture, &pictures, 44.0, 0.0, 11.0);
+        whole.pack_sound(14, |_| true);
+        let want = [ts::PICTURE, ts::SOUND].map(|stream| whole.shown(stream));
+        assert!(whole.0.len() > 2, "{fixture}");
+        let all = want[1].len();
+        for first in [5, 12, 13, 14, 20, 40, all] {
+            for shares in [[first, 0, 0], [first, 0, 8], [first, 1, 0], [first, 8, 30]] {
+                let name = format!("ts-alone-{fixture}-{first}-{}-{}", shares[1], shares[2]);
+                let mut pieces = whole.clone();
+                pieces.share_sound(&shares);
+                pieces.recount(true);
+                let got = joined(&name, &pieces);
+                let got = [got.video().shown(), got.audio().shown()];
+                assert_eq!(got[0].len(), want[0].len(), "{name}");
+                for (number, (got_at, want_at)) in got[0].iter().zip(&want[0]).enumerate() {
+                    let due = (want_at - want[1][0]) as f64 / ts::SECOND as f64;
+                    let at = got_at - got[1][0];
+                    assert!(
+                        (at - due).abs() < 0.001,
+                        "{name}: picture {number} at {at}, not {due}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_missing_piece_takes_nothing_of_its_neighbours() {
     // Two pieces that are there say that the packets are counted on.
     for name in ["h264", "plain", "hevc"] {

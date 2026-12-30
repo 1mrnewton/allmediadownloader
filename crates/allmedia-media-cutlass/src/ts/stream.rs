@@ -12,6 +12,11 @@
 //! it is more than [`CROWDED`], the wait is over in any case, so what is held
 //! does not depend on how long a file or a stream is.
 //!
+//! A file may have a picture alone, one that stands for long, whose sound was
+//! written into the files around it. Then nothing in it says whether the clock
+//! went on or jumped, and the sound of a later file does. So such a file waits
+//! for that ([`Stream::passes`]).
+//!
 //! Where bytes are missing from the middle of a packet, it still looks like
 //! one: it is filled up with the start of the next, and only that no other
 //! starts where it ends says so. So the last packet is kept back until it is
@@ -20,18 +25,20 @@
 use std::path::Path;
 
 use allmedia_media::{MediaError, StreamKind};
+use cutlass_isobmff::Packet;
 use cutlass_mpegts::{
-    TS_PACKET_BYTES,
+    TIMESCALE, TS_PACKET_BYTES,
     packet::{self, Header},
     psi::Elementary,
 };
 
 use super::{
-    LARGEST,
+    Frame, LARGEST,
     lane::{Common, Lane, Media, follows},
     packets::{Event, Packets},
     sets::Refused,
     tables::{self, Tables},
+    times::{JOINED, NEAR, ROUNDING, Which},
 };
 use crate::{
     files::Pieces,
@@ -43,6 +50,11 @@ use crate::{
 /// How many bytes of frames may wait for a file to be started: half of the
 /// largest picture.
 const CROWDED: usize = LARGEST / 2;
+
+/// How long after everything else a picture has to come for the clock to need
+/// the word of a later file: somewhat less than the longest hole that it holds
+/// without one.
+const LATE: i64 = NEAR - 90_000;
 
 pub(crate) struct Stream<'a> {
     pub(crate) pieces: Pieces<'a>,
@@ -68,6 +80,10 @@ pub(crate) struct Stream<'a> {
     appeared: bool,
     /// The file whose frames go to the copy at present.
     entered: Option<usize>,
+    /// When the last that went to the copy from that file ends, and the last
+    /// sound of all, in ticks of the stream's clock.
+    reached: Option<i64>,
+    sounded: Option<i64>,
     /// Whether everything has been read.
     over: bool,
 }
@@ -88,6 +104,8 @@ impl<'a> Stream<'a> {
             late: Vec::new(),
             appeared: false,
             entered: None,
+            reached: None,
+            sounded: None,
             over: false,
         }
     }
@@ -278,7 +296,14 @@ impl<'a> Stream<'a> {
                     let (a, b) = (&a.packet, &b.packet);
                     at(a.dts, b.timescale.get()).cmp(&at(b.dts, a.timescale.get()))
                 })?;
-            let packet = self.lanes[track].pop()?.packet;
+            let lane = &mut self.lanes[track];
+            let packet = lane.pop()?.packet;
+            let end = packet.dts.saturating_add(i64::from(packet.duration));
+            let end = Some(on_the_clock(end, &packet));
+            self.reached = self.reached.max(end);
+            if matches!(lane.media, Media::Sound(_)) {
+                self.sounded = end;
+            }
             return Some(Step::Sample { track, packet });
         }
         let read = self.packets.file() > next;
@@ -286,9 +311,17 @@ impl<'a> Stream<'a> {
         if !now && !self.over && self.lanes.iter().any(waits) {
             return None;
         }
+        let passes = self.passes(next);
+        if !now && !self.over && passes.is_none() {
+            return None;
+        }
         self.entered = Some(next);
+        self.reached = None;
         let heads = self.lanes.iter().map(|lane| {
-            let frame = lane.front().filter(|frame| frame.file == next)?;
+            let Some(frame) = lane.front().filter(|frame| frame.file == next) else {
+                let is_sound = matches!(lane.media, Media::Sound(_));
+                return (is_sound && passes == Some(true)).then_some(Head::Passes);
+            };
             Some(Head::Shown {
                 decode: frame.packet.dts,
                 show: frame.packet.pts,
@@ -297,11 +330,45 @@ impl<'a> Stream<'a> {
         Some(Step::File(heads.collect()))
     }
 
+    /// Whether a file that has pictures alone, long after all that was there
+    /// before, is one the clock went on over: the sound of a later file goes on
+    /// from the last, and the pictures only go forward until then. `None` when
+    /// more has to come to tell.
+    fn passes(&self, file: usize) -> Option<bool> {
+        let [picture, sound] = self.lanes.as_slice() else {
+            return Some(false);
+        };
+        let is_here = |frame: &&Frame| frame.file == file;
+        let first = picture.front().filter(is_here);
+        let Some((first, reached)) = first.zip(self.reached) else {
+            return Some(false);
+        };
+        let starts = |frame: &Frame| on_the_clock(frame.packet.dts, &frame.packet);
+        if sound.front().is_some_and(|frame| is_here(&frame)) || starts(first) - reached <= LATE {
+            return Some(false);
+        }
+        let next = sound.front()?;
+        let goes_on = |ended| (-ROUNDING..=JOINED).contains(&(starts(next) - ended));
+        if !self.sounded.is_some_and(goes_on) {
+            return Some(false);
+        }
+        let line = &self.common.line;
+        let forward = line.goes_forward(Which::Picture, file as u64, next.file as u64);
+        // The file of that sound may have no picture.
+        forward.or((self.packets.file() > next.file).then_some(true))
+    }
+
     /// All bytes that are held.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.lanes.iter().map(Lane::held).sum()
     }
+}
+
+/// A time of a packet, in the ticks of the stream's clock.
+fn on_the_clock(time: i64, packet: &Packet) -> i64 {
+    let ticks = i128::from(time) * i128::from(TIMESCALE) / i128::from(packet.timescale.get());
+    i64::try_from(ticks).unwrap_or(time)
 }
 
 impl Samples for Stream<'_> {

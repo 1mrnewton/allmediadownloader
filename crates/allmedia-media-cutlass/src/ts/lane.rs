@@ -82,7 +82,7 @@ pub(crate) fn follows(last: u8, count: u8) -> bool {
 /// What the streams of a program share.
 #[derive(Default)]
 pub(crate) struct Common {
-    line: Line,
+    pub(crate) line: Line,
     pub(crate) counting: Counting,
     /// The number of the file that has what is being taken in, which may have
     /// waited until a later one was read. It stays when that is refused.

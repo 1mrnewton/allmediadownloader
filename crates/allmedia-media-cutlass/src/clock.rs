@@ -23,7 +23,9 @@
 //!   has no room, pass by in an instant.
 //! - **A stretch with nothing in it is held**, up to [`LONGEST_HOLE`]: a
 //!   piece is missing, and everything after it keeps its time. What counts
-//!   is the stretch in which *no* track has a sample.
+//!   is the stretch in which *no* track has a sample. It is held however long
+//!   it is when the file has one track alone and a later file shows that the
+//!   other goes on from where it was ([`Head::Passes`]).
 //! - **Anything else is a break in the clock**: a jump back, or a longer
 //!   stretch with nothing in it. It is closed up by one correction for all
 //!   tracks, those that are not in the file included. It is the largest that
@@ -209,6 +211,7 @@ impl Clock {
                 place.furthest = place.furthest.max(end);
             }
         }
+        let is_told = heads.contains(&Some(Head::Passes));
         let heads: Vec<Option<Start>> = self
             .tracks
             .iter()
@@ -224,6 +227,7 @@ impl Clock {
                         let end = track.place.map_or(0, |place| place.end + track.correction);
                         (end, None)
                     }
+                    Head::Passes => return None,
                 };
                 Some(Start { decode, show })
             })
@@ -232,7 +236,7 @@ impl Clock {
             let step = head.and_then(|head| self.step(number, head));
             self.tracks[number].by_show |= step.is_some_and(|(_, by_show)| by_show);
         }
-        self.correct(&heads);
+        self.correct(&heads, is_told);
         for track in &mut self.tracks {
             track.began = None;
         }
@@ -306,8 +310,9 @@ impl Clock {
     }
 
     /// Corrects the clock where a file starts, if it broke there. `heads`
-    /// says when each track starts in it.
-    fn correct(&mut self, heads: &[Option<Start>]) {
+    /// says when each track starts in it. `is_told` is that a track which is
+    /// not in it says that the clock goes on.
+    fn correct(&mut self, heads: &[Option<Start>], is_told: bool) {
         let places = self.tracks.iter().filter_map(|track| track.place);
         let Some(reached) = places.map(|place| place.furthest).max() else {
             return;
@@ -354,7 +359,7 @@ impl Clock {
             };
             at - self.tracks[arrival.track].correction - after
         });
-        let too_long = holes.min().is_some_and(|hole| hole > LONGEST_HOLE);
+        let too_long = !is_told && holes.min().is_some_and(|hole| hole > LONGEST_HOLE);
         // Tracks that had clocks of their own and are near each other again.
         let near = |a: &Arrival, b: &Arrival| {
             (a.at - b.at).abs().min((a.show - b.show).abs()) <= LONGEST_HOLE
@@ -548,6 +553,21 @@ mod tests {
     /// A file with both tracks from one time to another.
     fn both(clock: &mut Clock, from: i64, to: i64) -> [i64; 2] {
         file(clock, &[(PICTURE, from, to), (SOUND, from, to)])
+    }
+
+    #[test]
+    fn a_long_hole_is_held_when_the_other_track_goes_on_after_it() {
+        for (says, off) in [(None, 12_000), (Some(Head::Passes), 0)] {
+            let mut clock = clock();
+            both(&mut clock, 0, 4000);
+            let slide = Some(Head::At(16_000 * SCALES[PICTURE]));
+            clock.enter(&[slide, says]);
+            assert_eq!(sample(&mut clock, PICTURE, 16_000, 40), Ok(off));
+            // The sound goes on where it was, before the next slide.
+            let slide = Some(Head::At(28_000 * SCALES[PICTURE]));
+            clock.enter(&[slide, Some(Head::At(4000 * SCALES[SOUND]))]);
+            assert_eq!(sample(&mut clock, SOUND, 4000, 40), Ok(0));
+        }
     }
 
     #[test]

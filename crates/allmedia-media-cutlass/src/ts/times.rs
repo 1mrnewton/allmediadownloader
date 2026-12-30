@@ -57,10 +57,10 @@ use cutlass_mpegts::{es::Pes, pes::RawPes, time};
 
 /// How far two times that follow each other may be apart to belong
 /// together: ten seconds.
-const NEAR: i64 = 900_000;
+pub(crate) const NEAR: i64 = 900_000;
 
 /// A step back of up to this much is rounding: 50 ms.
-const ROUNDING: i64 = 4500;
+pub(crate) const ROUNDING: i64 = 4500;
 
 /// Times that agree but for their own rounding: 2 ms.
 const EXACT: i64 = 180;
@@ -99,7 +99,7 @@ pub(crate) const AHEAD: i64 = 300 * SECOND;
 /// The most that may lie between the last sound of one file and the first of
 /// the next for the sound to have gone on, when nothing says how far its PES
 /// packets are apart.
-const JOINED: i64 = 2 * SECOND;
+pub(crate) const JOINED: i64 = 2 * SECOND;
 
 /// Of how many files is kept what each stream had in them.
 const FILES: usize = 64;
@@ -453,6 +453,26 @@ impl Line {
             last = span;
         }
         Some(time::unwrap(last.ends(), near))
+    }
+
+    /// Whether the times of one of the streams only go forward from one file to
+    /// another. `None` while nothing of it was there in that one or after it.
+    pub(crate) fn goes_forward(&self, which: Which, from: u64, to: u64) -> Option<bool> {
+        let mut spans = self.spans[which as usize].iter();
+        let mut last = spans.find(|span| span.file >= from)?;
+        if last.file != from {
+            return Some(false);
+        }
+        for span in spans {
+            if distance(last.last, span.first) < -ROUNDING {
+                return Some(false);
+            }
+            if span.file >= to {
+                return Some(true);
+            }
+            last = span;
+        }
+        None
     }
 
     /// When the last that one of the streams had ends.

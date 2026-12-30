@@ -30,6 +30,9 @@ pub(crate) enum Head {
     Shown { decode: i64, show: i64 },
     /// None is stated: it follows on from the track's last sample.
     FollowsOn,
+    /// It has none in the file, and a later one shows that the clock went on
+    /// over this file: there the track goes on from its last sample.
+    Passes,
 }
 
 /// Why a file cannot be used.

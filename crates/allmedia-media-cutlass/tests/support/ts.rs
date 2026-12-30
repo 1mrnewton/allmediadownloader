@@ -395,6 +395,32 @@ impl Pieces {
         }
     }
 
+    /// Puts so many PES packets of sound into each piece, behind its pictures,
+    /// and what is left into the last. A muxer that gets the sound later than
+    /// the pictures cuts a stream like that.
+    pub(crate) fn share_sound(&mut self, shares: &[usize]) {
+        let mut sound: Vec<Vec<u8>> = Vec::new();
+        for packet in packets_of(&self.whole()) {
+            if pid(packet) != SOUND {
+                continue;
+            }
+            if starts(packet) {
+                sound.push(Vec::new());
+            }
+            sound.last_mut().expect("a start").extend(packet);
+        }
+        self.keep(|_, packet| pid(packet) != SOUND);
+        let mut sound = sound.into_iter();
+        let last = self.0.len() - 1;
+        for (number, piece) in self.0.iter_mut().enumerate() {
+            let share = match shares.get(number) {
+                Some(share) if number < last => *share,
+                _ => usize::MAX,
+            };
+            piece.extend(sound.by_ref().take(share).flatten());
+        }
+    }
+
     /// Loses one packet of a stream: this one of the PES packet with this
     /// number. Returns whether there is one.
     pub(crate) fn lose(&mut self, stream: u16, number: usize, packet: usize) -> bool {

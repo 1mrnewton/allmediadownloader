@@ -309,6 +309,13 @@ went on between two pieces. The first and the last picture of a clip, which have
 a neighbour on one side only, are right when they lie among the times of the
 sound that belongs to their piece.
 
+**A slide alone in its piece.** How much of the sound is written before a slide
+differs from run to run of one encoder, and sometimes a piece gets none of it.
+A slide that comes more than ten seconds after everything before it looks like a
+jump of the clock then. So such a piece waits for the next sound. When that goes
+on from the last, and the pictures only go forward until then, the clock went on
+too, and the slide is shown when it says.
+
 **A first picture that is decoded early.** Encoders that store pictures in
 another order than they are shown in have the first one decoded one or two whole
 pictures before it is shown. With slides that is half a minute. Picture and
@@ -640,7 +647,8 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   file that can be read. The ignored test has ffprobe read them.
 - `tests/audio_memory.rs`: two hours of sound through every way there is, in a
   process that grows by less than 16 MiB over what two minutes take.
-- `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
+- `tests/ts.rs`: transport streams. Pieces cut at every packet, slides alone in
+  a piece with the sound of theirs in others, tables that
   change, several programs, a picture or sound that starts late, holes, damage,
   packets lost at every place, bytes missing from inside them, protection, changed parameter
   sets, and 300 streams damaged at random. The pieces were cut from an MP4
