@@ -1063,6 +1063,10 @@ async fn the_folder_of_a_choice_is_known_before_it_is_made() {
     // It is where the file is then.
     for (id, choice, folder) in answers {
         core.choose(id, choice.clone()).await.unwrap();
+        // The job says so from the choice on, before its page is read again.
+        let jobs = core.list().await.unwrap();
+        let job = jobs.iter().find(|job| job.id == id).unwrap();
+        assert_eq!(job.details.folder.as_ref(), Some(&folder), "{choice:?}");
         let done = wait_for(&core, id, "the file", is(JobState::Completed)).await;
         assert_eq!(done.dest.unwrap().parent(), Some(&*folder), "{choice:?}");
         // And that of a file that is there stays the answer.
@@ -1166,6 +1170,9 @@ async fn the_folder_of_a_choice_from_a_list_is_that_of_its_items() {
         let goes_to = core.goes_to(vec![(id, choice.clone())]).await.unwrap();
         assert_eq!(goes_to, *expected, "{choice:?}");
     }
+    // Until it is said which items, it can be any of them.
+    let goes_to = core.goes_to(vec![(id, selected("b"))]).await.unwrap();
+    assert_eq!(goes_to, sorted);
     // Where no category has a folder of its own, all of it is certain.
     change(&core, [Change::Categories(vec![])]).await;
     let all = Choice::Items {

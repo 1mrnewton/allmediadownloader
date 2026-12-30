@@ -166,6 +166,14 @@ impl JobMeta {
         self.start_now || self.any_time
     }
 
+    /// The job with this format, as it will be once its page has been read.
+    pub(crate) fn with_format(&self, format: Option<FormatPick>) -> Self {
+        Self {
+            format,
+            ..self.clone()
+        }
+    }
+
     /// Reads what [`JobMeta::to_json`] wrote. Unknown fields are ignored and
     /// missing ones are empty. A field that cannot be read is empty too and
     /// logged, and so is the whole text if it is not a JSON object: a job

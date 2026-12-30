@@ -15,7 +15,7 @@ use super::{
     timetable::{expected_name, links_of},
 };
 use crate::{
-    Choice, CoreError, FormatPick, GoesTo, Inspection,
+    Choice, CoreError, GoesTo, Inspection,
     choice::Offering,
     list::{checked, children},
     media::parse_selector,
@@ -127,14 +127,14 @@ impl Waiting {
                     let offered = Offered::new(info, kit, playlists);
                     offered.pick(selector).ok().map(|pick| pick.summary())
                 });
-                of(rec, &with(meta, pick))
+                of(rec, &meta.with_format(pick))
             }
             (Some(Offering::Media { info, playlists }), What::Formats(ids)) => {
                 let pick = kit.and_then(|kit| {
                     let offered = Offered::new(info, kit, playlists);
                     offered.chosen(ids.clone()).ok()
                 });
-                of(rec, &with(meta, pick))
+                of(rec, &meta.with_format(pick))
             }
             (Some(Offering::File(file)), _) => {
                 let name = match &**file {
@@ -163,24 +163,17 @@ impl Waiting {
                         }
                         _ => None,
                     };
-                    add(&mut folders, of(rec, &with(meta, pick)));
+                    add(&mut folders, of(rec, &meta.with_format(pick)));
                 }
                 folders
             }
-            // Its page has not been read since the app was started. A list can
-            // have items from anywhere.
-            (None, What::Items(..)) => sorting.folders(&[], &self.downloads),
+            // The items of a list can be from anywhere.
+            (Some(Offering::List(_)), _) | (None, What::Items(..)) => {
+                sorting.folders(&[], &self.downloads)
+            }
             // What does not go together is refused when it is chosen.
             _ => of(rec, meta),
         }
-    }
-}
-
-/// The job with this format, as it will be once its page has been read.
-fn with(meta: &JobMeta, pick: Option<FormatPick>) -> JobMeta {
-    JobMeta {
-        format: pick,
-        ..meta.clone()
     }
 }
 
