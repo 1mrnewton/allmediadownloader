@@ -1,5 +1,5 @@
-//! Finds a new version of an app, downloads the file for this system and
-//! checks it. It puts nothing in place and starts nothing.
+//! Finds a new version of an app, downloads the file for this system, checks
+//! it and puts it in the place of the app that runs.
 //!
 //! [`Updates::check`] reads a signed manifest and says whether there is a
 //! newer version, [`Updates::download`] fetches its file, and
@@ -7,8 +7,13 @@
 //! restart. Without a key or an address, which this crate does not bring, it
 //! is off and makes no request.
 //!
-//! The README has an example, the manifest field by field, and what is left
-//! to do for each system.
+//! [`Install::plan`] says whether that file can take the place of the app,
+//! [`Install::carry_out`] does it, and [`Installed::start_again`] has the new
+//! version start when the old one has ended. Nothing of this happens by
+//! itself.
+//!
+//! The README has an example, the manifest field by field, and what happens
+//! on each system.
 
 mod download;
 mod error;

@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-update"
-description = "Finds, downloads and checks a new version of an app from a signed manifest. Installs nothing."
+description = "Finds, downloads and checks a new version of an app from a signed manifest, and puts it in place."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
