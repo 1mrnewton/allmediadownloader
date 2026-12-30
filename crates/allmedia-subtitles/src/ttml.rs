@@ -222,20 +222,20 @@ impl<'a> Reader<'a, '_> {
             return Ok(());
         }
         // A paragraph has none inside it, so the end of the last is missing.
-        if kind == Kind::Paragraph {
-            if let Some(last) = self.open.iter().position(|open| open.kind == kind) {
-                self.close_to(last)?;
-            }
+        if kind == Kind::Paragraph
+            && let Some(last) = self.open.iter().position(|open| open.kind == kind)
+        {
+            self.close_to(last)?;
         }
 
         let wanted = self.wanted(tag);
-        if name == "style" {
-            if let Some(id) = wanted.id {
-                /// An entry of the table, with the room it leaves free.
-                const STYLE: usize = 64;
-                self.sink.take(STYLE, at)?;
-                self.styles.insert(id, wanted.style);
-            }
+        if name == "style"
+            && let Some(id) = wanted.id
+        {
+            /// An entry of the table, with the room it leaves free.
+            const STYLE: usize = 64;
+            self.sink.take(STYLE, at)?;
+            self.styles.insert(id, wanted.style);
         }
         let mut element = self.timed(tag, kind, &wanted);
         let is_timed_inside = [wanted.begin, wanted.end, wanted.duration]
@@ -320,10 +320,10 @@ impl<'a> Reader<'a, '_> {
 
     /// Tells the element around it when this one has ended.
     fn pass(&mut self, element: &Open<'_>) {
-        if let Some(parent) = self.open.last_mut() {
-            if parent.in_sequence {
-                parent.reached = element.end.or(element.begin).unwrap_or(parent.reached);
-            }
+        if let Some(parent) = self.open.last_mut()
+            && parent.in_sequence
+        {
+            parent.reached = element.end.or(element.begin).unwrap_or(parent.reached);
         }
     }
 
@@ -343,10 +343,10 @@ impl<'a> Reader<'a, '_> {
                 break;
             };
             self.pass(&element);
-            if element.has_cue {
-                if let Some(cue) = self.cues.pop() {
-                    self.finish(cue)?;
-                }
+            if element.has_cue
+                && let Some(cue) = self.cues.pop()
+            {
+                self.finish(cue)?;
             }
         }
         Ok(())
