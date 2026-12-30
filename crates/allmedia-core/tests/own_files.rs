@@ -479,8 +479,11 @@ async fn the_partial_file_of_another_program_is_never_deleted_or_emptied() {
             let was = std::fs::read(&part).unwrap();
             two.s.server.state.ranges.store(false, Ordering::SeqCst);
             two.s.core.resume(two.first).await.unwrap();
-            let begins = |j: &JobView| j.name == "sh1 (1).bin" && j.downloaded > 0;
-            wait_for(&two.s.core, two.first, "another name", begins).await;
+            // What it has can't be gone on with, so the list says nothing of
+            // it.
+            let own = two.s.path("sh1 (1).bin.amdpart");
+            let begins = || std::fs::metadata(&own).is_ok_and(|found| found.len() > 0);
+            wait_until("it writes to a file of its own", begins).await;
             assert!(std::fs::read(&part).unwrap() == was);
             two.pause_first().await;
             assert!(std::fs::read(&part).unwrap() == was);
