@@ -356,13 +356,38 @@ fn size(f: &Format, duration_ms: Option<u64>) -> String {
     }
 }
 
-/// An item of a list as the words of its line: what it is called, whether it
-/// is a video or a sound, how long and how large it is, and where it is.
+/// The items of a list, each as the words of its line: what it is called,
+/// whether it is a video or a sound, how long and how large it is, and where
+/// it is.
 ///
 /// All that a page holds itself has the link of the page, which tells nobody
-/// one from another. Where neither length nor size is known, the end of the
-/// file's own link stands there, without the query: that can be a key.
-fn entry(entry: &PlaylistEntry, list: &Playlist, given: &Url) -> [String; 5] {
+/// one from another. The end of the file's own link stands there instead, if
+/// the page has no name for the item, or if nothing else is known of it.
+fn rows(list: &Playlist, given: &Url) -> Vec<[String; 5]> {
+    let of_page = list.entries.iter().map(|entry| match entry {
+        PlaylistEntry::Media(m) if m.webpage_url == list.webpage_url => Some(&**m),
+        _ => None,
+    });
+    let own: Vec<Option<&MediaInfo>> = of_page.collect();
+    let ends = path_ends(own.iter().map(|m| Some(&m.as_ref()?.formats.last()?.url)));
+    let page = list.title.as_deref().unwrap_or_default();
+    let has_name = |m: &MediaInfo| {
+        let alike = own.iter().flatten().filter(|other| other.title == m.title);
+        !is_title_of(&m.title, page) && alike.count() == 1
+    };
+    let mut rows: Vec<_> = list.entries.iter().map(|e| entry(e, given)).collect();
+    for ((row, m), end) in rows.iter_mut().zip(&own).zip(ends) {
+        let Some(m) = m else {
+            continue;
+        };
+        let [_, _, length, size, place] = row;
+        let is_told = has_name(m) && !(length.is_empty() && size.is_empty());
+        *place = if is_told { String::new() } else { end };
+    }
+    rows
+}
+
+fn entry(entry: &PlaylistEntry, given: &Url) -> [String; 5] {
     let m = match entry {
         PlaylistEntry::Media(m) => m,
         PlaylistEntry::Url { url, title, .. } => {
@@ -382,17 +407,18 @@ fn entry(entry: &PlaylistEntry, list: &Playlist, given: &Url) -> [String; 5] {
         None => String::new(),
     };
     let size = download_size(m).map_or_else(String::new, |size| size.to_string());
-    let place = if m.webpage_url != list.webpage_url {
-        of_site(&m.webpage_url, given)
-    } else if length.is_empty() && size.is_empty() {
-        m.formats
-            .last()
-            .map(|f| path_end(&f.url))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let place = of_site(&m.webpage_url, given);
     [ui::one_line(&m.title), kind.to_owned(), length, size, place]
+}
+
+/// Whether an item is called what its page is, alone or with a number: that is
+/// what one gets for which the page has no name.
+fn is_title_of(title: &str, page: &str) -> bool {
+    let Some(rest) = title.strip_prefix(page) else {
+        return false;
+    };
+    let number = rest.strip_prefix(" (").and_then(|n| n.strip_suffix(')'));
+    rest.is_empty() || number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The size of what is downloaded where nobody asks for a format.
@@ -410,11 +436,28 @@ fn download_size(m: &MediaInfo) -> Option<Size> {
     })
 }
 
-/// What the path of a link ends in.
-fn path_end(link: &Url) -> String {
-    let mut parts = link.path_segments().into_iter().flatten().rev();
-    let last = parts.find(|part| !part.is_empty()).unwrap_or_default();
-    ui::one_line(&percent_decode(last))
+/// What the paths of these links end in: the name of the file, with as many of
+/// the folders before it as it takes to tell it from the others. Every stream
+/// of a site can be called `index.m3u8`.
+fn path_ends<'a>(links: impl Iterator<Item = Option<&'a Url>>) -> Vec<String> {
+    // Each from its end.
+    let parts = links.map(|link| {
+        let parts = link.and_then(Url::path_segments).into_iter().flatten();
+        parts.rev().filter(|part| !part.is_empty()).collect()
+    });
+    let paths: Vec<Vec<&str>> = parts.collect();
+    let end = |path: &Vec<&str>| {
+        let others = paths.iter().filter(|other| *other != path);
+        let same = others.map(|other| {
+            let pairs = path.iter().zip(other);
+            pairs.take_while(|(one, other)| one == other).count()
+        });
+        let count = 1 + same.max().unwrap_or(0);
+        let mut shown: Vec<_> = path.iter().take(count).map(|p| percent_decode(p)).collect();
+        shown.reverse();
+        ui::one_line(&shown.join("/"))
+    };
+    paths.iter().map(end).collect()
 }
 
 /// The items of a list with their words below each other. A column in which
@@ -476,8 +519,7 @@ fn playlist(url: &Url, list: &Playlist) -> String {
     }
     out.push('\n');
     let width = count.to_string().len();
-    let rows: Vec<_> = (list.entries.iter()).map(|e| entry(e, list, url)).collect();
-    for (n, line) in (1..).zip(lines_of(&rows)) {
+    for (n, line) in (1..).zip(lines_of(&rows(list, url))) {
         let _ = writeln!(out, "  {n:>width$}  {line}");
     }
     if count > 0 {
@@ -907,6 +949,59 @@ site:        test
             long.trim_end(),
         );
         assert!(text.contains(&rows), "{text}");
+    }
+
+    /// All of the same length, so only the link tells.
+    #[test]
+    fn items_without_a_name_have_as_much_of_their_link_as_it_takes() {
+        let titles = ["Page (1)", "Page (2)", "Page", "Talk", "Talk", "Page (one)"];
+        for (paths, ends) in [
+            (
+                ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4", "f.mp4"],
+                ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4", ""],
+            ),
+            (
+                [
+                    "x/one/index.m3u8?key=tok3n",
+                    "x/two/index.m3u8?key=tok3n",
+                    "y/two/index.m3u8",
+                    "index.m3u8",
+                    "other.m3u8",
+                    "x/f.m3u8",
+                ],
+                [
+                    "one/index.m3u8",
+                    "x/two/index.m3u8",
+                    "y/two/index.m3u8",
+                    "index.m3u8",
+                    "other.m3u8",
+                    "",
+                ],
+            ),
+            // Only the query is another one, and that is not told.
+            (
+                ["get?id=1", "get?id=2", "get?id=3", "a/b", "c/b/", "get"],
+                ["get", "get", "get", "a/b", "c/b", ""],
+            ),
+        ] {
+            let items = titles.iter().zip(paths).map(|(title, path)| {
+                let link = url(&format!("https://c.test/{path}"));
+                let mut one = sample(vec![new_format("1", link, "mp4")]);
+                (one.title, one.duration_ms) = ((*title).to_owned(), Some(90_000));
+                PlaylistEntry::Media(Box::new(one))
+            });
+            let list = Playlist {
+                extractor: "test".into(),
+                id: "p".into(),
+                title: Some("Page".into()),
+                webpage_url: url("https://x.test/watch"),
+                entries: items.collect(),
+                left_out: vec![],
+            };
+            let rows = rows(&list, &list.webpage_url);
+            let shown: Vec<_> = rows.iter().map(|[.., place]| place).collect();
+            assert_eq!(shown, ends);
+        }
     }
 
     /// The pages are those of the services, trimmed. Their links have an id

@@ -472,14 +472,16 @@ async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
     }
 }
 
-/// The DASH stream that allmedia-core keeps for its tests, on a server of its
-/// own, and a page with a link to its manifest: two pictures, 720 and 180
-/// high, and one sound.
+/// The folder with the DASH stream that allmedia-core keeps for its tests.
+fn film() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/allmedia-core/tests/fixtures/dash")
+}
+
+/// That stream on a server of its own, and a page with a link to its manifest:
+/// two pictures, 720 and 180 high, and one sound.
 async fn dash_page() -> (Server, String) {
     let server = serve(ServerConfig::new(10)).await;
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/allmedia-core/tests/fixtures/dash");
-    for entry in std::fs::read_dir(folder).unwrap() {
+    for entry in std::fs::read_dir(film()).unwrap() {
         let entry = entry.unwrap();
         let path = format!("/film/{}", entry.file_name().to_str().unwrap());
         let body = std::fs::read(entry.path()).unwrap();
@@ -526,9 +528,7 @@ async fn a_dash_stream_becomes_one_file_in_the_quality_asked_for() {
 
 /// Changes the manifest of the stream on [`dash_page`].
 fn change_manifest(server: &Server, change: impl Fn(&str) -> String) {
-    let folder = "../../crates/allmedia-core/tests/fixtures/dash/film.mpd";
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(folder);
-    let manifest = change(&std::fs::read_to_string(path).unwrap());
+    let manifest = change(&std::fs::read_to_string(film().join("film.mpd")).unwrap());
     let tag = format!("\"{}\"", manifest.len());
     server.add_body("/film/film.mpd", manifest.into_bytes(), &tag);
 }
@@ -579,6 +579,46 @@ async fn info_says_which_item_of_a_page_is_which() {
     assert!(ran.out.contains(rows), "{}", ran.out);
     let all = [ran.out, ran.err, sandbox.log()].concat();
     assert!(!all.contains("tok3n") && !all.contains('?'), "{all}");
+
+    // Alike in all but their links, which the page gives no names to.
+    let object = |file: &str| {
+        format!(
+            r#"{{"@type":"VideoObject","contentUrl":"/a/{file}?key=tok3n","duration":"PT1M30S"}}"#
+        )
+    };
+    let objects = ["a.mp4", "b.mp4", "c.mp3"].map(object).join(",");
+    let files = page(format!(
+        r#"<title>Lecture</title><script type="application/ld+json">[{objects}]</script>"#
+    ));
+    let (server, _) = dash_page().await;
+    let manifest = std::fs::read(film().join("film.mpd")).unwrap();
+    let links = ["intro", "outro"].map(|name| {
+        let path = &format!("/x/t/{name}.mpd?key=tok3n");
+        server.add_body(path, manifest.clone(), "\"film\"");
+        format!("<video src=\"{}\"></video>", server.url_for(path))
+    });
+    let streams = page(format!("<title>Lecture</title>{}", links.concat()));
+    for (link, rows) in [
+        (
+            files.await,
+            "
+  1  Lecture (1)  video  1:30  a.mp4
+  2  Lecture (2)  video  1:30  b.mp4
+  3  Lecture (3)  sound  1:30  c.mp3
+",
+        ),
+        (
+            streams.await,
+            "
+  1  Lecture (1)  video  0:02  about 16.1 KB  intro.mpd
+  2  Lecture (2)  video  0:02  about 16.1 KB  outro.mpd
+",
+        ),
+    ] {
+        let ran = sandbox.run(&["info", &link]).ok();
+        assert!(ran.out.contains(rows), "{}", ran.out);
+        assert!(!ran.out.contains("tok3n"), "{}", ran.out);
+    }
 }
 
 /// The codecs of the stream on [`dash_page`], its larger picture first, and
