@@ -3,9 +3,7 @@ name = "allmedia-notify"
 description = "Notifications of the system for downloads that finished or failed, and keeping the computer awake while there is work."
 version.workspace = true
 edition.workspace = true
-# One above the workspace: `mac-usernotifications`, which shows notifications on
-# macOS, asks for 1.90.
-rust-version = "1.90"
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
