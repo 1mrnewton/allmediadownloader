@@ -414,6 +414,8 @@ struct Candidate {
     weight: u32,
     /// The id of the HLS group a sound track is in.
     group: Option<String>,
+    /// Its bitrate was read from words, and not stated by the manifest as one.
+    is_read: bool,
 }
 
 impl Candidate {

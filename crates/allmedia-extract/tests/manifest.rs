@@ -440,6 +440,244 @@ fn a_track_that_states_its_bitrate_is_no_better_for_it() {
     ));
 }
 
+/// What the usual choices take from a playlist: the paths of the sound that
+/// `ba` picks, and of what `bv*+ba/b` picks.
+fn defaults(text: &str) -> (String, String) {
+    let formats = hls(text);
+    let path = |f: &Format| f.url.path().trim_start_matches("/show/").to_owned();
+    let pick = |selector: &str| {
+        let selector = Selector::parse(selector).expect("selector");
+        match selector.select(&formats, Some(60_000)).expect("a choice") {
+            Selection::Single(one) => path(one),
+            Selection::Merge { video, audio } => format!("{} + {}", path(video), path(audio)),
+        }
+    };
+    (pick("ba"), pick("bv*+ba/b"))
+}
+
+/// Two layouts where the rates the playlist itself states have to decide.
+#[test]
+fn a_rate_that_the_playlist_states_for_a_track_counts() {
+    let track = |group: &str, attributes: &str, link: &str| {
+        format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{group}\",NAME=\"English\",LANGUAGE=\"en\",\
+             AUTOSELECT=YES,{attributes},URI=\"{link}\"\n"
+        )
+    };
+    let video = |height: u32, group: &str| {
+        format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={height}0000,RESOLUTION=1280x{height},\
+             CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"{group}\"\nv{height}\n"
+        )
+    };
+    let alone = |kbps: u32, more: &str, link: &str| {
+        format!("#EXT-X-STREAM-INF:BANDWIDTH={kbps}000,CODECS=\"mp4a.40.2\"{more}\n{link}\n")
+    };
+
+    // The stereo track is also a variant of 128 kbit/s. The one in 5.1 states
+    // no rate, and a third sound is there for slow connections only.
+    let text = [
+        "#EXTM3U\n".to_owned(),
+        track("st", "DEFAULT=YES,CHANNELS=\"2\"", "stereo"),
+        track("sur", "DEFAULT=YES,CHANNELS=\"6\"", "surround"),
+        video(720, "st"),
+        video(1080, "sur"),
+        alone(128, ",AUDIO=\"st\"", "stereo"),
+        alone(64, "", "fallback"),
+    ]
+    .concat();
+    assert_eq!(
+        defaults(&text),
+        ("stereo".into(), "v1080 + stereo".into()),
+        "{text}"
+    );
+    // It is no worse off when its rate is in its link.
+    let text = text
+        .replace("stereo", "audio_128k")
+        .replace(&alone(128, ",AUDIO=\"st\"", "audio_128k"), "");
+    assert_eq!(defaults(&text).0, "audio_128k", "{text}");
+
+    // Only the low group is the default, and both tracks are variants too.
+    let text = [
+        "#EXTM3U\n".to_owned(),
+        track("lo", "DEFAULT=YES", "low"),
+        track("hi", "DEFAULT=NO", "high"),
+        video(720, "lo"),
+        video(1080, "hi"),
+        alone(64, ",AUDIO=\"lo\"", "low"),
+        alone(160, ",AUDIO=\"hi\"", "high"),
+    ]
+    .concat();
+    assert_eq!(defaults(&text), ("high".into(), "v1080 + high".into()));
+}
+
+/// The lines that matter of six public example playlists: two from Unified
+/// Streaming, three from Apple, one of Shaka Packager. Checked against the
+/// whole ones on 2026-12-30.
+#[test]
+fn the_default_sound_of_public_playlists() {
+    let track = |group: &str, name: &str, language: &str, more: &str, link: &str| {
+        format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{group}\",NAME=\"{name}\",\
+             LANGUAGE=\"{language}\",AUTOSELECT=YES,{more},URI=\"{link}\"\n"
+        )
+    };
+    let video = |rates: &str, codec: &str, group: &str, link: &str| {
+        let group = match group {
+            "" => String::new(),
+            group => format!(",AUDIO=\"{group}\""),
+        };
+        format!(
+            "#EXT-X-STREAM-INF:{rates},CODECS=\"avc1.640028,{codec}\",\
+             RESOLUTION=1920x1080{group}\n{link}\n"
+        )
+    };
+    let (stereo, six) = ("DEFAULT=YES,CHANNELS=\"2\"", "DEFAULT=YES,CHANNELS=\"6\"");
+
+    let joined = [
+        video(
+            "BANDWIDTH=1727000",
+            "mp4a.40.2",
+            "",
+            "audio=128002-video=1501000",
+        ),
+        video(
+            "BANDWIDTH=2468000",
+            "mp4a.40.2",
+            "",
+            "audio=128002-video=2200000",
+        ),
+        "#EXT-X-STREAM-INF:BANDWIDTH=68000,CODECS=\"mp4a.40.2\"\naudio=64008\n".into(),
+        "#EXT-X-STREAM-INF:BANDWIDTH=136000,CODECS=\"mp4a.40.2\"\naudio=128002\n".into(),
+    ];
+    let languages = [
+        track("audio-aacl-64", "English", "en", stereo, "eng=64008"),
+        track(
+            "audio-aacl-64",
+            "Italian",
+            "it",
+            "CHANNELS=\"2\"",
+            "ita=64008",
+        ),
+        video(
+            "BANDWIDTH=2400000",
+            "mp4a.40.2",
+            "audio-aacl-64",
+            "video=2200000",
+        ),
+    ];
+    let three = |groups: [&str; 3]| {
+        let [a, b, c] = groups;
+        let one = |group: &str, more: &str, codec: &str, rate: u32| {
+            let rates = format!("AVERAGE-BANDWIDTH={rate}000,BANDWIDTH=9873268");
+            track(group, "English", "en-US", more, group) + &video(&rates, codec, group, "v9")
+        };
+        [
+            one(a, stereo, "mp4a.40.2", 8053),
+            one(b, six, "ac-3", 8275),
+            one(c, six, "ec-3", 8082),
+        ]
+    };
+    let atmos = [
+        track("aache-44-64", "English", "en-US", stereo, "stereo64_audio"),
+        track(
+            "aaclc-48-160",
+            "English",
+            "en-US",
+            stereo,
+            "stereo160_audio",
+        ),
+        track(
+            "ec3-48-768",
+            "English",
+            "en-US",
+            "DEFAULT=YES,CHANNELS=\"16/JOC\"",
+            "atmos",
+        ),
+        track(
+            "ec3-48-768",
+            "English (DVS)",
+            "en-US",
+            "CHANNELS=\"16/JOC\"",
+            "dvs",
+        ),
+        video(
+            "AVERAGE-BANDWIDTH=2193519,BANDWIDTH=3307941",
+            "mp4a.40.5",
+            "aache-44-64",
+            "v2",
+        ),
+        video(
+            "AVERAGE-BANDWIDTH=10194270,BANDWIDTH=17743300",
+            "mp4a.40.2",
+            "aaclc-48-160",
+            "v10",
+        ),
+        video(
+            "AVERAGE-BANDWIDTH=10803450,BANDWIDTH=18352480",
+            "ec-3",
+            "ec3-48-768",
+            "v10",
+        ),
+    ];
+    let one_group = [
+        track(
+            "default-audio-group",
+            "stream_5",
+            "en",
+            stereo,
+            "a-eng-0128k-aac-2c",
+        ),
+        track(
+            "default-audio-group",
+            "stream_4",
+            "de",
+            "CHANNELS=\"2\"",
+            "a-deu-0128k-aac-2c",
+        ),
+        track(
+            "default-audio-group",
+            "stream_6",
+            "en",
+            "CHANNELS=\"6\"",
+            "a-eng-0384k-aac-6c",
+        )
+        .replace("AUTOSELECT=YES,", ""),
+        video(
+            "BANDWIDTH=8062646,AVERAGE-BANDWIDTH=1824731",
+            "mp4a.40.2",
+            "default-audio-group",
+            "v-1400k",
+        ),
+    ];
+    for (text, sound, both) in [
+        (
+            joined.concat(),
+            "audio=128002",
+            "audio=128002-video=2200000",
+        ),
+        (languages.concat(), "eng=64008", "video=2200000 + eng=64008"),
+        (three(["a1", "a2", "a3"]).concat(), "a2", "v9 + a2"),
+        (
+            three(["aud1", "aud2", "aud3"]).concat(),
+            "aud2",
+            "v9 + aud2",
+        ),
+        (atmos.concat(), "atmos", "v10 + atmos"),
+        (
+            one_group.concat(),
+            "a-eng-0128k-aac-2c",
+            "v-1400k + a-eng-0128k-aac-2c",
+        ),
+    ] {
+        let want = (sound.to_owned(), both.to_owned());
+        assert_eq!(defaults(&format!("#EXTM3U\n{text}")), want, "{text}");
+    }
+    // The video of the last one was made with 1400 kbit/s.
+    let formats = hls(&format!("#EXTM3U\n{}", one_group.concat()));
+    assert_eq!(by_id(&formats, "hls-1080p-1825").tbr_kbps, Some(1441));
+}
+
 #[test]
 fn channels_of_a_dash_manifest() {
     let one = |id: &str, codec: &str, channels: &str| {

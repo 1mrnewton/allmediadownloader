@@ -5,7 +5,7 @@
 //! written around it says so, and a track of which nothing is stated keeps
 //! its fields empty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use allmedia_types::{Format, FormatKind};
 use url::Url;
@@ -207,29 +207,36 @@ fn words(text: &str) -> Vec<(usize, &str)> {
 
 /// Keeps a track from being taken for its bitrate alone. The selector prefers
 /// the track with more bits and counts one that states none as nothing, and
-/// here only some tracks may state theirs. So a rate moves into the note where
-/// it would win over
+/// here only some tracks may state theirs. So a rate that was read from words
+/// moves into the note where it would win over
 ///
 /// - the main track, for a dub or a comment;
 /// - a track like it, of the same language and as much recommended, that says
 ///   nothing: that one may well be the better of the two.
 ///
-/// It is the same among the tracks of each language, which can be asked for.
-pub(super) fn keep_the_main_track(sounds: &mut [Candidate]) {
+/// A rate that the playlist itself states, by a variant that is this track
+/// alone, stays: only that of a dub or a comment moves. A track that states
+/// nothing loses against it whatever the others say, and then keeps none of
+/// them from stating theirs. The same goes for a variant that is sound and no
+/// track of the list (`has_nameless`), which states its rate too.
+///
+/// All of this holds among the tracks of each language as well, which can be
+/// asked for.
+pub(super) fn keep_the_main_track(sounds: &mut [Candidate], has_nameless: bool) {
     let mut languages: HashMap<_, Vec<usize>> = HashMap::new();
     for (at, sound) in sounds.iter().enumerate() {
         let language = sound.format.language.clone();
         languages.entry(language).or_default().push(at);
     }
     for alike in languages.values() {
-        keep_the_main_of(sounds, alike);
+        keep_the_main_of(sounds, alike, has_nameless);
     }
     let all: Vec<usize> = (0..sounds.len()).collect();
-    keep_the_main_of(sounds, &all);
+    keep_the_main_of(sounds, &all, has_nameless);
 }
 
 /// [`keep_the_main_track`] among the tracks at these places.
-fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize]) {
+fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize], has_nameless: bool) {
     let these = || places.iter().map(|at| &sounds[*at]);
     // Of equals the first, as in the finished list.
     let Some(main) = these().rev().max_by_key(|sound| sound.rank()) else {
@@ -238,21 +245,37 @@ fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize]) {
     let is_like_main = |sound: &&Candidate| {
         sound.preference == main.preference && sound.format.language == main.format.language
     };
-    let rates: Option<Vec<u32>> = these()
-        .filter(is_like_main)
-        .map(|sound| sound.format.tbr_kbps)
-        .collect();
+    // Another language, or a track beside the main one in one group: the tracks
+    // of a group are different things, and not one thing in several qualities.
+    let main_groups: HashSet<_> = these().filter(is_like_main).map(|s| &s.group).collect();
+    let is_other = |sound: &Candidate| {
+        let languages = (&sound.format.language, &main.format.language);
+        let is_dub = matches!(languages, (Some(its), Some(main)) if its != main);
+        sound.preference < main.preference && (is_dub || main_groups.contains(&sound.group))
+    };
+    let stays = |sound: &Candidate| !sound.is_read && !is_other(sound);
+    let is_stated = |sound: &Candidate| sound.format.tbr_kbps.is_some() && stays(sound);
+    let is_measured = has_nameless || these().any(is_stated);
+    let mut rates = these().filter(is_like_main).map(|s| s.format.tbr_kbps);
     // Nothing to compare with if one of them doesn't say.
-    let highest = rates.and_then(|rates| rates.into_iter().max());
-    for at in places {
-        let format = &mut sounds[*at].format;
-        if format.tbr_kbps > highest
-            && let Some(kbps) = format.tbr_kbps.take()
-        {
-            let is_said = format.note.as_deref().and_then(with_unit) == Some(kbps);
-            let rate = (!is_said).then(|| format!("{kbps} kbit/s"));
-            format.note = joined_note([format.note.as_deref(), rate.as_deref()]);
-        }
+    let highest = if is_measured {
+        rates.flatten().max()
+    } else {
+        rates.try_fold(0, |most, rate| Some(most.max(rate?)))
+    };
+    let moved: Vec<usize> = places
+        .iter()
+        .filter(|at| sounds[**at].format.tbr_kbps > highest && !stays(&sounds[**at]))
+        .copied()
+        .collect();
+    for at in moved {
+        let format = &mut sounds[at].format;
+        let Some(kbps) = format.tbr_kbps.take() else {
+            continue;
+        };
+        let is_said = format.note.as_deref().and_then(with_unit) == Some(kbps);
+        let rate = (!is_said).then(|| format!("{kbps} kbit/s"));
+        format.note = joined_note([format.note.as_deref(), rate.as_deref()]);
     }
 }
 
