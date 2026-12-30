@@ -197,8 +197,8 @@ impl Choker {
     }
 
     /// Chooses anew whom to serve, if the last time was 10 seconds ago or
-    /// more, or there are more or fewer slots since. Returns what is different from before, and nothing between two
-    /// rounds.
+    /// more, or there are more or fewer slots since. Returns what is different
+    /// from before, and nothing between two rounds.
     pub fn round(&mut self, now: Duration) -> Changes {
         if now < self.next_round() {
             return Changes::default();
