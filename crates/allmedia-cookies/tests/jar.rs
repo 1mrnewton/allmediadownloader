@@ -4,8 +4,8 @@
 
 mod common;
 
-use allmedia_cookies::{Cookie, CookieJar, Error};
-use common::{NOW, at, cookies, header, jar, now};
+use allmedia_cookies::{Cookie, CookieJar, CookieList, Error, Source};
+use common::{NOW, at, cookies, cookies_txt, header, jar, now};
 
 #[test]
 fn a_cookie_replaces_one_with_its_name_domain_and_path() {
@@ -34,19 +34,67 @@ fn a_cookie_for_one_host_and_one_for_all_are_two() {
     assert_eq!(header(&jar, "http://www.example.com/"), "sid=all");
 }
 
-/// So a site that changed from one kind to the other would be sent its old
+/// A site that changed from one kind to the other would be sent its old
 /// cookie as well.
 #[test]
-fn an_import_starts_with_removing_the_site() {
-    let new = || cookies("example.com FALSE / FALSE 0 sid new").remove(0);
-    let mut jar = jar(".example.com TRUE / FALSE 0 sid old");
-    let mut other = jar.clone();
-    jar.add(new(), now()).unwrap();
-    assert_eq!(header(&jar, "http://example.com/"), "sid=old; sid=new");
+fn an_import_replaces_all_of_the_site() {
+    let new = "example.com FALSE / FALSE 0 sid new
+        other.example FALSE / FALSE 0 sid other";
+    let mut jar = jar(".example.com TRUE / FALSE 0 sid old
+        www.example.com FALSE / FALSE 0 b 1
+        .example.org TRUE / FALSE 0 c 1");
+    let mut added = jar.clone();
+    added.add(cookies(new).remove(0), now()).unwrap();
+    assert_eq!(header(&added, "http://example.com/"), "sid=old; sid=new");
 
-    other.remove_site("example.com");
-    other.add(new(), now()).unwrap();
-    assert_eq!(header(&other, "http://example.com/"), "sid=new");
+    let list = CookieList::from_cookies_txt(cookies_txt(new).as_bytes()).unwrap();
+    let imported = jar.import(list.clone(), "https://www.example.com/a", at(NOW + 5));
+    assert_eq!(header(&jar, "http://example.com/"), "sid=new");
+    assert_eq!(header(&jar, "http://www.example.com/"), "");
+    assert_eq!(header(&jar, "http://example.org/"), "c=1");
+    let [site, other] = &jar.sites()[..] else {
+        panic!("two sites");
+    };
+    assert_eq!(site, &imported.unwrap());
+    assert_eq!((site.name.as_str(), site.cookies), ("example.com", 1));
+    assert_eq!(site.source, Some(Source::CookiesTxt));
+    assert_eq!(site.added, at(NOW + 5));
+    assert_eq!(other.source, None);
+
+    // A name under this one is no part of it.
+    let local = "localhost FALSE / FALSE 0 a 1
+        a.localhost FALSE / FALSE 0 b 1";
+    let local = CookieList::from_cookies_txt(cookies_txt(local).as_bytes()).unwrap();
+    let imported = CookieJar::new().import(local, "localhost", now()).unwrap();
+    assert_eq!((imported.name.as_str(), imported.cookies), ("localhost", 1));
+
+    // What can't be imported takes nothing away.
+    let before = jar.to_bytes();
+    let error = jar.import(list.clone(), "example.org", now()).unwrap_err();
+    assert!(matches!(error, Error::NothingForSite));
+    let error = jar.import(list, "co.uk", now()).unwrap_err();
+    assert!(matches!(error, Error::NotASite));
+    assert_eq!(jar.to_bytes(), before);
+}
+
+#[test]
+fn a_site_says_when_all_of_it_has_ended() {
+    let ends = |lines| {
+        let site = jar(lines).sites().remove(0);
+        (site.ends, site.is_expired(at(2000)))
+    };
+    let (one, two) = (
+        "a.example.com FALSE / FALSE 1000 a 1",
+        "example.com FALSE / FALSE 2000 b 1",
+    );
+    assert_eq!(ends(one), (Some(at(1000)), true));
+    let both = format!("{one}\n{two}");
+    assert_eq!(ends(&both), (Some(at(2000)), true));
+    let later = format!("{both}\n.example.com TRUE / FALSE 2001 c 1");
+    assert_eq!(ends(&later), (Some(at(2001)), false));
+    // One that has no end is always there.
+    let session = format!("{both}\n.example.com TRUE / FALSE 0 c 1");
+    assert_eq!(ends(&session), (None, false));
 }
 
 const SITES: &str = "

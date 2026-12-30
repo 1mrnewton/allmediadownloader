@@ -18,7 +18,8 @@ out. Written from [RFC 6265](https://www.rfc-editor.org/rfc/rfc6265).
 - **Nothing gets out of the header.** A name or value with a line break,
   another control character or a `;` is refused on its way in.
 - **Built for files you do not trust**: it never panics, and the size of a file
-  and the number and length of cookies are bounded.
+  and the number and length of cookies are bounded. Only an ordinary file is
+  read: a named pipe would have its reader wait for ever.
 - No network, no async runtime, no global state. The dependencies are `url`,
   `serde` and `serde_json`.
 
@@ -41,12 +42,8 @@ for refused in list.refused() {
 
 let now = SystemTime::now();
 let mut jar = CookieJar::new();
-// What is imported again takes the place of what was there.
-jar.remove_site("example.com");
-for cookie in list.import_for("example.com")? {
-    jar.add(cookie, now)?;
-}
-jar.drop_expired(now);
+// What is imported again takes the place of all that was there of the site.
+jar.import(list, "example.com", now)?;
 
 let page = Url::parse("https://www.example.com/watch?v=1")?;
 assert_eq!(jar.header_for(&page, now).as_deref(), Some("sid=made-up"));
@@ -54,6 +51,10 @@ let other = Url::parse("https://example.org/")?;
 assert_eq!(jar.header_for(&other, now), None);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+`import` keeps with the cookies what the list was read from, and `sites()` says
+it, with the number of a site's cookies, when they were added and when the last
+of them ends.
 
 A header is for one request. When the server redirects, ask the jar again for
 the new link: the old header may not go there.
@@ -182,7 +183,8 @@ newer version is an error of its own, so that nobody writes over it by mistake.
   killed in between, the old one is still there, and beside it a file
   `<name>.<process>-<time>.new` with the cookies of the new one. The first
   `save` after ten minutes removes it: until then it may belong to somebody who
-  is still writing it.
+  is still writing it. A program that knows it is alone, as most do when they
+  start, need not wait: `remove_leftovers` removes it at once.
 - **Several can save at once**, threads or programs. All of them succeed, and
   the last one wins: what the others had is gone. Let one of them own the jar.
   (One that is held up for more than ten minutes, because the computer sleeps,

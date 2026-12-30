@@ -4,7 +4,7 @@ use std::fmt;
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{
-    Net, NetError, NetResponse, RequestBuilder, SendOptions,
+    HopHeaders, Net, NetError, NetResponse, RequestBuilder, SendOptions,
     header::{
         ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderName, HeaderValue, ORIGIN, RANGE, REFERER,
         USER_AGENT,
@@ -37,6 +37,9 @@ use crate::StreamError;
 /// A `Range` or `Accept-Encoding` header is left out of piece requests,
 /// which set their own.
 ///
+/// What [`StreamRequest::each_hop`] gives is not bound to an origin: it is
+/// asked at every link of the stream, and after every redirect.
+///
 /// `Debug` hides the values of the headers that [`is_credential`] recognises
 /// and names the link as [`shown`] does.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,6 +51,9 @@ pub struct StreamRequest {
     /// What the stream is, in the caller's words: see
     /// [`StreamRequest::identity`].
     pub identity: Option<String>,
+    /// Asked for more headers at each link a request goes to, such as the
+    /// cookies of its site. It is asked nothing by default.
+    pub each_hop: HopHeaders,
 }
 
 impl fmt::Debug for StreamRequest {
@@ -71,12 +77,19 @@ impl StreamRequest {
             url,
             headers: Vec::new(),
             identity: None,
+            each_hop: HopHeaders::default(),
         }
     }
 
     /// Adds a header.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Sets [`StreamRequest::each_hop`].
+    pub fn each_hop(mut self, headers: HopHeaders) -> Self {
+        self.each_hop = headers;
         self
     }
 
@@ -147,7 +160,9 @@ impl Sender {
         Ok(Self {
             net: net.clone(),
             home: request.url.clone(),
-            options: SendOptions::new().for_origin(headers.iter().map(|h| &h.name)),
+            options: SendOptions::new()
+                .for_origin(headers.iter().map(|h| &h.name))
+                .each_hop(&request.each_hop),
             headers,
         })
     }

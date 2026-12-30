@@ -30,6 +30,7 @@ use crate::{
     actor::Tried,
     caught::{Caught, Decided},
     choice::Offer,
+    cookies::Sent,
     failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
@@ -292,6 +293,8 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// Whose cookies were sent with it.
+    pub(crate) sent: Sent,
     /// The page it was caught on, until [`JobTask::look`] has settled what
     /// that means for the job.
     pub(crate) caught: Option<Caught>,
@@ -354,7 +357,7 @@ impl JobTask {
         let (id, generation) = (self.id, self.generation);
         let asks_all = self.ask == AskQuality::Always;
         let looked = self.look(!asks_all).await;
-        let finish = |result| {
+        let finish = |result: Result<Ended, RunFailure>| {
             let _ = self.itx.send(Internal::Finished {
                 id,
                 generation,
@@ -569,8 +572,15 @@ impl JobTask {
         };
         let probe = match self.engine.probe(&*source).await {
             Ok(probe) => probe,
-            Err(e) if is_seen => return Err(after_a_look(e).into()),
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                let were_refused = self.sent.were_refused(&e);
+                let mut failed = match is_seen {
+                    true => after_a_look(e).into(),
+                    false => RunFailure::from(e),
+                };
+                failed.failure.facts.cookies_sent = were_refused;
+                return Err(failed);
+            }
         };
         let kind = probe.content_type.as_deref();
         if self.opens_torrents && links.is_none() && is_torrent_file(&probe.filename, kind) {
@@ -614,7 +624,9 @@ impl JobTask {
                     (EngineError::LinkExpired, Some(links)) => links.take_failure(),
                     _ => None,
                 };
-                let failed = RunFailure::from(e);
+                let were_refused = self.sent.were_refused(&e);
+                let mut failed = RunFailure::from(e);
+                failed.failure.facts.cookies_sent = were_refused;
                 Err(match why {
                     Some(why) => failed.because(why),
                     None => failed,
@@ -727,7 +739,9 @@ impl JobTask {
             }
             _ => None,
         };
+        let were_refused = self.sent.were_refused(&error);
         let mut failed = RunFailure::from(error);
+        failed.failure.facts.cookies_sent = were_refused;
         if let Some(why) = why {
             failed = failed.because(why);
         }

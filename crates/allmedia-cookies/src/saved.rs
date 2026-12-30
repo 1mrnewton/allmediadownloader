@@ -3,7 +3,7 @@
 //! ```json
 //! {"version":1,"cookies":[{"name":"sid","value":"made-up","domain":"example.com",
 //!  "host_only":false,"path":"/","secure":true,"http_only":true,
-//!  "expires":1798195200000,"added":1766700000000}]}
+//!  "expires":1798195200000,"added":1766700000000,"source":"cookies.txt"}]}
 //! ```
 //!
 //! Fields that are not known are ignored, so new ones can be added without a
@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Cookie, Error, Reason, cookie::Fields, json::Items};
+use crate::{Cookie, Error, Reason, Source, cookie::Fields, json::Items};
 
 const VERSION: u32 = 1;
 
@@ -56,10 +56,12 @@ pub(crate) struct SavedCookie<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires: Option<u64>,
     added: u64,
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    source: Option<Cow<'a, str>>,
 }
 
 impl<'a> SavedCookie<'a> {
-    pub(crate) fn new(cookie: &'a Cookie, added: u64) -> Self {
+    pub(crate) fn new(cookie: &'a Cookie, added: u64, source: Option<Source>) -> Self {
         Self {
             name: cookie.name().into(),
             value: cookie.value().into(),
@@ -70,6 +72,7 @@ impl<'a> SavedCookie<'a> {
             http_only: cookie.http_only(),
             expires: cookie.expires_millis(),
             added,
+            source: source.map(|source| source.name().into()),
         }
     }
 
@@ -88,6 +91,11 @@ impl<'a> SavedCookie<'a> {
 
     pub(crate) fn added(&self) -> u64 {
         self.added
+    }
+
+    /// `None` also for one that only a newer version knows.
+    pub(crate) fn source(&self) -> Option<Source> {
+        Source::named(self.source.as_deref()?)
     }
 }
 
@@ -134,7 +142,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cookie.domain().len(), 253);
-        let one = to_bytes(vec![SavedCookie::new(&cookie, u64::MAX)]).len();
+        let one = to_bytes(vec![SavedCookie::new(
+            &cookie,
+            u64::MAX,
+            Some(Source::CookiesTxt),
+        )])
+        .len();
         assert!(one > 2 * (Cookie::MAX_NAME_AND_VALUE + Cookie::MAX_PATH));
         assert!(one * CookieJar::MAX_COOKIES < MAX_BYTES);
     }

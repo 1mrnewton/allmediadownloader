@@ -206,7 +206,9 @@ impl Reader {
     }
 
     fn cx(&self, link: &SourceRequest) -> ExtractCx {
-        self.cx.with_link_headers(&link.url, &link.headers)
+        (self.cx)
+            .with_link_headers(&link.url, &link.headers)
+            .with_hop_headers(link.each_hop.clone())
     }
 }
 
@@ -330,7 +332,7 @@ fn has_changed(error: &ExtractError) -> bool {
     )
 }
 
-fn unix_ms(at: SystemTime) -> i64 {
+pub(crate) fn unix_ms(at: SystemTime) -> i64 {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }

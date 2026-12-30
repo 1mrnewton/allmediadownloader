@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use allmedia_net::{
-    Method, Net, NetError, NetResponse, RequestBuilder, SendOptions, decode_text,
+    HopHeaders, Method, Net, NetError, NetResponse, RequestBuilder, SendOptions, decode_text,
     header::{CONTENT_TYPE, HeaderValue},
 };
 use serde::de::DeserializeOwned;
@@ -95,6 +95,7 @@ pub struct ExtractCx {
     patches: Arc<PatchSet>,
     page_limit: usize,
     link: Option<Arc<LinkHeaders>>,
+    each_hop: HopHeaders,
 }
 
 /// The headers that came with a link, and the only origin they are for.
@@ -120,6 +121,7 @@ impl ExtractCx {
             patches: Arc::new(PatchSet::new()),
             page_limit: DEFAULT_PAGE_LIMIT,
             link: None,
+            each_hop: HopHeaders::default(),
         }
     }
 
@@ -163,6 +165,24 @@ impl ExtractCx {
             link,
             ..self.clone()
         }
+    }
+
+    /// A context whose requests ask `headers` for more of them, each at the
+    /// link it goes to and again at every link a redirect leads to: for the
+    /// cookies that the user handed over for a site. They replace those of an
+    /// earlier call.
+    ///
+    /// A request made with [`ExtractCx::net`] directly has to ask for itself:
+    /// see [`ExtractCx::hop_headers`].
+    pub fn with_hop_headers(mut self, headers: HopHeaders) -> Self {
+        self.each_hop = headers;
+        self
+    }
+
+    /// What [`ExtractCx::with_hop_headers`] set, for a request that is made
+    /// with [`ExtractCx::net`] directly.
+    pub fn hop_headers(&self) -> &HopHeaders {
+        &self.each_hop
     }
 
     /// Whether a header that came with a link may be sent again with other
@@ -341,7 +361,7 @@ impl ExtractCx {
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Prepared {
-        let mut options = SendOptions::new();
+        let mut options = SendOptions::new().each_hop(&self.each_hop);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }

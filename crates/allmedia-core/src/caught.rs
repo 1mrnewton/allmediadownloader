@@ -166,7 +166,12 @@ impl Caught {
             true => link.headers.clone(),
             false => Vec::new(),
         };
-        Some(SourceRequest { url, headers })
+        // Saved cookies are for whatever site they are of.
+        Some(SourceRequest {
+            url,
+            headers,
+            each_hop: link.each_hop.clone(),
+        })
     }
 
     fn page_title(&self) -> Option<PageTitle> {
