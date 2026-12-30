@@ -104,6 +104,30 @@ impl Failure {
     pub(crate) fn with(self, facts: FailureFacts) -> Self {
         Self { facts, ..self }
     }
+
+    /// Whether a site has said this, so that there was somebody. Only what is
+    /// sure: a connection that broke off can be the network's fault too.
+    ///
+    /// `was_answered`: a server has answered since this was tried. Without
+    /// that these words are the extractor's own: some links alone tell that
+    /// they need signing in.
+    pub(crate) fn is_an_answer(&self, was_answered: bool) -> bool {
+        use FailureKind as K;
+        let site_says = [
+            K::SignInNeeded,
+            K::NotFound,
+            K::GeoBlocked,
+            K::RateLimited,
+            K::Refused,
+            K::NoMedia,
+        ];
+        self.facts.status.is_some() || was_answered && site_says.contains(&self.kind)
+    }
+
+    /// Something that went wrong on the way to a server.
+    pub(crate) fn of_net(e: &NetError) -> Self {
+        Self::new(net_kind(e), e.to_string()).with(net_facts(e))
+    }
 }
 
 /// What is known about a failure beside its kind, for a UI that has its own
@@ -133,6 +157,53 @@ pub struct FailureFacts {
     /// The link is a list of more items than one link may become downloads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub list_too_long: bool,
+    /// What the link is, if it is of a kind that is known and not handled: its
+    /// name in the plural, such as "GitHub repositories".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_handled: Option<String>,
+    /// What the user can do about that, as the end of a sentence: "open a
+    /// release and copy the link of a file".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>,
+    /// What was wrong with a torrent. Its [`FailureKind`] is only the
+    /// nearest of those that count for every download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentProblem>,
+    /// The server that no connection could be made to, if that is what went
+    /// wrong ([`FailureKind::Network`] can also be one that broke off). Boxed
+    /// to keep a [`Failure`] small, and with it every `Result` around it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<Box<Unreached>>,
+}
+
+/// A server that could not be reached: its name was not found, or no
+/// connection to it was made.
+///
+/// Built outside this crate only through [`Default`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Unreached {
+    /// Its scheme, host and port, such as `https://files.example`. Never more
+    /// of a link.
+    pub server: String,
+    /// The connection was refused. Most often the machine is there then, and
+    /// the server is not running.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// It is the proxy on the way to the site.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_proxy: bool,
+}
+
+impl Unreached {
+    fn of(e: &NetError) -> Option<Self> {
+        Some(Self {
+            server: e.unreached()?.origin().ascii_serialization(),
+            refused: e.is_refused_connection(),
+            is_proxy: e.proxy_failure().is_some(),
+        })
+    }
 }
 
 impl FailureFacts {
@@ -160,6 +231,12 @@ impl FailureFacts {
             FailureKind::Unsupported => {
                 facts.list_too_long =
                     has("one link can't become more than") || has("choose no more than");
+                if let Some((before, after)) = reason.split_once(" aren't supported yet") {
+                    // A link that led elsewhere is named in front.
+                    let name = before.rsplit(": ").next().unwrap_or(before);
+                    facts.not_handled = Some(name.to_owned());
+                    facts.instead = after.strip_prefix("; ").map(str::to_owned);
+                }
             }
             _ => {}
         }
@@ -191,6 +268,33 @@ pub enum DiskProblem {
     /// The folder is not there: deleted, or on a disk that isn't connected.
     MissingFolder,
     /// Any other, also one from a newer version of the app.
+    #[serde(other)]
+    Other,
+}
+
+/// What can be wrong with a torrent. That nobody is there to download from is
+/// no failure: [`crate::TorrentTrouble`] says so while it goes on looking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TorrentProblem {
+    /// A magnet link, and nobody could be reached who says what is in its
+    /// torrent. Trying again asks once more. With [`FailureKind::Network`].
+    NoDetails,
+    /// A torrent file that is damaged, or none at all. With
+    /// [`FailureKind::Unsupported`].
+    Unreadable,
+    /// This torrent is in the list already, as the job
+    /// [`crate::JobDetails::same_as`]. Only of a link to a torrent file: one
+    /// that is added as what it is is refused at once
+    /// ([`crate::CoreError::SameTorrent`]).
+    AlreadyInList,
+    /// Files that were complete are not any more as the torrent has them.
+    /// Trying again downloads the parts that are damaged, but only of files
+    /// that are the torrent's: nothing is written to one that was there
+    /// before it.
+    DataDamaged,
+    /// Something else, or a problem that only a newer version knows.
     #[serde(other)]
     Other,
 }
@@ -316,8 +420,8 @@ fn size(bytes: u64, up: bool) -> String {
 /// What a run that failed tells the actor.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunFailure {
-    /// For the user.
-    pub(crate) failure: Failure,
+    /// For the user. Boxed to keep every `Result` of a run small.
+    pub(crate) failure: Box<Failure>,
     pub(crate) data: Data,
 }
 
@@ -341,7 +445,10 @@ impl RunFailure {
             Data::Kept if failure.kind == FailureKind::Drm => Data::Useless,
             data => data,
         };
-        Self { failure, data }
+        Self {
+            failure: Box::new(failure),
+            data,
+        }
     }
 
     /// The same with a better reason.
@@ -478,13 +585,14 @@ fn net_kind(e: &NetError) -> FailureKind {
 fn net_facts(e: &NetError) -> FailureFacts {
     FailureFacts {
         status: e.status().map(|status| status.as_u16()),
+        unreached: Unreached::of(e).map(Box::new),
         ..FailureFacts::default()
     }
 }
 
 impl From<NetError> for Failure {
     fn from(e: NetError) -> Self {
-        Self::new(net_kind(&e), e.to_string()).with(net_facts(&e))
+        Self::of_net(&e)
     }
 }
 
@@ -492,7 +600,14 @@ impl From<ExtractError> for Failure {
     fn from(e: ExtractError) -> Self {
         let mut facts = FailureFacts::default();
         let kind = match e.reason() {
-            ExtractError::Unsupported(_) | ExtractError::NotSupported(_) => {
+            ExtractError::Unsupported(_) => FailureKind::Unsupported,
+            ExtractError::NotSupported(what) => {
+                let (name, instead) = match what.split_once("; ") {
+                    Some((name, instead)) => (name, Some(instead)),
+                    None => (*what, None),
+                };
+                facts.not_handled = Some(name.to_owned());
+                facts.instead = instead.map(str::to_owned);
                 FailureKind::Unsupported
             }
             ExtractError::NoMedia(_) => FailureKind::NoMedia,
@@ -579,6 +694,11 @@ impl From<StreamError> for Failure {
             // In the words the other ways to find these out have.
             StreamError::Drm { .. } => return ExtractError::Drm.into(),
             StreamError::Expired { .. } => return EngineError::LinkExpired.into(),
+            // The words and the numbers a single file has for it.
+            StreamError::NoRoom { needed, free } => {
+                let (needed, free) = (*needed, *free);
+                return EngineError::DiskFull { needed, free }.into();
+            }
             StreamError::Live => {
                 return Self::new(
                     FailureKind::Unsupported,
@@ -1067,6 +1187,31 @@ mod tests {
         let list = "this list has 10001 items, and one link can't become more than 10000 downloads";
         assert!(read(K::Unsupported, list).list_too_long);
         assert_eq!(read(K::Unsupported, "this link isn't supported"), nothing);
+    }
+
+    #[test]
+    fn a_kind_that_is_not_handled_has_a_name_and_what_to_do_instead() {
+        let hint = "open a file and copy its link";
+        let named = ExtractError::NotSupported("Photo posts");
+        let hinted = ExtractError::NotSupported("Folders; open a file and copy its link");
+        let elsewhere = ExtractError::Elsewhere(Box::new(Elsewhere {
+            link: url(),
+            to: Url::parse("https://b.example/").unwrap(),
+            error: ExtractError::NotSupported("Folders; open a file and copy its link"),
+        }));
+        for (error, name, instead) in [
+            (named, "Photo posts", None),
+            (hinted, "Folders", Some(hint)),
+            (elsewhere, "Folders", Some(hint)),
+        ] {
+            let failure = Failure::from(error);
+            let facts = &failure.facts;
+            assert_eq!(facts.not_handled.as_deref(), Some(name));
+            assert_eq!(facts.instead.as_deref(), instead);
+            // An older version saved the words alone.
+            let old = FailureFacts::from_old_words(failure.kind, &failure.message);
+            assert_eq!(old, *facts, "{}", failure.message);
+        }
     }
 
     #[tokio::test]

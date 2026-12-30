@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::atomic::Ordering};
 
 use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle, JobId, JobState, JobView};
 use allmedia_extract::ExtractError;
-use allmedia_testkit::{Server, ServerConfig, body_salted, serve};
+use allmedia_testkit::{Page, Server, ServerConfig, body_salted, serve, serve_pages};
 use support::{av::*, *};
 
 /// Long enough for [`hold_back`] with one connection.
@@ -30,7 +30,7 @@ impl Setup {
         let server = serve(ServerConfig::new(LONG)).await;
         let dir = temp_dir(name);
         let mut cfg = config(&dir);
-        cfg.connections = 1;
+        cfg.connections = Some(1);
         cfg.database = Some(dir.join("amd.sqlite3"));
         let core = Core::spawn(cfg.clone()).await.unwrap();
         Self {
@@ -104,6 +104,53 @@ impl Setup {
         self.core.pause(id).await.unwrap();
         wait_for(&self.core, id, "pause", is(JobState::Paused)).await
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_link_has_no_name_gets_the_ending_of_its_type() {
+    let base = serve_pages(vec![
+        Page::new("/1001", "image/png", b"\x89PNG\r\n\x1a\n...".as_slice()),
+        Page::new("/", "application/pdf", "%PDF-1.7 ..."),
+        Page::new("/2002", "application/octet-stream", "anything"),
+    ])
+    .await;
+    let dir = temp_dir("names-of-types");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    for (path, name) in [
+        ("/1001", "1001.png"),
+        ("/", "download.pdf"),
+        ("/2002", "2002"),
+    ] {
+        let request = AddRequest::new(format!("{base}{path}"));
+        let id = core.add(request).await.unwrap();
+        let job = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        assert_eq!(job.name, name, "{path}");
+    }
+    let files = files_in(&dir.join("downloads"));
+    assert_eq!(files, ["1001.png", "2002", "download.pdf"]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_that_ends_in_a_dot_gives_one_dot() {
+    let (s, site) = Setup::with_parts("names-dots").await;
+    let whole = vec![mp4("one", 360, s.server.url_for("/v.mp4"))];
+    let parts = vec![
+        h264("v", 1080, s.server.url_for("/v.mp4")),
+        aac("a", s.server.url_for("/a.m4a")),
+    ];
+    for (title, formats, name) in [
+        ("One file.", whole.clone(), "One file.mp4"),
+        ("Two parts...", parts.clone(), "Two parts.mp4"),
+        // Nothing is left of the title: the file's own name, the link's end.
+        ("...", whole, "v.mp4"),
+        ("...", parts, "1.mp4"),
+    ] {
+        site.set(move |url| page(url, title, formats.clone()));
+        let id = s.add("/watch/1").await;
+        assert_eq!(s.completes(id).await.name, name, "{title}");
+    }
+    s.core.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,6 +358,10 @@ async fn a_file_that_is_written_anew_stays_the_jobs_after_a_crash() {
     // What is on disk at this moment is what a crash leaves.
     let after = temp_dir("names-anew-after");
     copy(&s.dir, &after);
+    // The same file, for a crash makes no copy of it.
+    let kept = after.join("downloads/file.bin.amdpart");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::hard_link(&part, &kept).unwrap();
     s.core.shutdown().await.unwrap();
     std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
     std::fs::rename(after.join("downloads"), s.dir.join("downloads")).unwrap();
@@ -535,7 +586,7 @@ async fn a_partial_file_with_data_is_not_that_of_a_download_made_of_parts() {
             }
             std::fs::write(s.path(name), "theirs").unwrap();
             match end {
-                "remove" => s.core.remove(id, true).await.unwrap(),
+                "remove" => drop(s.core.remove(id, true).await.unwrap()),
                 "pause" => drop(s.pauses(id).await),
                 "failure" => {
                     site.set(|_| Err(ExtractError::NotFound));

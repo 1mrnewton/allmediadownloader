@@ -3,21 +3,25 @@
 
 use std::time::Duration;
 
-use allmedia_net::{Net, NetError, NetResponse, StatusCode, Url, header};
+use allmedia_net::{
+    Net, NetError, NetResponse, SendOptions, StatusCode, Url, disposition_names, header,
+    text_of_name,
+};
 use percent_encoding::percent_decode_str;
-use tracing::debug;
+use tracing::{debug, warn};
 
-use crate::{EngineError, SourceRequest, source::is_credential};
+use crate::packed::Encoding;
+use crate::{EngineError, Packing, SourceRequest};
 
 /// What the server said about a file before downloading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeInfo {
     /// URL after redirects. Connections use this directly, so redirects
-    /// aren't followed again by every connection. If it is on another host
-    /// than the source's link, the source's `Cookie`, `Authorization` and
-    /// `Proxy-Authorization` headers are not sent to it, and neither are a
-    /// user name and password written into the source's link. Those two are
-    /// never part of this address.
+    /// aren't followed again by every connection. If it is on another origin
+    /// than the source's link, or [`ProbeInfo::left_origin`] is set, none of
+    /// the source's headers are sent to it, and neither are a user name and
+    /// password written into the source's link. Those two are never part of
+    /// this address.
     ///
     /// A redirect can name a login of its own
     /// (`Location: https://user:password@host/file`). That one is part of
@@ -25,6 +29,10 @@ pub struct ProbeInfo {
     /// errors and log lines leave it out. Do the same before showing the
     /// address anywhere.
     pub url: Url,
+    /// A redirect led to another origin, and a later one perhaps back again.
+    /// The source's headers stayed behind there, and the file was found
+    /// without them.
+    pub left_origin: bool,
     /// Size in bytes, if the server said.
     pub total: Option<u64>,
     /// The server honours `Range` requests, so the file can be split across
@@ -34,8 +42,21 @@ pub struct ProbeInfo {
     pub last_modified: Option<String>,
     /// A safe filename from `Content-Disposition` or the URL. If that has no
     /// extension, it gets the one of the `Content-Type`, for a few types
-    /// that leave no doubt.
+    /// that leave no doubt. A file the server has packed gets the extension
+    /// that says so ([`ProbeInfo::packed`]).
     pub filename: String,
+    /// What the server says the file is, as it says it, such as
+    /// `text/html; charset=utf-8`.
+    pub content_type: Option<String>,
+    /// The server sends the file packed although it was asked not to, and
+    /// the file isn't a packed one by its own name or type. The packed bytes
+    /// are what is downloaded, and [`ProbeInfo::total`] counts them.
+    /// `None`: what is sent is the file.
+    pub packed: Option<Packing>,
+    /// The packing the answer named, whoever did it, also one that isn't
+    /// known. With [`ProbeInfo::ranges`], a range is known to be one of the
+    /// packed bytes.
+    pub(crate) encoding: Option<Encoding>,
 }
 
 impl ProbeInfo {
@@ -45,39 +66,58 @@ impl ProbeInfo {
     }
 }
 
-/// Builds a request with the source's headers and no compression. Compression
-/// is turned off on purpose: byte offsets must match the file on disk.
+/// Headers the engine sets itself. One from the source would be a second.
+const OWN: [header::HeaderName; 3] = [header::ACCEPT_ENCODING, header::RANGE, header::IF_RANGE];
+
+/// Where a request for the file goes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target<'a> {
+    /// The source's own link, or the address that link redirected to
+    /// ([`ProbeInfo::url`]).
+    pub(crate) url: &'a Url,
+    /// See [`ProbeInfo::left_origin`].
+    pub(crate) left_origin: bool,
+}
+
+/// Builds a request with the source's headers and no compression, and says
+/// how it is to be sent. Compression is turned off on purpose: byte offsets
+/// must match the file on disk.
 ///
-/// `url` is where the request goes. It is the source's own link, or the
-/// address that link redirected to ([`ProbeInfo::url`]). The source's
-/// headers were given for its own link: when `url` is on another host (or
-/// port, or scheme), the ones that carry credentials stay behind, as they do
-/// when the HTTP client follows the redirect itself.
+/// The source's headers were given for its own link. When the request goes to
+/// another origin (scheme, host or port) they are left out, and when a
+/// redirect takes it to one the HTTP client drops them. So the second server
+/// never gets them, whoever follows the redirect.
 ///
 /// A user name and password written into the source's link
-/// (`https://user:password@host/file`) are credentials of the same kind.
+/// (`https://user:password@host/file`) are treated the same.
 /// They go out as an `Authorization: Basic` header on every request to the
 /// link's own host, the probe as much as each range, and never as part of
 /// the address, so no error or log line that names the address shows them.
 pub(crate) fn build(
     net: &Net,
     req: &SourceRequest,
-    url: &Url,
+    to: Target<'_>,
     range: Option<&str>,
-) -> allmedia_net::RequestBuilder {
-    let other_host = !same_host(&req.url, url);
+) -> (allmedia_net::RequestBuilder, SendOptions) {
+    let is_home = !to.left_origin && req.url.origin() == to.url.origin();
     // An address that names its own login (a redirect may) uses that one.
-    let login = Login::of(url).or_else(|| Login::of(&req.url).filter(|_| !other_host));
+    let login = Login::of(to.url).or_else(|| Login::of(&req.url).filter(|_| is_home));
     let mut b = net
-        .get(without_login(url))
+        .get(without_login(to.url))
         .header(header::ACCEPT_ENCODING, "identity");
+    let mut options = SendOptions::new().file();
     let mut authorized = false;
-    for (k, v) in &req.headers {
-        if other_host && is_credential(k) {
-            continue;
+    if is_home {
+        let is_own = |name: &str| {
+            OWN.iter()
+                .any(|own| name.eq_ignore_ascii_case(own.as_str()))
+        };
+        let headers = req.headers.iter().map(|(k, v)| (k.trim(), v));
+        for (name, value) in headers.filter(|(name, _)| !is_own(name)) {
+            authorized |= name.eq_ignore_ascii_case("authorization");
+            b = b.header(name, value.as_str());
+            options = options.for_origin([name]);
         }
-        authorized |= k.trim().eq_ignore_ascii_case("authorization");
-        b = b.header(k.as_str(), v.as_str());
     }
     // An `Authorization` header the source gave outranks the link's login:
     // a server reads only one.
@@ -87,7 +127,7 @@ pub(crate) fn build(
     if let Some(range) = range {
         b = b.header(header::RANGE, range);
     }
-    b
+    (b, options)
 }
 
 /// The user name and password written into a link.
@@ -121,16 +161,6 @@ pub(crate) fn without_login(url: &Url) -> Url {
     url
 }
 
-/// Same scheme, host and port (the default port counts when none is
-/// written). Another port is another server, and the same server over plain
-/// HTTP is no place for what was given to it over HTTPS: neither gets the
-/// credentials.
-fn same_host(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
 /// How long to wait before a refused probe is repeated.
 const PROBE_WAITS: [Duration; 3] = [
     Duration::from_millis(500),
@@ -161,16 +191,40 @@ pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, E
 
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
 /// support and the full size in one round trip; a `200` means no ranges.
+///
+/// So does a `206` that brings something else than one byte: a server that
+/// packs each range by itself ([`Packing`]). What the file is without ranges
+/// takes another question. An answer that names no packing has to bring as many
+/// bytes as it says. They may be more than one: some servers send the rest of
+/// the file as well.
 async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
-    let res = match net
-        .send_builder(build(net, req, &req.url, Some("bytes=0-0")))
-        .await
-    {
-        Ok(res) => res,
+    let to = Target {
+        url: &req.url,
+        left_origin: false,
+    };
+    let send = async |range| {
+        let (request, options) = build(net, req, to, range);
+        net.send_with(request.build()?, &options).await
+    };
+    let res = match send(Some("bytes=0-0")).await {
+        Ok(mut res) => {
+            let info = info_from_response(&res);
+            let is_the_range = match info.encoding {
+                _ if !info.ranges => true,
+                Some(_) => is_one_byte(&mut res).await?,
+                None => has_the_stated_length(&res),
+            };
+            if is_the_range {
+                return Ok(info);
+            }
+            debug!("a range doesn't bring its bytes; going on without ranges");
+            drop(res);
+            send(None).await?
+        }
         // An empty file has no byte 0, so a correct server answers 416.
         // Ask again without a range.
         Err(NetError::Status { status, .. }) if status == StatusCode::RANGE_NOT_SATISFIABLE => {
-            net.send_builder(build(net, req, &req.url, None)).await?
+            send(None).await?
         }
         Err(e) => return Err(e.into()),
     };
@@ -179,7 +233,36 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     Ok(info_from_response(&res))
 }
 
-fn info_from_response(res: &NetResponse) -> ProbeInfo {
+/// Whether the body of an answer is a single byte. Reads no more of it than
+/// that takes.
+async fn is_one_byte(res: &mut NetResponse) -> Result<bool, NetError> {
+    if let Some(length) = res.content_length() {
+        return Ok(length == 1);
+    }
+    let mut length = 0;
+    while length <= 1 {
+        match res.chunk().await? {
+            Some(chunk) => length += chunk.len(),
+            None => break,
+        }
+    }
+    Ok(length == 1)
+}
+
+/// Whether the body of a `206` is as long as the range it is said to be.
+/// `true` if the answer doesn't state both.
+fn has_the_stated_length(res: &NetResponse) -> bool {
+    let range = res.headers().get(header::CONTENT_RANGE);
+    let range = range
+        .and_then(|v| v.to_str().ok())
+        .and_then(content_range_len);
+    match (range, res.content_length()) {
+        (Some(range), Some(length)) => range == length,
+        _ => true,
+    }
+}
+
+pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
     let headers = res.headers();
     let text = |name: header::HeaderName| {
         headers
@@ -195,28 +278,44 @@ fn info_from_response(res: &NetResponse) -> ProbeInfo {
         (false, res.content_length())
     };
 
-    let disposition = headers
+    let names = headers
         .get(header::CONTENT_DISPOSITION)
-        .map(|v| text_from_bytes(v.as_bytes()))
+        .map(|v| disposition_names(v.as_bytes()))
         .unwrap_or_default();
-    let [extended, plain] = names_from_disposition(&disposition);
-    // The first with anything left once it is safe: a server may well send
-    // `filename=""`.
-    let filename = [extended, plain, filename_from_url(res.url())]
+    // The first with anything left once it is safe.
+    let filename = names
         .into_iter()
-        .flatten()
+        .chain(filename_from_url(res.url()))
         .map(|n| sanitize_filename(&n))
         .find(|n| !n.is_empty())
         .unwrap_or_else(|| "download".to_owned());
-    let filename = with_extension(filename, text(header::CONTENT_TYPE).as_deref());
+    let content_type = text(header::CONTENT_TYPE);
+    let filename = with_extension(filename, content_type.as_deref());
+    let encoding = text(header::CONTENT_ENCODING).and_then(|v| Encoding::named_by(&v));
+    if let Some(Encoding::Other(name)) = &encoding {
+        warn!(encoding = ?name, "the server names an encoding that isn't known; the file is saved as it is sent");
+    }
+    let packing = encoding.as_ref().and_then(Encoding::packing);
+    let packed = packing.filter(|p| p.is_the_servers(&filename, content_type.as_deref()));
+    let filename = match packed {
+        Some(packed) => shorten(
+            &format!("{filename}{}", packed.extension()),
+            MAX_FILENAME_BYTES,
+        ),
+        None => filename,
+    };
 
     ProbeInfo {
         url: res.url().clone(),
+        left_origin: res.left_origin(),
         total,
         ranges,
         etag: text(header::ETAG),
         last_modified: text(header::LAST_MODIFIED),
         filename,
+        content_type,
+        packed,
+        encoding,
     }
 }
 
@@ -231,120 +330,17 @@ pub(crate) fn content_range_start(value: &str) -> Option<u64> {
     rest.split_once('-')?.0.trim().parse().ok()
 }
 
-/// The text of a name that doesn't say what charset it is in: one in a header
-/// or a link. It is UTF-8 or, on older servers, ISO-8859-1. Text in the latter
-/// is almost never valid UTF-8 by accident.
-fn text_from_bytes(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => latin1(bytes),
-    }
-}
-
-/// Decodes ISO-8859-1, in which every byte is the character of that number.
-fn latin1(bytes: &[u8]) -> String {
-    bytes.iter().copied().map(char::from).collect()
-}
-
-/// The names in a `Content-Disposition` header, the better one first: that of
-/// `filename*` (RFC 6266), which says what charset it is in, then that of the
-/// plain `filename`.
-fn names_from_disposition(value: &str) -> [Option<String>; 2] {
-    let (mut extended, mut plain) = (None, None);
-    for part in split_params(value) {
-        let Some((key, val)) = part.split_once('=') else {
-            continue;
-        };
-        let (key, val) = (key.trim(), val.trim());
-        if key.eq_ignore_ascii_case("filename*") {
-            extended = extended.or_else(|| extended_name(val));
-        } else if key.eq_ignore_ascii_case("filename") {
-            plain = Some(unquote(val));
-        }
-    }
-    [extended, plain]
-}
-
-/// The name in the value of a `filename*`: a charset, a language and the
-/// percent-encoded name, with a `'` between them (RFC 8187). `None` if it is
-/// anything else, or in a charset other than the two the standards name.
-fn extended_name(value: &str) -> Option<String> {
-    // Quotes don't belong here, but some servers put them.
-    let value = unquote(value);
-    let mut parts = value.splitn(3, '\'');
-    let (charset, _language, name) = (parts.next()?, parts.next()?, parts.next()?);
-    if charset.eq_ignore_ascii_case("utf-8") {
-        percent_decode(name)
-    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
-        Some(latin1(&percent_decode_str(name).collect::<Vec<u8>>()))
-    } else {
-        None
-    }
-}
-
-/// Splits on `;` outside double quotes.
-fn split_params(value: &str) -> Vec<&str> {
-    let (parts, closed) = split_outside_quotes(value, |_| true);
-    if closed {
-        return parts;
-    }
-    // One quote too many, as in `"19" rack.pdf"; size=3`: a name with a quote
-    // in it that is not escaped. The one that ends it has a `;` or nothing
-    // behind it.
-    split_outside_quotes(value, |rest| rest.is_empty() || rest.starts_with(';')).0
-}
-
-/// Splits on `;` outside double quotes, and says whether the last quotes were
-/// closed. `closes` tells from the text behind a quote whether it can be a
-/// closing one.
-fn split_outside_quotes(value: &str, closes: impl Fn(&str) -> bool) -> (Vec<&str>, bool) {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (i, c) in value.char_indices() {
-        match c {
-            '\\' if quoted && !escaped => {
-                escaped = true;
-                continue;
-            }
-            '"' if !escaped => quoted = !quoted || !closes(value[i + 1..].trim_start()),
-            ';' if !quoted => {
-                parts.push(&value[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        escaped = false;
-    }
-    parts.push(&value[start..]);
-    (parts, !quoted)
-}
-
-/// A value without the quotes around it, if it has them. The closing one may be
-/// missing. Quotes in between are part of the value, even unescaped: some
-/// servers put a title between two quotes as it is.
-fn unquote(val: &str) -> String {
-    let Some(inner) = val.strip_prefix('"') else {
-        return val.to_owned();
-    };
-    let inner = inner.strip_suffix('"').unwrap_or(inner);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.extend(chars.next()),
-            _ => out.push(c),
-        }
-    }
-    out
+/// `bytes 100-199/1000` → `Some(100)`, the number of bytes in the range.
+pub(crate) fn content_range_len(value: &str) -> Option<u64> {
+    let (range, _) = value.split_once('/')?;
+    let last: u64 = range.rsplit_once('-')?.1.trim().parse().ok()?;
+    last.checked_sub(content_range_start(value)?)?
+        .checked_add(1)
 }
 
 fn filename_from_url(url: &Url) -> Option<String> {
     let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
-    Some(text_from_bytes(
-        &percent_decode_str(last).collect::<Vec<u8>>(),
-    ))
+    Some(text_of_name(&percent_decode_str(last).collect::<Vec<u8>>()))
 }
 
 /// Decodes `%XX` escapes as UTF-8. A `%` that starts no escape stays. `None`
@@ -387,21 +383,39 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
 
-    let stem = trimmed
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    let out = if RESERVED.contains(&stem.as_str()) {
-        format!("_{trimmed}")
+    // Cut first: what is left of a long name can be that of a device.
+    let short = shorten(trimmed, MAX_FILENAME_BYTES);
+    if is_device_name(&short) {
+        shorten(&format!("_{short}"), MAX_FILENAME_BYTES)
     } else {
-        trimmed.to_owned()
+        short
+    }
+}
+
+/// True for the names Windows gives to devices, with or without an extension
+/// and in any letter case: a file can't have them there.
+///
+/// `is_device_name` in `allmedia-torrent` (`metainfo/path.rs`) has the same
+/// rule, for the files of torrents. That crate does without this one, so a
+/// change here has to be made there as well, and in the list of names that the
+/// tests of both have.
+fn is_device_name(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if DEVICES.iter().any(|name| stem.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    // COM and LPT with one digit, which may be a superscript.
+    let Some((port, number)) = stem.split_at_checked(3) else {
+        return false;
     };
-    shorten(&out, MAX_FILENAME_BYTES)
+    let mut number = number.chars();
+    let is_port = port.eq_ignore_ascii_case("COM") || port.eq_ignore_ascii_case("LPT");
+    is_port
+        && number
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+        && number.next().is_none()
 }
 
 /// The invisible characters that change the direction of the text around them:
@@ -435,27 +449,39 @@ fn shorten(name: &str, max: usize) -> String {
 /// what the file is, and have one usual extension. Not in it, on purpose:
 /// `application/octet-stream` says nothing, `text/html` is as often an error
 /// page as a file, and with `text/plain` a `README` is right as it is.
-const EXTENSIONS: [(&str, &str); 24] = [
+///
+/// Some types have a second name, older or simply wrong, that servers use as
+/// well.
+const EXTENSIONS: &[(&str, &str)] = &[
     ("video/mp4", ".mp4"),
     ("video/webm", ".webm"),
     ("video/x-matroska", ".mkv"),
     ("video/quicktime", ".mov"),
     ("audio/mpeg", ".mp3"),
+    ("audio/mp3", ".mp3"),
     ("audio/mp4", ".m4a"),
+    ("audio/x-m4a", ".m4a"),
     ("audio/ogg", ".ogg"),
     ("audio/flac", ".flac"),
     ("audio/x-flac", ".flac"),
     ("audio/wav", ".wav"),
     ("audio/x-wav", ".wav"),
     ("image/jpeg", ".jpg"),
+    ("image/jpg", ".jpg"),
+    ("image/pjpeg", ".jpg"),
     ("image/png", ".png"),
+    ("image/x-png", ".png"),
     ("image/gif", ".gif"),
     ("image/webp", ".webp"),
+    ("image/avif", ".avif"),
+    ("image/svg+xml", ".svg"),
     ("application/pdf", ".pdf"),
+    ("application/x-pdf", ".pdf"),
     ("application/epub+zip", ".epub"),
     ("application/zip", ".zip"),
     ("application/x-zip-compressed", ".zip"),
     ("application/gzip", ".gz"),
+    ("application/x-gzip", ".gz"),
     ("application/x-7z-compressed", ".7z"),
     ("application/vnd.rar", ".rar"),
     ("application/x-rar-compressed", ".rar"),
@@ -528,35 +554,16 @@ mod tests {
         assert_eq!(content_range_start("bytes 100-199/1000"), Some(100));
         assert_eq!(content_range_start("bytes  7-8/9"), Some(7));
         assert_eq!(content_range_start("items 1-2/3"), None);
-    }
-
-    /// The name taken from a header, before it is made safe.
-    fn disposition_name(value: &str) -> Option<String> {
-        names_from_disposition(value).into_iter().flatten().next()
-    }
-
-    #[test]
-    fn disposition_prefers_utf8_name() {
-        let v = "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''%E2%82%AC%20rates.mp4";
-        assert_eq!(disposition_name(v).as_deref(), Some("€ rates.mp4"));
-    }
-
-    #[test]
-    fn disposition_plain_forms() {
-        assert_eq!(
-            disposition_name("attachment; filename=\"a; b.zip\"").as_deref(),
-            Some("a; b.zip"),
-            "semicolon inside quotes is part of the name"
-        );
-        assert_eq!(
-            disposition_name("attachment; filename=plain.bin").as_deref(),
-            Some("plain.bin")
-        );
-        assert_eq!(
-            disposition_name(r#"inline; filename="say \"hi\".txt""#).as_deref(),
-            Some(r#"say "hi".txt"#)
-        );
-        assert_eq!(disposition_name("inline"), None);
+        assert_eq!(content_range_len("bytes 100-199/1000"), Some(100));
+        assert_eq!(content_range_len("bytes 0-0/*"), Some(1));
+        for odd in [
+            "bytes 5-4/9",
+            "bytes */9",
+            "bytes 5",
+            "bytes 0-18446744073709551615/*",
+        ] {
+            assert_eq!(content_range_len(odd), None, "{odd}");
+        }
     }
 
     #[test]
@@ -579,23 +586,37 @@ mod tests {
     }
 
     fn headers_sent(from: &str, to: &str) -> Vec<String> {
+        headers_sent_after(from, to, false)
+    }
+
+    fn headers_sent_after(from: &str, to: &str, left_origin: bool) -> Vec<String> {
         let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
         let req = SourceRequest::new(Url::parse(from).unwrap())
             .header("Cookie", "a=1")
             .header("AUTHORIZATION", "Bearer x")
             .header("proxy-authorization", "Basic x")
             .header("Referer", "https://site.example/page")
-            .header("User-Agent", "test");
-        let built = build(&net, &req, &Url::parse(to).unwrap(), Some("bytes=0-0"))
-            .build()
-            .unwrap();
+            .header("User-Agent", "test")
+            .header(" Range ", "bytes=5-")
+            .header("Accept-Encoding", "br");
+        let to = Url::parse(to).unwrap();
+        let to = Target {
+            url: &to,
+            left_origin,
+        };
+        let (built, _) = build(&net, &req, to, Some("bytes=0-0"));
+        let built = built.build().unwrap();
+        // The engine's own are there once, as it set them.
+        assert_eq!(built.headers()[header::RANGE], "bytes=0-0");
+        assert_eq!(built.headers()[header::ACCEPT_ENCODING], "identity");
+        assert_eq!(built.headers().len(), built.headers().keys_len());
         let mut names: Vec<String> = built.headers().keys().map(|k| k.to_string()).collect();
         names.sort();
         names
     }
 
     #[test]
-    fn credentials_go_only_to_the_host_they_were_given_for() {
+    fn headers_go_only_to_the_origin_they_were_given_for() {
         let all = [
             "accept-encoding",
             "authorization",
@@ -605,7 +626,7 @@ mod tests {
             "referer",
             "user-agent",
         ];
-        let without = ["accept-encoding", "range", "referer", "user-agent"];
+        let without = ["accept-encoding", "range"];
         let from = "https://site.example/get?id=1";
 
         assert_eq!(headers_sent(from, from), all);
@@ -620,6 +641,8 @@ mod tests {
             without
         );
         assert_eq!(headers_sent(from, "http://site.example/file"), without);
+        // Back at the link's origin, but by way of another.
+        assert_eq!(headers_sent_after(from, from, true), without);
         // Same host and port, but no longer encrypted.
         let secure = "https://site.example:8443/get";
         assert_eq!(
@@ -633,9 +656,12 @@ mod tests {
     /// `build` makes for `to`, from a source at `from`.
     fn login_sent(from: SourceRequest, to: &str) -> (String, Vec<String>) {
         let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
-        let built = build(&net, &from, &Url::parse(to).unwrap(), None)
-            .build()
-            .unwrap();
+        let to = Url::parse(to).unwrap();
+        let to = Target {
+            url: &to,
+            left_origin: false,
+        };
+        let built = build(&net, &from, to, None).0.build().unwrap();
         let sent = built
             .headers()
             .get_all(header::AUTHORIZATION)
@@ -731,6 +757,51 @@ mod tests {
         assert_eq!(sanitize_filename("  .hidden. "), "hidden");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
         assert_eq!(sanitize_filename("tab\there"), "tab_here");
+    }
+
+    /// Names that Windows gives to devices. The tests of `allmedia-torrent` (`metainfo/path.rs`)
+    /// hold the same list, because the rule is written there once more.
+    const DEVICES: [&str; 30] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4",
+        "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+    ];
+
+    /// Names that are close to those, and ordinary. The same list as there,
+    /// too.
+    const ORDINARY: [&str; 14] = [
+        "CONSOLE", "CON1", "CONIN", "CONOUT", "null", "COM", "COM10", "COM⁴", "COM¹²", "LPT",
+        "LPTA", "my.nul", "_CON", "a CON",
+    ];
+
+    #[test]
+    fn device_names_get_a_prefix() {
+        for name in DEVICES {
+            for name in [
+                name.to_owned(),
+                name.to_lowercase(),
+                format!("{name}.txt"),
+                format!("{name}.tar.gz"),
+                format!("{name} .txt"),
+            ] {
+                assert_eq!(sanitize_filename(&name), format!("_{name}"));
+            }
+        }
+        for name in ORDINARY {
+            for name in [name.to_owned(), format!("{name}.txt")] {
+                assert_eq!(sanitize_filename(&name), name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_not_cut_down_to_a_device_name() {
+        let name = format!("CON{}x.txt", " ".repeat(300));
+        assert_eq!(sanitize_filename(&name), "_CON.txt");
+        let name = format!("nul.{}", "x".repeat(300));
+        let got = sanitize_filename(&name);
+        assert_eq!(got, format!("_nul.{}", "x".repeat(235)));
+        assert_eq!(got.len(), MAX_FILENAME_BYTES);
     }
 
     #[test]
@@ -869,8 +940,14 @@ mod tests {
             ("download", Some("application/pdf"), "download.pdf"),
             ("v1.0 final cut", Some("audio/mpeg"), "v1.0 final cut.mp3"),
             ("_CON", Some("image/png"), "_CON.png"),
+            ("1001", Some("image/png"), "1001.png"),
+            ("1001", Some("image/x-png"), "1001.png"),
+            ("1001", Some("image/jpg"), "1001.jpg"),
+            ("1001", Some("application/x-pdf"), "1001.pdf"),
             // The name has one, right or wrong.
             ("clip.webm", Some("video/mp4"), "clip.webm"),
+            ("photo.jpeg", Some("image/jpeg"), "photo.jpeg"),
+            ("PHOTO.PNG", Some("image/png"), "PHOTO.PNG"),
             ("a.tar.gz", Some("application/gzip"), "a.tar.gz"),
             ("report.2024", Some("application/pdf"), "report.2024"),
             // Types that don't say what the file is.

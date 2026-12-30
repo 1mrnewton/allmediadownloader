@@ -40,12 +40,13 @@ pub(super) enum Stamp {
         seconds: i64,
         nanos: u32,
     },
-    /// The file is there, and the disk keeps no times.
+    /// The file is there, and the disk keeps no times, or somebody else has
+    /// changed it.
     Timeless,
 }
 
 impl Stamp {
-    pub(super) fn of(found: Option<Metadata>) -> Self {
+    pub(super) fn of(found: Option<&Metadata>) -> Self {
         let Some(found) = found else {
             return Self::Absent;
         };
@@ -62,6 +63,14 @@ impl Stamp {
             length: found.len(),
             seconds: sign * i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
             nanos: since.subsec_nanos(),
+        }
+    }
+
+    /// How long the file is, if that is known.
+    pub(super) fn length(self) -> Option<u64> {
+        match self {
+            Self::Changed { length, .. } => Some(length),
+            Self::Absent | Self::Parked | Self::Timeless => None,
         }
     }
 
@@ -166,6 +175,19 @@ impl Saved {
             (Stamp::Parked, Stamp::Parked) => self.parts.is_untouched_since(then.parts),
             (now, then) => now.is_untouched_since(then),
         }
+    }
+
+    /// True if a file has a place of its own, now and `then`, and nobody
+    /// touched it.
+    pub(super) fn is_same_file(&self, then: &Self, file: usize) -> bool {
+        self.files[file].is_untouched_since(then.files[file])
+    }
+
+    /// As [`is_as_in`](Self::is_as_in), or the file was missing and is missing
+    /// still.
+    pub(super) fn is_as_it_was(&self, then: &Self, file: usize) -> bool {
+        let both = (self.files[file], then.files[file]);
+        both == (Stamp::Absent, Stamp::Absent) || self.is_as_in(then, file)
     }
 
     /// True if a file is long enough to have this part of it, and not too

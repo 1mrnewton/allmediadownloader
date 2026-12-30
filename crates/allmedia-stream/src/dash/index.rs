@@ -47,7 +47,7 @@ pub(super) async fn read(
         offset: range.offset,
     };
     let (retries, delay) = (options.piece_retries, options.retry_delay);
-    let part = with_retries(first, retries, delay, || {
+    let part = with_retries(first, retries, delay, &options.cancel, || {
         read_part(sender, file, range, first, options)
     });
     let (bytes, size) = match part.await {
@@ -90,8 +90,10 @@ async fn read_part(
     first: PieceId,
     options: &FetchOptions,
 ) -> Result<(Vec<u8>, Option<u64>), Failure> {
+    let _connection = options.connection().await;
+    options.consume(0).await;
     let request = sender.piece(&file.url, Some(range));
-    let mut response = match sender.net().send_builder(request).await {
+    let mut response = match sender.send(request).await {
         Ok(response) => response,
         Err(error) => {
             return Err(match refused(first, error) {
@@ -117,9 +119,7 @@ async fn read_part(
                 limit: expected.most,
             }));
         }
-        if let Some(throttle) = &options.throttle {
-            throttle.consume(chunk.len() as u64).await;
-        }
+        options.consume(chunk.len() as u64).await;
         bytes.extend_from_slice(&chunk);
     }
     if bytes.len() as u64 != range.length {

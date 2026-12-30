@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::offer::{Offer, Preset, Reason, Size};
+use super::offer::{Offer, Preset, Reason, Size, VideoOffer};
 use crate::ui::Check;
 
 /// What to download.
@@ -12,11 +12,12 @@ pub(crate) enum Choice {
     Preset(Preset),
     /// One format of the table, by its id.
     Format(String),
-    /// Some of several videos, by their places in the offer, each in the
-    /// best quality that fits the preset.
+    /// Some of several videos, by their [items](super::VideoOffer::item),
+    /// each in the best quality that fits the preset. Files have no
+    /// qualities, so of those there is none.
     Items {
         items: Vec<usize>,
-        preset: Preset,
+        preset: Option<Preset>,
     },
 }
 
@@ -33,7 +34,8 @@ pub(super) enum Row {
 pub(super) struct Choosing {
     row: Option<Row>,
     table_open: bool,
-    /// One for each of several videos.
+    /// One for each of several videos: whether it is wanted. One that can't
+    /// be had with the preset is not ticked for as long.
     ticked: Vec<bool>,
 }
 
@@ -161,36 +163,85 @@ impl Choosing {
         }
     }
 
-    pub(super) fn is_ticked(&self, video: usize) -> bool {
-        self.ticked.get(video).copied().unwrap_or_default()
+    /// The preset that is chosen, by its place in the offer.
+    pub(super) fn preset(&self) -> Option<usize> {
+        match self.row? {
+            Row::Preset(ix) => Some(ix),
+            Row::Format(_) => None,
+        }
     }
 
-    pub(super) fn ticked(&self) -> usize {
-        self.ticked.iter().filter(|ticked| **ticked).count()
+    /// Why this one of several videos can't be ticked now, if it can't.
+    pub(super) fn why_not<'a>(&self, offer: &'a Offer, video: usize) -> Option<&'a Reason> {
+        offer.videos().get(video)?.why_not(self.preset())
+    }
+
+    /// Whether any of the videos can be ticked now.
+    pub(super) fn has_videos(&self, offer: &Offer) -> bool {
+        let preset = self.preset();
+        let mut videos = offer.videos().iter();
+        videos.any(|video| video.why_not(preset).is_none())
+    }
+
+    /// The videos that are ticked: wanted, and there to be had.
+    fn taken<'a>(&'a self, offer: &'a Offer) -> impl Iterator<Item = &'a VideoOffer> {
+        self.taken_with(offer, self.preset())
+    }
+
+    /// Those that would be ticked if this preset were chosen.
+    fn taken_with<'a>(
+        &'a self,
+        offer: &'a Offer,
+        preset: Option<usize>,
+    ) -> impl Iterator<Item = &'a VideoOffer> {
+        let videos = offer.videos().iter().zip(&self.ticked);
+        videos
+            .filter(move |(video, ticked)| **ticked && video.why_not(preset).is_none())
+            .map(|(video, _)| video)
+    }
+
+    /// The items of those that can be had with one preset or another, and
+    /// that nobody wants.
+    pub(super) fn unwanted(&self, offer: &Offer) -> Vec<usize> {
+        let videos = offer.videos().iter().zip(&self.ticked);
+        videos
+            .filter(|(video, ticked)| !**ticked && video.reason.is_none())
+            .filter_map(|(video, _)| video.item)
+            .collect()
+    }
+
+    pub(super) fn is_ticked(&self, offer: &Offer, video: usize) -> bool {
+        self.ticked.get(video) == Some(&true) && self.why_not(offer, video).is_none()
+    }
+
+    pub(super) fn ticked(&self, offer: &Offer) -> usize {
+        self.taken(offer).count()
     }
 
     pub(super) fn tick(&mut self, offer: &Offer, video: usize) {
-        if offer
-            .videos()
-            .get(video)
-            .is_some_and(|v| v.reason.is_none())
+        if self.why_not(offer, video).is_none()
+            && let Some(ticked) = self.ticked.get_mut(video)
         {
-            self.ticked[video] = !self.ticked[video];
+            *ticked = !*ticked;
         }
     }
 
     /// What the box over the list shows. Videos that can't be ticked don't
     /// count.
     pub(super) fn all(&self, offer: &Offer) -> Check {
-        let available = offer.videos().iter().filter(|v| v.reason.is_none());
-        match self.ticked() {
+        let preset = self.preset();
+        let videos = offer.videos().iter();
+        let available = videos.filter(|video| video.why_not(preset).is_none());
+        match self.ticked(offer) {
             0 => Check::Off,
             ticked if ticked == available.count() => Check::On,
             _ => Check::Mixed,
         }
     }
 
-    /// A press on that box: all of them, or none when all are ticked.
+    /// A press on that box: all of them, or none when all are ticked. It is a
+    /// word about every video, also about those that can't be had with this
+    /// quality: they come back with another one, and then as it was said here.
     pub(super) fn tick_all(&mut self, offer: &Offer) {
         let on = self.all(offer) != Check::On;
         for (video, ticked) in offer.videos().iter().zip(&mut self.ticked) {
@@ -200,17 +251,18 @@ impl Choosing {
 
     /// The answer, or `None` while there is nothing to download.
     pub(super) fn choice(&self, offer: &Offer) -> Option<Choice> {
-        let row = self.row?;
-        let preset = match row {
-            Row::Format(ix) => return Some(Choice::Format(offer.formats()[ix].id.clone())),
-            Row::Preset(ix) => offer.presets[ix].preset,
+        let preset = match self.row {
+            Some(Row::Format(ix)) => {
+                return Some(Choice::Format(offer.formats()[ix].id.clone()));
+            }
+            Some(Row::Preset(ix)) => Some(offer.presets[ix].preset),
+            None if offer.is_of_files() => None,
+            None => return None,
         };
         if !offer.is_several() {
-            return Some(Choice::Preset(preset));
+            return preset.map(Choice::Preset);
         }
-        let items: Vec<usize> = (0..self.ticked.len())
-            .filter(|ix| self.ticked[*ix])
-            .collect();
+        let items: Vec<usize> = self.taken(offer).filter_map(|video| video.item).collect();
         (!items.is_empty()).then_some(Choice::Items { items, preset })
     }
 
@@ -236,21 +288,22 @@ impl Choosing {
         }
     }
 
-    /// What the ticked videos take with the preset in this row. One unknown
-    /// size makes the total unknown: a sum of the others would be too low.
+    /// What the videos take with the preset in this row, whichever is chosen
+    /// now: those that would be ticked with it. One unknown size makes the
+    /// total unknown: a sum of the others would be too low.
     pub(super) fn total(&self, offer: &Offer, preset: usize) -> Size {
         self.ticked_sizes(offer, preset)
             .reduce(Size::plus)
             .unwrap_or(Size::Unknown)
     }
 
-    fn ticked_sizes(&self, offer: &Offer, preset: usize) -> impl Iterator<Item = Size> {
-        offer
-            .videos()
-            .iter()
-            .zip(&self.ticked)
-            .filter(|(_, ticked)| **ticked)
-            .map(move |(video, _)| video.sizes.get(preset).copied().unwrap_or(Size::Unknown))
+    fn ticked_sizes<'a>(
+        &'a self,
+        offer: &'a Offer,
+        preset: usize,
+    ) -> impl Iterator<Item = Size> + 'a {
+        self.taken_with(offer, Some(preset))
+            .map(move |video| video.fits.get(preset).map_or(Size::Unknown, |fit| fit.size))
     }
 }
 

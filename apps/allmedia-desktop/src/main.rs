@@ -13,7 +13,9 @@ mod instance;
 mod log;
 mod paths;
 mod quit;
+mod refused;
 mod settings;
+mod settings_window;
 mod sheet;
 mod startup;
 #[cfg(test)]
@@ -32,13 +34,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{Core, CoreConfig, CoreHandle};
+use allmedia_core::{Core, CoreConfig, CoreHandle, Settings};
 use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, actions, point, px,
-    size,
+    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowOptions, actions, point, px, size,
 };
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -49,7 +50,7 @@ use crate::{
     paths::Paths,
     quit::{LastSave, QUIT_WAIT},
     startup::{Cause, Failure},
-    theme::{TRAFFIC_LIGHTS, Theme, ThemeChoice, WINDOW_DEFAULT, WINDOW_MIN},
+    theme::{TRAFFIC_LIGHTS, ThemeChoice, WINDOW_DEFAULT, WINDOW_MIN},
     view::MainView,
 };
 
@@ -72,6 +73,10 @@ pub(crate) const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// makes room for the next before it has saved, and saving takes at most
 /// [`QUIT_WAIT`].
 const LIST_WAIT: Duration = QUIT_WAIT.saturating_add(Duration::from_secs(1));
+
+/// How long the first window waits for the settings, which say how it looks.
+/// The core has them in memory by then and answers at once.
+const SETTINGS_WAIT: Duration = Duration::from_secs(1);
 
 fn main() {
     let paths = Paths::detect();
@@ -139,12 +144,12 @@ impl Start {
         // Views read the theme from a global, so it exists before any
         // window does. Each window then sets it from its own appearance.
         let font = fonts::register(cx);
-        let choice = ThemeChoice::from_env();
-        cx.set_global(choice.theme(cx.window_appearance()));
+        let forced = ThemeChoice::from_env();
+        settings_window::follow_look(&Settings::default(), forced, cx);
         cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         match self.app {
-            Ok(started) => open_main(started, paths, font, choice, cx),
-            Err(failure) => startup::open(failure, font, choice, cx),
+            Ok(started) => open_main(started, paths, font, forced, cx),
+            Err(failure) => startup::open(failure, font, cx),
         }
         // A start that failed was no crash, either. Last, so that the save on
         // the way out is still watched.
@@ -194,7 +199,8 @@ impl Started {
 fn start_core(paths: &Paths) -> Result<CoreHandle, Failure> {
     let until = Instant::now() + LIST_WAIT;
     loop {
-        let mut config = CoreConfig::new(&paths.downloads);
+        let mut config = CoreConfig::new(&paths.downloads.system);
+        config.save_to.clone_from(&paths.downloads.given);
         config.database = Some(paths.data.join("downloads.sqlite3"));
         match Core::start(config) {
             Err(e) if e.is_in_use() && Instant::now() < until => {
@@ -216,7 +222,7 @@ fn open_main(
     started: Started,
     paths: &Paths,
     font: &'static str,
-    choice: ThemeChoice,
+    forced: ThemeChoice,
     cx: &mut App,
 ) {
     input::bind_keys(cx);
@@ -229,6 +235,12 @@ fn open_main(
     let (reception, tasks) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
     let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
     save_on_every_way_out(&last_save, cx);
+    let now = quit::wait_for(core.settings(), SETTINGS_WAIT).and_then(Result::ok);
+    let now = now.unwrap_or_else(|| {
+        warn!("the settings couldn't be read before the window opened");
+        Arc::default()
+    });
+    settings_window::follow_look(&now, forced, cx);
 
     let (width, height) = WINDOW_DEFAULT;
     let (min_width, min_height) = WINDOW_MIN;
@@ -253,15 +265,15 @@ fn open_main(
     };
     let opened = cx.open_window(options, {
         let core = core.clone();
-        let folder = paths.downloads.clone();
+        let downloads = paths.downloads.clone();
         move |window, cx| {
-            follow_appearance(choice, window, cx);
+            settings_window::follow_appearance(window, cx);
             // Closing the main window quits, after saving.
             window.on_window_should_close(cx, move |_, cx| {
                 quit(last_save.clone(), cx);
                 false
             });
-            cx.new(|cx| MainView::new(core, font, folder, window, cx))
+            cx.new(|cx| MainView::new(core, font, downloads, window, cx))
         }
     });
     let window = match opened {
@@ -272,6 +284,16 @@ fn open_main(
             return;
         }
     };
+    let setup = settings_window::Setup {
+        core: core.clone(),
+        font,
+        data: paths.data.clone(),
+        downloads: paths.downloads.clone(),
+        forced,
+        pick_path: settings::system_picker(),
+        open_path: Rc::new(|path, cx| cx.open_with_system(path)),
+    };
+    settings_window::begin(setup, now, window, cx);
     cx.activate(true);
     if let Some(report) = report {
         let in_browser = Rc::new(|link: &str, cx: &mut App| cx.open_url(link));
@@ -330,19 +352,6 @@ fn do_for_others(
     .detach();
 }
 
-/// Sets the theme from the window's appearance, now and whenever the system
-/// switches between light and dark. Replacing the global and redrawing the
-/// window re-themes every surface in one frame.
-fn follow_appearance(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
-    cx.set_global::<Theme>(choice.theme(window.appearance()));
-    window
-        .observe_window_appearance(move |window, cx| {
-            cx.set_global::<Theme>(choice.theme(window.appearance()));
-            window.refresh();
-        })
-        .detach();
-}
-
 /// Makes the ways out of the app that are not a window's save first: our own
 /// [`Quit`], and a quit that comes from the system (the Dock, logging out).
 fn save_on_every_way_out(last_save: &Arc<LastSave>, cx: &mut App) {
@@ -355,7 +364,8 @@ fn save_on_every_way_out(last_save: &Arc<LastSave>, cx: &mut App) {
     // take its time, so the wait is here. The core runs on its own threads
     // and needs nothing from this one.
     let last_save = last_save.clone();
-    cx.on_app_quit(move |_| {
+    cx.on_app_quit(move |cx| {
+        settings_window::close(cx);
         last_save.run();
         info!("app stopped");
         async {}
@@ -366,12 +376,19 @@ fn save_on_every_way_out(last_save: &Arc<LastSave>, cx: &mut App) {
 /// Pauses and saves every download, then exits. The wait is on another
 /// thread, so the window stays alive while the core stops.
 fn quit(last_save: Arc<LastSave>, cx: &mut App) {
-    let stopped = cx
-        .background_executor()
-        .spawn(async move { last_save.run() });
-    cx.spawn(async move |cx| {
-        stopped.await;
-        let _ = cx.update(|cx| cx.quit());
-    })
-    .detach();
+    // The way out may begin inside of the window that is to be closed.
+    cx.defer(move |cx| {
+        settings_window::close(cx);
+        // By then the core has what was typed there.
+        cx.defer(move |cx| {
+            let stopped = cx
+                .background_executor()
+                .spawn(async move { last_save.run() });
+            cx.spawn(async move |cx| {
+                stopped.await;
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    });
 }

@@ -17,8 +17,9 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use allmedia_assemble::{
@@ -284,6 +285,7 @@ impl World {
         assembly.options.files.write_buffer = 32 * 1024;
         assembly.options.files.max_retries = 1;
         assembly.options.files.retry_delay = Duration::from_millis(20);
+        assembly.options.files.sync_every = Duration::from_millis(10);
         assembly.options.streams.parallel = 2;
         assembly.options.streams.piece_retries = 1;
         assembly.options.streams.retry_delay = Duration::from_millis(20);
@@ -328,6 +330,8 @@ impl World {
 fn tools(tape: &Arc<Tape>) -> (Net, Engine, Assembler) {
     let net = Net::new(&NetConfig {
         retry: RetryPolicy::NONE,
+        // A server that says nothing says nothing for good.
+        read_timeout: Duration::from_secs(3600),
         ..NetConfig::default()
     })
     .unwrap();
@@ -364,11 +368,28 @@ pub struct BreaksOff {
     pub body: Vec<u8>,
     /// How often the file was asked for, but for the question what it is.
     pub downloads: Arc<AtomicUsize>,
+    /// Has the first download break off. It waits for that after half of the
+    /// file, unless this is `None`.
+    break_now: Option<mpsc::Sender<()>>,
 }
 
 /// Serves one file, whole each time it is asked for. The first `times`
 /// downloads end after half of it.
 pub fn breaks_off(times: usize) -> BreaksOff {
+    serve_half(times, None)
+}
+
+/// The same for one download, which ends when
+/// [`until_waiting`](BreaksOff::until_waiting) says so.
+pub fn breaks_off_when_told() -> BreaksOff {
+    let (tell, told) = mpsc::channel();
+    BreaksOff {
+        break_now: Some(tell),
+        ..serve_half(1, Some(told))
+    }
+}
+
+fn serve_half(times: usize, told: Option<mpsc::Receiver<()>>) -> BreaksOff {
     let body = allmedia_testkit::body(100_000);
     let downloads = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -402,12 +423,16 @@ pub fn breaks_off(times: usize) -> BreaksOff {
                 served.len()
             };
             let _ = socket.write_all(&served[..length]);
+            if let Some(told) = told.as_ref().filter(|_| breaks) {
+                let _ = told.recv();
+            }
         }
     });
     BreaksOff {
         link: Url::parse(&link).unwrap(),
         body,
         downloads,
+        break_now: None,
     }
 }
 
@@ -417,12 +442,14 @@ impl BreaksOff {
         Part::file(Arc::new(UrlSource::new(self.link.clone())), vec![h264()])
     }
 
-    /// Waits until a download has broken off, and the wait before the next
-    /// one has begun.
+    /// Has the download break off, and waits until the wait before the next
+    /// one begins: a file without ranges starts over, so what was there
+    /// counts no more. For [`breaks_off_when_told`].
     pub async fn until_waiting(&self, control: &AssemblyControl) {
-        until(control, |_| self.downloads.load(Ordering::SeqCst) > 0).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(control.progress().connections, 0);
+        until(control, |now| now.downloaded > 0).await;
+        self.break_now.as_ref().unwrap().send(()).unwrap();
+        until(control, |now| (now.downloaded, now.connections) == (0, 0)).await;
+        assert_eq!(self.downloads.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -438,9 +465,15 @@ pub fn names(folder: &Path) -> Vec<String> {
     names
 }
 
+/// How long a test waits for what is sure to come, on a machine that is as
+/// busy as can be. What a pause must not wait for takes an hour in these
+/// tests, or has no end.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// Waits until the progress is as wanted.
 pub async fn until(control: &AssemblyControl, wanted: impl Fn(&Progress) -> bool) -> Progress {
-    for _ in 0..4000 {
+    let begun = Instant::now();
+    while begun.elapsed() < LONGEST_WAIT {
         let now = control.progress();
         if wanted(&now) {
             return now;
@@ -475,12 +508,15 @@ pub async fn until_record(control: &AssemblyControl, wanted: impl Fn(&ResumeReco
     until(control, |_| wanted(&control.resume_record())).await;
 }
 
-/// Waits until a part of the video file is there, and has the server send
-/// no more of it: it stays incomplete, however slow the machine is.
+/// Has the server send some of the video file and no more, so that it stays
+/// incomplete however slow the machine is, and waits until that is there.
 pub async fn hold_video(world: &World, control: &AssemblyControl, part: usize) {
-    until_record(control, |record| file_bytes(record, part) > 0).await;
+    // More than the answer to the question what the file is.
+    let is_sent = || world.server.state.bytes_served_on("/file.bin") > 1;
+    until(control, |_| is_sent()).await;
     let forever = Duration::from_secs(3600);
     world.server.set_chunk_delay("/file.bin", forever);
+    until_record(control, |record| file_bytes(record, part) > 0).await;
 }
 
 /// Waits until the media backend hangs in the finish.

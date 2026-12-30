@@ -8,15 +8,21 @@
 //! - `expand`: a link to several items becomes several jobs
 //! - `schedule`: the queue, and a run from its start to its result
 //! - `progress`: progress events and the periodic save
+//! - `row_facts`: what the rows show beside the jobs, such as their pictures
 //! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
+//! - `timetable`: the user's schedule, categories, and what follows a
+//!   download
+//! - `torrents`: all of this for the jobs that are torrents. It is with the
+//!   rest about them, in `src/torrents`
 //!
 //! Rules every part keeps:
 //!
 //! 1. Only the actor changes job state or calls the store. A job's task
 //!    sends [`Internal`] messages and never sees an [`Entry`].
 //! 2. Every `Internal` message carries the generation of its run; a message
-//!    from an earlier run is ignored. Only [`Internal::Tried`] is of no run.
+//!    from an earlier run is ignored. Only [`Internal::Tried`],
+//!    [`Internal::Answered`] and [`Internal::CannotOffer`] are of no run.
 //! 3. State changes go through `set_state`, which updates memory, saves and
 //!    tells the UIs. What is written about a job after it was added goes
 //!    through `save`, which remembers what failed. Only `save` knows when
@@ -31,10 +37,15 @@
 //!    changes only when something that is not the job's turns up there
 //!    before the job's own file is complete (`other_dest`, `reserve_place`
 //!    and the engine's numbering). The folder never changes, because the
-//!    parts are in it.
+//!    parts are in it; only a job that has nothing on disk can be given
+//!    another one, and loses `rec.dest` with that (`set_folder`).
 //!    What keeps the name from other processes is the partial file: it is
 //!    there from the moment the name is chosen, also for a download made of
-//!    parts, and no run goes without it. A job that stops with nothing in
+//!    parts, and no run goes without it. `meta.part` tells it from every
+//!    other file, whatever its length (`Entry::owns`): one that is damaged,
+//!    or that parts take the place of, is emptied and used again. While its
+//!    folder is not there, everything stays as it is, for the folder may
+//!    come back. A job that stops with nothing in
 //!    it gives the name back (`release`); its partial file is then not the
 //!    job's to touch until the name is reserved again.
 //! 7. A job with `removing` set is gone as far as the user knows: use
@@ -45,18 +56,24 @@
 //!    may have moved, and `announce_queue` tells the UIs which, a few on
 //!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
-//!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait;
-//!    whatever resumes jobs leaves it alone.
-//! 10. Jobs that took the place of another are told to the UIs little by
-//!     little (`announce_news`). Until its `Added` was sent (`is_told`), a job
-//!     sends no other event but `Removed`.
+//!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait, or
+//!    `cannot_offer` when its page can't be read again; whatever resumes
+//!    jobs leaves it alone.
+//! 10. Jobs that took the place of another, or came by the hundred, are
+//!     told to the UIs little by little (`announce_news`). Until its
+//!     `Added` was sent (`is_told`), a job sends no other event but
+//!     `Removed`.
 
 mod expand;
 mod jobs;
 mod progress;
+mod row_facts;
 mod save;
 mod schedule;
 mod shutdown;
+mod timetable;
+#[path = "../torrents/actor.rs"]
+mod torrents;
 
 pub(crate) use save::Tried;
 
@@ -67,9 +84,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_engine::{Engine, SpeedMeter};
+use allmedia_engine::{Engine, SourceRequest, SpeedMeter, sanitize_filename};
 use allmedia_extract::ExtractCx;
+use allmedia_media_ffmpeg::Discovery;
 use allmedia_net::{Net, Url};
+use allmedia_settings::{AskQuality, Change, Field, Quality};
 use allmedia_store::{JobId, JobRecord, JobState, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -81,28 +100,31 @@ use tracing::{debug, error, info, warn};
 use expand::News;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
+use timetable::{expected_name, known_name, sort};
+use torrents::Torrents;
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobRange, JobView, PlaylistPlace, Settings,
-    choice::Offer,
+    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
+    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem, caught,
+    choice::{Found, Offer},
     failure::RunFailure,
-    media::{Media, link_request},
+    live::Sites,
+    media::{Media, link_request, parse_selector},
     meta::JobMeta,
     naming::name_from_url,
-    pick::Playlists,
+    preferences::{Preferences, selector_for},
     ranges::{held, share},
-    saved::Saved,
+    row_facts::{OfJob, RowFacts},
+    saved::{Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
+    timetable::{Scheduled, Timetable},
     tools::Tools,
+    torrents::TorrentFacts,
 };
 
-const SETTING_SPEED_LIMIT: &str = "speed_limit";
-const SETTING_MAX_ACTIVE: &str = "max_active";
-
 /// The most jobs whose new place in the queue is told at one time, and the
-/// most that are told to have taken another's place.
+/// most that are told to be there when many come at once.
 const EVENTS_PER_TICK: usize = 200;
 
 struct Entry {
@@ -115,6 +137,8 @@ struct Entry {
     ranges: Option<Arc<[JobRange]>>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
+    /// How its torrent was doing a moment ago, if it runs.
+    torrent: Option<TorrentFacts>,
     run: Option<Run>,
     meter: SpeedMeter,
     /// A file at the place the user named is to be replaced
@@ -129,8 +153,18 @@ struct Entry {
     removing: Option<bool>,
     /// The queue position in the last view of this job the UIs were given.
     told_position: Option<usize>,
+    /// What that view said it waits for.
+    told_scheduled: Option<Scheduled>,
+    /// The question that its last run was to put to the user, if its page
+    /// had something to choose.
+    asked: AskQuality,
+    /// That run found nothing to ask, before the time for downloads: so the
+    /// same question is no reason to start it again before that.
+    has_looked: bool,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
+    /// What its row shows beside the job.
+    row: OfJob,
 }
 
 impl Entry {
@@ -140,13 +174,18 @@ impl Entry {
             meta,
             ranges: None,
             offer: Offer::default(),
+            torrent: None,
             run: None,
             meter: SpeedMeter::new(),
             replace: false,
             to_release: None,
             removing: None,
             told_position: None,
+            told_scheduled: None,
+            asked: AskQuality::Never,
+            has_looked: false,
             is_told: true,
+            row: OfJob::default(),
         };
         entry.read_ranges();
         entry
@@ -188,11 +227,42 @@ impl Entry {
         of_file.unwrap_or(&self.rec.dir)
     }
 
+    /// Whether something of it is in its folder, or may be. A job that had
+    /// nothing there has given the place back, with the name.
+    fn has_begun(&self) -> bool {
+        self.rec.dest.is_some()
+            && (self.run.is_some()
+                || !self.meta.released
+                || self.rec.downloaded > 0
+                || self.out_of_reach().is_some())
+    }
+
+    /// Its file goes to `got`, and was to go to `wanted`. The first name that
+    /// was wanted counts: what comes after it is numbered already.
+    fn note_wanted(&mut self, wanted: &Path, got: &Path) {
+        if wanted != got && self.meta.wanted_name.is_none() {
+            let name = wanted.file_name();
+            self.meta.wanted_name = name.map(|n| n.to_string_lossy().into_owned());
+        }
+    }
+
     /// Whether a file at `part`, where the partial file of this job goes, is
     /// the job's own. If not, it is another download's.
     fn owns(&self, part: &Path) -> bool {
         let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
-        !self.meta.released && !saved().is_some_and(|saved| saved.is_not_at(part))
+        !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
+    }
+
+    /// Whether the file at `part` may go with this job. One that is only like
+    /// its own may not.
+    fn may_delete(&self, part: &Path) -> bool {
+        self.owns(part) && !is_other_part(self.meta.part, part)
+    }
+
+    /// Whether the file at `part` is the very one that was made for this job.
+    fn has_made(&self, part: &Path) -> bool {
+        let made = self.meta.part.filter(|_| !self.meta.released);
+        made.is_some_and(|made| made.is_at(part))
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
@@ -208,6 +278,17 @@ impl Entry {
         }
         let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
         Some(saved.downloaded()).filter(|bytes| *bytes > 0)
+    }
+
+    /// It has failed for want of a network, and goes on when that is back.
+    fn waits_for_network(&self) -> bool {
+        self.meta.waits_for_network && matches!(self.rec.state, JobState::Failed { .. })
+    }
+
+    /// It has failed because its disk was full.
+    fn lacked_room(&self) -> bool {
+        matches!(self.rec.state, JobState::Failed { .. })
+            && matches!(self.meta.facts.disk, Some(DiskProblem::Full { .. }))
     }
 
     /// Told to pause, and its download has not stopped yet.
@@ -242,21 +323,31 @@ pub(crate) struct Actor {
     store: Store,
     engine: Engine,
     media: Media,
+    torrents: Torrents,
     events: broadcast::Sender<CoreEvent>,
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
+    /// The settings, and what this run was given instead.
+    preferences: Preferences,
+    /// What the user has set to happen by itself.
+    timetable: Timetable,
+    /// [`Preferences::max_active`], where tests can set it.
     max_active: usize,
     /// Some jobs' place in the queue may not be the one the UIs were told.
     queue_moved: bool,
     /// What the UIs are still to be told about jobs that took another's
-    /// place, in this order.
+    /// place, or came with many others, in this order.
     news: VecDeque<News>,
     next_generation: u64,
+    /// The number of the next [`crate::Batch`].
+    next_batch: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
     shutdown: Option<Closing>,
     /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
     grace: Duration,
+    /// What the rows show beside the jobs.
+    row_facts: RowFacts,
     /// What the database lacks because writing it failed.
     unsaved: Unsaved,
     /// Raised when a shutdown is asked for: it ends the looks at links that
@@ -268,32 +359,43 @@ pub(crate) struct Actor {
 
 impl Actor {
     pub(crate) async fn load(
-        config: CoreConfig,
+        mut config: CoreConfig,
         events: broadcast::Sender<CoreEvent>,
     ) -> Result<Self, CoreError> {
         let store = match &config.database {
             Some(path) => Store::open(path)?,
             None => Store::in_memory()?,
         };
+        let preferences = Preferences::load(&store, &config).await?;
+        // One download may have as many as the user has set, and all of them
+        // go to one server as a rule.
+        let per_host = &mut config.net.max_connections_per_host;
+        *per_host = usize::from(preferences.connections()).max(*per_host);
         let net = Net::new(&config.net)?;
+        let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
-        let tools = Tools::new(engine.clone(), net.clone(), &config);
-        let media = Media::new(
-            ExtractCx::new(net),
+        let clock = config.timetable.then(|| config.clock.clone());
+        let timetable = Timetable::new(clock, preferences.saved().clone());
+        let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
+        let places = match config.ffmpeg_folders.clone() {
+            Some(folders) => Discovery::new()
+                .with_search_path(None)
+                .with_folders(folders),
+            None => Discovery::new(),
+        };
+        let given = config.media.clone();
+        let tools = Tools::new(engine.clone(), net.clone(), given, places, ffmpeg);
+        // Nobody waits for them here: by the time a page has been read they
+        // are there, as a rule.
+        tools.look();
+        let sites = Sites::load(
+            ExtractCx::new(net.clone()),
             config.extractors.clone(),
-            &config.format,
-            tools.clone(),
+            config.live_fixes.as_ref(),
+            &config.net,
         )?;
-        // Looking for ffmpeg takes a moment, and nobody waits for it here:
-        // by the time a page has been read it is done, as a rule.
-        tokio::spawn(async move { tools.kit().await.assembler.clone() });
-
-        let speed_limit = parse_setting(store.setting(SETTING_SPEED_LIMIT).await?).unwrap_or(0);
-        engine.global_limit().set_rate(speed_limit);
-        let max_active = parse_setting(store.setting(SETTING_MAX_ACTIVE).await?)
-            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-            .unwrap_or(config.max_active)
-            .max(1);
+        let media = Media::new(sites, preferences.selector()?, tools);
+        let max_active = preferences.max_active();
 
         let mut order = Vec::new();
         let mut jobs = HashMap::new();
@@ -334,34 +436,58 @@ impl Actor {
             jobs.insert(rec.id, Entry::new(rec, meta));
         }
         info!(jobs = order.len(), "core loaded");
+        let batches = jobs.values().filter_map(|entry: &Entry| entry.meta.batch);
+        let next_batch = batches.max().map_or(1, |last| last.saturating_add(1));
 
         let (itx, irx) = mpsc::unbounded_channel();
+        let shared = (net, engine.global_limit().clone());
+        let torrents = Torrents::new(&config, shared, preferences.saved(), itx.clone());
         let mut actor = Self {
             config,
             store,
             engine,
             media,
+            torrents,
             events,
             order,
             jobs,
+            preferences,
+            timetable,
             max_active,
             queue_moved: false,
             news: VecDeque::new(),
             next_generation: 0,
+            next_batch,
             itx,
             irx,
             shutdown: None,
             grace: SHUTDOWN_GRACE,
+            row_facts,
             unsaved,
             closing: watch::Sender::new(false),
             done: false,
         };
+        actor.set_limit();
         // The app was cut off right after these were complete, with that
         // stored or not.
         actor.complete_placed().await;
+        actor.recover_parts().await;
         for id in actor.order.clone() {
             actor.drop_work(id).await;
         }
+        // Whether there is a network now is for a try to say.
+        let next = match actor.config.resume_on_start {
+            true => JobState::Queued,
+            false => JobState::Paused,
+        };
+        for id in actor.visible_where(Entry::waits_for_network) {
+            actor.end_wait(id, next.clone()).await;
+        }
+        // The newest first: those are looked at.
+        for id in actor.order.clone().into_iter().rev() {
+            actor.find_picture(id, false);
+        }
+        actor.timetable.ends().forget();
         // The first `list` tells these places; only later moves are news.
         let mut place = 0;
         for id in &actor.order {
@@ -370,6 +496,9 @@ impl Actor {
                     place += 1;
                     place
                 });
+                let name = expected_name(&entry.rec, &entry.meta);
+                sort(&actor.timetable, &entry.meta, &mut entry.rec, &name);
+                entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
         }
         Ok(actor)
@@ -379,6 +508,10 @@ impl Actor {
         self.closing.clone()
     }
 
+    pub(crate) fn sites(&self) -> Sites {
+        self.media.sites().clone()
+    }
+
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut progress = interval(self.config.progress_interval);
         progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -386,6 +519,8 @@ impl Actor {
         save.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut commands_open = true;
 
+        self.media.sites().keep_fresh(self.closing.subscribe());
+        self.begin_torrents().await;
         self.schedule().await;
         while !self.done {
             let deadline = self.shutdown.as_ref().map(|closing| closing.deadline);
@@ -405,6 +540,9 @@ impl Actor {
                 _ = save.tick() => {
                     self.save_progress().await;
                     self.release_the_rest().await;
+                }
+                () = &mut self.timetable.alarm, if deadline.is_none() => {
+                    self.look_at_the_clock().await;
                 }
                 () = sleep_until(retry), if retry.is_some() => self.try_again(),
                 () = sleep_until(deadline), if deadline.is_some() => {
@@ -431,7 +569,10 @@ impl Actor {
         }
         match cmd {
             Command::Add(req, reply) => {
-                let _ = reply.send(self.add(req).await);
+                let _ = reply.send(self.add(*req).await);
+            }
+            Command::AddMany(requests, reply) => {
+                let _ = reply.send(self.add_many(requests).await);
             }
             Command::Pause(id, reply) => {
                 let r = self.pause(id).await;
@@ -440,6 +581,11 @@ impl Actor {
             }
             Command::Resume(id, reply) => {
                 let r = self.resume(id).await;
+                self.schedule().await;
+                let _ = reply.send(r);
+            }
+            Command::StartNow(id, reply) => {
+                let r = self.start_now(id).await;
                 self.schedule().await;
                 let _ = reply.send(r);
             }
@@ -455,47 +601,50 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
+            Command::Conditions(reply) => {
+                let _ = reply.send(self.row_facts.conditions.clone());
+            }
             Command::Inspect {
                 url,
                 headers,
                 reply,
             } => self.inspect(&url, &headers, reply),
+            Command::Picture { link, page, reply } => self.picture(&link, &page, reply),
             Command::Choices(id, reply) => self.choices(id, reply),
+            Command::Offers(id, qualities, reply) => self.offers(id, &qualities, reply),
             Command::Choose(id, choice, reply) => {
                 let r = self.choose(id, choice).await;
                 self.schedule().await;
                 let _ = reply.send(r);
             }
+            Command::SetFolder(id, folder, reply) => {
+                let _ = reply.send(self.set_folder(id, folder).await);
+            }
+            Command::Ffmpeg(look_again, reply) => {
+                if look_again && let Some(tools) = self.media.tools().anew() {
+                    self.media.set_tools(tools);
+                }
+                let tools = self.media.tools().clone();
+                tokio::spawn(async move { reply.send(tools.kit().await.ffmpeg.clone()) });
+            }
             Command::Settings(reply) => {
-                let _ = reply.send(self.settings());
+                let _ = reply.send(self.preferences.saved().clone());
             }
             Command::SetSpeedLimit(bps, reply) => {
-                self.engine.global_limit().set_rate(bps);
-                let r = self
-                    .store
-                    .set_setting(SETTING_SPEED_LIMIT, &bps.to_string())
-                    .await
-                    .map_err(CoreError::from);
-                self.emit(CoreEvent::Settings(self.settings()));
-                let _ = reply.send(r);
+                let change = self.preferences.limit_of(bps);
+                let _ = reply.send(self.change_setting(change).await);
             }
-            Command::SetMaxActive(n, reply) => {
-                self.max_active = n.max(1);
-                let r = self
-                    .store
-                    .set_setting(SETTING_MAX_ACTIVE, &self.max_active.to_string())
-                    .await
-                    .map_err(CoreError::from);
-                self.emit(CoreEvent::Settings(self.settings()));
-                self.schedule().await;
-                let _ = reply.send(r);
+            Command::ChangeSetting(change, reply) => {
+                let _ = reply.send(self.change_setting(change).await);
             }
             Command::PauseAll(reply) => {
                 // Everything that is waiting or under way, whether or not
                 // it can be paused at this moment: one that can't is told
                 // to the caller, not skipped.
                 let ids = self.visible_where(|e| {
-                    !e.rec.state.is_terminal() && e.rec.state != JobState::Paused
+                    (!e.rec.state.is_terminal() && e.rec.state != JobState::Paused)
+                        || e.is_seeding()
+                        || e.waits_for_network()
                 });
                 let mut refused = 0;
                 for id in &ids {
@@ -513,7 +662,9 @@ impl Actor {
                 // One that is still on its way to paused counts too. One
                 // that waits for a choice was not paused by anybody.
                 let ids = self.visible_where(|e| {
-                    (e.rec.state == JobState::Paused && !e.awaits_choice()) || e.is_stopping()
+                    (e.rec.state == JobState::Paused && !e.awaits_choice())
+                        || e.is_stopping()
+                        || e.is_seeding_paused()
                 });
                 let mut refused = 0;
                 for id in &ids {
@@ -525,7 +676,42 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(all_or_some("resumed", refused, ids.len()));
             }
+            Command::Torrent(command) => self.torrent_command(command).await,
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
+        }
+    }
+
+    /// Saves a change of a setting, makes it count and tells everybody.
+    async fn change_setting(&mut self, change: Change) -> Result<(), CoreError> {
+        let field = change.field();
+        let before = self.preferences.saved().clone();
+        if !self.preferences.change(&self.store, change).await? {
+            return Ok(());
+        }
+        self.emit(CoreEvent::Settings(self.preferences.saved().clone()));
+        self.rules_changed(field, &before).await;
+        match field {
+            Field::DownloadsAtOnce => {
+                self.max_active = self.preferences.max_active();
+                self.schedule().await;
+            }
+            Field::SaveTo => self.row_facts.disks.look_soon(),
+            Field::DefaultQuality => self.media.set_selector(self.preferences.selector()?),
+            Field::Ffmpeg => {
+                let ffmpeg = self.preferences.ffmpeg().map(Path::to_owned);
+                self.media.set_tools(self.media.tools().with_ffmpeg(ffmpeg));
+            }
+            // Read where they are used, or not used here.
+            field => self.torrent_setting(field),
+        }
+        Ok(())
+    }
+
+    /// Looks for ffmpeg again if there was none: it can have been installed
+    /// since. For a job that is of no use without it.
+    fn look_for_ffmpeg(&mut self) {
+        if let Some(tools) = self.media.tools().if_missing() {
+            self.media.set_tools(tools);
         }
     }
 
@@ -545,47 +731,104 @@ impl Actor {
         };
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
-        self.look(reply, async move {
-            let mut playlists = Playlists::default();
-            media
-                .inspect(&engine, link, &mut playlists, &selector)
-                .await
+        self.look(None, reply, async move {
+            let what = media.inspect(&engine, link, &selector).await?;
+            Ok(Found {
+                what,
+                was_asked: true,
+            })
         });
     }
 
     /// Answers with what a waiting job offers, from memory if it can.
-    fn choices(&self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
-        let waiting = match self.jobs.get(&id).filter(|e| e.removing.is_none()) {
-            None => Err(CoreError::NoSuchJob(id)),
-            Some(entry) if !entry.awaits_choice() => Err(jobs::NOT_WAITING),
-            Some(entry) => jobs::parse_link(&entry.rec.url).and_then(|url| {
-                let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
-                Ok((link_request(url, &entry.rec.headers), selector, entry))
-            }),
-        };
-        let (link, selector, entry) = match waiting {
+    fn choices(&mut self, id: JobId, reply: oneshot::Sender<Result<Inspection, CoreError>>) {
+        if self.is_torrent(id) {
+            return self.torrent_choices(id, Inspection::Torrent, reply);
+        }
+        let found = self.waiting(id).and_then(|(link, entry)| {
+            let selector = self.selector_of(entry).map_err(CoreError::Failed)?;
+            Ok((link, selector, entry.offer.clone()))
+        });
+        let (link, selector, offer) = match found {
             Ok(found) => found,
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
             }
         };
-        let offer = entry.offer.clone();
-        let (media, engine) = (self.media.clone(), self.engine.clone());
-        self.look(reply, async move {
+        let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
+        self.look(Some((id, offer.clone())), reply, async move {
             offer.inspect(&media, &engine, link, &selector).await
         });
     }
 
+    /// The same with a word about each of `qualities` and every format.
+    fn offers(
+        &mut self,
+        id: JobId,
+        qualities: &[Quality],
+        reply: oneshot::Sender<Result<Offers, CoreError>>,
+    ) {
+        if self.is_torrent(id) {
+            return self.torrent_choices(id, Offers::Torrent, reply);
+        }
+        let found = self.waiting(id).and_then(|(link, entry)| {
+            let selectors = qualities.iter().map(|q| parse_selector(&selector_for(q)));
+            let selectors = selectors.collect::<Result<Vec<_>, _>>()?;
+            Ok((link, selectors, entry.offer.clone()))
+        });
+        let (link, selectors, offer) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
+        self.look(Some((id, offer.clone())), reply, async move {
+            offer.offers(&media, &engine, link, &selectors).await
+        });
+    }
+
+    /// A job that waits for a choice, and its link.
+    fn waiting(&self, id: JobId) -> Result<(SourceRequest, &Entry), CoreError> {
+        let entry = self.jobs.get(&id).filter(|e| e.removing.is_none());
+        let entry = entry.ok_or(CoreError::NoSuchJob(id))?;
+        if !entry.awaits_choice() {
+            return Err(jobs::NOT_WAITING);
+        }
+        let url = jobs::parse_link(&entry.rec.url)?;
+        let link = link_request(url, &entry.rec.headers);
+        Ok((caught::follow(&entry.meta, link), entry))
+    }
+
+    /// With the ffmpeg that may have been installed since the last look: the
+    /// user is about to see what can't be had without one.
+    fn media_to_choose_from(&mut self, id: JobId) -> Media {
+        self.look_for_ffmpeg();
+        let media = self.media.clone();
+        match self.jobs.get(&id) {
+            Some(entry) => caught::for_choice(media, &entry.meta),
+            None => media,
+        }
+    }
+
     /// Runs a look at a link in a task of its own and sends its answer: the
-    /// site may take seconds, and the actor has jobs to mind. A look changes
-    /// no job.
-    fn look(
+    /// site may take seconds, and the actor has jobs to mind.
+    ///
+    /// `of` is the job that waits for a choice, with what it had to offer. If
+    /// the look fails, so does the job, before the answer is sent. If a server
+    /// has answered, there is a network, and the actor hears of that too.
+    fn look<T: Send + Sync + 'static>(
         &self,
-        mut reply: oneshot::Sender<Result<Inspection, CoreError>>,
-        look: impl Future<Output = Result<Inspection, Failure>> + Send + 'static,
+        of: Option<(JobId, Offer)>,
+        mut reply: oneshot::Sender<Result<T, CoreError>>,
+        look: impl Future<Output = Result<Found<T>, Failure>> + Send + 'static,
     ) {
         let mut closing = self.closing.subscribe();
+        let itx = self.itx.clone();
+        let net = self.row_facts.net.clone();
+        let answers_before = net.answers();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
             let look = tokio::spawn(look);
@@ -604,6 +847,28 @@ impl Actor {
                     "the app hit an internal error with this link; try again",
                 ))
             });
+            // Some links alone tell what is behind them, or that nothing is to
+            // be had.
+            let was_answered = net.answers() > answers_before;
+            let is_an_answer = match &result {
+                Ok(found) => was_answered && found.was_asked,
+                Err(failure) => failure.is_an_answer(was_answered),
+            };
+            if is_an_answer {
+                let _ = itx.send(Internal::Answered);
+            }
+            if let (Err(failure), Some((id, offer))) = (&result, of) {
+                let (done, has_failed) = oneshot::channel();
+                let _ = itx.send(Internal::CannotOffer {
+                    id,
+                    offer,
+                    failure: failure.clone(),
+                    was_answered,
+                    done,
+                });
+                let _ = has_failed.await;
+            }
+            let result = result.map(|found| found.what);
             let _ = reply.send(result.map_err(CoreError::Failed));
         });
     }
@@ -613,13 +878,6 @@ impl Actor {
     fn emit(&self, event: CoreEvent) {
         // No receivers is fine.
         let _ = self.events.send(event);
-    }
-
-    fn settings(&self) -> Settings {
-        Settings {
-            speed_limit: self.engine.global_limit().rate(),
-            max_active: self.max_active,
-        }
     }
 
     fn views(&self) -> Vec<JobView> {
@@ -633,7 +891,7 @@ impl Actor {
                     place += 1;
                     place
                 });
-                view(e, position)
+                view(e, position, &self.timetable)
             })
             .collect()
     }
@@ -658,7 +916,8 @@ impl Actor {
         let position = self.queue_position(id);
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())?;
         entry.told_position = position;
-        Some(view(entry, position))
+        entry.told_scheduled = entry.scheduled(&self.timetable);
+        Some(view(entry, position, &self.timetable))
     }
 
     /// Tells the UIs how a job looks now.
@@ -694,13 +953,16 @@ impl Actor {
                 place += 1;
                 place
             });
-            if entry.is_told && entry.told_position != position {
+            let scheduled = entry.scheduled(&self.timetable);
+            let is_as_told = entry.told_position == position && entry.told_scheduled == scheduled;
+            if entry.is_told && !is_as_told {
                 if moved.len() == EVENTS_PER_TICK {
                     self.queue_moved = true;
                     break;
                 }
                 entry.told_position = position;
-                moved.push(view(entry, position));
+                entry.told_scheduled = scheduled;
+                moved.push(view(entry, position, &self.timetable));
             }
         }
         for v in moved {
@@ -724,12 +986,14 @@ impl Actor {
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
     async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
-        let RunFailure { failure, .. } = failure.into();
+        let failure = *failure.into().failure;
         if let Some(entry) = self.jobs.get_mut(&id) {
             let mut facts = failure.facts;
             facts.disk = facts.disk.map(|problem| problem.of_folder(entry.folder()));
             entry.meta.failure = Some(failure.kind);
             entry.meta.facts = facts;
+            entry.meta.waits_for_network = std::mem::take(&mut entry.row.is_to_wait);
+            entry.row.has_room = false;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -773,6 +1037,9 @@ impl Actor {
             return;
         }
         let completed = state == JobState::Completed;
+        if completed || matches!(state, JobState::Failed { .. }) {
+            self.timetable.ends().note();
+        }
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
@@ -785,17 +1052,21 @@ impl Actor {
     }
 }
 
-fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
+fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> JobView {
     let (rec, meta) = (&entry.rec, &entry.meta);
+    let scheduled = entry.scheduled(timetable);
     // A job that was under way when the app was killed can have the facts of
     // an earlier failure saved with it.
     let has_failed = matches!(rec.state, JobState::Failed { .. });
     JobView {
         id: rec.id,
         url: rec.url.clone(),
-        name: rec
-            .filename
-            .clone()
+        // The title goes through the rules for filenames, as the link does:
+        // a UI may treat a name as a path or print it to a terminal.
+        name: (known_name(rec, meta).map(str::to_owned))
+            .or_else(|| meta.title.as_deref().map(sanitize_filename))
+            .filter(|name| !name.is_empty())
+            .or_else(|| caught::row_name(rec, meta))
             .unwrap_or_else(|| name_from_url(&rec.url)),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
@@ -806,7 +1077,9 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
             title: meta.title.clone(),
             site: meta.site.clone(),
             host: host_of(&rec.url),
+            page_host: caught::page_link(meta).and_then(host_of),
             thumbnail: meta.thumbnail.clone(),
+            picture: entry.row.picture.clone(),
             duration_ms: meta.duration_ms,
             format: meta
                 .format
@@ -818,16 +1091,30 @@ fn view(entry: &Entry, queue_position: Option<usize>) -> JobView {
                 true => meta.facts.clone(),
                 false => FailureFacts::default(),
             },
+            has_room: entry.row.has_room && entry.lacked_room(),
+            waits_for_network: entry.waits_for_network(),
             out_of_reach: entry.out_of_reach(),
             ranges: entry.ranges(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
+            folder: Some(entry.folder().to_owned()),
+            keeps_folder: entry.has_begun(),
             playlist: meta.member.as_ref().map(|m| PlaylistPlace {
                 title: m.title.clone(),
                 index: m.path.last().copied().unwrap_or_default(),
                 count: m.count,
+                root: Some(m.root),
+                path: m.path.clone(),
             }),
+            batch: meta.batch,
             completed_at: rec.completed_at,
+            scheduled: scheduled.is_some(),
+            starts_at: scheduled.and_then(|s| s.starts_at.map(|at| at.saturating_mul(1000))),
+            category: entry.category(timetable).map(|one| one.name.clone()),
+            same_as: meta.same_as.filter(|_| {
+                has_failed && meta.facts.torrent == Some(TorrentProblem::AlreadyInList)
+            }),
+            torrent: entry.torrent_facts(),
         },
     }
 }
@@ -864,10 +1151,6 @@ async fn sleep_until(deadline: Option<Instant>) {
         Some(d) => tokio::time::sleep_until(d.into()).await,
         None => std::future::pending().await,
     }
-}
-
-fn parse_setting(v: Option<String>) -> Option<u64> {
-    v?.parse().ok()
 }
 
 #[cfg(test)]
@@ -975,6 +1258,57 @@ mod tests {
         );
         assert_eq!(views[0].details.failure, Some(FailureKind::Other));
         assert_eq!(views[1].state, JobState::Probing);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_lacked_ffmpeg_goes_on_with_one_when_it_is_resumed() {
+        let name = format!("amd-late-ffmpeg-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        actor.max_active = 1;
+        actor.media.set_tools(Tools::of_test(&folder));
+        assert!(actor.media.tools().kit().await.lacks_ffmpeg);
+        for id in &ids[..2] {
+            let failure = Failure::new(FailureKind::NeedsFfmpeg, "needs ffmpeg");
+            actor.fail(*id, failure).await;
+        }
+
+        // Any other download has no reason to look for it.
+        crate::tools::install_ffmpeg(&folder);
+        actor.resume(ids[2]).await.unwrap();
+        assert!(actor.media.tools().kit().await.lacks_ffmpeg);
+        actor.resume(ids[0]).await.unwrap();
+        actor.schedule().await;
+        assert!(!actor.media.tools().kit().await.lacks_ffmpeg);
+        let states = states(&actor);
+        assert!(
+            matches!(states[1], JobState::Failed { .. }),
+            "nothing starts by itself: {states:?}"
+        );
+        assert_eq!(states[0], JobState::Probing);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ffmpeg_is_looked_for_again_before_the_user_chooses() {
+        let name = format!("amd-choice-ffmpeg-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        actor.media.set_tools(Tools::of_test(&folder));
+        assert!(actor.media.tools().kit().await.lacks_ffmpeg);
+
+        crate::tools::install_ffmpeg(&folder);
+        let media = actor.media_to_choose_from(ids[0]);
+        // Until it is found, a choice is judged by what there was.
+        assert!(media.tools().kit_now().unwrap().lacks_ffmpeg);
+        assert!(!media.tools().kit().await.lacks_ffmpeg);
+        // The choice is judged by the same as the answer.
+        assert!(!actor.media.tools().kit_now().unwrap().lacks_ffmpeg);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]
@@ -1089,6 +1423,7 @@ mod tests {
             tx,
             events: actor.events.clone(),
             closing: actor.closing(),
+            sites: actor.sites(),
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         };

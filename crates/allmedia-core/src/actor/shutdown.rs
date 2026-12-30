@@ -2,14 +2,15 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_store::JobState;
+use allmedia_store::{JobId, JobState};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{Actor, Phase};
-use crate::CoreError;
+use super::{Actor, Entry, Phase};
+use crate::{CoreError, task::Ended};
 
-/// How long shutdown waits for downloads to flush before giving up.
+/// How long shutdown waits for downloads to flush before giving up. The
+/// engine needs up to four seconds to tell a slow disk from one that is gone.
 pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// A shutdown that has begun.
@@ -33,6 +34,7 @@ impl Actor {
                     replies: reply.into_iter().collect(),
                     deadline: Instant::now() + self.grace,
                 });
+                self.stop_torrents();
                 for entry in self.jobs.values_mut() {
                     let Some(run) = &mut entry.run else {
                         continue;
@@ -58,6 +60,10 @@ impl Actor {
     /// Downloads didn't stop in time: saves what there is of them and stops
     /// the core.
     pub(super) async fn give_up_waiting(&mut self) {
+        self.stop_waiting_for_disks().await;
+        if self.done {
+            return;
+        }
         warn!("shutdown: downloads didn't stop in time; saving what we have");
         let running = self.jobs.values().filter(|e| e.run.is_some()).count();
         self.save_progress().await;
@@ -65,10 +71,26 @@ impl Actor {
         self.finish_shutdown(running).await;
     }
 
+    /// Ends the runs that only wait for a slow disk, as if it were done:
+    /// everything is written, and the system brings it to the disk without
+    /// the app.
+    async fn stop_waiting_for_disks(&mut self) {
+        let written = |(id, entry): (&JobId, &Entry)| match &entry.run.as_ref()?.phase {
+            Phase::Downloading(control) if control.awaits_disk() => Some((*id, control.saved())),
+            _ => None,
+        };
+        let written: Vec<_> = self.jobs.iter().filter_map(written).collect();
+        for (id, saved) in written {
+            info!(%id, "the disk is slow; not waiting for it");
+            self.finished(id, Ok(Ended::Paused(saved))).await;
+        }
+    }
+
     /// Time is up for the downloads that are still running. What the user
     /// asked of them holds all the same: a paused one must not start by
     /// itself next time, and a removed one must not come back.
     pub(super) async fn settle_unstopped(&mut self) {
+        self.settle_torrents().await;
         for id in self.order.clone() {
             let Some(entry) = self.jobs.get(&id) else {
                 continue;
@@ -86,7 +108,8 @@ impl Actor {
     }
 
     pub(super) async fn check_shutdown(&mut self) {
-        if self.shutdown.is_some() && self.jobs.values().all(|e| e.run.is_none()) {
+        let is_idle = !self.has_live_torrents() && self.jobs.values().all(|e| e.run.is_none());
+        if self.shutdown.is_some() && is_idle {
             self.finish_shutdown(0).await;
         }
     }
@@ -94,6 +117,7 @@ impl Actor {
     /// Writes what the database still lacks and answers whoever asked for the
     /// shutdown. `running` downloads had not stopped when the time was up.
     async fn finish_shutdown(&mut self, running: usize) {
+        self.end_torrents().await;
         let mut lost = Vec::new();
         match running {
             0 => {}

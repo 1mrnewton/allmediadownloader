@@ -2,6 +2,8 @@
 //! media's title, the chosen format, the kind of the last failure. It is
 //! saved as JSON in the store's `meta` column, which the store never reads.
 
+use std::path::PathBuf;
+
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -9,8 +11,11 @@ use tracing::warn;
 
 use crate::{
     FailureFacts, FailureKind,
+    caught::Caught,
     failure::DiskProblem,
     list::{Item, Member},
+    saved::{FileId, FileMark},
+    torrents::record::TorrentMeta,
 };
 
 /// The format a download takes, or the two.
@@ -53,10 +58,18 @@ pub(crate) struct JobMeta {
     /// What is known of that failure.
     #[serde(skip_serializing_if = "is_default")]
     pub(crate) facts: FailureFacts,
-    /// The user wants to choose the format ([`crate::AddRequest::ask`]) and
-    /// has not done so yet.
+    /// It failed because there was no network, and goes on by itself when
+    /// that is back ([`crate::JobDetails::waits_for_network`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) waits_for_network: bool,
+    /// The user wants to choose the format ([`crate::Ask::Always`]) and has
+    /// not done so yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ask: bool,
+    /// Whether they are asked is for the settings to say
+    /// ([`crate::Ask::AsSet`]), and they have not chosen yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ask_as_set: bool,
     /// The page has been read and the job waits for that choice. Its state
     /// is `Paused` meanwhile.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -64,6 +77,9 @@ pub(crate) struct JobMeta {
     /// The user has chosen: `format` or `selector` is what they took.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) chosen: bool,
+    /// The batch it was added with ([`crate::JobDetails::batch`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) batch: Option<u64>,
     /// The list this job is an item of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<Member>,
@@ -83,13 +99,64 @@ pub(crate) struct JobMeta {
     pub(crate) items: Option<Vec<usize>>,
     /// The job has given its name back: there was nothing in its partial
     /// file, which is gone. One that is there now is another download's.
-    /// Without this mark the partial file at the job's destination is its
-    /// own, unless its length says otherwise ([`crate::saved::Saved`]).
+    /// Without this mark it can be the job's own
+    /// ([`crate::saved::is_own_part`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) released: bool,
+    /// The name its file would have if that had not been taken in its folder,
+    /// so that the file has another one there. For the job that goes to
+    /// another folder ([`crate::CoreHandle::set_folder`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wanted_name: Option<String>,
+    /// The page the link was caught on, and which of the two the job goes
+    /// for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) caught: Option<Caught>,
+    /// The partial file that was made for this job, by which it is known
+    /// again whatever its length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) part: Option<FileId>,
+    /// The file as it was when the download completed. Only one like it may
+    /// be deleted with the job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file: Option<FileMark>,
+    /// The name its file would have got when its page or link was looked at
+    /// before the time for downloads. When the file is made, the name is
+    /// asked for again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) found_name: Option<String>,
+    /// The download folder as it was when the job was added, if the user has
+    /// named no other one for it. The job's category says where in there, or
+    /// beside it, its file goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sort_in: Option<PathBuf>,
+    /// The user has started it whatever the time is
+    /// ([`crate::CoreHandle::start_now`]), and not paused it since.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) start_now: bool,
+    /// It is an item of a list that the user has started like that, and not
+    /// paused since. The times are nothing to it either, but it waits for a
+    /// free slot: a list can have thousands of items.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) any_time: bool,
+    /// The job is this torrent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) torrent: Option<TorrentMeta>,
+    /// The job that had the torrent already when this one found it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) same_as: Option<JobId>,
+    /// If the link leads to a torrent file, that is what is wanted
+    /// ([`crate::AddRequest::open_torrent`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) keep_torrent_file: bool,
 }
 
 impl JobMeta {
+    /// Whether it runs whatever the time is, because the user said so.
+    pub(crate) fn is_free_of_times(&self) -> bool {
+        self.start_now || self.any_time
+    }
+
     /// Reads what [`JobMeta::to_json`] wrote. Unknown fields are ignored and
     /// missing ones are empty. A field that cannot be read is empty too and
     /// logged, and so is the whole text if it is not a JSON object: a job
@@ -123,15 +190,29 @@ impl JobMeta {
             selector: field(id, &mut map, "selector"),
             failure: field(id, &mut map, "failure"),
             facts,
+            waits_for_network: field(id, &mut map, "waits_for_network").unwrap_or_default(),
             ask: field(id, &mut map, "ask").unwrap_or_default(),
+            ask_as_set: field(id, &mut map, "ask_as_set").unwrap_or_default(),
             awaiting_choice: field(id, &mut map, "awaiting_choice").unwrap_or_default(),
             chosen: field(id, &mut map, "chosen").unwrap_or_default(),
+            batch: field(id, &mut map, "batch"),
             member: field(id, &mut map, "member"),
             item: field(id, &mut map, "item"),
             no_expand: field(id, &mut map, "no_expand").unwrap_or_default(),
             list_len: field(id, &mut map, "list_len"),
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
+            wanted_name: field(id, &mut map, "wanted_name"),
+            caught: field(id, &mut map, "caught"),
+            part: field(id, &mut map, "part"),
+            file: field(id, &mut map, "file"),
+            found_name: field(id, &mut map, "found_name"),
+            sort_in: field(id, &mut map, "sort_in"),
+            start_now: field(id, &mut map, "start_now").unwrap_or_default(),
+            any_time: field(id, &mut map, "any_time").unwrap_or_default(),
+            torrent: field(id, &mut map, "torrent"),
+            same_as: field(id, &mut map, "same_as"),
+            keep_torrent_file: field(id, &mut map, "keep_torrent_file").unwrap_or_default(),
         }
     }
 
@@ -163,8 +244,13 @@ fn field<T: DeserializeOwned>(id: JobId, map: &mut Map<String, Value>, name: &st
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use allmedia_torrent::InfoHash;
+
     use super::*;
-    use crate::DiskFull;
+    use crate::{
+        DiskFull, SeedLimit, SeedingEnd, Settings, TorrentProblem, Unreached,
+        torrents::record::Seeding,
+    };
 
     fn read(text: &str) -> JobMeta {
         JobMeta::read(JobId::new(), Some(text))
@@ -172,6 +258,8 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_back() {
+        // Any file does.
+        let here = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
         let meta = JobMeta {
             title: Some("Sunset: Part 1".into()),
             site: Some("generic".into()),
@@ -190,10 +278,21 @@ mod tests {
                 }),
                 page_not_understood: true,
                 list_too_long: true,
+                not_handled: Some("Photo posts".into()),
+                instead: Some("open a video".into()),
+                torrent: Some(TorrentProblem::DataDamaged),
+                unreached: Some(Box::new(Unreached {
+                    server: "https://l.example:81".into(),
+                    refused: true,
+                    is_proxy: true,
+                })),
             },
+            waits_for_network: true,
             ask: true,
+            ask_as_set: true,
             awaiting_choice: true,
             chosen: true,
+            batch: Some(7),
             member: Some(Member {
                 parent: JobId::new(),
                 siblings: 2,
@@ -207,12 +306,38 @@ mod tests {
                 id: "x-2".into(),
                 index: 1,
                 unclear_among: Some(3),
+                counts_left_out: true,
             }),
             no_expand: true,
             list_len: Some(3),
             items: Some(vec![0, 2]),
             released: true,
+            wanted_name: Some("clip.mp4".into()),
+            caught: Some(crate::caught::example()),
+            part: FileId::at(here),
+            file: FileMark::at(here),
+            found_name: Some("clip (HD).mp4".into()),
+            sort_in: Some("/home/ama/Downloads".into()),
+            start_now: true,
+            any_time: true,
+            torrent: Some(TorrentMeta {
+                files: serde_json::from_str("\"-lnhp\"").unwrap(),
+                sequential: true,
+                seed_limit: Some(SeedLimit::of(&Settings::default())),
+                origins: serde_json::from_str("\"-mwf\"").unwrap(),
+                is_apart: true,
+                is_open: true,
+                told: serde_json::from_str(r#"[[1,{"ino":5,"len":7,"modified":9}]]"#).unwrap(),
+                seeding: Seeding::Over(SeedingEnd::Ratio),
+                uploaded: 1,
+                has: 2,
+                seeded: 3,
+                ..TorrentMeta::new(InfoHash::new([7; 20]))
+            }),
+            same_as: Some(JobId::new()),
+            keep_torrent_file: true,
         };
+        assert!(meta.part.is_some() && meta.file.is_some());
         let text = meta.to_json().unwrap();
         assert_eq!(read(&text), meta);
     }
@@ -271,6 +396,8 @@ mod tests {
             assert_eq!(meta.facts.disk, Some(problem), "{disk}");
         }
         assert_eq!(read(r#"{"facts":{"disk":null}}"#).facts.disk, None);
+        let later = read(r#"{"facts":{"torrent":"from_later","status":1}}"#);
+        assert_eq!(later.facts.torrent, Some(TorrentProblem::Other));
         let full = read(r#"{"facts":{"disk":{"full":{}}}}"#);
         assert_eq!(full.facts.disk, Some(DiskProblem::Full { room: None }));
     }

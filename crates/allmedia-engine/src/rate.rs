@@ -106,6 +106,12 @@ impl RateLimiter {
         self.inner.changed.notify_waiters();
     }
 
+    /// How many bytes have been accounted for since it was made, by everybody
+    /// who shares it.
+    pub fn accounted(&self) -> u64 {
+        self.lock().accounted
+    }
+
     /// Accounts for `bytes` just received and waits as long as needed to stay
     /// under the limit.
     ///
@@ -196,6 +202,8 @@ struct State {
     measured: Instant,
     next_id: u64,
     members: HashMap<u64, Member>,
+    /// All bytes that were ever debited, with or without a limit.
+    accounted: u64,
 }
 
 /// One share's bucket.
@@ -262,6 +270,7 @@ impl State {
             measured: now,
             next_id: DIRECT,
             members: HashMap::new(),
+            accounted: 0,
         }
     }
 
@@ -394,6 +403,7 @@ impl State {
     /// the mark to wait for with [`State::wait`].
     fn debit(&mut self, share: u64, bytes: u64, now: Instant) -> Option<f64> {
         self.advance(now);
+        self.accounted = self.accounted.saturating_add(bytes);
         if self.rate == 0 {
             return None;
         }
@@ -452,7 +462,9 @@ mod tests {
         let mut s = State::new(0, now);
         assert_eq!(direct(&mut s, u64::MAX / 2, now), Duration::ZERO);
         let id = s.join(now);
-        assert_eq!(s.debit(id, u64::MAX / 2, now), None);
+        assert_eq!(s.debit(id, 1000, now), None);
+        s.leave(id, now);
+        assert_eq!(s.accounted, u64::MAX / 2 + 1000);
     }
 
     #[test]

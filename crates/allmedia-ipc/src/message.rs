@@ -48,10 +48,56 @@ impl Hello {
 
 /// The app's answer to a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reply", rename_all = "snake_case")]
+#[serde(from = "Sent", into = "Sent")]
 pub enum Reply {
     Accepted,
+    /// The app has taken the links of the request but for these. Sending the
+    /// request again would add the others twice.
+    AcceptedWithout(Vec<LeftOut>),
     Refused(Refusal),
+}
+
+/// A link of the request that breaks a limit, or that the app did not take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// Its place in the request. The first link is 1.
+    pub number: usize,
+    /// What is wrong, for people. Has nothing of the link in it.
+    pub message: String,
+}
+
+/// A [`Reply`] as it is sent. A partner that knows nothing of links that were
+/// left out reads a yes, which is right for all the others.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+enum Sent {
+    Accepted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left_out: Vec<LeftOut>,
+    },
+    Refused(Refusal),
+}
+
+impl From<Sent> for Reply {
+    fn from(sent: Sent) -> Self {
+        match sent {
+            Sent::Accepted { left_out } if left_out.is_empty() => Self::Accepted,
+            Sent::Accepted { left_out } => Self::AcceptedWithout(left_out),
+            Sent::Refused(refusal) => Self::Refused(refusal),
+        }
+    }
+}
+
+impl From<Reply> for Sent {
+    fn from(reply: Reply) -> Self {
+        match reply {
+            Reply::Accepted => Self::Accepted {
+                left_out: Vec::new(),
+            },
+            Reply::AcceptedWithout(left_out) => Self::Accepted { left_out },
+            Reply::Refused(refusal) => Self::Refused(refusal),
+        }
+    }
 }
 
 /// Why a request was not taken.
@@ -128,11 +174,54 @@ mod tests {
     fn replies_survive_the_trip() {
         for reply in [
             Reply::Accepted,
+            without_the_third(),
             Reply::Refused(Refusal::new(Reason::Declined, "the disk is full")),
         ] {
             let json = serde_json::to_string(&reply).unwrap();
             assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
         }
+    }
+
+    fn without_the_third() -> Reply {
+        Reply::AcceptedWithout(vec![LeftOut {
+            number: 3,
+            message: "a link is not valid".to_owned(),
+        }])
+    }
+
+    /// Builds before and after this one read them.
+    #[test]
+    fn a_yes_keeps_its_form() {
+        for (reply, json) in [
+            (Reply::Accepted, r#"{"reply":"accepted"}"#),
+            (
+                without_the_third(),
+                r#"{"reply":"accepted","left_out":[{"number":3,"message":"a link is not valid"}]}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&reply).unwrap(), json);
+        }
+    }
+
+    /// The reply as builds had it that knew nothing of links left out.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "reply", rename_all = "snake_case")]
+    enum Older {
+        Accepted,
+        Refused(Refusal),
+    }
+
+    #[test]
+    fn an_older_build_reads_a_yes_with_links_left_out() {
+        let read = |reply: &Reply| {
+            let sent = serde_json::to_string(reply).unwrap();
+            serde_json::from_str::<Older>(&sent).unwrap()
+        };
+        assert_eq!(read(&Reply::Accepted), Older::Accepted);
+        assert_eq!(read(&without_the_third()), Older::Accepted);
+        let refusal = Refusal::new(Reason::Declined, "no");
+        let refused = Reply::Refused(refusal.clone());
+        assert_eq!(read(&refused), Older::Refused(refusal));
     }
 
     #[test]

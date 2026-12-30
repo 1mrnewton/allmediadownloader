@@ -1,0 +1,396 @@
+//! The actor and a torrent whose task is the test: what comes in which order
+//! is for the test to say.
+
+#![allow(clippy::unwrap_used)]
+
+use std::net::Ipv4Addr;
+
+use allmedia_extract::Registry;
+use allmedia_settings::Limit;
+use allmedia_torrent::{
+    bencode::Item,
+    session::{Session, SessionConfig, TorrentRequest},
+    storage::{DiskStorage, Selection},
+};
+use tokio::sync::broadcast;
+
+use super::*;
+use crate::{
+    Command,
+    torrents::{TorrentFile, record::OnDisk, test_dir::TestDir},
+};
+
+const PIECE: usize = 16 * 1024;
+
+/// A folder with these files, all of them zeros.
+fn torrent(files: &[(&str, usize)]) -> Metainfo {
+    let content = vec![0; files.iter().map(|(_, length)| length).sum()];
+    let hashes = content.chunks(PIECE).map(InfoHash::of);
+    let hashes: Vec<u8> = hashes.flat_map(|hash| *hash.as_bytes()).collect();
+    let entry = |(name, length): &(&str, usize)| {
+        Item::dict([
+            ("length", Item::from(*length as i64)),
+            ("path", Item::list([Item::from(*name)])),
+        ])
+    };
+    let info = Item::dict([
+        ("files", Item::list(files.iter().map(entry))),
+        ("name", Item::from("Test")),
+        ("piece length", Item::from(PIECE as i64)),
+        ("pieces", Item::from(hashes)),
+    ]);
+    let bytes = [&b"d4:info"[..], &info.encode(), b"e"].concat();
+    Metainfo::from_bytes(&bytes).unwrap()
+}
+
+/// Everything is in this folder, and nobody else is reached.
+fn config(dir: &Path) -> CoreConfig {
+    let mut config = CoreConfig::new(dir.join("downloads"));
+    config.database = Some(dir.join("jobs.sqlite3"));
+    config.torrents.port = Some(0);
+    config.torrents.ip = Ipv4Addr::LOCALHOST.into();
+    config.torrents.dht = Some(false);
+    config
+}
+
+struct Stage {
+    actor: Actor,
+    events: broadcast::Receiver<CoreEvent>,
+    config: CoreConfig,
+    id: JobId,
+    torrent: Metainfo,
+    /// What the task of the torrent would hear.
+    stop: watch::Receiver<bool>,
+    orders: mpsc::UnboundedReceiver<Order>,
+    /// The last to go: everything else is in it.
+    dir: TestDir,
+}
+
+const GENERATION: u64 = 1000;
+
+impl Stage {
+    async fn new(name: &str) -> Self {
+        let dir = TestDir::new(name);
+        let mut config = config(&dir);
+        config.extractors = Registry::new();
+        let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
+        let (sender, events) = broadcast::channel(1024);
+        let mut actor = Actor::load(config.clone(), sender).await.unwrap();
+        let file = TorrentFile::Bytes(torrent.to_bytes().into());
+        let request = AddRequest {
+            paused: true,
+            ..AddRequest::torrent(file)
+        };
+        let id = actor.add(request).await.unwrap();
+        let (_, stop) = watch::channel(false);
+        let (_, orders) = mpsc::unbounded_channel();
+        let mut stage = Self {
+            actor,
+            events,
+            config,
+            id,
+            torrent,
+            stop,
+            orders,
+            dir,
+        };
+        stage.begin().await;
+        stage
+    }
+
+    async fn load(config: &CoreConfig) -> Actor {
+        let (events, _) = broadcast::channel(1024);
+        Actor::load(config.clone(), events).await.unwrap()
+    }
+
+    /// The torrent has a task and downloads.
+    async fn begin(&mut self) {
+        let (stop, stopped) = watch::channel(false);
+        let (orders, ordered) = mpsc::unbounded_channel();
+        (self.stop, self.orders) = (stopped, ordered);
+        let live = Live {
+            generation: GENERATION,
+            stop,
+            shared: Arc::default(),
+            orders,
+            handle: None,
+            has_files: true,
+            again: false,
+            told: Instant::now(),
+        };
+        self.actor.torrents.live.insert(self.id, live);
+        let task = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let run = Run {
+            generation: GENERATION,
+            task,
+            phase: Phase::Starting,
+            pause_requested: false,
+        };
+        self.actor.jobs.get_mut(&self.id).unwrap().run = Some(run);
+        let state = JobState::Downloading;
+        self.actor.set_state(self.id, state).await;
+    }
+
+    async fn tell(&mut self, step: Step) {
+        let event = Event::Run {
+            id: self.id,
+            generation: GENERATION,
+            step,
+        };
+        self.actor.torrent_event(event).await;
+    }
+
+    fn numbers() -> Numbers {
+        Numbers {
+            uploaded: 0,
+            has: 70_000,
+            seeded: Duration::ZERO,
+            missing: Some(0),
+        }
+    }
+
+    /// These pieces are there.
+    fn have(&self, pieces: impl IntoIterator<Item = u32>) -> Bitfield {
+        let count = self.torrent.info().piece_count();
+        let mut have = Bitfield::none(u32::try_from(count).unwrap());
+        for piece in pieces {
+            have.set(piece);
+        }
+        have
+    }
+
+    async fn complete(&mut self) {
+        let have = self.have(0..5);
+        self.tell(Step::Complete(Self::numbers(), have)).await;
+    }
+
+    async fn end(&mut self, end: End) {
+        let files = OnDisk {
+            have: Some(self.have(0..5)),
+            ..OnDisk::default()
+        };
+        let last = Last {
+            numbers: Some(Self::numbers()),
+            files,
+            ..Last::default()
+        };
+        self.tell(Step::Ended(end, last)).await;
+    }
+
+    fn entry(&self) -> &Entry {
+        &self.actor.jobs[&self.id]
+    }
+
+    fn is_told_to_stop(&self) -> bool {
+        *self.stop.borrow()
+    }
+}
+
+#[tokio::test]
+async fn a_pause_right_before_the_end_of_the_download_holds() {
+    let mut stage = Stage::new("pause-complete").await;
+    stage.actor.pause(stage.id).await.unwrap();
+    assert!(stage.is_told_to_stop());
+    // Said before the task has heard of the pause.
+    stage.complete().await;
+    stage.end(End::Stopped).await;
+    assert_eq!(stage.entry().rec.state, JobState::Completed);
+    assert!(stage.entry().is_seeding_paused());
+    assert!(!stage.actor.has_live_torrents());
+
+    let Stage {
+        actor,
+        config,
+        id,
+        dir: _dir,
+        ..
+    } = stage;
+    drop(actor);
+    let mut actor = Stage::load(&config).await;
+    actor.begin_torrents().await;
+    assert!(actor.jobs[&id].is_seeding_paused());
+    assert!(!actor.has_live_torrents());
+}
+
+#[tokio::test]
+async fn a_pause_that_is_taken_back_right_before_the_end_does_not_hold() {
+    let mut stage = Stage::new("pause-back").await;
+    stage.actor.pause(stage.id).await.unwrap();
+    stage.actor.resume(stage.id).await.unwrap();
+    stage.complete().await;
+    stage.end(End::Stopped).await;
+    assert!(stage.entry().is_seeding());
+    // The first task was told to stop, so it has another.
+    assert!(stage.actor.has_live_torrents());
+    stage.actor.stop_torrents();
+}
+
+#[tokio::test]
+async fn it_is_not_complete_while_the_session_is_to_hear_of_more_files() {
+    let mut stage = Stage::new("complete-early").await;
+    let skip = vec![(1, FilePriority::Skip)];
+    let dest = stage.config.download_dir.join("Test");
+    stage.actor.jobs.get_mut(&stage.id).unwrap().rec.dest = Some(dest);
+    let torrent = stage.actor.torrent_mut(stage.id).unwrap();
+    torrent.origins.set(1, Origin::Made);
+    let set = async |stage: &mut Stage, files| {
+        let (reply, answer) = oneshot::channel();
+        let command = TorrentCommand::SetFiles(stage.id, files, reply);
+        stage.actor.torrent_command(command).await;
+        let Some(Order::Files { reply, .. }) = stage.orders.recv().await else {
+            panic!("no order")
+        };
+        reply.send(Ok(())).unwrap();
+        answer.await.unwrap().unwrap();
+    };
+    set(&mut stage, skip).await;
+    set(&mut stage, vec![(1, FilePriority::High)]).await;
+    // `a` alone, which ends in the third piece.
+    let have = stage.have(0..3);
+    let few = Step::Complete(Stage::numbers(), have.clone());
+    stage.tell(few).await;
+    assert_eq!(stage.entry().rec.state, JobState::Downloading);
+
+    // It stops there: the bytes are those of the files that are wanted now.
+    stage.actor.pause(stage.id).await.unwrap();
+    let files = OnDisk {
+        have: Some(have),
+        ..OnDisk::default()
+    };
+    let last = Last {
+        numbers: Some(Stage::numbers()),
+        files,
+        ..Last::default()
+    };
+    stage.tell(Step::Ended(End::Stopped, last)).await;
+    let rec = &stage.entry().rec;
+    assert_eq!(rec.state, JobState::Paused);
+    let missing = 70_000 - 3 * PIECE as u64;
+    assert_eq!(
+        (rec.total, rec.downloaded),
+        (Some(70_000), 70_000 - missing)
+    );
+}
+
+#[tokio::test]
+async fn a_torrent_is_removed_once() {
+    let mut stage = Stage::new("removed-once").await;
+    let id = stage.id;
+    stage.actor.remove(id, false).await.unwrap();
+    let again = stage.actor.remove(id, true).await;
+    assert!(matches!(again, Err(CoreError::NoSuchJob(no)) if no == id));
+    // The first one said that the files stay.
+    assert_eq!(stage.entry().removing, Some(false));
+    let mut removed = 0;
+    while let Ok(event) = stage.events.try_recv() {
+        removed += usize::from(matches!(event, CoreEvent::Removed(_)));
+    }
+    assert_eq!(removed, 1);
+}
+
+#[tokio::test]
+async fn one_that_is_added_again_waits_until_the_first_has_gone() {
+    let mut stage = Stage::new("again").await;
+    let first = stage.id;
+    stage.complete().await;
+    stage.actor.remove(first, false).await.unwrap();
+    let file = TorrentFile::Bytes(stage.torrent.to_bytes().into());
+    let second = stage.actor.add(AddRequest::torrent(file)).await.unwrap();
+    let is_running = |stage: &Stage| stage.actor.jobs[&second].run.is_some();
+    assert!(!is_running(&stage));
+    assert_eq!(stage.actor.jobs[&second].rec.state, JobState::Queued);
+    stage.end(End::Stopped).await;
+    assert!(!stage.actor.jobs.contains_key(&first));
+    assert!(is_running(&stage));
+    stage.actor.stop_torrents();
+}
+
+#[tokio::test]
+async fn other_files_before_it_has_a_place_are_for_the_next_run() {
+    let mut stage = Stage::new("no-place").await;
+    let (reply, answer) = oneshot::channel();
+    let files = vec![(1, FilePriority::Skip)];
+    let command = TorrentCommand::SetFiles(stage.id, files, reply);
+    stage.actor.torrent_command(command).await;
+    answer.await.unwrap().unwrap();
+    assert!(stage.is_told_to_stop());
+    // It has just found one.
+    let root = stage.config.download_dir.clone();
+    let place = Place {
+        dest: root.join("Test"),
+        root,
+        is_apart: false,
+        is_adopted: true,
+        resume: Vec::new(),
+    };
+    let (reply, taken) = oneshot::channel();
+    stage.tell(Step::Placed(place, reply)).await;
+    assert!(matches!(taken.await, Ok(Taken::Stop)));
+    assert_eq!(stage.entry().rec.dest, None);
+    stage.tell(Step::Ended(End::Stopped, Last::default())).await;
+    // It is its turn again at once.
+    assert!(stage.entry().run.is_some());
+    assert_eq!(stage.entry().rec.total, Some(40_000));
+    stage.actor.stop_torrents();
+}
+
+/// What the limiter does with the bytes, and that it divides its rate among
+/// all who share it, is tested where it is, with a clock of the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
+    const FILE: usize = 700_000;
+    const TORRENT: usize = 900_000;
+    let dir = TestDir::new("one-limit");
+    std::fs::create_dir_all(dir.join("giver/Test")).unwrap();
+    let torrent = torrent(&[("a", TORRENT)]);
+    std::fs::write(dir.join("giver/Test/a"), vec![0; TORRENT]).unwrap();
+    let net = allmedia_net::Net::new(&allmedia_net::NetConfig::default()).unwrap();
+    let mut giver = SessionConfig::new(net);
+    giver.listen = (Ipv4Addr::LOCALHOST, 0).into();
+    giver.dht = None;
+    let giver = Session::start(giver).await.unwrap();
+    let files = DiskStorage::open(dir.join("giver"), torrent.info(), Selection::all()).unwrap();
+    let given = giver.add(TorrentRequest::new(torrent.clone(), files));
+    given.unwrap().downloaded().await.unwrap();
+    let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(FILE)).await;
+
+    let config = config(&dir);
+    let (sender, mut events) = broadcast::channel(4096);
+    let actor = Actor::load(config, sender).await.unwrap();
+    let limit = actor.engine.global_limit().clone();
+    let (commands, received) = mpsc::unbounded_channel();
+    let core = tokio::spawn(actor.run(received));
+    let rate = Limit {
+        on: true,
+        kbs: 4096,
+    };
+    let (reply, set) = oneshot::channel();
+    let _ = commands.send(Command::ChangeSetting(Change::LimitDownload(rate), reply));
+    set.await.unwrap().unwrap();
+    let peer = giver.local_addr().to_string();
+    let magnet = torrent.magnet().with_peer(&peer).to_string();
+    let (reply, added) = oneshot::channel();
+    let both = [magnet, server.url().to_string()].map(|link| AddRequest::new(link).into());
+    let _ = commands.send(Command::AddMany(both.into(), reply));
+    let mut left: Vec<JobId> = added.await.unwrap().jobs.into_iter().flatten().collect();
+    assert_eq!(left.len(), 2);
+    let all = async {
+        while !left.is_empty() {
+            if let CoreEvent::Changed(job) = events.recv().await.unwrap() {
+                assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+                left.retain(|id| *id != job.id || job.state != JobState::Completed);
+            }
+        }
+    };
+    let long = Duration::from_secs(60);
+    tokio::time::timeout(long, all).await.unwrap();
+    // Each byte once, and what the peer said beside the pieces.
+    let all = (FILE + TORRENT) as u64;
+    let accounted = limit.accounted();
+    assert!((all..all + 50_000).contains(&accounted), "{accounted}");
+    let (reply, closed) = oneshot::channel();
+    let _ = commands.send(Command::Shutdown(reply));
+    closed.await.unwrap().unwrap();
+    core.await.unwrap();
+    giver.stop().await;
+}

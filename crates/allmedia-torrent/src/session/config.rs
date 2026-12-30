@@ -188,7 +188,9 @@ pub struct TorrentRequest {
     pub files: Vec<Priority>,
     /// What [`resume_state`](super::TorrentHandle::resume_state) or
     /// [`stop`](super::TorrentHandle::stop) gave the last time. Without it,
-    /// or if it is damaged, all that is on the disk is checked.
+    /// or if it is damaged, all that is on the disk is checked. What
+    /// [`DiskStorage::save_state`](crate::storage::DiskStorage::save_state)
+    /// gave will do too, for files that the caller has checked.
     pub resume: Vec<u8>,
     /// Pieces in the order of the files, for a preview.
     pub sequential: bool,

@@ -8,12 +8,17 @@
 //!   hammered (and the user never gets banned) no matter how many jobs run.
 //! - [`RetryPolicy`] retries transient failures (timeouts, 429, 5xx) with
 //!   exponential backoff and honours `Retry-After`.
+//! - [`SendOptions`] is what one request asks for: which of its headers no other
+//!   site may get, `https` only, a file's bytes as they are sent, a connection
+//!   of its own.
 //! - [`NetError`] says what went wrong in words for the user, tells a proxy's
 //!   failure from the site's, and never prints the secret parts of a link.
 //! - [`Net::send_once`] is for links from a source that must not decide where
 //!   this machine connects to: it asks before a connection is opened.
 //! - [`decode_text`] reads a page as text in the encoding it is in, and
 //!   [`names_encoding`] says whether the `Content-Type` alone tells which.
+//! - [`disposition_names`] and [`is_attachment`] read a `Content-Disposition`
+//!   header: what the server calls a file, and whether it is one to save.
 //!
 //! A [`NetResponse`] keeps its host permit until it is dropped, so a slot stays
 //! taken for the whole time a body is being downloaded, not only while headers
@@ -24,19 +29,25 @@ mod charset;
 mod client;
 mod config;
 mod date;
+mod disposition;
 mod error;
 mod limiter;
 mod link;
+mod options;
 mod proxy;
 mod redirect;
 mod retry;
+mod unpack;
+mod versions;
 
 pub use charset::{decode_text, names_encoding};
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
+pub use disposition::{disposition_names, is_attachment, text_of_name};
 pub use error::NetError;
 pub use limiter::{HostLimiter, HostPermit};
 pub use link::shown;
+pub use options::{SendOptions, is_credential};
 pub use proxy::ProxyFailure;
 pub use retry::RetryPolicy;
 

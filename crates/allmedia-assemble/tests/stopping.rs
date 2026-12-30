@@ -272,10 +272,10 @@ async fn a_record_of_another_version_starts_over() {
     world.clean_up();
 }
 
-/// Pauses, and expects the answer without a wait for anything.
+/// Pauses, and expects the answer without a wait for what never comes.
 async fn pauses_promptly(handle: AssemblyHandle) -> ResumeRecord {
     handle.pause();
-    let ended = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    let ended = tokio::time::timeout(LONGEST_WAIT, handle.wait()).await;
     paused(ended.expect("promptly").expect("paused"))
 }
 
@@ -332,7 +332,7 @@ async fn a_pause_does_not_wait_for_the_source() {
     let (mute, unanswered) = Mute::new(world.server.url(), usize::MAX);
     let video = Part::file(Arc::new(mute), vec![h264()]);
     let handle = world.assembler.start(world.merge(vec![video]), None);
-    until_record(&handle.control(), |record| file_bytes(record, 0) > 0).await;
+    until(&handle.control(), |now| now.downloaded > 0).await;
     *world.server.state.valid_path.lock().expect("a path") = "/moved.bin".into();
     until(&handle.control(), |_| unanswered.load(Ordering::SeqCst) > 0).await;
     let record = pauses_promptly(handle).await;
@@ -345,7 +345,7 @@ async fn a_pause_does_not_wait_for_the_source() {
 #[tokio::test]
 async fn a_pause_does_not_wait_until_a_file_without_ranges_is_tried_again() {
     let world = World::new("wait", 10, Duration::ZERO).await;
-    let server = breaks_off(1);
+    let server = breaks_off_when_told();
     let assembly = |wait| {
         let mut assembly = world.merge(vec![server.video()]);
         assembly.options.files.retry_delay = wait;

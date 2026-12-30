@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use crate::{
-    ClientError, Endpoint, Error, Reason, Refusal, Reply, Request, VERSION,
+    ClientError, Endpoint, Error, LeftOut, Reason, Refusal, Reply, Request, VERSION,
     frame::{self, DecodeError, FrameError},
     link::Secrets,
     lock::Lock,
@@ -49,7 +49,8 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
-    /// A request that keeps to the limits. Never a [`Request::Ping`].
+    /// A request that keeps to the limits. Never a [`Request::Ping`]. Links
+    /// that break a limit are not in it any more: see [`Answer::left_out`].
     Request { request: Request, answer: Answer },
     /// A client was dropped before it had a request. Nothing needs doing;
     /// [`ClientError::Version`] may be worth telling the user. Left out when
@@ -64,13 +65,44 @@ pub struct Answer {
     reply: oneshot::Sender<Reply>,
     /// What the message of a refusal must not repeat.
     secrets: Secrets,
+    left_out: Vec<LeftOut>,
 }
 
 impl Answer {
-    /// Tells the client that the app has taken the request. `false` if it no
-    /// longer waits.
+    /// The links that broke a limit and were taken out of the request. The
+    /// client hears of them when the request is accepted.
+    pub fn left_out(&self) -> &[LeftOut] {
+        &self.left_out
+    }
+
+    /// Tells the client that the app has taken the request, without the links
+    /// that were left out. `false` if it no longer waits.
     pub fn accept(self) -> bool {
-        self.reply.send(Reply::Accepted).is_ok()
+        self.accept_without([])
+    }
+
+    /// As [`Answer::accept`], for a request of which the app has not taken
+    /// every link: `refused` has the index of each of the others among the
+    /// links that the app got, and why, in a sentence of the app's own. An
+    /// app that has taken none refuses the request instead.
+    pub fn accept_without(self, refused: impl IntoIterator<Item = (usize, &'static str)>) -> bool {
+        // Those that never reached the app moved the others up.
+        let number = |index: usize| {
+            let gone = self.left_out.iter();
+            gone.fold(index + 1, |at, link| at + usize::from(link.number <= at))
+        };
+        let refused = refused.into_iter().map(|(index, why)| LeftOut {
+            number: number(index),
+            message: why.to_owned(),
+        });
+        let mut all: Vec<_> = refused.collect();
+        all.extend(self.left_out);
+        all.sort_by_key(|link| link.number);
+        let reply = match all.is_empty() {
+            true => Reply::Accepted,
+            false => Reply::AcceptedWithout(all),
+        };
+        self.reply.send(reply).is_ok()
     }
 
     /// Tells the client that the app does not take the request, and why. The
@@ -81,6 +113,17 @@ impl Answer {
     /// link, so say first what matters.
     pub fn refuse(self, message: &str) -> bool {
         let refusal = Refusal::about(&self.secrets, Reason::Declined, message);
+        self.reply.send(Reply::Refused(refusal)).is_ok()
+    }
+
+    /// As [`Answer::refuse`], with a sentence of the app's own. It has nothing
+    /// of the request in it, so it arrives whole, also where it says how a
+    /// link begins.
+    pub fn refuse_with(self, sentence: &'static str) -> bool {
+        let refusal = Refusal {
+            reason: Reason::Declined,
+            message: sentence.to_owned(),
+        };
         self.reply.send(Reply::Refused(refusal)).is_ok()
     }
 }
@@ -262,8 +305,8 @@ where
         None => return Err(ClientError::TooSlow),
     };
     let reply = match request {
-        Ok(Request::Ping) => Some(Reply::Accepted),
-        Ok(request) => ask(request, events).await,
+        Ok((Request::Ping, _)) => Some(Reply::Accepted),
+        Ok((request, left_out)) => ask(request, left_out, events).await,
         Err(refusal) => {
             tracing::warn!(reason = %refusal.message, "refused a request");
             Some(Reply::Refused(refusal))
@@ -280,7 +323,7 @@ where
     Ok(())
 }
 
-type Received = Result<Request, Refusal>;
+type Received = Result<(Request, Vec<LeftOut>), Refusal>;
 
 /// The client's request, or why it must be refused. `None` if it left
 /// without one.
@@ -307,18 +350,22 @@ where
         return Ok(None);
     };
     match frame::decode::<Request>(&body) {
-        Ok(request) => Ok(Some(match request.check() {
-            Ok(()) => Ok(request),
-            Err(problem) => Err(Refusal::invalid(problem)),
-        })),
+        Ok(request) => Ok(Some(request.sorted().map_err(Refusal::invalid))),
         Err(DecodeError::Unexpected) => Ok(Some(Err(message::not_understood(&body)))),
         Err(DecodeError::NotJson) => Err(ClientError::Protocol),
     }
 }
 
 /// Hands `request` to the app. `None` if it does not answer in time.
-async fn ask(request: Request, events: &mpsc::Sender<Event>) -> Option<Reply> {
+async fn ask(
+    request: Request,
+    left_out: Vec<LeftOut>,
+    events: &mpsc::Sender<Event>,
+) -> Option<Reply> {
     log(&request);
+    for LeftOut { number, message } in &left_out {
+        tracing::warn!(number, reason = %message, "left out a link");
+    }
     let unanswered = || {
         let refusal = Refusal::new(Reason::Unanswered, "the app did not answer the request");
         Reply::Refused(refusal)
@@ -327,6 +374,7 @@ async fn ask(request: Request, events: &mpsc::Sender<Event>) -> Option<Reply> {
     let answer = Answer {
         reply,
         secrets: Secrets::of(&request),
+        left_out,
     };
     let event = Event::Request { request, answer };
     let asked = async {

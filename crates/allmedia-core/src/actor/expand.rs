@@ -33,18 +33,22 @@ use tracing::info;
 use super::{
     Actor, EVENTS_PER_TICK, Entry,
     save::{Part, Unsaved},
+    timetable::{expected_name, sort},
     view,
 };
 use crate::{
     CoreError, CoreEvent, DiskProblem, Failure,
+    caught::as_followed,
     list::{checked, children, choose_again, cut_off, may_expand, order_key},
     meta::JobMeta,
 };
 
-/// An event about a replacement that is still to be sent.
+/// An event about one of many jobs that is still to be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum News {
     Added(JobId),
+    /// Something about it that a new rule of the user's has changed.
+    Changed(JobId),
     Removed(JobId),
 }
 
@@ -134,6 +138,7 @@ impl Actor {
         let Some(Entry { rec, meta, .. }) = self.jobs.get(&id) else {
             return Ok(());
         };
+        let rec = &*as_followed(rec, meta);
         let member = meta.member.as_ref();
         let others = member.map_or(0, |m| self.jobs_of(m.root).saturating_sub(1));
         let adding = chosen.map_or(list.entries.len(), <[_]>::len);
@@ -195,12 +200,16 @@ impl Actor {
         }
         for (rec, meta) in new {
             let mut entry = Entry::new(rec, meta);
+            let name = expected_name(&entry.rec, &entry.meta);
+            sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             entry.is_told = false;
-            self.jobs.insert(entry.rec.id, entry);
+            let id = entry.rec.id;
+            self.jobs.insert(id, entry);
+            self.find_picture(id, false);
         }
     }
 
-    /// Tells the UIs of the next few jobs that took another's place. Runs on
+    /// Tells the UIs of the next few jobs that came with many. Runs on
     /// the progress tick.
     pub(super) fn announce_news(&mut self) {
         if self.news.is_empty() {
@@ -219,15 +228,25 @@ impl Actor {
         for news in next {
             let event = match news {
                 News::Removed(id) => CoreEvent::Removed(id),
-                News::Added(id) => {
+                News::Added(id) | News::Changed(id) => {
                     // It may be gone again.
                     let Some(entry) = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())
                     else {
                         continue;
                     };
+                    let is_new = matches!(news, News::Added(_));
+                    // Its `Added` will tell the change too.
+                    if !is_new && !entry.is_told {
+                        continue;
+                    }
                     entry.is_told = true;
                     entry.told_position = places.get(&id).copied();
-                    CoreEvent::Added(view(entry, entry.told_position))
+                    entry.told_scheduled = entry.scheduled(&self.timetable);
+                    let view = view(entry, entry.told_position, &self.timetable);
+                    match is_new {
+                        true => CoreEvent::Added(view),
+                        false => CoreEvent::Changed(view),
+                    }
                 }
             };
             self.emit(event);
@@ -251,7 +270,7 @@ mod tests {
     async fn expanded(n: usize) -> (Actor, broadcast::Receiver<CoreEvent>, JobId) {
         let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
         config.extractors = Registry::new();
-        config.max_active = 1;
+        config.max_active = Some(1);
         let (events, receiver) = broadcast::channel(4096);
         let mut actor = Actor::load(config, events).await.unwrap();
         let request = AddRequest {
@@ -344,5 +363,15 @@ mod tests {
         }
         assert_eq!(known, actor.order.iter().copied().collect());
         assert_eq!(known.len(), 4);
+
+        // What a job says of its place is enough to put them in order.
+        let mut views = actor.views();
+        views.sort_by_key(|j| j.id);
+        assert_ne!(views, actor.views());
+        views.sort_by_key(|j| {
+            let place = j.details.playlist.clone().unwrap();
+            (j.created_at, place.root, place.path)
+        });
+        assert_eq!(views, actor.views());
     }
 }

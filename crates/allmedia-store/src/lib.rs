@@ -267,6 +267,27 @@ impl Store {
             .await
     }
 
+    /// Records another folder for a job that has no file yet, and the name it
+    /// is to have there, if there is one. A destination that was chosen for it
+    /// is forgotten: it was in the old folder.
+    pub async fn set_folder(
+        &self,
+        id: JobId,
+        dir: PathBuf,
+        filename: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE jobs SET dir = ?2, filename = ?3, dest = NULL, updated_at = ?4
+                     WHERE id = ?1",
+                    params![id.to_string(), path_str(&dir), filename, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Saves progress for several jobs in one transaction (one disk sync).
     pub async fn save_progress(
         &self,
@@ -322,16 +343,25 @@ impl Store {
             .await
     }
 
+    /// Fails with [`StoreError::Corrupt`] if there is a value and it is no
+    /// text: only this entry is damaged then, and [`Store::set_setting`]
+    /// replaces it.
     pub async fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         let key = key.to_owned();
         self.db
             .call(move |c| {
-                Ok(
-                    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
-                        r.get(0)
+                let value = c
+                    .query_row("SELECT value FROM settings WHERE key = ?1", [&key], |r| {
+                        Ok(match r.get_ref(0)? {
+                            ValueRef::Text(text) => String::from_utf8(text.to_vec()).ok(),
+                            _ => None,
+                        })
                     })
-                    .optional()?,
-                )
+                    .optional()?;
+                match value {
+                    Some(None) => Err(StoreError::Corrupt(format!("the setting {key} is no text"))),
+                    found => Ok(found.flatten()),
+                }
             })
             .await
     }

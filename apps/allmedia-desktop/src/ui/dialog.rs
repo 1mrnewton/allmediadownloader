@@ -22,8 +22,9 @@ use super::{
     tooltip::{cut_text, whole_text},
 };
 use crate::theme::{
-    BUTTON_MIN_W, DIALOG_TITLE_MAX_LINES, DIALOG_W, MS_PANEL_IN, MS_PANEL_OUT, PANEL_RISE, R_LG,
-    ReduceMotion, SP_8, SP_16, SP_20, TEXT_LG, TEXT_MD, TextExt, Theme,
+    BUTTON_MIN_W, DIALOG_TITLE_MAX_LINES, DIALOG_W, FeaturesExt, MS_PANEL_IN, MS_PANEL_OUT,
+    PANEL_RISE, R_LG, ReduceMotion, SP_8, SP_16, SP_20, TEXT_LG, TEXT_MD, TextExt, Theme,
+    features_name,
 };
 
 /// The answer to a dialog.
@@ -39,7 +40,8 @@ pub(crate) enum DialogEvent {
 
 /// What a dialog says.
 pub(crate) struct DialogText {
-    /// Names the action: "Remove 3 downloads?"
+    /// Names the action: "Remove 3 downloads?" It can have the name of a file
+    /// in it.
     pub(crate) title: SharedString,
     /// One or two sentences on what will happen.
     pub(crate) body: SharedString,
@@ -292,6 +294,7 @@ impl Render for Dialog {
             .child(
                 cut_text("title", self.text.title.clone(), DIALOG_TITLE_MAX_LINES)
                     .text(TEXT_LG)
+                    .features(features_name())
                     .text_color(t.text_primary),
             )
             .child(

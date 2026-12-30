@@ -331,7 +331,9 @@ async fn progress_counts_pieces_and_bytes_and_the_throttle_sees_every_byte() {
         Progress {
             pieces_done: 0,
             pieces_total: 10,
-            bytes: 0
+            estimated: true,
+            active: first.active,
+            ..Progress::default()
         }
     );
     let last = seen.last().unwrap();
@@ -340,7 +342,10 @@ async fn progress_counts_pieces_and_bytes_and_the_throttle_sees_every_byte() {
         Progress {
             pieces_done: 10,
             pieces_total: 10,
-            bytes: fetched.bytes
+            bytes: fetched.bytes,
+            kept: fetched.bytes,
+            total: Some(fetched.bytes),
+            ..Progress::default()
         }
     );
     assert!(
@@ -351,7 +356,11 @@ async fn progress_counts_pieces_and_bytes_and_the_throttle_sees_every_byte() {
     // Every piece is its own event.
     let counts: HashSet<usize> = seen.iter().map(|progress| progress.pieces_done).collect();
     assert_eq!(counts.len(), 11);
-    assert_eq!(throttle.bytes.load(Ordering::SeqCst), fetched.bytes);
+    // The playlist comes over the same line.
+    assert_eq!(
+        throttle.bytes.load(Ordering::SeqCst),
+        fetched.bytes + vod.playlist.len() as u64
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

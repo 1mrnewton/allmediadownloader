@@ -12,9 +12,12 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
+    AddRequest, Ask, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
-use allmedia_extract::{ExtractError, Extraction, Url};
+use allmedia_extract::{
+    ExtractError, Extraction, Url,
+    types::{LeftOut, LeftOutReason},
+};
 use allmedia_store::{JobRecord, Store};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use support::*;
@@ -137,7 +140,7 @@ async fn a_list_of_links_becomes_its_files_in_order() {
                 assert!(batch.iter().all(|p| known.contains(&p.id)));
             }
             CoreEvent::Removed(gone) => told.push(gone),
-            CoreEvent::Settings(_) => {}
+            _ => {}
         }
     }
     let (a, b, c) = (jobs[1].id, jobs[2].id, jobs[3].id);
@@ -175,7 +178,7 @@ async fn items_without_links_go_on_as_themselves_after_a_restart() {
     let (one, two) = (a.clone(), b.clone());
     let site = Site::new(move |url| post(url, &one, &two, false));
     let (_dir, mut cfg, core) = start("list-carousel", &site).await;
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     core.shutdown().await.unwrap();
     drop(core);
     hold_back(&server);
@@ -222,7 +225,7 @@ async fn a_link_that_expires_is_found_again_for_the_same_item() {
     let (_dir, mut cfg, core) = start("list-refresh", &site).await;
     core.shutdown().await.unwrap();
     drop(core);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     hold_back(&server);
     let core = Core::spawn(cfg).await.unwrap();
     let page = format!("{}/watch/post", server.base);
@@ -258,7 +261,7 @@ async fn an_item_that_is_gone_is_not_replaced_by_another() {
     let (_dir, mut cfg, core) = start("list-gone", &site).await;
     core.shutdown().await.unwrap();
     drop(core);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     // The post is read as a list once and then never answers.
     let (silent, entries) = (site.clone(), clip.clone());
@@ -285,6 +288,109 @@ async fn an_item_that_is_gone_is_not_replaced_by_another() {
     );
     assert_eq!(ended[1].name, "x-2.mp4");
     assert_eq!(body_of(&ended[1]), *server.body);
+    core.shutdown().await.unwrap();
+}
+
+/// A video of a post whose server doesn't answer for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_was_left_out_says_why_and_can_be_had_later() {
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let file = server.url();
+    let post = move |url: &Url, ids: &[&str], left_out: Vec<LeftOut>| {
+        let clip = |id: &&str| {
+            let mut info = media(url, id, vec![mp4("720", 720, file.clone())]);
+            info.id = (*id).into();
+            whole(info)
+        };
+        let mut found = list(url, None, ids.iter().map(clip).collect())?;
+        if let Extraction::Playlist(list) = &mut found {
+            list.left_out = left_out;
+        }
+        Ok(found)
+    };
+    let all = ["x-1", "x-2", "x-3"];
+    let site = Site::new(|_| Err(ExtractError::NotFound));
+    let (silent, first) = (site.clone(), post.clone());
+    // The post is read as a list once and then never answers.
+    site.set(move |url| {
+        silent.go_silent(true);
+        first(url, &all, vec![])
+    });
+    let (_dir, _cfg, core) = start("list-left-out", &site).await;
+    let page = format!("{}/watch/post", server.base);
+    core.add(AddRequest::new(page)).await.unwrap();
+    wait_for_list(&core, "the items", |jobs| jobs.len() == 3).await;
+    core.pause_all().await.unwrap();
+
+    let words = "the server of this video does not answer";
+    let without = post.clone();
+    site.set(move |url| {
+        let out = LeftOut::new("x-2", 1, LeftOutReason::NoAnswer, words);
+        without(url, &["x-1", "x-3"], vec![out])
+    });
+    site.go_silent(false);
+    core.resume_all().await.unwrap();
+    let ended = all_end(&core, 3).await;
+    assert_eq!(ended[1].details.failure, Some(FailureKind::Network));
+    assert_eq!(reason(&ended[1]), words);
+    // It is called what it is called in the post.
+    assert_eq!(ended[1].name, "x-2");
+    for n in [0, 2] {
+        assert_eq!(body_of(&ended[n]), *server.body);
+    }
+
+    site.set(move |url| post(url, &all, vec![]));
+    core.resume(ended[1].id).await.unwrap();
+    let ended = all_end(&core, 3).await;
+    assert_eq!(ended[1].name, "x-2.mp4");
+    assert_eq!(body_of(&ended[1]), *server.body);
+    core.shutdown().await.unwrap();
+}
+
+/// Three videos with one id between them. One does not answer when the post
+/// is read first, and another one the next time: there are two both times.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_shares_its_id_is_not_replaced_when_another_is_left_out() {
+    let server = serve(ServerConfig::new(10)).await;
+    let all = ["one", "two", "three"];
+    let bodies = all.map(|name| {
+        let body = format!("this is {name}").into_bytes();
+        server.add_body(&format!("/{name}.mp4"), body, "\"v\"")
+    });
+    let files = all.map(|name| server.url_for(&format!("/{name}.mp4")));
+    let post = move |url: &Url, without: usize| {
+        let clips = (0..3).filter(|n| *n != without).map(|n| {
+            let mut info = media(url, all[n], vec![mp4("720", 720, files[n].clone())]);
+            info.id = "p".into();
+            whole(info)
+        });
+        let mut found = list(url, None, clips.collect())?;
+        if let Extraction::Playlist(list) = &mut found {
+            let out = LeftOut::new("p", without, LeftOutReason::NoAnswer, "it does not answer");
+            list.left_out = vec![out];
+        }
+        Ok(found)
+    };
+    let site = Site::new(|_| Err(ExtractError::NotFound));
+    let (silent, first) = (site.clone(), post.clone());
+    // The post is read as a list once and then never answers.
+    site.set(move |url| {
+        silent.go_silent(true);
+        first(url, 0)
+    });
+    let (_dir, _cfg, core) = start("list-left-out-shared", &site).await;
+    let page = format!("{}/watch/post", server.base);
+    core.add(AddRequest::new(page)).await.unwrap();
+    wait_for_list(&core, "the items", |jobs| jobs.len() == 2).await;
+    core.pause_all().await.unwrap();
+
+    site.set(move |url| post(url, 2));
+    site.go_silent(false);
+    core.resume_all().await.unwrap();
+    let ended = all_end(&core, 2).await;
+    assert_eq!(body_of(&ended[0]), *bodies[1], "the second is the second");
+    assert_eq!(ended[1].details.failure, Some(FailureKind::Network));
+    assert_eq!(reason(&ended[1]), "it does not answer");
     core.shutdown().await.unwrap();
 }
 
@@ -353,7 +459,7 @@ async fn an_expansion_that_was_cut_off_loses_and_doubles_nothing() {
         let (server, files) = three_files().await;
         let site = site_of("List", links(&files));
         let (_dir, mut cfg, core) = start(&format!("list-cut-{written}"), &site).await;
-        cfg.max_active = 1;
+        cfg.max_active = Some(1);
         // The job is caught while it looks at its link.
         site.go_silent(true);
         let page = format!("{}/watch/list", server.base);
@@ -547,7 +653,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
         ..AddRequest::new(url)
     };
     let page = format!("{}/watch/list", server.base);
-    for ask in [false, true] {
+    for ask in [Ask::Never, Ask::Always, Ask::AsSet] {
         let id = core.add(single(page.clone(), ask)).await.unwrap();
         assert_eq!(
             expect_failure(&core, id, FailureKind::Unsupported).await,
@@ -556,7 +662,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     }
     let (a, b) = (files[0].0.clone(), files[1].0.clone());
     site.set(move |url| post(url, &a, &b, false));
-    let id = core.add(single(page, false)).await.unwrap();
+    let id = core.add(single(page, Ask::Never)).await.unwrap();
     let why = expect_failure(&core, id, FailureKind::Unsupported).await;
     assert_eq!(
         why,
@@ -570,7 +676,7 @@ async fn a_download_that_is_to_be_one_fails_and_counts_the_items() {
     let core = Core::spawn(cfg).await.unwrap();
     core.resume(id).await.unwrap();
     expect_failure(&core, id, FailureKind::Unsupported).await;
-    assert_eq!(core.list().await.unwrap().len(), 3);
+    assert_eq!(core.list().await.unwrap().len(), 4);
     core.shutdown().await.unwrap();
 }
 

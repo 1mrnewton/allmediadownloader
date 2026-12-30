@@ -1,6 +1,7 @@
 //! What every storage does the same way, wherever it keeps the bytes: the
 //! rules for blocks, the hashes, and which pieces are there.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -154,6 +155,12 @@ impl Pieces {
         self.lock_found().have()
     }
 
+    /// True if all of these are there.
+    pub(super) fn has_all(&self, mut pieces: Range<u32>) -> bool {
+        let found = self.lock_found();
+        pieces.all(|piece| found.has(piece))
+    }
+
     pub(super) fn found(&self) -> Found {
         self.lock_found().clone()
     }
@@ -262,7 +269,7 @@ impl Pieces {
 
     /// Checks one piece and marks it. `hashing` is called if there is
     /// anything to hash.
-    fn verify_unless(
+    pub(super) fn verify_unless(
         &self,
         files: &dyn Files,
         piece: u32,

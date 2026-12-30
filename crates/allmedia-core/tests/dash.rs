@@ -12,8 +12,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Choice, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, FailureKind,
-    Inspection, JobId, JobState, JobView,
+    AddRequest, Ask, Choice, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, DiskProblem,
+    FailureKind, Inspection, JobId, JobState, JobView,
 };
 use allmedia_extract::{
     Url,
@@ -285,7 +285,7 @@ async fn a_page_with_a_manifest_becomes_one_file_with_the_best_picture_and_the_s
     let site = serve_pages_logged(pages).await;
     let dir = temp_dir("dash-page");
     let mut cfg = config(&dir);
-    assert_eq!(cfg.format, DEFAULT_FORMAT);
+    assert_eq!(cfg.format, None, "the best there is");
     cfg.database = Some(dir.join("amd.sqlite3"));
     let core = Core::spawn(cfg).await.unwrap();
     let link = format!("{}/post/1", site.base);
@@ -380,13 +380,10 @@ async fn a_paused_stream_goes_on_after_a_restart() {
     s.core.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn what_a_crash_leaves_is_gone_on_with() {
-    let s = Setup::new("dash-crash", |_| {}).await;
-    let id = s.half_way("/film/").await;
-    wait_for(&s.core, id, "some progress", |j| j.downloaded > 0).await;
-    // Progress is saved now and then; what is on disk is what counts.
-    let after = temp_dir("dash-crash-after");
+/// Puts what is on disk at this moment in the place of what the core leaves
+/// when it stops, as a crash does.
+async fn crash(s: &Setup, name: &str) {
+    let after = temp_dir(name);
     copy(&s.dir, &after);
     s.core.shutdown().await.unwrap();
     // The database is closed a moment later, and must not be overwritten
@@ -395,6 +392,15 @@ async fn what_a_crash_leaves_is_gone_on_with() {
     wait_until("the database is closed", || !journal.exists()).await;
     std::fs::remove_dir_all(s.dir.join("downloads")).unwrap();
     copy(&after, &s.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_crash_leaves_is_gone_on_with() {
+    let s = Setup::new("dash-crash", |_| {}).await;
+    let id = s.half_way("/film/").await;
+    wait_for(&s.core, id, "some progress", |j| j.downloaded > 0).await;
+    // Progress is saved now and then; what is on disk is what counts.
+    crash(&s, "dash-crash-after").await;
 
     s.server.set_chunk_delay("/film/0-4.m4s", Duration::ZERO);
     let before = s.requests_in("/film/");
@@ -402,6 +408,42 @@ async fn what_a_crash_leaves_is_gone_on_with() {
         core: Core::spawn(s.cfg.clone()).await.unwrap(),
         ..s
     };
+    s.is_all_there_is(id, 720).await;
+    for ((name, before), (_, now)) in before.into_iter().zip(s.requests_in("/film/")) {
+        assert_eq!(now > before, name == "0-4.m4s", "{name}: {before}, {now}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_before_the_first_save_costs_no_piece_that_is_there() {
+    let mut s = Setup::new("dash-unsaved", |cfg| {
+        cfg.save_interval = Duration::from_secs(3600);
+        cfg.resume_on_start = false;
+    })
+    .await;
+    let id = s.half_way("/film/").await;
+    crash(&s, "dash-unsaved-after").await;
+    let store = allmedia_store::Store::open(&s.dir.join("amd.sqlite3")).unwrap();
+    let stored = store.get_job(id).await.unwrap().unwrap();
+    assert_eq!((stored.downloaded, stored.resume), (0, None));
+    drop(store);
+
+    s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+    let found = job(&s.core, id).await;
+    let pieces = ["init-0", "0-1", "0-2", "0-3"].iter();
+    let sound = ["init-2", "2-1", "2-2", "2-3", "2-4", "2-5"].iter();
+    let there: usize = (pieces.chain(sound))
+        .map(|name| film(&format!("{name}.m4s")).len())
+        .sum();
+    assert_eq!(
+        (found.state, found.downloaded),
+        (JobState::Paused, there as u64)
+    );
+
+    s.server.set_chunk_delay("/film/0-4.m4s", Duration::ZERO);
+    let before = s.requests_in("/film/");
+    s.core.resume(id).await.unwrap();
     s.is_all_there_is(id, 720).await;
     for ((name, before), (_, now)) in before.into_iter().zip(s.requests_in("/film/")) {
         assert_eq!(now > before, name == "0-4.m4s", "{name}: {before}, {now}");
@@ -523,7 +565,7 @@ async fn a_protected_stream_is_refused_as_such_and_leaves_nothing() {
 
     // A choice of one of its formats ends the same way.
     let mut request = AddRequest::new(format!("{}/watch/2", s.server.base));
-    request.ask = true;
+    request.ask = Ask::Always;
     let id = s.core.add(request).await.unwrap();
     wait_for(&s.core, id, "the question", |j| j.details.awaiting_choice).await;
     let choice = Choice::Formats(vec!["dash-1".into(), "dash-2".into()]);
@@ -667,6 +709,46 @@ async fn several_periods_become_one_file_in_step() {
     let id = s.add().await;
     let reason = expect_failure(&s.core, id, FailureKind::NeedsStreams).await;
     assert!(reason.contains("several parts"), "{reason}");
+    assert_eq!(s.files(), [""; 0]);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_picture_alone_ends_with_its_periods_too() {
+    let s = Setup::new("dash-periods-alone", |cfg| cfg.format = Some("bv".into())).await;
+    serve_film(&s.server, "/film/again/", "");
+    // The last half second of the first period is still listed, but the second
+    // period has begun by then.
+    let early = twice(None)
+        .replace(r#"start="PT2.0S""#, r#"start="PT1.5S""#)
+        .replace(r#"duration="PT2.0S""#, r#"duration="PT1.5S""#);
+    s.offer("/film/", &early);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    let made = made(done.dest.as_ref().unwrap());
+    assert_eq!((made.height, made.sound), (Some(720), None));
+    let (start, end) = made.video.unwrap();
+    is_about(end - start, 3500);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_cannot_fit_is_refused_with_what_it_needs() {
+    let s = Setup::new("dash-no-room", |_| {}).await;
+    // Some petabytes, by what the manifest says about the best picture.
+    let rate = format!("bandwidth=\"{}\"", u64::MAX / 1000);
+    let huge = manifest().replace("bandwidth=\"34000\"", &rate);
+    assert_ne!(huge, manifest());
+    s.offer("/film/", &huge);
+    let id = s.add().await;
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    let failed = job(&s.core, id).await;
+    let Some(DiskProblem::Full { room: Some(room) }) = failed.details.facts.disk else {
+        panic!("{:?}", failed.details.facts);
+    };
+    assert!(room.free > 0 && room.needed > room.free, "{room:?}");
+    let asked = s.requests_in("/film/");
+    assert!(asked.iter().all(|(_, times)| *times == 0), "{asked:?}");
     assert_eq!(s.files(), [""; 0]);
     s.core.shutdown().await.unwrap();
 }

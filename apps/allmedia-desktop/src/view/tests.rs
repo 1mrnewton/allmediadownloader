@@ -4,24 +4,26 @@
 
 use std::{path::PathBuf, thread, time::Instant};
 
-use allmedia_core::{Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
-use allmedia_ipc::Link;
+use allmedia_core::{AddRequest, Core, CoreConfig, FailureKind, JobDetails, JobProgress, JobState};
+use allmedia_ipc::{Client, Endpoint, Link, Reply, Request};
 use allmedia_testkit::{Server, ServerConfig, serve};
 use gpui::{
-    Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
+    Bounds, Entity, Modifiers, MouseButton, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use tokio::runtime::Runtime;
 
-use super::{commands::Command, model::Area, *};
+use super::{model::Area, *};
 mod choosing;
 mod crashed;
+mod settings;
 
 use crate::{
     do_for_others, input,
-    instance::{Place, add_each, take_place},
+    instance::{self, Place, take_place},
     quit::wait_for,
     testing::{Folders, PATIENCE},
-    theme::{ReduceMotion, ThemeChoice},
+    theme::{MS_SCROLLBAR_HIDE, ROW_H, ReduceMotion, ThemeChoice},
     ui::{Dialog, DialogText},
 };
 
@@ -74,6 +76,10 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         server,
         runtime,
     } = ground;
+    let downloads = SaveFolder {
+        system: config.download_dir.clone(),
+        given: config.save_to.clone(),
+    };
     let core = Core::start(config).unwrap();
     // The core answers from threads of its own.
     cx.executor().allow_parking();
@@ -82,9 +88,8 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         cx.set_global(ReduceMotion(true));
         input::bind_keys(cx);
     });
-    let folder = folders.0.downloads.clone();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        MainView::new(core, ".SystemUIFont", folder, window, cx)
+        MainView::new(core, ".SystemUIFont", downloads, window, cx)
     });
     cx.simulate_resize(size(px(1120.), px(720.)));
     cx.update(|window, _| window.activate_window());
@@ -264,6 +269,19 @@ impl Screen<'_> {
         Some(asking.read_with(self.cx, |dialog, _| dialog.title().to_string()))
     }
 
+    /// What the link field holds that was refused, and what is said of it.
+    fn refusal(&mut self) -> Option<(String, String)> {
+        self.read(|view| {
+            let refused = view.not_a_link.as_ref()?;
+            Some((refused.text.clone(), refused.why.to_string()))
+        })
+    }
+
+    fn copy(&mut self, text: &str) {
+        self.cx
+            .write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    }
+
     fn typed(&mut self) -> String {
         let view = self.view.clone();
         self.cx
@@ -275,6 +293,107 @@ fn failed() -> JobState {
     JobState::Failed {
         reason: "GET https://bob:hunter2@files.test/b.zip?token=tok3n: 403".to_owned(),
     }
+}
+
+// ---- the scrollbar ----------------------------------------------------------
+
+impl Screen<'_> {
+    /// Fifteen or three downloads that are all done, so nothing moves by
+    /// itself. The first of them is the last row.
+    fn fill(&mut self, count: usize) {
+        for at in 0..count {
+            self.show(&format!("{at}.zip"), JobState::Completed);
+        }
+    }
+
+    /// The thumb of the list's scrollbar, while it shows. The window
+    /// remembers where it was last, also when it is gone.
+    fn thumb(&mut self) -> Option<Bounds<Pixels>> {
+        self.cx.run_until_parked();
+        let bar = self.read(|view| view.scrollbar.clone());
+        let is_shown = bar.read_with(self.cx, |bar, _| bar.is_shown());
+        self.cx.debug_bounds("thumb").filter(|_| is_shown)
+    }
+
+    fn wheel(&mut self, down: f32) {
+        let position = self.place("the list").center();
+        self.cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-down))),
+            ..Default::default()
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn rest(&mut self) {
+        let rest = Duration::from_millis(MS_SCROLLBAR_HIDE + 1);
+        self.cx.executor().advance_clock(rest);
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn the_scrollbar_of_the_list_shows_while_it_is_needed(cx: &mut TestAppContext) {
+    let mut screen = open("scrollbar", cx);
+    screen.fill(15);
+    let list = screen.place("the list");
+    assert!(list.size.height < px(15. * ROW_H));
+    assert_eq!(screen.thumb(), None);
+
+    screen.wheel(ROW_H);
+    let thumb = screen.thumb().expect("a thumb while it scrolls");
+    assert!(list.contains(&thumb.origin) && thumb.top() > list.top());
+    // It is beside what a row has at its end, and not over it.
+    screen.point_at("row 10.zip");
+    assert!(thumb.left() >= screen.place("more 10.zip").right());
+
+    // Further than there is: the thumb is at the end, and so is the last row,
+    // all of it and with no gap under it.
+    screen.wheel(100. * ROW_H);
+    let thumb = screen.thumb().expect("a thumb at the end");
+    let last = screen.place("row 0.zip");
+    assert_eq!(
+        (thumb.bottom(), last.bottom()),
+        (list.bottom(), list.bottom())
+    );
+    assert_eq!(last.size.height, px(ROW_H));
+    screen.rest();
+    assert_eq!(screen.thumb(), None);
+
+    // While the pointer is in its lane, and a moment longer.
+    let lane = point(list.right() - px(2.), list.center().y);
+    screen
+        .cx
+        .simulate_mouse_move(lane, None, Modifiers::default());
+    screen.rest();
+    assert_eq!(screen.thumb(), Some(thumb));
+    screen.point_at("row 0.zip");
+    screen.rest();
+    assert_eq!(screen.thumb(), None);
+
+    // The keyboard and a filter take the list along.
+    screen.focus_list();
+    screen.keys("up");
+    assert!(screen.thumb().is_some());
+    screen.rest();
+    screen.keys("secondary-4");
+    assert_eq!(screen.thumb().expect("a thumb").top(), list.top());
+}
+
+#[gpui::test]
+fn a_short_list_has_no_scrollbar(cx: &mut TestAppContext) {
+    let mut screen = open("scrollbar-none", cx);
+    screen.fill(3);
+    screen.wheel(ROW_H);
+    let list = screen.place("the list");
+    let lane = point(list.right() - px(2.), list.center().y);
+    screen
+        .cx
+        .simulate_mouse_move(lane, None, Modifiers::default());
+    screen.focus_list();
+    screen.keys("down down secondary-4");
+    // Not once in all of that.
+    assert!(!screen.has_drawn("thumb"));
 }
 
 // ---- the row menu -----------------------------------------------------------
@@ -341,59 +460,117 @@ fn the_row_menu_acts_on_the_whole_selection(cx: &mut TestAppContext) {
     assert_eq!(screen.selected(), [other]);
 }
 
+/// Section 5.9 of the design: what does not apply is not there, nor is a line
+/// with nothing beside it.
 #[gpui::test]
-fn a_disabled_item_does_nothing(cx: &mut TestAppContext) {
-    let mut screen = open("menu-disabled", cx);
-    let id = screen.show("a.zip", JobState::Paused);
-    for item in [
-        "item Retry",
-        "item Start now",
-        "item Choose quality…",
-        "item Open",
-        "item Copy details",
-        "item Delete file…",
+fn the_row_menu_has_only_what_applies(cx: &mut TestAppContext) {
+    const LAST: &str = " | Remove from list";
+    let mut screen = open("menu-states", cx);
+    let queued = screen.show("queued.zip", JobState::Queued);
+    let finding = screen.show("finding.zip", JobState::Probing);
+    let running = screen.show("running.zip", JobState::Downloading);
+    let paused = screen.show("paused.zip", JobState::Paused);
+    let finishing = screen.show("finishing.zip", JobState::Finalizing);
+    let done = screen.show("done.zip", JobState::Completed);
+    let broken = screen.show("broken.zip", failed());
+    let waiting = screen.show("waiting", JobState::Paused);
+    let mut job = screen.read(|view| view.list.get(waiting).unwrap().job.clone());
+    job.details.awaiting_choice = true;
+    screen.change(CoreEvent::Changed(job));
+    screen.view.update(screen.cx, |view, _| {
+        view.list.leave_to_user(waiting, true);
+        assert!(view.list.waits(waiting));
+    });
+
+    let open_and_link = format!("Open · {} · Copy link", words::SHOW_IN_FOLDER);
+    for (what, ids, items) in [
+        ("queued", vec![queued], "Pause · Start now | Copy link"),
+        ("finding media", vec![finding], "Pause | Copy link"),
+        ("downloading", vec![running], "Pause | Copy link"),
+        ("paused", vec![paused], "Resume | Copy link"),
+        ("finishing", vec![finishing], "Copy link"),
+        ("failed", vec![broken], "Retry | Copy link · Copy details"),
+        ("waiting", vec![waiting], "Choose quality… | Copy link"),
+        ("done", vec![done], &open_and_link),
+        // Pause while there is anything to pause, and Retry only for failed
+        // ones alone: Resume tries them again too.
+        (
+            "running and paused",
+            vec![running, paused],
+            "Pause | Copy link",
+        ),
+        (
+            "running and failed",
+            vec![running, broken],
+            "Pause | Copy link · Copy details",
+        ),
+        (
+            "paused and failed",
+            vec![paused, broken],
+            "Resume | Copy link · Copy details",
+        ),
+        (
+            "paused and waiting",
+            vec![paused, waiting],
+            "Resume · Choose quality… | Copy link",
+        ),
+        (
+            "done and failed",
+            vec![done, broken],
+            &format!("Retry | {open_and_link} · Copy details"),
+        ),
+        (
+            "all of them",
+            vec![
+                queued, finding, running, paused, finishing, done, broken, waiting,
+            ],
+            &format!("Pause · Start now · Choose quality… | {open_and_link} · Copy details"),
+        ),
     ] {
-        screen.press("row a.zip", MouseButton::Right);
-        screen.click(item);
-        // It is still open and nothing has happened.
-        assert!(screen.has_menu(), "{item}");
-        assert_eq!(screen.asks(), None, "{item}");
-        screen.keys("escape");
+        let entries = screen
+            .view
+            .update(screen.cx, |view, cx| view.row_menu_entries(&ids, cx));
+        let groups = entries.split(|entry| entry.text().is_none());
+        let shown: Vec<String> = groups
+            .map(|group| {
+                let texts: Vec<&str> = group.iter().filter_map(|entry| entry.text()).collect();
+                texts.join(" · ")
+            })
+            .collect();
+        let has_file = ids.contains(&done);
+        let deletes = if has_file { " · Delete file…" } else { "" };
+        assert_eq!(
+            shown.join(" | "),
+            format!("{items}{LAST}{deletes}"),
+            "{what}"
+        );
     }
-    // The keyboard passes them by.
-    screen.keys("alt-enter down");
-    let marked = screen.read(|view| view.list.allows(Command::CopyLink, &[id]));
-    assert!(marked);
-    screen.keys("enter");
+}
+
+#[gpui::test]
+fn the_keyboard_goes_through_the_items_that_are_there(cx: &mut TestAppContext) {
+    let mut screen = open("menu-keys", cx);
+    screen.show("a.zip", JobState::Paused);
+    screen.press("row a.zip", MouseButton::Right);
+    for gone in ["item Start now", "item Choose quality…", "item Open"] {
+        assert!(!screen.has_drawn(gone), "{gone}");
+    }
+    screen.keys("escape alt-enter down enter");
     let copied = screen.cx.read_from_clipboard().and_then(|item| item.text());
     assert!(copied.is_some_and(|link| link.contains("files.test/a.zip")));
 }
 
 #[gpui::test]
-fn a_failed_download_is_offered_retry_once(cx: &mut TestAppContext) {
-    let mut screen = open("menu-retry", cx);
-    let paused = screen.show("a.zip", JobState::Paused);
-    let broken = screen.show("b.zip", failed());
-    let offered = |screen: &mut Screen, ids: &[JobId]| {
-        let [first, ..] = screen.read(|view| commands::groups(view.list.toggle_command(ids)));
-        let allowed = |command: &Command| screen.read(|view| view.list.allows(*command, ids));
-        first.into_iter().filter(allowed).collect::<Vec<_>>()
-    };
-    assert_eq!(offered(&mut screen, &[broken]), [Command::Retry]);
-    assert_eq!(offered(&mut screen, &[paused]), [Command::Resume]);
-    // Resume takes both of them, and Retry the failed one.
-    let both = [Command::Resume, Command::Retry];
-    assert_eq!(offered(&mut screen, &[paused, broken]), both);
-
-    screen.press("row b.zip", MouseButton::Right);
-    screen.place("item Retry");
-    assert!(!screen.has_drawn("item Resume"));
-}
-
-#[gpui::test]
-fn both_menus_have_the_same_items(cx: &mut TestAppContext) {
+fn the_menu_bar_offers_what_the_row_menu_has(cx: &mut TestAppContext) {
     let mut screen = open("menu-same", cx);
-    for state in [JobState::Paused, JobState::Completed, failed()] {
+    for state in [
+        JobState::Queued,
+        JobState::Downloading,
+        JobState::Paused,
+        JobState::Finalizing,
+        JobState::Completed,
+        failed(),
+    ] {
         let id = screen.show("a.zip", state.clone());
         screen.select(&[id]);
         let offers = screen.view.update(screen.cx, |view, _| view.offers());
@@ -765,9 +942,7 @@ fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
         screen.cx.simulate_input(typed);
         screen.keys("enter");
         screen.until("the refusal", |view| view.not_a_link.is_some());
-        let refused = screen.read(|view| view.not_a_link.clone()).unwrap();
-        assert_eq!(refused, typed);
-        assert_eq!(words::refused_link(&refused), said);
+        assert_eq!(screen.refusal(), Some((typed.to_owned(), said.to_owned())));
         // The message is under the field, and nothing came into the list.
         let (field, message) = (screen.place("link field"), screen.place("link message"));
         assert!(message.top() > field.bottom() && message.left() == field.left());
@@ -780,22 +955,212 @@ fn the_field_tells_apart_what_it_can_and_cannot_take(cx: &mut TestAppContext) {
     }
 }
 
+/// Three links and a word that is none, as they are copied from a list.
+fn three_links_and(screen: &Screen, others: &[&str]) -> String {
+    let mut lines: Vec<String> = ["a", "b", "c"]
+        .map(|name| screen.server.url_for(&format!("/{name}.bin")).to_string())
+        .into();
+    lines.insert(1, others.join("\t"));
+    lines.join("\r\n")
+}
+
 #[gpui::test]
-fn links_refused_at_launch_are_told_in_a_toast(cx: &mut TestAppContext) {
-    let mut screen = open("launch-refused", cx);
+fn several_links_are_added_at_once_and_the_refused_ones_stay(cx: &mut TestAppContext) {
+    let mut screen = open("field-several", cx);
+    screen.show("a.zip", JobState::Paused);
+    let one = "This isn’t a link. Links start with http:// or https://";
+    let two = "2 links weren’t added. Magnet links can’t be downloaded yet.";
+    let magnet = "magnet:?xt=urn:btih:abc";
+    let mut rows = 1;
+    for (refused, said) in [
+        (&["notalink"][..], Some(one)),
+        (&[magnet, "notalink"], Some(two)),
+        (&[], None),
+    ] {
+        screen.keys("secondary-3");
+        assert_eq!(screen.read(|view| view.filter), Filter::Paused);
+        let copied = three_links_and(&screen, refused);
+        screen.copy(&copied);
+        screen.keys("secondary-l secondary-v enter");
+        rows += 3;
+        screen.until("the links", |view| {
+            view.adding.is_none() && view.list.rows().len() == rows
+        });
+        let left = refused.join(" ");
+        assert_eq!(screen.typed(), left);
+        assert_eq!(screen.refusal(), said.map(|said| (left, said.to_owned())));
+        assert!(screen.field_has_focus());
+        // They can be seen.
+        assert_eq!(screen.read(|view| view.filter), Filter::All);
+        // The good ones are not brought back.
+        screen.keys("secondary-z");
+        assert_eq!(screen.typed(), refused.join(" "));
+        assert_eq!(screen.told(), Vec::<String>::new());
+        screen.keys("escape");
+        assert!(screen.refusal().is_none());
+    }
+}
+
+/// The longest sentence, in the smallest window.
+#[gpui::test]
+fn the_message_under_the_field_fits_the_window(cx: &mut TestAppContext) {
+    let mut screen = open("field-message", cx);
+    let (width, height) = crate::theme::WINDOW_MIN;
+    screen.cx.simulate_resize(size(px(width), px(height)));
+    screen.copy(&vec!["a://b"; 1200].join(" "));
+    screen.keys("secondary-v enter");
+    screen.until("the refusal", |view| view.not_a_link.is_some());
+    let said = "1,200 links weren’t added. This isn’t a link. \
+                Links start with http:// or https://";
+    assert_eq!(screen.refusal().unwrap().1, said);
+    let (field, message) = (screen.place("link field"), screen.place("link message"));
+    assert!(message.left() == field.left());
+    assert!(message.right() < px(width), "{message:?}");
+    // It takes two lines there, and one where there is room.
+    let lines = message.size.height;
+    screen.keys("backspace");
+    screen.cx.simulate_resize(size(px(1120.), px(height)));
+    screen.keys("enter");
+    screen.until("the refusal", |view| view.not_a_link.is_some());
+    assert!(screen.place("link message").size.height < lines);
+}
+
+#[gpui::test]
+fn several_links_are_added_from_the_clipboard_too(cx: &mut TestAppContext) {
+    let mut screen = open("clipboard-several", cx);
+    screen.cx.simulate_input("hello");
+    let copied = three_links_and(&screen, &["notalink", "ftp://files.test/a.zip"]);
+    screen.copy(&copied);
+    screen.keys("secondary-shift-v");
+    screen.until("the links", |view| view.list.rows().len() == 3);
+    let isnt_a_link = "This isn’t a link. Links start with http:// or https://";
+    let mut said = vec![format!("2 of 5 links weren’t added. {isnt_a_link}")];
+    assert_eq!(screen.told(), said);
+    // What is being typed is left alone.
+    assert_eq!((screen.typed().as_str(), screen.refusal()), ("hello", None));
+
+    for (copied, told) in [
+        ("two words", "There’s no link on the clipboard.".to_owned()),
+        ("", "There’s no link on the clipboard.".to_owned()),
+        ("word", format!("The link wasn’t added. {isnt_a_link}")),
+    ] {
+        screen.copy(copied);
+        screen.keys("secondary-shift-v");
+        said.retain(|said| *said != told);
+        said.push(told);
+        let last = said.last().cloned();
+        for _ in 0..200 {
+            if screen.told().last() == last.as_ref() {
+                break;
+            }
+            screen.a_while();
+        }
+        assert_eq!(screen.told(), said);
+    }
+    assert_eq!(screen.read(|view| view.list.rows().len()), 3);
+}
+
+/// A text that was refused is told in the same words whichever way it came:
+/// typed into the field, with the start of the app, with a second start, and
+/// from the browser.
+#[gpui::test]
+fn a_refused_text_is_told_in_the_same_words_by_all_four_ways(cx: &mut TestAppContext) {
+    let mut screen = open("four-ways", cx);
+    let data = screen.folders.0.data.clone();
+    let Place::App(Ok(claimed)) = take_place(&data, &[]) else {
+        panic!("not the app");
+    };
     let core = screen.read(|view| view.core.clone());
-    let links = ["notalink", "ftp://bob:hunter2@files.test/a.zip"].map(Link::new);
-    let refused = wait_for(add_each(&core, links.into()), PATIENCE).unwrap();
-    let refused = refused.expect("none of them is taken");
-    screen.view.update(screen.cx, |view, cx| {
-        view.opened_links_refused(&refused, cx)
-    });
-    screen.cx.run_until_parked();
-    let toasts = screen.read(|view| view.toasts.clone());
-    assert_eq!(
-        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
-        ["2 links weren’t added. Only http and https links can be downloaded."]
-    );
+    let (_reception, tasks) = claimed.serve(core.clone());
+    let window = screen.cx.window_handle().downcast::<MainView>().unwrap();
+    screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
+    // The newest toast. Another one is shown before each of the ways.
+    let told = |screen: &mut Screen| screen.told().pop().unwrap();
+    let next = |screen: &mut Screen| {
+        screen
+            .view
+            .update(screen.cx, |view, cx| view.say("Next.", cx));
+    };
+
+    for (text, said) in [
+        (
+            "magnet:?xt=urn:btih:abc",
+            "Magnet links can’t be downloaded yet.",
+        ),
+        ("MAGNET:?xt=a", "Magnet links can’t be downloaded yet."),
+        (
+            "ftp://bob:hunter2@files.test/a.zip",
+            "FTP links can’t be downloaded yet.",
+        ),
+        (
+            "ftps://files.test/a.zip",
+            "FTP links can’t be downloaded yet.",
+        ),
+        (
+            " sftp://files.test/a.zip ",
+            "FTP links can’t be downloaded yet.",
+        ),
+        ("https://", "This link has a mistake in it. Copy it again."),
+        (
+            "http://files.test:port/a.zip",
+            "This link has a mistake in it. Copy it again.",
+        ),
+        // Every part of this one is also in the sentence.
+        (
+            "link",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+        (
+            "not a link",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+        (
+            "file:///tmp/a.zip",
+            "This isn’t a link. Links start with http:// or https://",
+        ),
+    ] {
+        let toast = format!("The link wasn’t added. {said}");
+        screen.cx.simulate_input(text);
+        screen.keys("enter");
+        screen.until("the refusal", |view| view.not_a_link.is_some());
+        assert_eq!(screen.refusal(), Some((text.to_owned(), said.to_owned())));
+        screen.keys("secondary-a backspace");
+
+        let links = instance::links([text.into()]);
+        next(&mut screen);
+        let refused = wait_for(instance::add_each(&core, links.clone()), PATIENCE).unwrap();
+        screen.view.update(screen.cx, |view, cx| {
+            view.opened_links_refused(&refused.unwrap(), cx)
+        });
+        assert_eq!(told(&mut screen), toast);
+
+        next(&mut screen);
+        let second = thread::spawn({
+            let (data, links) = (data.clone(), links.clone());
+            move || take_place(&data, &links)
+        });
+        // It ends once the window has come forward.
+        while !second.is_finished() {
+            screen.a_while();
+        }
+        assert!(matches!(second.join().unwrap(), Place::HandedOver));
+        assert_eq!(told(&mut screen), toast);
+
+        next(&mut screen);
+        let client = Client::new(&Endpoint::new(&data).unwrap());
+        let request = Request::Add { links };
+        let reply = screen.runtime.block_on(client.send(&request, PATIENCE));
+        // The browser hears it in the same words, too.
+        match reply.unwrap() {
+            Reply::Refused(refusal) => assert_eq!(refusal.message, said),
+            reply => panic!("{reply:?}"),
+        }
+        while told(&mut screen) == "Next." {
+            screen.a_while();
+        }
+        assert_eq!(told(&mut screen), toast);
+    }
+    assert_eq!(screen.read(|view| view.list.rows().len()), 0);
 }
 
 #[gpui::test]
@@ -810,17 +1175,16 @@ fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestApp
     screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
 
     let good = screen.server.url().to_string();
-    let links = ["magnet:?xt=urn:btih:abc", &good].map(Link::new);
+    let links = ["magnet:?xt=urn:btih:abc", &good, "notalink"].map(Link::new);
     let second = thread::spawn(move || take_place(&data, &links));
     // It ends once the window has come forward.
     while !second.is_finished() {
         screen.a_while();
     }
     assert!(matches!(second.join().unwrap(), Place::HandedOver));
-    let toasts = screen.read(|view| view.toasts.clone());
     assert_eq!(
-        toasts.read_with(screen.cx, |toasts, _| toasts.texts()),
-        ["1 of 2 links wasn’t added. Magnet links can’t be downloaded yet."]
+        screen.told(),
+        ["2 of 3 links weren’t added. Magnet links can’t be downloaded yet."]
     );
     screen.until("the good link", |view| {
         view.list.order(Filter::All).len() == 1
@@ -877,10 +1241,10 @@ fn tab_goes_through_the_window_in_the_order_it_is_read(cx: &mut TestAppContext) 
     };
     assert!(screen.field_has_focus());
     screen.cx.simulate_input("x");
-    // Download, Pause all.
+    // Download, Pause all, Settings.
     screen.keys("tab");
     assert!(!screen.field_has_focus() && !nav(&mut screen));
-    screen.keys("tab tab");
+    screen.keys("tab tab tab");
     assert!(nav(&mut screen));
     // The arrows move the ring, and Return chooses.
     screen.keys("down down");
@@ -921,9 +1285,9 @@ fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
     let mut screen = open("tab-idle", cx);
     screen.show("b.zip", JobState::Completed);
     let first = screen.show("a.zip", failed());
-    // Neither Download nor Pause all has anything to do: the filters, and
-    // then the list.
-    screen.keys("tab");
+    // Neither Download nor Pause all has anything to do: the settings, the
+    // filters, and then the list.
+    screen.keys("tab tab");
     assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring a.zip"));
     screen.keys("tab");
     assert!(screen.list_has_focus());
@@ -949,12 +1313,43 @@ fn tab_lands_on_the_first_row_of_a_list_at_rest(cx: &mut TestAppContext) {
 fn tab_comes_back_to_the_chosen_filter(cx: &mut TestAppContext) {
     let mut screen = open("tab-filters", cx);
     screen.show("a.zip", JobState::Completed);
-    screen.keys("tab down down");
+    screen.keys("tab tab down down");
     assert_eq!(screen.read(|view| view.nav_at), Filter::Paused);
     // Before it comes back: what changes on the way in is not drawn.
     screen.keys("tab");
     assert!(screen.list_has_focus());
     assert_eq!(screen.read(|view| view.nav_at), Filter::All);
+}
+
+/// A link that is added comes into view, so the filter that hid it is left.
+#[gpui::test]
+fn the_ring_is_on_all_after_a_link_was_added_under_another_filter(cx: &mut TestAppContext) {
+    let mut screen = open("filter-add", cx);
+    screen.show("a.zip", JobState::Completed);
+    screen.keys("secondary-4");
+    assert_eq!(screen.read(|view| view.filter), Filter::Done);
+    let link = screen.server.url().to_string();
+    screen.cx.simulate_input(&link);
+    screen.keys("enter");
+    screen.until("the link", |view| view.list.order(Filter::All).len() == 2);
+    screen.until("the empty field", |view| view.adding.is_none());
+
+    let before = screen.read(|view| (view.filter, view.nav_at));
+    assert_eq!(before, (Filter::All, Filter::All));
+    // Past the buttons, to the filters.
+    for _ in 0..5 {
+        let view = screen.view.clone();
+        let is_there = screen
+            .cx
+            .update(|window, cx| view.read(cx).nav_focus.is_focused(window));
+        if is_there {
+            break;
+        }
+        assert!(!screen.has_drawn("ring All"));
+        screen.keys("tab");
+    }
+    assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring Done"));
+    assert_eq!(screen.read(|view| view.filter), Filter::All);
 }
 
 // ---- toasts and the banner ---------------------------------------------------
@@ -988,7 +1383,7 @@ fn wait<T>(future: impl Future<Output = T>) -> T {
 
 /// The core without a database: nothing is written.
 fn core() -> CoreHandle {
-    Core::start(CoreConfig::new(std::env::temp_dir())).expect("the core starts")
+    Core::start(CoreConfig::new(crate::testing::room())).expect("the core starts")
 }
 
 #[test]

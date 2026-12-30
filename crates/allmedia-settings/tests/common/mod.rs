@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use allmedia_settings::{
     AskQuality, CONNECTIONS, Category, Change, DOWNLOADS_AT_ONCE, Days, Density, Field, FileKind,
-    LINES, Limit, OnClose, Quality, SPEED, Slot, ThemeChoice, Time, WhenAllDone, WhenDone, moved,
+    LINES, Limit, OnClose, PORTS, Quality, RATIO, RatioLimit, SEED_MINUTES, SPEED, Slot,
+    ThemeChoice, Time, TimeLimit, UPLOAD_SLOTS, WhenAllDone, WhenDone, moved, read_command,
     read_name, read_sites, read_types, standard,
 };
 
@@ -116,6 +117,16 @@ pub(crate) fn text(random: &mut Random, most: usize) -> String {
     (0..count).map(|_| random.pick(PIECES)).collect()
 }
 
+/// Odd text that is a command, or none.
+fn command(random: &mut Random) -> String {
+    loop {
+        let text = text(random, 20);
+        if read_command(&text).is_ok() {
+            return text;
+        }
+    }
+}
+
 /// A whole path on this system.
 pub(crate) fn whole(rest: &str) -> PathBuf {
     PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }).join(rest)
@@ -202,7 +213,7 @@ pub(crate) fn change(field: Field, random: &mut Random) -> Change {
             WhenAllDone::Sleep,
             WhenAllDone::ShutDown,
         ])),
-        Field::ThenRun => Change::ThenRun(text(random, 20)),
+        Field::ThenRun => Change::ThenRun(command(random)),
         Field::LimitDownload => Change::LimitDownload(limit),
         Field::LimitUpload => Change::LimitUpload(limit),
         Field::AskQuality => Change::AskQuality(random.pick(&[
@@ -224,6 +235,20 @@ pub(crate) fn change(field: Field, random: &mut Random) -> Change {
         Field::Scheduled => Change::Scheduled(flag),
         Field::Times => Change::Times(schedule(random, 5)),
         Field::Categories => Change::Categories(categories(random)),
+        Field::TorrentPort => Change::TorrentPort(flag.then(|| {
+            let (least, most) = PORTS.into_inner();
+            u16::try_from(random.within(u32::from(least)..=u32::from(most))).unwrap_or(most)
+        })),
+        Field::SeedRatio => Change::SeedRatio(RatioLimit {
+            on: flag,
+            tenths: random.within(RATIO),
+        }),
+        Field::SeedTime => Change::SeedTime(TimeLimit {
+            on: flag,
+            minutes: random.within(SEED_MINUTES),
+        }),
+        Field::UploadSlots => Change::UploadSlots(random.within(UPLOAD_SLOTS)),
+        Field::FindPeers => Change::FindPeers(flag),
         Field::CheckUpdates => Change::CheckUpdates(flag),
     }
 }

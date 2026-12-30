@@ -1,13 +1,20 @@
 //! Pauses, ends and new beginnings.
 
 use std::fs;
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
-use allmedia_torrent::session::{Error, PeerSource, TorrentState};
+use allmedia_torrent::peer::{Bitfield, Block};
+use allmedia_torrent::session::{Error, PeerSource, TorrentRequest, TorrentState};
+use allmedia_torrent::storage::{
+    self, CheckProgress, DiskStorage, Layout, MemoryStorage, Selection, Storage,
+};
 use tokio::time::sleep;
 
-use crate::storage_support::{Folder, Torrent};
+use crate::storage_support::{Folder, Torrent, check};
 use crate::support::*;
 
 fn film() -> Torrent {
@@ -224,4 +231,117 @@ async fn a_torrent_fails_with_its_disk_and_goes_on_when_that_is_better() {
     downloaded(&taken).await;
     stop([giver, taker]).await;
     assert_same(&torrent, &folder);
+}
+
+#[tokio::test]
+async fn what_the_storage_saved_will_do_as_well() {
+    let torrent = film();
+    let folder = Folder::new();
+    torrent.save(&folder.root());
+    let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
+    check(&storage);
+    let state = storage.save_state().unwrap();
+    // A change that only another check would find.
+    let path = folder.root().join("film.mkv");
+    let file = fs::File::options().write(true).open(path).unwrap();
+    let time = file.metadata().unwrap().modified().unwrap();
+    (&file).write_all(b"not a film").unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+
+    let session = session().await;
+    let mut asked = request(&torrent, &folder);
+    asked.resume = state;
+    let handle = session.add(asked).unwrap();
+    let stats = until(&handle, "looked at", |stats| stats.bytes_wanted > 0).await;
+    assert!(stats.is_complete, "{stats:?}");
+    assert_eq!((stats.total_uploaded, stats.total_downloaded), (0, 0));
+    drop(handle);
+    stop([session]).await;
+}
+
+/// A storage that looks at no piece before the gate is open, and finds the
+/// first one wrong.
+#[derive(Debug)]
+struct Gated {
+    memory: MemoryStorage,
+    is_open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Storage for Gated {
+    fn layout(&self) -> &Layout {
+        self.memory.layout()
+    }
+
+    fn have(&self) -> Bitfield {
+        self.memory.have()
+    }
+
+    fn wanted(&self) -> Bitfield {
+        self.memory.wanted()
+    }
+
+    fn set_selection(&self, selection: Selection) -> Result<(), storage::Error> {
+        self.memory.set_selection(selection)
+    }
+
+    fn write_block(&self, block: Block, data: &[u8]) -> Result<(), storage::Error> {
+        self.memory.write_block(block, data)
+    }
+
+    fn read_block(&self, block: Block) -> Result<Vec<u8>, storage::Error> {
+        self.memory.read_block(block)
+    }
+
+    fn verify(&self, piece: u32) -> Result<bool, storage::Error> {
+        let is_open = self.is_open.lock().unwrap();
+        drop(
+            self.opened
+                .wait_while(is_open, |is_open| !*is_open)
+                .unwrap(),
+        );
+        Ok(piece > 0 && self.memory.verify(piece)?)
+    }
+
+    fn check(
+        &self,
+        progress: &mut dyn FnMut(CheckProgress),
+        cancel: &AtomicBool,
+    ) -> Result<Bitfield, storage::Error> {
+        self.memory.check(progress, cancel)
+    }
+}
+
+#[tokio::test]
+async fn what_is_checked_while_it_stops_is_told_too() {
+    let torrent = Torrent::single("a", 32 * KIB, 128 * KIB);
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    let storage = Arc::new(Gated {
+        memory: MemoryStorage::new(&torrent.info, Selection::all()).unwrap(),
+        is_open: Mutex::new(false),
+        opened: Condvar::new(),
+    });
+    let as_storage: Arc<dyn Storage> = storage.clone();
+    let mut request = TorrentRequest::new(metainfo(&torrent, &[]), as_storage);
+    request.peers.push(address(&giver));
+    let taker = session().await;
+    let taken = taker.add(request).unwrap();
+    until(&taken, "all", |stats| stats.downloaded == 128 * KIB as u64).await;
+    assert_eq!(taken.stats().bytes_have, 0);
+    let stopping = tokio::spawn({
+        let taken = taken.clone();
+        async move { taken.stop().await }
+    });
+    until(&taken, "stopping", |stats| {
+        matches!(stats.state, TorrentState::Paused)
+    })
+    .await;
+    *storage.is_open.lock().unwrap() = true;
+    storage.opened.notify_all();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(storage.have().count(), 3);
+    let stats = taken.stats();
+    assert_eq!((stats.bytes_have, stats.pieces_have), (96 * KIB as u64, 3));
+    stop([giver, taker]).await;
 }

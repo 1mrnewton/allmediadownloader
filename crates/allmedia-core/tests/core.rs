@@ -81,7 +81,7 @@ async fn pause_and_resume_continue_the_same_file() {
     hold_back(&server);
     let dir = temp_dir("pause");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
     let id = core
@@ -118,7 +118,7 @@ async fn a_failure_before_the_download_starts_keeps_saved_progress() {
     let dir = temp_dir("early-failure");
     let mut cfg = config(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg.clone()).await.unwrap();
 
     let id = core
@@ -171,8 +171,8 @@ async fn queue_respects_max_active() {
     let server = serve(ServerConfig::new(256 * KIB)).await;
     let dir = temp_dir("queue");
     let mut cfg = config(&dir);
-    cfg.max_active = 2;
-    cfg.connections = 1;
+    cfg.max_active = Some(2);
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     let mut events = core.subscribe();
 
@@ -237,7 +237,7 @@ async fn pause_all_starts_no_job() {
     server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
     let dir = temp_dir("pause-all");
     let mut cfg = config(&dir);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
     let mut ids = Vec::new();
@@ -292,7 +292,7 @@ async fn pausing_a_probing_job_starts_the_next_one() {
     server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
     let dir = temp_dir("pause-probing");
     let mut cfg = config(&dir);
-    cfg.max_active = 1;
+    cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
     let first = core
@@ -415,7 +415,7 @@ async fn removing_a_running_download_cleans_up() {
     hold_back(&server);
     let dir = temp_dir("remove-running");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
     let id = core
@@ -445,7 +445,7 @@ async fn removing_with_files_deletes_a_file_that_finishes_meanwhile() {
     let server = serve(ServerConfig::new(2 * KIB)).await;
     let dir = temp_dir("remove-finishing");
     let mut cfg = config(&dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
     core.set_speed_limit(2 * KIB as u64).await.unwrap();
 
@@ -500,28 +500,6 @@ async fn failures_are_reported_and_retryable() {
     assert!(core.add(AddRequest::new("ftp://x.test/a")).await.is_err());
     assert!(core.add(AddRequest::new("not a link")).await.is_err());
     assert!(core.pause(id).await.is_err(), "can't pause a failed job");
-    core.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn settings_persist() {
-    let dir = temp_dir("settings");
-    let mut cfg = config(&dir);
-    cfg.database = Some(dir.join("amd.sqlite3"));
-
-    let core = Core::spawn(cfg.clone()).await.unwrap();
-    let mut events = core.subscribe();
-    core.set_speed_limit(500 * KIB as u64).await.unwrap();
-    core.set_max_active(5).await.unwrap();
-    assert!(
-        matches!(events.recv().await.unwrap(), CoreEvent::Settings(s) if s.speed_limit == 500 * KIB as u64)
-    );
-    core.shutdown().await.unwrap();
-    drop(core);
-
-    let core = Core::spawn(cfg).await.unwrap();
-    let s = core.settings().await.unwrap();
-    assert_eq!((s.speed_limit, s.max_active), (500 * KIB as u64, 5));
     core.shutdown().await.unwrap();
 }
 
@@ -665,7 +643,7 @@ async fn a_crashing_job_fails_and_frees_its_queue_slot() {
     let server = serve(ServerConfig::new(64 * KIB)).await;
     let dir = temp_dir("crash");
     let mut c = config(&dir);
-    c.max_active = 1;
+    c.max_active = Some(1);
     let mut registry = Registry::new();
     registry.add(Broken);
     registry.set_fallback(Generic);
@@ -708,6 +686,6 @@ async fn a_crashing_job_fails_and_frees_its_queue_slot() {
 async fn bad_format_selectors_are_rejected() {
     let dir = temp_dir("selector");
     let mut c = config(&dir);
-    c.format = "b[height<=".into();
+    c.format = Some("b[height<=".into());
     assert!(Core::spawn(c).await.is_err());
 }

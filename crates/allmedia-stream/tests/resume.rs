@@ -169,14 +169,22 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
         .iter()
         .map(|index| vod.segments[*index].len())
         .sum();
+    let last = *last.lock().unwrap();
     assert_eq!(
-        *last.lock().unwrap(),
+        last,
         Progress {
             pieces_done: complete.len(),
             pieces_total: 40,
-            bytes: size as u64
+            bytes: size as u64,
+            kept: size as u64,
+            estimated: true,
+            active: 0,
+            ..last
         }
     );
+    let whole: usize = vod.segments.iter().map(Vec::len).sum();
+    let total = last.total.expect("an estimate") as usize;
+    assert!(total.abs_diff(whole) < whole / 5, "{total} of {whole}");
 
     // In between, one complete piece is cut short by hand.
     let truncated = *complete.iter().next().unwrap();

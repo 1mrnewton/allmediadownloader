@@ -4,7 +4,9 @@ mod support;
 
 use std::time::Duration;
 
-use allmedia_ipc::{Client, Error, Event, Header, Link, Problem, Reason, Refusal, Reply, Request};
+use allmedia_ipc::{
+    Client, Error, Event, Header, LeftOut, Link, Problem, Reason, Refusal, Reply, Request,
+};
 use support::{Folder, LIMIT, accept_all, primary, secondary, send};
 
 #[tokio::test]
@@ -34,6 +36,89 @@ async fn the_second_one_hands_its_links_to_the_first() {
     assert_eq!(reply, Reply::Accepted);
 }
 
+/// A line break is all it takes to spoil a link.
+#[tokio::test]
+async fn a_bad_link_is_answered_by_its_place_and_the_others_arrive() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let bad = "https://bob:hunter2@files.example/s3cr3t\n?token=tok3n";
+    let request = Request::add(["https://a.example/1", "https://a.example/2", bad]);
+    let app = async {
+        let Some(Event::Request { request, answer }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert_eq!(answer.left_out().len(), 1);
+        assert!(answer.accept());
+        request
+    };
+    let (received, reply) = tokio::join!(app, send(&client, &request));
+    assert_eq!(
+        received,
+        Request::add(["https://a.example/1", "https://a.example/2"])
+    );
+    let third = LeftOut {
+        number: 3,
+        message: "a link is not valid".into(),
+    };
+    assert_eq!(reply, Reply::AcceptedWithout(vec![third]));
+
+    // The next request starts afresh.
+    let app = async {
+        let Some(Event::Request { answer, .. }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert!(answer.accept());
+    };
+    let request = Request::add(["a"]);
+    let ((), reply) = tokio::join!(app, send(&client, &request));
+    assert_eq!(reply, Reply::Accepted);
+
+    // Of only bad ones the app hears nothing.
+    let sent = client.send(&Request::add([bad, bad]), LIMIT).await;
+    let problem = Problem::Invalid { what: "a link" };
+    assert!(
+        matches!(&sent, Err(Error::Request(p)) if *p == problem),
+        "{sent:?}"
+    );
+}
+
+/// The app counts what it got, and the client what it sent.
+#[tokio::test]
+async fn what_the_app_did_not_take_is_answered_by_its_place_too() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let app = async {
+        let Some(Event::Request { request, answer }) = listener.next().await else {
+            panic!("no request came");
+        };
+        assert_eq!(request, Request::add(["b", "d", "e", "g"]));
+        assert!(answer.accept_without([(0, "Not b."), (2, "Not e."), (3, "Not g.")]));
+    };
+    let request = Request::add(["\0", "b", "\0", "d", "e", "\0", "g", "\0"]);
+    let ((), reply) = tokio::join!(app, send(&client, &request));
+    let Reply::AcceptedWithout(left_out) = reply else {
+        panic!("{reply:?}");
+    };
+    let bad = "a link is not valid";
+    assert_eq!(
+        left_out
+            .iter()
+            .map(|link| (link.number, link.message.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, bad),
+            (2, "Not b."),
+            (3, bad),
+            (5, "Not e."),
+            (6, bad),
+            (7, "Not g."),
+            (8, bad),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn the_app_can_say_no_and_why() {
     let folder = Folder::new();
@@ -54,6 +139,36 @@ async fn the_app_can_say_no_and_why() {
             message: "there is no window".into(),
         })
     );
+}
+
+/// Its own sentence is no part of the request, whatever that holds.
+#[tokio::test]
+async fn a_sentence_of_the_app_arrives_whole() {
+    let folder = Folder::new();
+    let mut listener = primary(&folder.endpoint()).await;
+    let client = secondary(&folder.endpoint()).await;
+    let sentence = "This is no link: links start with http:// or https://";
+    for (is_fixed, expected) in [
+        (true, sentence),
+        (false, "This is no …: links start with http://…"),
+    ] {
+        let app = async {
+            let Some(Event::Request { answer, .. }) = listener.next().await else {
+                panic!("no request came");
+            };
+            assert!(match is_fixed {
+                true => answer.refuse_with(sentence),
+                false => answer.refuse(sentence),
+            });
+        };
+        let request = Request::add(["link"]);
+        let ((), reply) = tokio::join!(app, send(&client, &request));
+        let Reply::Refused(refusal) = reply else {
+            panic!("it was refused");
+        };
+        assert_eq!(refusal.reason, Reason::Declined);
+        assert_eq!(refusal.message, expected);
+    }
 }
 
 #[tokio::test]

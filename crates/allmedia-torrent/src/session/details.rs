@@ -311,6 +311,7 @@ impl Seeker {
                 self.wanted.options.is_sequential = is_sequential;
             }
             Command::SetSeeding(limit) => self.wanted.options.seed_limit = limit,
+            Command::SetUploadSlots(slots) => self.wanted.options.upload_slots = slots,
             Command::AddPeers(source, peers) => self.crowd.add_peers(source, peers),
             Command::ResumeState(answer) => {
                 let _ = answer.send(Ok(self.wanted.resume.clone()));

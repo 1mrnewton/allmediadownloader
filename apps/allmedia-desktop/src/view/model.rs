@@ -7,11 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreEvent, FailureFacts, JobId, JobProgress, JobState, JobView, Settings};
+use allmedia_core::{
+    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobState, JobView, Settings,
+};
 
 use super::{failures, words};
 use crate::{
     format::{self, Day},
+    paths,
     sheet::{media_length, one_line},
     theme::{
         COL_PROGRESS_NARROW_W, COL_PROGRESS_W, FileKind, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS,
@@ -27,8 +30,9 @@ pub(super) struct Row {
     pub(super) connections: u16,
     /// The core waits for an answer about what is behind the link, and the
     /// window has not seen yet whether that is the user's to give. Nobody is
-    /// asked about a list: all of it is taken. Until it is known, the media
-    /// is still being found.
+    /// asked about a file: it is taken as it is. Until it is known, the media
+    /// is still being found. So it is once somebody has answered, until the
+    /// core says how it goes on.
     unopened: bool,
     /// What the page has, if the window has looked: its title does not say.
     media: Option<FileKind>,
@@ -105,7 +109,7 @@ impl Row {
     }
 
     /// What the page calls it, as long as that is all there is to tell it by:
-    /// the core names a download by its link until it has a file for it.
+    /// the core has no name for the file yet.
     fn page_title(&self) -> Option<&str> {
         let title = self.job.details.title.as_deref()?;
         self.job.dest.is_none().then_some(title)
@@ -123,15 +127,20 @@ impl Row {
 
     /// What the file is or will be.
     pub(super) fn kind(&self) -> FileKind {
-        let named = FileKind::from_name(&words::shown_name(&self.job.name, &self.job.url));
-        match self.page_title() {
-            None => named,
-            // A title has no file type, and may end as if it had one.
-            Some(_) => self.media.unwrap_or(match named {
-                FileKind::Audio => FileKind::Audio,
-                _ => FileKind::Video,
-            }),
-        }
+        let (name, link) = (&self.job.name, &self.job.url);
+        let named = |name: &str| FileKind::from_name(&words::shown_name(name, link));
+        let Some(title) = self.page_title() else {
+            return named(name);
+        };
+        // A title has no file type, and may end as if it had one. The core
+        // calls the download by it, unless a name was chosen for the file.
+        let is_song =
+            named(link) == FileKind::Audio || (name != title && named(name) == FileKind::Audio);
+        self.media.unwrap_or(if is_song {
+            FileKind::Audio
+        } else {
+            FileKind::Video
+        })
     }
 
     pub(super) fn state(&self) -> State {
@@ -216,16 +225,22 @@ impl Row {
         known.or_else(|| format::host(&self.job.url))
     }
 
-    /// What a failed row says after its state word. `folder` is where files
-    /// are saved, as it is shown.
+    /// What a failed row says after its state word. It names the folder of
+    /// this download, which can be another than that of the next one; only
+    /// where the core has not said which it is, it names `folder`.
     pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
         self.failure_detail()?;
         let (details, host) = (&self.job.details, self.host());
+        let own = details.folder.as_deref().map(paths::shown);
         Some(failures::sentence(
             details.failure,
             &details.facts,
+            &self.job.url,
             host.as_deref(),
-            folder,
+            failures::Place {
+                folder: own.as_deref().unwrap_or(folder),
+                is_kept: details.keeps_folder,
+            },
         ))
     }
 
@@ -413,6 +428,21 @@ pub(super) const SEPARATOR: &str = " · ";
 pub(super) fn looks_like_link(text: &str) -> bool {
     let text = text.trim_start();
     text.contains("://") || text.starts_with("magnet:")
+}
+
+/// The links in a text that was typed or pasted, which stand between spaces
+/// or on lines of their own. Whatever stands between them is given to the core
+/// as well: it may have been meant as one. A text without a link in it is one
+/// thing that is none.
+pub(super) fn links_in(text: &str) -> Vec<&str> {
+    if looks_like_link(text) {
+        text.split_whitespace().collect()
+    } else {
+        Some(text.trim())
+            .filter(|text| !text.is_empty())
+            .into_iter()
+            .collect()
+    }
 }
 
 /// What a row's bar shows.
@@ -846,6 +876,16 @@ fn ids_of(rows: &[&Row]) -> Vec<JobId> {
     rows.iter().map(|row| row.job.id).collect()
 }
 
+/// Where a download stands among the others, the oldest first: where the core
+/// lists it after the next start too. The items of a list are in the place of
+/// the link that led to them, and in the order they have there.
+fn place_of(job: &JobView) -> (i64, JobId, &[usize]) {
+    let list = job.details.playlist.as_ref();
+    let link = list.and_then(|list| list.root).unwrap_or(job.id);
+    let path = list.map_or(&[][..], |list| &list.path);
+    (job.created_at, link, path)
+}
+
 /// Whether the window has the core's list. Without it there are no rows, and
 /// that says nothing about what there is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -945,7 +985,13 @@ impl Downloads {
         match event {
             CoreEvent::Added(job) => match self.position(job.id) {
                 Some(i) => self.rows[i].set_job(job),
-                None => self.rows.push(Row::told(job)),
+                None => {
+                    // At the end, or in the middle for the items of a list.
+                    let place = place_of(&job);
+                    let before = self.rows.iter().rposition(|r| place_of(&r.job) <= place);
+                    let at = before.map_or(0, |i| i + 1);
+                    self.rows.insert(at, Row::told(job));
+                }
             },
             CoreEvent::Changed(job) => {
                 if let Some(i) = self.position(job.id) {
@@ -976,7 +1022,13 @@ impl Downloads {
                     self.progress(&p);
                 }
             }
-            CoreEvent::Settings(settings) => return self.set_settings(settings),
+            CoreEvent::Settings(settings) => return self.set_settings(&settings),
+            // Nothing on screen says any of it yet.
+            CoreEvent::Conditions(_) => return false,
+            // They change nothing in the list.
+            CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
+                return false;
+            }
         }
         true
     }
@@ -1021,10 +1073,9 @@ impl Downloads {
     }
 
     /// Takes the core's settings. Returns whether anything shown changed.
-    pub(super) fn set_settings(&mut self, settings: Settings) -> bool {
-        let changed = self.speed_limit != settings.speed_limit;
-        self.speed_limit = settings.speed_limit;
-        changed
+    pub(super) fn set_settings(&mut self, settings: &Settings) -> bool {
+        let limit = settings.limit_download.bytes_per_second().unwrap_or(0);
+        std::mem::replace(&mut self.speed_limit, limit) != limit
     }
 
     /// The speed limit over all downloads, if one is set.
@@ -1120,6 +1171,12 @@ impl Downloads {
         let can = |row: &Row| matches!(row.state(), State::Paused | State::Failed);
         let resume = self.those(ids, can);
         ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
+    }
+
+    /// Those that wait for their turn or for their time, the oldest first.
+    pub(super) fn queued(&self, ids: &[JobId]) -> Vec<JobId> {
+        let queued = self.those(ids, |row| row.state() == State::Queued);
+        ids_of(&queued.into_iter().rev().collect::<Vec<_>>())
     }
 
     /// Every download that waits for its quality, the oldest first.
@@ -1260,6 +1317,15 @@ impl Downloads {
         reports.join("\n\n")
     }
 
+    /// How many can't be finished without ffmpeg.
+    pub(super) fn need_ffmpeg(&self) -> usize {
+        let needs = |row: &&Row| {
+            row.failure_detail().is_some()
+                && row.job.details.failure == Some(FailureKind::NeedsFfmpeg)
+        };
+        self.rows.iter().filter(needs).count()
+    }
+
     fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
         // Looked up one by one, a long list that is all selected would take
         // long.
@@ -1310,7 +1376,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use allmedia_core::{FailureKind, JobDetails};
+    use allmedia_core::{Change, FailureKind, JobDetails, Limit};
 
     use super::*;
 
@@ -2207,6 +2273,39 @@ mod tests {
         assert!(!list.any_can_pause() && list.any_can_resume());
     }
 
+    /// Two links that were added in the same moment, and one before them.
+    #[test]
+    fn the_items_of_a_list_take_the_place_of_its_link() {
+        let at = |created_at| JobView {
+            created_at,
+            ..job(JobState::Queued)
+        };
+        let item = |link: &JobView, path: &[usize]| {
+            let mut item = at(link.created_at);
+            let mut place = allmedia_core::PlaylistPlace::default();
+            (place.root, place.path) = (Some(link.id), path.to_vec());
+            item.details.playlist = Some(place);
+            item
+        };
+        let (old, first, second) = (at(1), at(7), at(7));
+        let items = [&[0][..], &[1, 0], &[1, 1], &[2]].map(|path| item(&first, path));
+        let mut list = Downloads::default();
+        list.reset(vec![old.clone(), first.clone(), second.clone()]);
+        // The core tells of a list in a list last.
+        for item in [&items[0], &items[3], &items[1], &items[2]] {
+            assert!(list.apply(CoreEvent::Added(item.clone())));
+        }
+        assert!(list.apply(CoreEvent::Removed(first.id)));
+        let ids = |jobs: &[&JobView]| jobs.iter().map(|job| job.id).collect::<Vec<_>>();
+        let rows: Vec<JobId> = list.rows().iter().map(|row| row.job.id).collect();
+        let [a, b, c, d] = &items;
+        assert_eq!(rows, ids(&[&old, a, b, c, d, &second]));
+        // The next link is the newest.
+        let next = at(7);
+        list.apply(CoreEvent::Added(next.clone()));
+        assert_eq!(list.order(Filter::All)[0], next.id);
+    }
+
     #[test]
     fn a_download_that_waits_for_its_quality_is_not_a_paused_one() {
         let mut list = Downloads::default();
@@ -2324,6 +2423,26 @@ mod tests {
         // Some are called by their address, with all that is in it.
         page.details.title = Some("https://me:pw@example.com/a?key=1".to_owned());
         assert_eq!(Row::new(page).name(), "https://example.com/a");
+    }
+
+    /// The core calls a download by its title until it has a file, so the
+    /// type is in the link only.
+    #[test]
+    fn a_title_does_not_hide_that_the_link_is_of_a_song() {
+        let mut page = waiting();
+        page.url = "https://me:pw@example.com/song.mp3?key=1".into();
+        for title in ["song", "A song.zip"] {
+            page.name = title.to_owned();
+            page.details.title = Some(title.to_owned());
+            assert_eq!(Row::new(page.clone()).kind(), FileKind::Audio, "{title}");
+        }
+        // The end of a title says nothing, that of a chosen name does.
+        page.url = "https://example.com/watch".into();
+        page.name = "How to make an.mp3".to_owned();
+        page.details.title = Some(page.name.clone());
+        assert_eq!(Row::new(page.clone()).kind(), FileKind::Video);
+        page.name = "mine.mp3".to_owned();
+        assert_eq!(Row::new(page).kind(), FileKind::Audio);
     }
 
     #[test]
@@ -2491,6 +2610,26 @@ mod tests {
     }
 
     #[test]
+    fn links_are_told_apart_by_the_space_between_them() {
+        let one = "https://example.com/1.zip";
+        for (text, links) in [
+            (one, &[one][..]),
+            ("  https://example.com/1.zip\n", &[one]),
+            (
+                "https://example.com/1.zip magnet:?xt=a\r\n\n\tnotalink",
+                &[one, "magnet:?xt=a", "notalink"],
+            ),
+            ("See https://example.com/1.zip", &["See", one]),
+            // Nothing in it could be one, so nothing in it was meant as one.
+            ("a video about magnets", &["a video about magnets"]),
+            (" example ", &["example"]),
+            (" \n", &[]),
+        ] {
+            assert_eq!(links_in(text), links, "{text:?}");
+        }
+    }
+
+    #[test]
     fn only_a_download_under_way_is_a_transfer() {
         let mut list = Downloads::default();
         assert!(!list.is_transferring());
@@ -2506,18 +2645,18 @@ mod tests {
         let mut list = Downloads::default();
         list.reset(Vec::new());
         assert_eq!(list.speed_limit(), None);
-        let limited = Settings {
-            speed_limit: 2 * MB,
-            max_active: 3,
+        let mut limited = Settings::default();
+        let limit = Limit {
+            on: true,
+            kbs: 2 * 1024,
         };
-        assert!(list.apply(CoreEvent::Settings(limited)));
+        limited.apply(Change::LimitDownload(limit)).unwrap();
+        let limited = std::sync::Arc::new(limited);
+        assert!(list.apply(CoreEvent::Settings(limited.clone())));
         assert_eq!(list.speed_limit(), Some(2 * MB));
         // The same settings again change nothing on screen.
         assert!(!list.apply(CoreEvent::Settings(limited)));
-        assert!(list.set_settings(Settings {
-            speed_limit: 0,
-            max_active: 3,
-        }));
+        assert!(list.set_settings(&Settings::default()));
         assert_eq!(list.speed_limit(), None);
     }
 

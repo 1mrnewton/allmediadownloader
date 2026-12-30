@@ -7,6 +7,11 @@
 //!   store anywhere. If the file changed on the server, or the partial file
 //!   is gone or cut short, the download starts over instead of producing a
 //!   corrupt file.
+//! - **Nothing is claimed that the disk could still lose**: the partial file
+//!   is synced now and then ([`DownloadOptions::sync_every`]), and a resume
+//!   goes on from the last time. A disk that is pulled out, a full one or a
+//!   power cut costs a few seconds of the download, and never leaves holes in
+//!   it. A slow one costs nothing.
 //! - **Link refresh**: downloads come from a [`Source`]. When a signed link
 //!   expires mid-download (401/403/410), the source is asked for a new one and
 //!   the same file continues.
@@ -30,9 +35,15 @@
 //!   there is.
 //! - **Retries** count failures in a row: a connection that keeps breaking
 //!   but keeps delivering is retried until the file is complete.
-//! - **Credentials stay home**: cookies and `Authorization` given for a link
-//!   are not sent to another host it redirects to. A user name and password
-//!   inside a link go with every request for the file, under the same rule.
+//! - **Headers stay home**: what was given for a link (cookies, a token, a
+//!   referer) is not sent to another origin it redirects to. A user name and
+//!   password inside a link go with every request for the file, under the
+//!   same rule.
+//! - **A connection for each range**, also where the server has HTTP/2, over
+//!   which they would share one.
+//! - **Bytes as they are sent**: a file that a server sends packed although it
+//!   was asked not to is saved packed, under a name that says so
+//!   ([`ProbeInfo::packed`]).
 //! - **Downloads share a host's connections**: the connections one host
 //!   allows are divided evenly between the downloads on it. A download that
 //!   starts gets one at once and its even part soon after, and when one ends
@@ -64,22 +75,26 @@
 mod download;
 mod error;
 mod file;
+mod packed;
 mod probe;
 mod progress;
 mod rate;
 mod room;
 mod segments;
 mod source;
+mod synced;
 mod traffic;
 
 pub use download::{
-    DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, Outcome, ResumeState,
+    DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, FileCheck, Outcome,
+    ResumeState,
 };
 pub use error::{EngineError, ReserveError};
 pub use file::{Reservation, reserve};
+pub use packed::Packing;
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
 pub use rate::{RateLimiter, RateShare};
-pub use room::free_space;
+pub use room::{allocated, free_space};
 pub use segments::{RangeProgress, Segment, SegmentIdx, SegmentTable};
 pub use source::{BoxFuture, Source, SourceRequest, UrlSource};

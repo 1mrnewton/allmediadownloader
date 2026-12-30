@@ -1,6 +1,12 @@
-//! What a stopped download leaves in the database to go on from.
+//! What a download leaves in the database: how far it is, to go on from, and
+//! which files on the disk are its own.
 
-use std::{io::ErrorKind, path::Path};
+use std::{
+    fs::Metadata,
+    io::ErrorKind,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use allmedia_assemble::ResumeRecord;
 use allmedia_engine::{RangeProgress, ResumeState, Segment};
@@ -21,6 +27,160 @@ pub(crate) enum Saved {
     File(ResumeState),
     /// Parts in a work folder: `{"assembly": …}`.
     Parts(ResumeRecord),
+}
+
+/// Tells a file from any other that has its name later. It stays the same
+/// while the file is written to, cut short or renamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileId {
+    /// When it was made, in nanoseconds since 1970. Not every file system
+    /// knows, and the coarsest count in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<u64>,
+    /// Its number in the file system, which std tells on Unix alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ino: Option<u64>,
+}
+
+impl FileId {
+    /// `None` if there is no file at `path`, or it can't be looked at. A
+    /// link is not followed: the app makes none.
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        let found = std::fs::symlink_metadata(path).ok()?;
+        found.is_file().then(|| Self::of(&found))
+    }
+
+    pub(crate) fn of(found: &Metadata) -> Self {
+        #[cfg(unix)]
+        let ino = Some(std::os::unix::fs::MetadataExt::ino(found));
+        #[cfg(not(unix))]
+        let ino = None;
+        Self {
+            created: found.created().ok().and_then(nanos),
+            ino,
+        }
+    }
+
+    /// Whether this is the file at `path`.
+    pub(crate) fn is_at(self, path: &Path) -> bool {
+        Self::at(path).is_some_and(|found| self.is(found))
+    }
+
+    /// The time counts where it is known, and not the number: one that is
+    /// free again goes to the next new file on some file systems (ext4), and
+    /// on others the number of a file changes when it gets its first bytes or
+    /// its disk is connected again (exFAT). The number of the disk is not
+    /// even kept, for it is given out anew each time.
+    ///
+    /// A copy that has kept the time passes for the file itself, as after a
+    /// move to another disk.
+    pub(crate) fn is(self, other: Self) -> bool {
+        match (self.created, other.created) {
+            (Some(own), Some(other)) => own == other,
+            _ => self.ino.is_some() && self.ino == other.ino,
+        }
+    }
+}
+
+/// A finished file as the download left it. One that somebody has written to
+/// since is not the same any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileMark {
+    #[serde(flatten)]
+    id: FileId,
+    len: u64,
+    /// When it was written to last, in nanoseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified: Option<u64>,
+}
+
+impl FileMark {
+    /// See [`FileId::at`].
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        let found = std::fs::symlink_metadata(path).ok()?;
+        found.is_file().then(|| Self::of(&found))
+    }
+
+    pub(crate) fn of(found: &Metadata) -> Self {
+        Self {
+            id: FileId::of(found),
+            len: found.len(),
+            modified: found.modified().ok().and_then(nanos),
+        }
+    }
+
+    pub(crate) fn id(self) -> FileId {
+        self.id
+    }
+
+    pub(crate) fn is(self, other: Self) -> bool {
+        self.id.is(other.id) && self.len == other.len && self.modified == other.modified
+    }
+}
+
+fn nanos(time: SystemTime) -> Option<u64> {
+    let since = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos()).ok()
+}
+
+/// What is at the place of a finished file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Finished {
+    /// The file that was downloaded, as it was.
+    Own,
+    /// Another one, or the same and changed since. Or nobody can tell.
+    Anothers,
+    Nothing,
+}
+
+impl Finished {
+    /// `mark` is what was saved about the file. Jobs from before that was
+    /// done have none, and then `total`, the size of the download, has to
+    /// do.
+    pub(crate) fn at(path: &Path, mark: Option<FileMark>, total: Option<u64>) -> Self {
+        let found = match std::fs::symlink_metadata(path) {
+            Ok(found) => found,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Self::Nothing;
+            }
+            Err(_) => return Self::Anothers,
+        };
+        let is_own = found.is_file()
+            && match mark {
+                Some(mark) => mark.is(FileMark::of(&found)),
+                None => total == Some(found.len()),
+            };
+        if is_own { Self::Own } else { Self::Anothers }
+    }
+}
+
+/// Whether the file at `part`, where the partial file of a job goes, is the
+/// job's own. `id` is what was saved about that file when it was made, and
+/// `saved` how far the download is.
+///
+/// If it is not known to be the same file, what is in it tells. It is for
+/// jobs from before the id was saved, and for a folder that was copied: then
+/// it is another file with the same data. That is enough to go on from it,
+/// but not to delete it ([`is_other_part`]): another download of the same
+/// link has made a file just like it.
+pub(crate) fn is_own_part(id: Option<FileId>, saved: Option<&Saved>, part: &Path) -> bool {
+    let is_known = match (id, FileId::at(part)) {
+        (Some(id), Some(found)) if id.is(found) => return true,
+        (id, found) => id.is_some() && found.is_some(),
+    };
+    match saved {
+        Some(saved) if !saved.is_empty_file() => !saved.is_not_at(part),
+        // There is nothing it could be known by, and nothing to lose if it
+        // is taken for another's.
+        _ => !is_known || is_empty_file(part),
+    }
+}
+
+/// Whether the file at `part` is known not to be the one that was made for
+/// the job. Such a file is never deleted, whatever is in it.
+pub(crate) fn is_other_part(id: Option<FileId>, part: &Path) -> bool {
+    let other = |id: FileId| FileId::at(part).is_some_and(|found| !id.is(found));
+    id.is_some_and(other)
 }
 
 /// Whether the data that a [`Saved`] describes is there.
@@ -81,6 +241,11 @@ impl Saved {
         }
     }
 
+    /// One file with none of its bytes on disk.
+    fn is_empty_file(&self) -> bool {
+        matches!(self, Self::File(state) if state.downloaded() == 0)
+    }
+
     /// Looks for the data of job `id`, whose file is to be `dest`.
     pub(crate) fn on_disk(&self, dest: &Path, id: JobId) -> OnDisk {
         if !dest.parent().is_some_and(Path::is_dir) {
@@ -103,10 +268,8 @@ impl Saved {
     /// the name: one with something in it is another download's.
     ///
     /// The engine gives a single file its full length at once, and that is
-    /// what tells. So another download's file of the very same length passes
-    /// for this one: somebody would have to delete the partial file of a
-    /// stopped download, and have another process fetch a file of that size
-    /// under the same name.
+    /// what tells: one of another length can't be gone on with, whoever made
+    /// it. One of the same length may still be another's ([`is_own_part`]).
     pub(crate) fn is_not_at(&self, part: &Path) -> bool {
         let Self::File(state) = self else {
             return !is_empty_file(part);
@@ -119,7 +282,7 @@ impl Saved {
         }
     }
 
-    /// The size of the whole download, if this says so.
+    /// The size of the whole download, if this says so for certain.
     pub(crate) fn total(&self) -> Option<u64> {
         match self {
             Self::File(state) => Some(state.total),
@@ -171,5 +334,85 @@ mod tests {
                 {{"saved":{{"file":{file}}},"shape":"file AAC (M4A)"}}]}}}}"#
         );
         assert!(Saved::read(&parts).unwrap().ranges().is_some());
+    }
+
+    /// An empty folder of the test's own.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("amd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_file_is_known_whatever_is_written_to_it_and_no_other_is() {
+        let folder = folder("file-id");
+        let (part, dest) = (folder.join("a.amdpart"), folder.join("a"));
+        std::fs::write(&part, "").unwrap();
+        let id = FileId::at(&part).unwrap();
+        for text in ["some data", "less", ""] {
+            std::fs::write(&part, text).unwrap();
+            assert!(id.is(FileId::at(&part).unwrap()), "{text:?}");
+        }
+        std::fs::rename(&part, &dest).unwrap();
+        assert!(id.is(FileId::at(&dest).unwrap()));
+        std::fs::write(&part, "").unwrap();
+        assert!(!id.is(FileId::at(&part).unwrap()));
+        assert_eq!(FileId::at(&folder), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_number_of_a_file_counts_where_its_age_is_not_known() {
+        let id = |created, ino| FileId { created, ino };
+        assert!(id(Some(5), Some(1)).is(id(Some(5), Some(2))));
+        assert!(!id(Some(5), Some(1)).is(id(Some(6), Some(1))));
+        assert!(id(None, Some(1)).is(id(Some(6), Some(1))));
+        assert!(!id(None, Some(1)).is(id(None, Some(2))));
+        assert!(!id(None, None).is(id(None, None)), "nobody knows");
+    }
+
+    #[test]
+    fn a_partial_file_is_the_jobs_by_its_id_or_by_what_is_in_it() {
+        let folder = folder("own-part");
+        let part = folder.join("a.amdpart");
+        let state = |downloaded| {
+            let text = format!(
+                r#"{{"total":4,"etag":null,"last_modified":null,
+                    "segments":[{{"start":0,"end":3,"downloaded":{downloaded}}}]}}"#
+            );
+            Saved::read(&text).unwrap()
+        };
+        let parts = Saved::read(r#"{"assembly":{"version":1,"parts":[]}}"#).unwrap();
+        let (some, none) = (state(2), state(0));
+
+        std::fs::write(&part, "cut").unwrap();
+        let own = FileId::at(&part);
+        for saved in [None, Some(&some), Some(&none), Some(&parts)] {
+            assert!(is_own_part(own, saved, &part), "{saved:?}");
+        }
+        assert!(!is_other_part(own, &part));
+        // Another file: with the length of the job's own, with some other,
+        // and with nothing in it.
+        for (text, by_length, by_emptiness) in [
+            ("data", true, false),
+            ("theirs", false, false),
+            ("", false, true),
+        ] {
+            std::fs::remove_file(&part).unwrap();
+            std::fs::write(&part, text).unwrap();
+            assert!(is_other_part(own, &part), "{text}");
+            assert!(!is_other_part(None, &part), "{text}");
+            assert_eq!(is_own_part(own, Some(&some), &part), by_length, "{text}");
+            for saved in [None, Some(&none), Some(&parts)] {
+                let is_own = is_own_part(own, saved, &part);
+                assert_eq!(is_own, by_emptiness, "{text}: {saved:?}");
+            }
+            // As before there was an id.
+            assert_eq!(is_own_part(None, Some(&some), &part), by_length);
+            assert_eq!(is_own_part(None, Some(&parts), &part), by_emptiness);
+            assert!(is_own_part(None, None, &part));
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

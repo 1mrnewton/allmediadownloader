@@ -2,13 +2,16 @@
 //! field, and the download list.
 
 use std::{
-    collections::VecDeque,
+    cell::Cell,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use allmedia_core::{AddRequest, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_core::{CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
     AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, DismissEvent, Div, Entity,
@@ -22,12 +25,15 @@ use crate::{
     crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
     input::{Submit, TextInput},
-    paths,
+    instance::add_each,
+    paths::{self, SaveFolder},
+    refused::Refused,
+    settings::{PickPath, system_picker},
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
-    ui::{Motion, Stage, Toasts, keyboard_root},
+    ui::{Motion, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
 mod choosing;
@@ -53,7 +59,13 @@ mod toolbar;
 mod words;
 
 use keys::TabPlace;
+pub(crate) use keys::{
+    CloseWindow, HideApp, HideOtherApps, MinimiseWindow, OpenSettings, ShowWindow,
+    ToggleFullScreen, ZoomWindow,
+};
+pub(crate) use messages::can_write;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
+pub(crate) use words::error_text;
 
 pub(crate) struct MainView {
     core: CoreHandle,
@@ -61,13 +73,23 @@ pub(crate) struct MainView {
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
-    /// Where files are saved, and how that is shown.
+    settings: Arc<Settings>,
+    /// What says beside the settings where files are saved.
+    downloads: SaveFolder,
+    /// Where they are saved now, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// Whether the last look for ffmpeg found one. It is only known once it
+    /// has been asked for.
+    has_ffmpeg: bool,
+    /// Asks the user for a folder.
+    pick_path: PickPath,
+    /// The picker that the banner about the folder has opened.
+    picking: Option<Task<()>>,
     input: Entity<TextInput>,
-    /// The text the core refused as a link. The field is marked for as long
-    /// as it still holds exactly this.
-    not_a_link: Option<String>,
+    /// What the core refused of what was in the field, which is marked for as
+    /// long as it holds exactly this.
+    not_a_link: Option<NotALink>,
     /// The text of the field that the core is taking as a link. The field is
     /// as good as empty while it holds this.
     adding: Option<String>,
@@ -107,6 +129,7 @@ pub(crate) struct MainView {
     /// What the menu bar was last set with.
     menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
+    scrollbar: Entity<Scrollbar>,
     /// Has the focus when nothing in the window does.
     root_focus: FocusHandle,
     nav_focus: FocusHandle,
@@ -121,6 +144,22 @@ pub(crate) struct MainView {
     _subscriptions: [Subscription; 6],
 }
 
+/// A text in the link field that the core did not take.
+struct NotALink {
+    text: String,
+    why: SharedString,
+}
+
+/// A download that could not write to its folder.
+#[derive(Clone)]
+struct Stuck {
+    own: PathBuf,
+    /// Where it would go if it were added now.
+    wanted: PathBuf,
+    /// It has begun there, and can go to no other.
+    is_kept: bool,
+}
+
 /// The dialog about a crash, and what waits until it is closed.
 struct Crashed {
     dialog: Entity<CrashDialog>,
@@ -133,7 +172,7 @@ impl MainView {
     pub(crate) fn new(
         core: CoreHandle,
         font: &'static str,
-        folder: PathBuf,
+        downloads: SaveFolder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -148,7 +187,7 @@ impl MainView {
             // and a refused link is forgiven as soon as the text changes.
             cx.observe(&input, |this, input, cx| {
                 let text = input.read(cx).text();
-                if this.not_a_link.as_deref().is_some_and(|was| was != text) {
+                if this.not_a_link.as_ref().is_some_and(|was| was.text != text) {
                     this.not_a_link = None;
                 }
                 cx.notify();
@@ -199,14 +238,21 @@ impl MainView {
             }
         });
 
-        let stage = Stage::default();
+        let (stage, scroll) = (Stage::default(), UniformListScrollHandle::new());
         let main = cx.entity();
+        let settings = Arc::<Settings>::default();
+        let folder = downloads.folder(&settings).to_owned();
         let mut view = Self {
             core,
             window: window.window_handle(),
             font: font.into(),
+            settings,
             folder_name: paths::shown(&folder),
+            downloads,
             folder,
+            pick_path: system_picker(),
+            picking: None,
+            has_ffmpeg: false,
             input,
             not_a_link: None,
             adding: None,
@@ -232,7 +278,8 @@ impl MainView {
             motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
             menus: None,
-            scroll: UniformListScrollHandle::new(),
+            scrollbar: cx.new(|_| Scrollbar::of_list(&scroll)),
+            scroll,
             root_focus: cx.focus_handle(),
             nav_focus,
             list_focus,
@@ -286,7 +333,8 @@ impl MainView {
         match read {
             Ok((jobs, settings)) => {
                 self.list.reset(jobs);
-                self.list.set_settings(settings);
+                self.list.set_settings(&settings);
+                self.follow_settings(settings, cx);
             }
             // Said in the list's own place, for as long as it is so.
             Err(e) => {
@@ -297,6 +345,10 @@ impl MainView {
         self.selection.follow(&before, &self.order());
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
+        if self.list.need_ffmpeg() > 0 {
+            // They failed in another run, and it may have come since.
+            self.look_for_ffmpeg(cx);
+        }
         self.note_all_stages(cx);
         cx.notify();
     }
@@ -306,6 +358,9 @@ impl MainView {
         // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
             info!(%name, "couldn't finish: {reason}");
+        }
+        if let CoreEvent::Settings(settings) = &event {
+            self.follow_settings(settings.clone(), cx);
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
@@ -362,6 +417,24 @@ impl MainView {
         }
     }
 
+    /// What the window itself has of the settings. The list has its own.
+    fn follow_settings(&mut self, now: Arc<Settings>, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.settings, now);
+        if before.default_quality != self.settings.default_quality {
+            // They offer what the default was then.
+            self.choosing.forget_found();
+        }
+        let folder = self.downloads.folder(&self.settings);
+        if self.folder != folder {
+            self.folder = folder.to_owned();
+            self.folder_name = paths::shown(&self.folder);
+            if self.folder_watch.is_some() {
+                self.watch_folder(cx);
+            }
+            cx.notify();
+        }
+    }
+
     /// A download that has just completed shows it on its bar for the hold
     /// and the fade of the completion step. After them the row is a record.
     fn end_completion_later(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -403,74 +476,83 @@ impl MainView {
 
     // ---- user actions -------------------------------------------------------
 
-    /// Adds what is in the link field.
+    /// Adds what is in the link field: one link or several.
     fn add(&mut self, cx: &mut Context<Self>) {
         let typed = self.input.read(cx).text().to_owned();
-        if !typed.trim().is_empty() {
-            self.add_link(typed.trim().to_owned(), Some(typed), cx);
-        }
+        self.add_links(&typed, true, cx);
     }
 
-    /// Adds the link on the clipboard. The field and what is being typed in
+    /// Adds the links on the clipboard. The field and what is being typed in
     /// it stay as they are.
     fn add_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        match words::copied_link(&copied.unwrap_or_default()) {
-            Ok(link) => self.add_link(link.to_owned(), None, cx),
-            Err(why) => self.complain(why, cx),
+        let copied = copied.unwrap_or_default();
+        // Whether a single word is a link is for the core to say.
+        if model::looks_like_link(&copied) || copied.split_whitespace().count() == 1 {
+            self.add_links(&copied, false, cx);
+        } else {
+            self.complain(words::NO_COPIED_LINK, cx);
         }
     }
 
-    /// `typed` is the text of the link field, if the link came from there.
-    fn add_link(&mut self, link: String, typed: Option<String>, cx: &mut Context<Self>) {
-        let core = self.core.clone();
+    /// Adds the links in `text`, which is that of the link field if it was
+    /// `typed`.
+    fn add_links(&mut self, text: &str, typed: bool, cx: &mut Context<Self>) {
+        let links: Vec<_> = model::links_in(text).into_iter().map(Link::new).collect();
+        if links.is_empty() {
+            return;
+        }
+        let typed = typed.then(|| text.to_owned());
         if typed.is_some() {
+            if self.adding == typed {
+                // Return, twice in a row.
+                return;
+            }
             self.adding.clone_from(&typed);
         }
+        let core = self.core.clone();
         cx.spawn(async move |this, cx| {
-            // One that leads to media waits for the user to pick the quality.
-            let request = AddRequest {
-                ask: true,
-                ..AddRequest::new(&link)
-            };
-            let result = core.add(request).await;
+            let refused = add_each(&core, links).await;
             let _ = this.update(cx, |this, cx| {
                 if this.adding == typed {
                     this.adding = None;
                 }
-                match (result, typed) {
-                    (Ok(_), typed) => {
-                        // What was typed since then is the next link.
-                        if typed.is_some_and(|typed| this.input.read(cx).text() == typed) {
-                            this.input.update(cx, |input, cx| input.reset(cx));
-                            this.not_a_link = None;
-                        }
-                        // Show the new download even if a filter hides it.
-                        if this.filter != Filter::All && this.filter != Filter::Active {
-                            this.filter = Filter::All;
-                        }
-                        cx.notify();
-                    }
-                    (
-                        Err(e @ (CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. })),
-                        typed,
-                    ) => {
-                        warn!("{}", words::refused_line(&link, &e));
-                        match typed {
-                            // What was typed is wrong: the field says so, under
-                            // itself, in its own words.
-                            Some(typed) => {
-                                this.not_a_link = Some(typed);
-                                cx.notify();
-                            }
-                            None => this.complain(words::refused_link(&link), cx),
-                        }
-                    }
-                    (Err(e), _) => this.show_error(&e, cx),
+                // Show the new downloads even if a filter hides them.
+                if !refused.as_ref().is_some_and(Refused::is_all)
+                    && this.filter != Filter::All
+                    && this.filter != Filter::Active
+                {
+                    this.set_filter(Filter::All, cx);
                 }
+                // What was typed since then is the next link.
+                let is_there = typed.is_some_and(|typed| this.input.read(cx).text() == typed);
+                match refused {
+                    None if is_there => this.input.update(cx, |input, cx| input.reset("", cx)),
+                    None => {}
+                    Some(refused) if is_there => this.keep_refused(&refused, cx),
+                    Some(refused) => this.complain(refused.toast(), cx),
+                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Leaves in the link field what was not added of its links, and says why.
+    fn keep_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
+        if !refused.is_all() {
+            let left = refused.texts().join(" ");
+            self.input.update(cx, |input, cx| input.reset(left, cx));
+        }
+        match refused.in_field() {
+            Some(why) => {
+                let text = self.input.read(cx).text().to_owned();
+                let why = why.into();
+                self.not_a_link = Some(NotALink { text, why });
+            }
+            // Nothing is wrong with what was typed.
+            None => self.complain(refused.toast(), cx),
+        }
     }
 
     fn toggle(&mut self, id: JobId, cx: &mut Context<Self>) {
@@ -499,9 +581,59 @@ impl MainView {
         if ids.is_empty() {
             return;
         }
-        self.run(cx, async move |core| {
-            each(ids, "resumed", async |id| core.resume(id).await).await
-        });
+        // One whose folder can't be written to goes to where files like it are
+        // saved by now, or it would fail as before.
+        let stuck: HashMap<JobId, Stuck> = ids
+            .iter()
+            .filter_map(|id| Some((*id, self.stuck(*id)?)))
+            .collect();
+        let (core, background) = (self.core.clone(), cx.background_executor().clone());
+        cx.spawn(async move |this, cx| {
+            let staying = Cell::new(0);
+            let resume = async |id| {
+                if let Some(stuck) = stuck.get(&id).cloned() {
+                    let can = background.spawn(async move { can_write(&stuck.own) });
+                    match (can.await, stuck.is_kept) {
+                        (true, _) => {}
+                        (false, false) => core.set_folder(id, stuck.wanted).await?,
+                        // It is tried where it is, and its row says how it went.
+                        (false, true) => staying.update(|count| count + 1),
+                    }
+                }
+                core.resume(id).await
+            };
+            let resumed = each(ids, "resumed", resume).await;
+            let _ = this.update(cx, |this, cx| {
+                if let count @ 1.. = staying.get() {
+                    this.complain(words::stay_in_folder(count), cx);
+                }
+                if let Err(e) = resumed {
+                    this.show_error(&e, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What there is to know before this download is tried again, if it could
+    /// not write to its folder and files like it are saved in another one now.
+    fn stuck(&self, id: JobId) -> Option<Stuck> {
+        let details = &self.list.get(id)?.job.details;
+        if !failures::is_about_folder(details.failure, &details.facts) {
+            return None;
+        }
+        let mut categories = self.settings.categories.iter();
+        let category = categories.find(|one| Some(&one.name) == details.category.as_ref());
+        let wanted = match category {
+            Some(category) => category.folder(&self.folder),
+            None => self.folder.clone(),
+        };
+        let own = details.folder.clone().filter(|own| *own != wanted)?;
+        Some(Stuck {
+            own,
+            wanted,
+            is_kept: details.keeps_folder,
+        })
     }
 
     /// Pauses all while anything can be paused, else resumes all.
@@ -585,10 +717,12 @@ impl MainView {
         }
     }
 
+    /// Shows another filter. The keyboard goes there too, for the next time
+    /// it comes to the filters.
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
         self.nav_at = filter;
-        self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.scroll_to(0, gpui::ScrollStrategy::Top, cx);
         cx.notify();
     }
 }
@@ -710,7 +844,7 @@ async fn each(
 const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
 
 /// What the window starts from: every download, and the settings it shows.
-type ListRead = (Vec<JobView>, Settings);
+type ListRead = (Vec<JobView>, Arc<Settings>);
 
 async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
     Ok((core.list().await?, core.settings().await?))

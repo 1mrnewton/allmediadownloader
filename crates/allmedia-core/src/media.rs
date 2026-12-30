@@ -1,11 +1,11 @@
 //! Finding what to download behind a link: the extractors, and the formats
 //! the job takes from what they offer.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Registry, Selector,
+    ExtractCx, ExtractError, Extraction, Selector,
     types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
@@ -16,12 +16,14 @@ use allmedia_stream::{
 };
 
 use crate::{
-    CoreError, Failure, FailureKind, FormatPick,
+    CoreError, Failure, FailureKind, FormatPick, caught,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
-    naming::name_from_path,
-    pick::{Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
+    live::Sites,
+    naming::{name_from_path, stem_from_title},
+    pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
+    torrents::TorrentInfo,
 };
 
 /// What is behind a link, as [`crate::CoreHandle::inspect`] found it.
@@ -34,7 +36,7 @@ pub enum Inspection {
         info: Box<MediaInfo>,
         /// The format a download would take if nobody chose one, or the
         /// failure it would end in. [`crate::CoreHandle::inspect`] answers
-        /// for the app's default selector ([`crate::CoreConfig::format`]),
+        /// for the default quality,
         /// [`crate::CoreHandle::choices`] for the job's own if it has one.
         pick: Result<FormatPick, Failure>,
     },
@@ -43,6 +45,9 @@ pub enum Inspection {
     /// Several items: an album, a folder, a post with more than one video
     /// or picture.
     Playlist(Playlist),
+    /// A torrent, whose files can be chosen ([`crate::Choice::Torrent`]). Only
+    /// [`crate::CoreHandle::choices`] answers with it, for a job that is one.
+    Torrent(Box<TorrentInfo>),
     /// A link straight to a file, as its server describes it.
     #[non_exhaustive]
     Plain {
@@ -58,13 +63,58 @@ pub enum Inspection {
     },
 }
 
+/// What a job that waits for a choice offers, as
+/// [`crate::CoreHandle::offers`] found it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Offers {
+    /// One video or audio, in one or more formats.
+    #[non_exhaustive]
+    Media {
+        info: Box<MediaInfo>,
+        /// For each of the qualities that were asked about, in their order:
+        /// what [`crate::Choice::Selector`] with [`crate::selector_for`]
+        /// takes, or why it can't be had.
+        qualities: Vec<Result<FormatPick, Failure>>,
+        /// For each of [`MediaInfo::formats`], in their order.
+        formats: Vec<FormatOffer>,
+    },
+    /// A list: the user chooses items ([`crate::Choice::Items`]). What each of
+    /// them offers is not known before its own page is read.
+    Playlist(Playlist),
+    /// A torrent: the user chooses files ([`crate::Choice::Torrent`]).
+    Torrent(Box<TorrentInfo>),
+    /// The page has changed, and the link leads to a file now. There is
+    /// nothing to choose, and any [`crate::Choice::Selector`] starts it.
+    File,
+}
+
+/// Whether one format can be downloaded here ([`Offers::Media`]).
+///
+/// A failure says why not: [`FailureKind::NeedsFfmpeg`],
+/// [`FailureKind::Drm`] and so on. One about the network or the server can
+/// be gone when the job is asked again.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FormatOffer {
+    /// The format by itself, a silent video without any sound:
+    /// [`crate::Choice::Formats`] with its id.
+    pub alone: Result<FormatPick, Failure>,
+    /// A silent video together with the best sound that it can be joined
+    /// with here: [`crate::Choice::Formats`] with the ids in the pick. `None`
+    /// for every other format, and if the media has no sound on its own.
+    pub with_sound: Option<Result<FormatPick, Failure>>,
+}
+
 /// What the core needs to find media behind links. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Media {
-    cx: ExtractCx,
-    registry: Registry,
+    sites: Sites,
     selector: Arc<Selector>,
     tools: Tools,
+    /// What is known of the job this is for, if its link was caught on a
+    /// page.
+    caught: Option<caught::Seen>,
 }
 
 /// How a job chooses its format.
@@ -107,6 +157,10 @@ pub(crate) enum Download {
         request: SourceRequest,
         /// A filename from the media's title, or the file's own name.
         name: Option<String>,
+        /// Whether an extractor found it in a page, as a video or audio. It
+        /// may be protected, and the page need not say so. A file that the
+        /// user has the link of is none of our business.
+        is_media: bool,
     },
     /// Parts that a media backend makes one file of.
     Parts {
@@ -125,6 +179,8 @@ pub(crate) struct Part {
     /// Where its file or its playlist is.
     pub(crate) request: SourceRequest,
     pub(crate) shape: PartShape,
+    /// What the site states, in bits per second.
+    pub(crate) bandwidth: Option<u64>,
     /// Set for a format that is a track of the DASH manifest at the request.
     pub(crate) track: Option<Track>,
 }
@@ -185,20 +241,55 @@ impl Facts {
 }
 
 impl Media {
-    /// `format` is the selector from [`crate::CoreConfig::format`].
-    pub(crate) fn new(
-        cx: ExtractCx,
-        registry: Registry,
-        format: &str,
-        tools: Tools,
-    ) -> Result<Self, CoreError> {
-        let selector = parse_selector(format)?;
-        Ok(Self {
-            cx,
-            registry,
+    /// `selector` is for the jobs without one of their own.
+    pub(crate) fn new(sites: Sites, selector: Selector, tools: Tools) -> Self {
+        Self {
+            sites,
             selector: Arc::new(selector),
             tools,
-        })
+            caught: None,
+        }
+    }
+
+    /// The same for a job whose link was caught on a page.
+    pub(crate) fn caught(mut self, caught: Option<caught::Seen>) -> Self {
+        self.caught = caught;
+        self
+    }
+
+    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        let mut found = self.sites.extract(link).await;
+        if let (Some(caught), Ok(found)) = (&self.caught, &mut found) {
+            caught.name(found);
+        }
+        found
+    }
+
+    /// Filenames for a file, the best first: the one from its `title`, if it
+    /// has that, and the one its server gives.
+    pub(crate) fn names(&self, title: Option<String>, servers: &str) -> Vec<String> {
+        let caught = self.caught.as_ref();
+        let pages = caught.and_then(|caught| caught.file_name(servers));
+        title
+            .into_iter()
+            .chain(pages)
+            .chain([servers.to_owned()])
+            .collect()
+    }
+
+    /// For whoever takes a clone from now on. A job that runs keeps its own.
+    pub(crate) fn set_selector(&mut self, selector: Selector) {
+        self.selector = Arc::new(selector);
+    }
+
+    /// As for the selector.
+    pub(crate) fn set_tools(&mut self, tools: Tools) {
+        self.tools = tools;
+    }
+
+    /// What pages are read with.
+    pub(crate) fn sites(&self) -> &Sites {
+        &self.sites
     }
 
     /// The media backends.
@@ -224,22 +315,23 @@ impl Media {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
-                    Some(item) => item.take_from(vec![PlaylistEntry::Media(info)]),
-                    None => Some(info),
+                    Some(item) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+                    None => Ok(info),
                 };
                 return match info {
-                    Some(info) => self.media(info, plan, link, read).await,
-                    None => item_gone().into(),
+                    Ok(info) => self.media(info, plan, link, read).await,
+                    Err(e) => e.into(),
                 };
             }
-            Ok(Extraction::Playlist(list)) if plan.item.is_some() => {
-                let item = plan.item.as_ref();
-                return match item.and_then(|item| item.take_from(list.entries)) {
-                    Some(info) => self.media(info, plan, link, read).await,
-                    None => item_gone().into(),
-                };
-            }
-            Ok(Extraction::Playlist(list)) => several(list),
+            Ok(Extraction::Playlist(list)) => match &plan.item {
+                None => several(list),
+                Some(item) => {
+                    return match item.find(list.entries, &list.left_out) {
+                        Ok(info) => self.media(info, plan, link, read).await,
+                        Err(e) => e.into(),
+                    };
+                }
+            },
             Ok(Extraction::File(file)) => shared_file(*file, link),
             // The registry follows these itself.
             Ok(Extraction::Redirect(url)) => {
@@ -252,6 +344,7 @@ impl Media {
                 download: Ok(Download::File {
                     request: link.clone(),
                     name: None,
+                    is_media: false,
                 }),
                 refused: false,
             },
@@ -275,7 +368,7 @@ impl Media {
     }
 
     /// The download `plan` chooses from `info`, the media at `link`.
-    async fn media(
+    pub(crate) async fn media(
         &self,
         info: Box<MediaInfo>,
         plan: &Plan,
@@ -331,27 +424,114 @@ impl Media {
         chosen
     }
 
-    /// Looks at `link` with the headers that came with it.
-    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let cx = self.cx.with_link_headers(&link.url, &link.headers);
-        self.registry.extract(&cx, &link.url).await
+    /// Everything there is to say about `info`, the media at `link`, before
+    /// something of it is chosen: what each of `selectors` takes, and whether
+    /// each format can be had. The playlists this needs and that are not among
+    /// `playlists` yet are read and added. Whoever judges a choice with these
+    /// afterwards says the same.
+    ///
+    /// What a selector takes is settled as for a job that runs, before
+    /// anything else is asked of the servers, and the failure of one stream
+    /// says nothing about what another selector takes. So a look at everything
+    /// there is doesn't change what the download would have been without it.
+    /// Only a server that answers 429 is left alone at once.
+    pub(crate) async fn offers(
+        &self,
+        info: &MediaInfo,
+        playlists: &mut Playlists,
+        link: &SourceRequest,
+        selectors: &[Selector],
+    ) -> (Vec<Result<FormatPick, Failure>>, Vec<FormatOffer>) {
+        let kit = self.tools.kit().await;
+        let pick = |playlists: &Playlists, selector| {
+            let pick = Offered::new(info, kit, playlists).pick(selector);
+            pick.map(|pick| pick.summary())
+        };
+        // The first stream that one of the selectors takes and that has not
+        // been read.
+        let needed = |playlists: &Playlists| {
+            let unread = selectors.iter().filter_map(|selector| {
+                let taken = pick(playlists, selector).ok()?;
+                let mut taken = info.formats.iter().filter(|f| taken.ids.contains(&f.id));
+                taken.find(|f| playlists.lack(f))
+            });
+            unread.min_by_key(|f| playlists.has_failed(f))
+        };
+        // Those that failed at an earlier look don't stand in the way of the
+        // others this time, here as there.
+        let mut formats: Vec<&Format> = info.formats.iter().collect();
+        formats.sort_by_key(|f| playlists.has_failed(f));
+        // One more playlist can change what is taken elsewhere.
+        loop {
+            let mut has_read = false;
+            while let Some(format) = needed(playlists) {
+                read_or_note(kit, info, playlists, link, format, usize::MAX).await;
+                has_read = true;
+            }
+            for format in &formats {
+                while let Some(unsure) = unsure_of(info, kit, playlists, format) {
+                    read_or_note(kit, info, playlists, link, unsure, ENOUGH).await;
+                    has_read = true;
+                }
+            }
+            if !has_read {
+                break;
+            }
+        }
+        // The answer may be kept for long.
+        playlists.drop_manifests();
+        let qualities = selectors.iter().map(|selector| pick(playlists, selector));
+        let qualities = qualities.collect();
+        let offered = Offered::new(info, kit, playlists);
+        let formats = info.formats.iter().map(|format| offered.offer(format));
+        (qualities, formats.collect())
+    }
+
+    /// The body behind `link`. `None` if it is longer than `most`.
+    pub(crate) async fn fetch(
+        &self,
+        link: &SourceRequest,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let cx = self.sites.cx(link);
+        let mut response = cx.get(&link.url, &[]).await.map_err(Failure::from)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(Failure::from)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > most {
+                return Ok(None);
+            }
+        }
+        Ok(Some(body))
     }
 
     /// What is behind `link`, without downloading it, and what `selector`
-    /// would take of it. The playlists read for that are added to
-    /// `playlists`.
+    /// would take of it.
     pub(crate) async fn inspect(
         &self,
         engine: &Engine,
         link: SourceRequest,
-        playlists: &mut Playlists,
         selector: &Selector,
     ) -> Result<Inspection, Failure> {
-        match self.extract(&link).await {
-            Ok(Extraction::Media(info)) => {
-                let pick = self.pick(&info, playlists, &link, selector).await;
-                Ok(Inspection::Media { info, pick })
+        Ok(match self.look(engine, link.clone()).await? {
+            Look::Media(info) => {
+                let pick = self
+                    .pick(&info, &mut Playlists::default(), &link, selector)
+                    .await;
+                Inspection::Media { info, pick }
             }
+            Look::Other(found) => found,
+        })
+    }
+
+    /// The same without a word about the formats of a media.
+    pub(crate) async fn look(&self, engine: &Engine, link: SourceRequest) -> Result<Look, Failure> {
+        let found = match (self.extract(&link).await, &self.caught) {
+            (Ok(found), Some(caught)) => Ok(caught.item_of(found)?),
+            (found, _) => found,
+        };
+        let found = match found {
+            Ok(Extraction::Media(info)) => return Ok(Look::Media(info)),
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
@@ -366,14 +546,22 @@ impl Media {
                 })
             }
             Err(e) => Err(e.into()),
-        }
+        };
+        found.map(Look::Other)
     }
+}
+
+/// What is behind a link, before anything is chosen of it.
+pub(crate) enum Look {
+    Media(Box<MediaInfo>),
+    /// Any [`Inspection`] but that of a media.
+    Other(Inspection),
 }
 
 impl std::fmt::Debug for Media {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Media")
-            .field("registry", &self.registry)
+            .field("sites", &self.sites)
             .finish_non_exhaustive()
     }
 }
@@ -395,15 +583,82 @@ async fn settle(
         let Some(format) = unread.next() else {
             return Ok(chosen);
         };
-        if info.is_live {
-            return Err(StreamError::Live.into());
+        read(kit, info, playlists, link, format).await?;
+    }
+}
+
+/// Reads the playlist of `format`, a stream of `info`, or its manifest. An
+/// error can be gone in a minute; what stays is noted in `playlists`.
+async fn read(
+    kit: &Kit,
+    info: &MediaInfo,
+    playlists: &mut Playlists,
+    link: &SourceRequest,
+    format: &Format,
+) -> Result<(), StreamError> {
+    let request = stream_request(format_request(info, format, link));
+    if format.protocol == Protocol::Dash {
+        return read_manifest(kit, info, playlists, request).await;
+    }
+    let pieces = read_playlist(kit, request).await?;
+    playlists.add(format, pieces);
+    Ok(())
+}
+
+/// A stream whose playlist has to be read before it can be said whether
+/// `format` can be had, alone and with its sound.
+fn unsure_of<'a>(
+    info: &'a MediaInfo,
+    kit: &Kit,
+    playlists: &Playlists,
+    format: &Format,
+) -> Option<&'a Format> {
+    let offered = Offered::new(info, kit, playlists);
+    let offer = offered.offer(format);
+    let picks = [Some(offer.alone), offer.with_sound].into_iter().flatten();
+    picks.flatten().find_map(|pick| offered.unsure(&pick))
+}
+
+/// The same as [`read`] where the answer is about every format and not only
+/// this one: an error is noted as well, and the others can still be had.
+/// After `enough` failures, of whatever kind, its server is not asked for the
+/// rest, and after a 429 at once.
+async fn read_or_note(
+    kit: &Kit,
+    info: &MediaInfo,
+    playlists: &mut Playlists,
+    link: &SourceRequest,
+    format: &Format,
+    enough: usize,
+) {
+    let Err(e) = read(kit, info, playlists, link, format).await else {
+        return;
+    };
+    let status = match &e {
+        StreamError::Net(e) => e.status(),
+        _ => None,
+    };
+    let why = Failure::from(e);
+    playlists.put_out_of_reach(format, why.clone());
+    // One playlist that breaks off or doesn't come says as little about the
+    // others as one with an error status does.
+    let origin = format.url.origin();
+    let there = (info.formats.iter()).filter(|f| f.url.origin() == origin);
+    // The tracks of a manifest fail as one.
+    let failed: HashSet<&Url> = there
+        .filter(|f| playlists.why_out_of_reach(f).is_some())
+        .map(|f| &f.url)
+        .collect();
+    let is_enough = status == Some(StatusCode::TOO_MANY_REQUESTS) || failed.len() >= enough;
+    for other in &info.formats {
+        // The tracks of a manifest have its link.
+        let is_same = other.url == format.url;
+        if is_same {
+            playlists.note_failure(other);
         }
-        let request = stream_request(format_request(info, format, link));
-        if format.protocol == Protocol::Dash {
-            read_manifest(kit, info, playlists, request).await?;
-        } else {
-            let pieces = read_playlist(kit, request).await?;
-            playlists.add(format, pieces);
+        let is_with_it = is_same || is_enough && other.url.origin() == origin;
+        if is_with_it && playlists.lack(other) {
+            playlists.put_out_of_reach(other, why.clone());
         }
     }
 }
@@ -572,6 +827,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
         download: Ok(Download::File {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
+            is_media: false,
         }),
         refused: false,
     }
@@ -605,21 +861,23 @@ fn download(
     playlists: &Playlists,
     link: &SourceRequest,
 ) -> Download {
-    let title = info.title.trim();
+    let title = stem_from_title(&info.title);
     if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
-        let name = (format.url != info.webpage_url && !title.is_empty())
-            .then(|| format!("{title}.{}", format.ext));
+        let is_the_link = format.url == info.webpage_url;
+        let name = (!is_the_link && !title.is_empty()).then(|| format!("{title}.{}", format.ext));
         return Download::File {
             request: format_request(info, format, link),
             name,
+            is_media: !is_the_link,
         };
     }
     let parts = pick.formats.iter().map(|format| Part {
         format: format.id.clone(),
         request: format_request(info, format, link),
         shape: playlists.shape(format),
+        bandwidth: format.tbr_kbps.map(|kbps| u64::from(kbps) * 1000),
         track: (format.track.clone())
             .filter(|_| format.protocol == Protocol::Dash)
             .map(|id| Track {
@@ -637,7 +895,7 @@ fn download(
             _ => name,
         }
     } else {
-        title.to_owned()
+        title
     };
     Download::Parts {
         parts: parts.collect(),

@@ -4,8 +4,12 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub(crate) mod av;
+pub(crate) mod clock;
+pub(crate) mod torrents;
+pub(crate) mod warnings;
 
 use std::{
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -24,6 +28,11 @@ use allmedia_net::{NetConfig, RetryPolicy};
 use allmedia_testkit::Server;
 
 pub(crate) const KIB: usize = 1024;
+
+/// How long a test waits for what is sure to come. Only a test that fails
+/// takes so long: a busy machine needs seconds for what is otherwise done in
+/// a moment.
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A folder for one test, inside the build's `target/` folder so nothing is
 /// written elsewhere on the machine. It is deleted when the test ends,
@@ -63,9 +72,15 @@ pub(crate) fn temp_dir(name: &str) -> TestDir {
 
 pub(crate) fn config(dir: &Path) -> CoreConfig {
     let mut c = CoreConfig::new(dir.join("downloads"));
-    c.connections = 4;
+    c.connections = Some(4);
+    // Every file in one folder, at any time. `timetable.rs` turns it on.
+    c.timetable = false;
     c.progress_interval = Duration::from_millis(20);
     c.save_interval = Duration::from_millis(50);
+    // Torrents stay on this machine: no other address, and no DHT.
+    c.torrents.ip = Ipv4Addr::LOCALHOST.into();
+    c.torrents.port = Some(0);
+    c.torrents.dht = Some(false);
     // What a test sees must not depend on an ffmpeg that is installed.
     c.media = Some(MediaRouter::new(vec![Arc::new(CutlassBackend::new())]));
     c.net = NetConfig {
@@ -88,14 +103,14 @@ pub(crate) async fn job(core: &CoreHandle, id: JobId) -> JobView {
         .unwrap()
 }
 
-/// Polls until `f` holds for the job, or panics after 10 s.
+/// Polls until `f` holds for the job, or panics after [`LONGEST_WAIT`].
 pub(crate) async fn wait_for(
     core: &CoreHandle,
     id: JobId,
     what: &str,
     f: impl Fn(&JobView) -> bool,
 ) -> JobView {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
     loop {
         let j = job(core, id).await;
         if f(&j) {
@@ -109,13 +124,14 @@ pub(crate) async fn wait_for(
     }
 }
 
-/// Polls until `f` holds for the list of all jobs, or panics after 20 s.
+/// Polls until `f` holds for the list of all jobs, or panics after
+/// [`LONGEST_WAIT`].
 pub(crate) async fn wait_for_list(
     core: &CoreHandle,
     what: &str,
     f: impl Fn(&[JobView]) -> bool,
 ) -> Vec<JobView> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
     loop {
         let jobs = core.list().await.unwrap();
         if f(&jobs) {
@@ -147,9 +163,9 @@ pub(crate) fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// Polls until `f` holds, or panics after 10 s.
+/// Polls until `f` holds, or panics after [`LONGEST_WAIT`].
 pub(crate) async fn wait_until(what: &str, f: impl Fn() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + LONGEST_WAIT;
     while !f() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -162,10 +178,9 @@ pub(crate) async fn wait_until(what: &str, f: impl Fn() -> bool) {
 /// Makes the server cut every download connection after 300 KiB. The engine
 /// tries a cut connection again five times, so a connection whose piece of
 /// the file is 2048 KiB or more saves some progress and never reaches the
-/// end; the download would fail after about 15 s, past a test's own time
-/// limit. A test can so catch a download part-way without depending on
-/// timing. The cut is above the engine's write buffer (256 KiB), so every
-/// try gets bytes to disk.
+/// end; the download fails after about 15 s. Before that a test can catch it
+/// part-way. The cut is above the engine's write buffer (256 KiB), so every
+/// try gets bytes to disk. [`Server::hold`] has no such end.
 pub(crate) fn hold_back(server: &Server) {
     server.state.drop_after.store(300 * KIB, Ordering::SeqCst);
     server.state.drops_left.store(usize::MAX, Ordering::SeqCst);
@@ -174,6 +189,15 @@ pub(crate) fn hold_back(server: &Server) {
 /// Ends [`hold_back`]: connections run to the end again.
 pub(crate) fn let_through(server: &Server) {
     server.state.drops_left.store(0, Ordering::SeqCst);
+}
+
+/// Gives a database the setting `max_active`, which the triggers of those in
+/// `fixtures` look for: from here on it takes what they refused. The core has
+/// it open meanwhile, and is not told.
+pub(crate) fn make_room(cfg: &CoreConfig) {
+    let db = rusqlite::Connection::open(cfg.database.as_deref().unwrap()).unwrap();
+    let made = "INSERT INTO settings (key, value) VALUES ('max_active', '3')";
+    db.execute(made, []).unwrap();
 }
 
 /// The first byte of a `Range` header value such as `bytes=100-199`.

@@ -129,6 +129,7 @@ pub enum TrackKind {
 pub struct DashManifest {
     url: Url,
     manifest: Arc<Manifest>,
+    bytes: u64,
 }
 
 impl DashManifest {
@@ -143,10 +144,33 @@ impl DashManifest {
         request: &StreamRequest,
         limits: &Limits,
     ) -> Result<Self, StreamError> {
-        Self::read_with(&Sender::new(net, request)?, request, limits).await
+        Self::read_from(&Sender::new(net, request)?, request, limits).await
     }
 
-    async fn read_with(
+    /// The same as [`DashManifest::read`] as a part of a download: with the
+    /// limits, the connections and the speed limit of `options`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`DashManifest::read`].
+    pub async fn read_with(
+        net: &Net,
+        request: &StreamRequest,
+        options: &FetchOptions,
+    ) -> Result<Self, StreamError> {
+        Self::read_metered(&Sender::new(net, request)?, request, options).await
+    }
+
+    async fn read_metered(
+        sender: &Sender,
+        request: &StreamRequest,
+        options: &FetchOptions,
+    ) -> Result<Self, StreamError> {
+        let read = Self::read_from(sender, request, &options.limits);
+        options.metered(read, |manifest| manifest.bytes).await
+    }
+
+    async fn read_from(
         sender: &Sender,
         request: &StreamRequest,
         limits: &Limits,
@@ -154,9 +178,13 @@ impl DashManifest {
         let answer = playlist::read(sender, &request.url, limits).await?;
         let limits = limits.clone();
         aside(move |_| {
-            let url = answer.url.clone();
+            let (url, bytes) = (answer.url.clone(), answer.bytes());
             let manifest = Arc::new(parse(answer, &limits)?);
-            Ok(Self { url, manifest })
+            Ok(Self {
+                url,
+                manifest,
+                bytes,
+            })
         })
         .await
     }
@@ -167,7 +195,7 @@ impl DashManifest {
     ///
     /// [`StreamError::Drm`] when everything in it is protected.
     pub async fn plan(&self) -> Result<DashPlan, StreamError> {
-        let Self { url, manifest } = self.clone();
+        let Self { url, manifest, .. } = self.clone();
         aside(move |wanted| tracks::plan(&manifest, url, wanted)).await
     }
 
@@ -257,7 +285,7 @@ pub async fn fetch(
     let manifest = tokio::select! {
         biased;
         () = options.cancel.cancelled() => return Err(StreamError::Cancelled),
-        read = DashManifest::read_with(&sender, request, &options.limits) => read?,
+        read = DashManifest::read_metered(&sender, request, options) => read?,
     };
     fetch_with(sender, request, &manifest, track, folder, options).await
 }
@@ -265,7 +293,7 @@ pub async fn fetch(
 /// The same as [`fetch`], from a manifest that has been read already.
 ///
 /// `request` is the one the manifest was read with, or one with the same link
-/// and headers. Its credentials go to the host of its link, as always. The
+/// and headers. Its headers go where [`StreamRequest`] says. The
 /// links of the pieces are those in the manifest: after
 /// [`StreamError::Expired`] it has to be read again.
 ///
@@ -311,9 +339,14 @@ async fn list_pieces(
 ) -> Result<Layout, StreamError> {
     let (limits, id) = (options.limits.clone(), track.to_owned());
     let manifest = Arc::clone(&manifest.manifest);
-    let whole = aside(move |wanted| {
+    let (whole, bandwidth) = aside(move |wanted| {
         let parts = tracks::select(&manifest, &id)?;
-        layout::sections(&parts, manifest.duration, &limits, wanted)
+        // The track is one encoding, but nothing keeps its periods from having
+        // a rate each.
+        let rates = parts.iter().map(|part| part.representation.bandwidth);
+        let bandwidth = rates.max().flatten();
+        let sections = layout::sections(&parts, manifest.duration, &limits, wanted)?;
+        Ok((sections, bandwidth))
     })
     .await?;
 
@@ -354,6 +387,10 @@ async fn list_pieces(
     let folder = folder.to_owned();
     aside(move |_| {
         let layout = layout::layout(sections, &limits, stream.as_deref(), &id);
+        let layout = layout.map(|layout| Layout {
+            bandwidth,
+            ..layout
+        });
         let Some(error) = unreached else {
             return layout;
         };

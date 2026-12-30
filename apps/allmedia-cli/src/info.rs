@@ -3,29 +3,34 @@
 //! Links are printed with their queries: they are what was asked for. Only a
 //! login is left out.
 
-use std::{fmt::Write, path::PathBuf, time::Duration};
+use std::{
+    fmt::Write,
+    iter,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use allmedia_core::{
     Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind,
     Inspection, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
 };
-
+use allmedia_extract::ExtractCx;
+use allmedia_net::{Net, NetResponse, header::CONTENT_TYPE};
 use tokio::time::timeout;
 
 use crate::{
     Result,
     args::InfoArgs,
+    kind,
     link::without_login,
     stop::{Stop, interrupts},
     ui::{self, Screen},
     wait::Look,
 };
 
-/// How many entries of a playlist are printed.
-const MAX_ENTRIES: usize = 20;
-
-/// How long to wait for a size that the site didn't tell.
-const SIZE_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait for the size or the type of a file when the first look
+/// didn't bring it. The rest is printed without it.
+const EXTRA_WAIT: Duration = Duration::from_secs(10);
 
 /// Looks at the link and returns the text to print.
 pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
@@ -34,8 +39,11 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     let mut look = Look::start(&mut screen);
     // Everything stays in memory, and the download folder is never used:
     // this core only looks.
-    let core = Core::spawn(CoreConfig::new(PathBuf::new())).await?;
-    let answer = look_at(&core, &url, args.headers);
+    let mut config = CoreConfig::new(PathBuf::new());
+    config.timetable = false;
+    let net = Net::new(&config.net).map_err(|e| Stop::failed(e.to_string()))?;
+    let core = Core::spawn(config).await?;
+    let answer = look_at(&core, net, &url, args.headers);
     let found = tokio::select! {
         found = look.wait_for(&mut screen, answer) => found,
         // Nothing is lost, so there is nothing to say.
@@ -43,7 +51,8 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     };
     // An error means it has stopped already.
     let _ = core.shutdown().await;
-    Ok(match found? {
+    let (found, kind) = found?;
+    Ok(match found {
         Inspection::Media { info, pick, .. } => {
             media(&info, pick.as_ref().map(|p| p.ids.as_slice()))
         }
@@ -55,7 +64,7 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
             resumable,
             url: last,
             ..
-        } => plain_file(&url, &name, size, resumable, &last),
+        } => plain_file(&url, &name, size, kind.as_deref(), resumable, &last),
         _ => {
             let why = "this version of amd can't describe what is behind this link";
             return Err(Stop::failed(why));
@@ -63,21 +72,62 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     })
 }
 
+/// What is behind the link, and the type of an ordinary file.
 async fn look_at(
     core: &CoreHandle,
+    net: Net,
     url: &Url,
     headers: Vec<(String, String)>,
-) -> std::result::Result<Inspection, CoreError> {
+) -> std::result::Result<(Inspection, Option<String>), CoreError> {
     let mut found = core.inspect_with(url.as_str(), headers.clone()).await?;
-    if let Inspection::File(file) = &mut found
-        && file.size.is_none()
+    let mut kind = None;
+    match &mut found {
         // Otherwise it is the site that would be asked again.
-        && file.url != *url
-    {
-        let answer = size_on_server(core, url, headers, file);
-        file.size = timeout(SIZE_WAIT, answer).await.ok().flatten();
+        Inspection::File(file) if file.size.is_none() && file.url != *url => {
+            let answer = size_on_server(core, url, headers, file);
+            file.size = timeout(EXTRA_WAIT, answer).await.ok().flatten();
+        }
+        Inspection::Plain { url: last, .. } => {
+            let answer = type_on_server(net, url, headers, last);
+            kind = timeout(EXTRA_WAIT, answer).await.ok().flatten();
+        }
+        _ => {}
     }
-    Ok(found)
+    Ok((found, kind))
+}
+
+/// Asks the server for the type it gives the file, without the file. The core
+/// has read it by now, and doesn't tell. `last` is where the link led.
+async fn type_on_server(
+    net: Net,
+    url: &Url,
+    headers: Vec<(String, String)>,
+    last: &Url,
+) -> Option<String> {
+    let mut last = last.clone();
+    // The login in the user's link is for its own server, like the headers.
+    if last.origin() == url.origin() && last.username().is_empty() {
+        last.set_username(url.username()).ok()?;
+        last.set_password(url.password()).ok()?;
+    }
+    let cx = ExtractCx::new(net).with_link_headers(url, &headers);
+    if let Ok(reply) = cx.head(&last, &[]).await
+        && let Some(kind) = type_in(&reply)
+    {
+        return Some(kind);
+    }
+    // Links that are signed for GET refuse the other question, and those are
+    // the ones that run out and lead to a page. Nothing of the file is read.
+    let reply = cx.get(&last, &[("Range", "bytes=0-0")]).await.ok()?;
+    type_in(&reply)
+}
+
+/// The type that a reply names, without what may follow it, as in
+/// `text/html; charset=utf-8`.
+fn type_in(reply: &NetResponse) -> Option<String> {
+    let kind = reply.headers().get(CONTENT_TYPE)?.to_str().ok()?;
+    let kind = ui::one_line(kind.split(';').next()?);
+    (!kind.is_empty()).then_some(kind)
 }
 
 /// Asks the server that has the file for its size. Many a site shows only a
@@ -111,37 +161,15 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
     if m.drm {
         out.push_str("drm:         yes (can't be downloaded)\n");
     }
-    let _ = writeln!(
-        out,
-        "\n  {:<20} {:<5} {:<11} {:<6} {:>10}  note",
-        "id", "ext", "resolution", "proto", "size"
-    );
-    for f in &m.formats {
-        // By id: the tracks of one manifest all have its link.
-        let mark = if pick.is_ok_and(|ids| ids.contains(&f.id)) {
-            "*"
-        } else {
-            " "
-        };
-        let res = match (f.width, f.height, f.kind) {
-            (_, _, FormatKind::AudioOnly) => "audio only".to_owned(),
-            (Some(w), Some(h), _) => format!("{w}x{h}"),
-            (None, Some(h), _) => format!("{h}p"),
-            _ => "?".to_owned(),
-        };
-        let proto = match f.protocol {
-            Protocol::Http => "http",
-            Protocol::Hls => "hls",
-            Protocol::Dash => "dash",
-        };
-        let line = format!(
-            "{mark} {:<20} {:<5} {res:<11} {proto:<6} {:>10}  {}",
-            ui::one_line(&f.id),
-            ui::one_line(&f.ext),
-            size(f, m.duration_ms),
-            ui::one_line(f.note.as_deref().unwrap_or(""))
-        );
-        let _ = writeln!(out, "{}", line.trim_end());
+    let mut rows = vec![["id", "ext", "resolution", "proto", "size", "note"].map(str::to_owned)];
+    rows.extend(m.formats.iter().map(|f| row(f, m.duration_ms)));
+    // By id: the tracks of one manifest all have its link.
+    let is_picked = |f: &Format| pick.is_ok_and(|ids| ids.contains(&f.id));
+    let marks = m.formats.iter().map(is_picked);
+    out.push('\n');
+    for (is_picked, line) in iter::once(false).chain(marks).zip(in_columns(&rows)) {
+        let mark = if is_picked { "*" } else { " " };
+        let _ = writeln!(out, "{mark} {line}");
     }
     out.push('\n');
     match pick {
@@ -160,6 +188,79 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
         }
     }
     out
+}
+
+/// A format as the words of its line.
+fn row(f: &Format, duration_ms: Option<u64>) -> [String; 6] {
+    let resolution = match (f.width, f.height, f.kind) {
+        (_, _, FormatKind::AudioOnly) => "audio only".to_owned(),
+        (Some(w), Some(h), _) => format!("{w}x{h}"),
+        (None, Some(h), _) => format!("{h}p"),
+        _ => "?".to_owned(),
+    };
+    let proto = match f.protocol {
+        Protocol::Http => "http",
+        Protocol::Hls => "hls",
+        Protocol::Dash => "dash",
+    };
+    [
+        ui::one_line(&f.id),
+        ui::one_line(&f.ext),
+        resolution,
+        proto.to_owned(),
+        size(f, duration_ms),
+        note(f),
+    ]
+}
+
+/// What tells one format from another beside its size: that a picture has no
+/// sound, what a sound track is made of, and the site's own words, unless
+/// those say it already.
+fn note(f: &Format) -> String {
+    let own = ui::one_line(f.note.as_deref().unwrap_or_default());
+    let said = own.to_lowercase();
+    let mut parts = Vec::new();
+    match f.kind {
+        FormatKind::Muxed => {}
+        FormatKind::VideoOnly if said.contains("no sound") || said.contains("no audio") => {}
+        FormatKind::VideoOnly => parts.push("no sound".to_owned()),
+        FormatKind::AudioOnly => {
+            let codec = f.acodec.as_deref().map(ui::one_line);
+            parts.extend(codec.filter(|codec| !said.contains(&codec.to_lowercase())));
+            let has_rate = ["kbit", "kbps", "kb/s"]
+                .iter()
+                .any(|unit| said.contains(unit));
+            let rate = f.tbr_kbps.filter(|_| !has_rate);
+            parts.extend(rate.map(|rate| format!("{rate} kbit/s")));
+            let language = f.language.as_deref().map(ui::one_line);
+            let is_said = |language: &str| {
+                let mut words = said.split(|c: char| !c.is_alphanumeric() && c != '-');
+                words.any(|word| word == language.to_lowercase())
+            };
+            parts.extend(language.filter(|language| !is_said(language)));
+        }
+    }
+    parts.push(own);
+    parts.retain(|part| !part.is_empty());
+    parts.join(", ")
+}
+
+/// Lines with their words below each other, however long one of them is. The
+/// fifth column, which has numbers, is in line on the right.
+fn in_columns(rows: &[[String; 6]]) -> impl Iterator<Item = String> {
+    let mut widths = [0; 6];
+    for row in rows {
+        for (width, word) in widths.iter_mut().zip(row) {
+            *width = word.chars().count().max(*width);
+        }
+    }
+    rows.iter()
+        .map(move |[id, ext, resolution, proto, size, note]| {
+            let [a, b, c, d, e, _] = widths;
+            let line =
+                format!("{id:<a$}  {ext:<b$}  {resolution:<c$}  {proto:<d$}  {size:>e$}  {note}");
+            line.trim_end().to_owned()
+        })
 }
 
 /// The size; `~` marks one worked out from the bitrate and the duration.
@@ -188,8 +289,9 @@ fn site_file(f: &FileInfo) -> String {
     )
 }
 
-/// One line per entry: its number, its title when the site gives one, and
-/// its link.
+/// One line per entry: its number, which is the one `--items` takes, its title
+/// when the site gives one, and its link. All of them: one that is not there
+/// could not be chosen.
 fn playlist(list: &Playlist) -> String {
     let title = list.title.as_deref().unwrap_or(&list.id);
     let count = list.entries.len();
@@ -198,8 +300,8 @@ fn playlist(list: &Playlist) -> String {
         ui::one_line(title),
         list.extractor,
     );
-    let width = count.min(MAX_ENTRIES).to_string().len();
-    for (n, entry) in (1..).zip(list.entries.iter().take(MAX_ENTRIES)) {
+    let width = count.to_string().len();
+    for (n, entry) in (1..).zip(&list.entries) {
         let (title, link) = match entry {
             PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
             PlaylistEntry::Url { url } => (String::new(), url),
@@ -208,8 +310,10 @@ fn playlist(list: &Playlist) -> String {
         let gap = if title.is_empty() { "" } else { "  " };
         let _ = writeln!(out, "  {n:>width$}  {title}{gap}{link}");
     }
-    if count > MAX_ENTRIES {
-        let _ = writeln!(out, "\nand {} more", count - MAX_ENTRIES);
+    if count > 0 {
+        out.push_str(
+            "\n`amd get <link> --items 1,3-5` downloads the ones you name, `--items all` all.\n",
+        );
     }
     out
 }
@@ -218,11 +322,31 @@ fn playlist(list: &Playlist) -> String {
 ///
 /// A file whose size nobody knows is fetched on one connection, from the
 /// start each time, even if the server honours ranges.
-fn plain_file(url: &Url, name: &str, size: Option<u64>, resumable: bool, last: &Url) -> String {
+fn plain_file(
+    url: &Url,
+    name: &str,
+    size: Option<u64>,
+    kind: Option<&str>,
+    resumable: bool,
+    last: &Url,
+) -> String {
     let mut out = format!(
-        "name:        {}\nsize:        {}\nresumable:   {}\n",
+        "name:        {}\nsize:        {}\n",
         ui::one_line(name),
-        exact_size(size),
+        exact_size(size)
+    );
+    if let Some(kind) = kind {
+        let is_page = ["text/html", "application/xhtml+xml"].contains(&&*kind.to_lowercase());
+        let but = if is_page && kind::promises_no_page(Path::new(name)) {
+            " (a web page, and not what the name says)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "type:        {kind}{but}");
+    }
+    let _ = writeln!(
+        out,
+        "resumable:   {}",
         if resumable && size.is_some() {
             "yes (multi-connection)"
         } else {
@@ -244,7 +368,7 @@ mod tests {
 
     use allmedia_core::{FailureFacts, FailureKind};
     use allmedia_extract::util::{new_format, new_media};
-    use allmedia_testkit::{ServerConfig, serve};
+    use allmedia_testkit::{Page, ServerConfig, serve, serve_pages_logged};
 
     use super::*;
 
@@ -303,6 +427,164 @@ mod tests {
         let size = size_on_server(&core, &server.url(), mine(), &file).await;
         assert_eq!(size, None);
         core.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn the_type_of_a_file_is_told_and_what_it_means() {
+        let link = url("https://x.test/a");
+        let line = |name, kind| {
+            let text = plain_file(&link, name, None, Some(kind), true, &link);
+            let line = text.lines().find_map(|l| l.strip_prefix("type:        "));
+            line.unwrap().to_owned()
+        };
+        assert_eq!(line("a.zip", "application/zip"), "application/zip");
+        assert_eq!(line("page.html", "text/html"), "text/html");
+        assert_eq!(line("page", "text/html"), "text/html");
+        for kind in ["text/html", "Text/HTML"] {
+            let but = "(a web page, and not what the name says)";
+            assert_eq!(line("login.zip", kind), format!("{kind} {but}"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_server_is_asked_for_the_type_and_told_no_secrets() {
+        let page = |path| Page::new(path, "text/html; charset=utf-8", "<html>");
+        let server = serve_pages_logged(vec![page("/login.zip"), Page::new("/x", "", "")]).await;
+        let at = |path: &str| url(&format!("{}{path}", server.base));
+        let net = || Net::new(&Default::default()).unwrap();
+        let mine = || vec![("Cookie".to_owned(), "a=b".to_owned())];
+        let mut here = at("/start");
+        here.set_username("alice").unwrap();
+        for (link, is_told) in [(here, true), (url("https://alice@x.test/start"), false)] {
+            let kind = type_on_server(net(), &link, mine(), &at("/login.zip")).await;
+            assert_eq!(kind.as_deref(), Some("text/html"));
+            let asked = server.requests_to("/login.zip").pop().unwrap();
+            assert_eq!(asked.method, "HEAD", "the file isn't sent");
+            assert_eq!(asked.header("cookie").is_some(), is_told);
+            assert_eq!(asked.header("authorization").is_some(), is_told);
+        }
+        for path in ["/x", "/nothing"] {
+            let link = at(path);
+            assert_eq!(type_on_server(net(), &link, mine(), &link).await, None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_answers_only_get_is_asked_for_one_byte() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = url(&format!(
+            "http://{}/login.zip",
+            listener.local_addr().unwrap()
+        ));
+        let server = std::thread::spawn(move || {
+            [
+                "403 Forbidden\r\nContent-Type: text/plain",
+                "206 Partial Content\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Range: bytes 0-0/36",
+            ]
+            .map(|answer| {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    connection.read_exact(&mut byte).unwrap();
+                    request.extend(byte);
+                }
+                let request = String::from_utf8(request).unwrap().to_lowercase();
+                let body = if request.starts_with("get") { "<" } else { "" };
+                write!(
+                    connection,
+                    "HTTP/1.1 {answer}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                request
+            })
+        });
+        let net = Net::new(&Default::default()).unwrap();
+        let mine = vec![("Cookie".to_owned(), "a=b".to_owned())];
+        let kind = type_on_server(net, &link, mine, &link).await;
+        assert_eq!(kind.as_deref(), Some("text/html"));
+        let [first, second] = server.join().unwrap();
+        assert!(first.starts_with("head /login.zip "), "{first}");
+        assert!(second.starts_with("get /login.zip "), "{second}");
+        assert!(second.contains("\r\nrange: bytes=0-0\r\n"), "{second}");
+        assert!(second.contains("\r\ncookie: a=b\r\n"), "{second}");
+    }
+
+    /// The columns are those of the heading, whatever is in them.
+    #[test]
+    fn the_table_stays_in_line() {
+        let format = |id: &str, kind, set: &dyn Fn(&mut Format)| {
+            let mut f = new_format(id, url("https://x.test/a"), "mp4");
+            f.kind = kind;
+            set(&mut f);
+            f
+        };
+        let mut info = sample(vec![
+            format(
+                "hls-audio-en-original-high-128000",
+                FormatKind::AudioOnly,
+                &|f| {
+                    f.ext = "m4a".into();
+                    f.protocol = Protocol::Hls;
+                    f.acodec = Some("mp4a.40.2".into());
+                    f.tbr_kbps = Some(128);
+                    f.language = Some("en".into());
+                    f.note = Some("English, original".into());
+                },
+            ),
+            format("opus", FormatKind::AudioOnly, &|f| {
+                f.ext = "webm".into();
+                f.acodec = Some("opus".into());
+                f.tbr_kbps = Some(96);
+                f.filesize = Some(1536);
+                // The site has said all of it.
+                f.note = Some("ak, Opus, 96 kbit/s, stereo".into());
+            }),
+            format("silent", FormatKind::VideoOnly, &|f| {
+                f.ext = "mp4".into();
+                (f.width, f.height) = (Some(3840), Some(2160));
+                f.vcodec = Some("avc1.640033".into());
+                f.note = Some("HD".into());
+            }),
+            format("gif", FormatKind::VideoOnly, &|f| {
+                f.note = Some("No sound".into())
+            }),
+            format("é\u{202e}4\n", FormatKind::Muxed, &|f| {
+                f.ext = "a-long-one".into();
+                f.height = Some(720);
+                f.filesize = Some(1);
+            }),
+        ]);
+        info.title = "Holiday\u{202e}3pm.exe\u{1b}[2J\nand more".into();
+        let text = media(&info, Ok(&["silent".to_owned()]));
+        let want = "\
+title:       Holiday3pm.exe [2J and more
+site:        test
+
+  id                                 ext         resolution  proto     size  note
+  hls-audio-en-original-high-128000  m4a         audio only  hls          ?  mp4a.40.2, 128 kbit/s, en, English, original
+  opus                               webm        audio only  http   1.5 KiB  ak, Opus, 96 kbit/s, stereo
+* silent                             mp4         3840x2160   http         ?  no sound, HD
+  gif                                mp4         ?           http         ?  No sound
+  é4                                 a-long-one  720p        http       1 B
+
+* = what the app downloads by default (bv*+ba/b/ba)
+";
+        assert_eq!(text, want);
+        // One with short words has a short table.
+        let text = media(
+            &sample(vec![format("18", FormatKind::Muxed, &|_| {})]),
+            Ok(&[]),
+        );
+        assert!(
+            text.contains(
+                "\n  id  ext  resolution  proto  size  note\n  18  mp4  ?           http      ?\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -375,10 +657,11 @@ mod tests {
             playlist(&list),
             "playlist:    p\nsite:        test\nentries:     2\n\n  \
              1  First of two  https://x.test/watch\n  \
-             2  https://x.test/2?key=1\n"
+             2  https://x.test/2?key=1\n\n\
+             `amd get <link> --items 1,3-5` downloads the ones you name, `--items all` all.\n"
         );
 
-        // A long one is cut, and says so.
+        // Each has a line, or nobody could name it.
         list.title = Some("Many".into());
         list.entries = (1..=23)
             .map(|n| PlaylistEntry::Url {
@@ -388,10 +671,10 @@ mod tests {
         let text = playlist(&list);
         assert!(text.contains("entries:     23\n"), "{text}");
         assert!(text.contains("\n   1  https://x.test/1\n"), "{text}");
-        assert!(
-            text.ends_with("\n  20  https://x.test/20\n\nand 3 more\n"),
-            "{text}"
-        );
+        assert!(text.contains("\n  23  https://x.test/23\n\n`amd"), "{text}");
+
+        list.entries.clear();
+        assert!(playlist(&list).ends_with("entries:     0\n\n"));
     }
 
     #[test]
@@ -409,14 +692,14 @@ mod tests {
     fn a_plain_file_names_another_address_only_if_there_is_one() {
         let asked = url("https://u:p@x.test/a.zip?key=1");
         let same = url("https://x.test/a.zip?key=1");
-        let text = plain_file(&asked, "a.zip", Some(2048), true, &same);
+        let text = plain_file(&asked, "a.zip", Some(2048), None, true, &same);
         assert_eq!(
             text,
             "name:        a.zip\nsize:        2.0 KiB (2048 bytes)\n\
              resumable:   yes (multi-connection)\n"
         );
         let moved = url("https://v:q@cdn.x.test/a.zip?key=2");
-        let text = plain_file(&asked, "a.zip", None, true, &moved);
+        let text = plain_file(&asked, "a.zip", None, None, true, &moved);
         assert_eq!(
             text,
             "name:        a.zip\nsize:        unknown\n\

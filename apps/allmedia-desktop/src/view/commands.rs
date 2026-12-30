@@ -1,7 +1,7 @@
 //! What can be done with downloads: one description of each command, for
-//! the row menu and for the Download menu of the menu bar. Both show the
-//! same items in the same order, and an item that would do nothing now is
-//! disabled in both.
+//! the row menu and for the Download menu of the menu bar. Both have the
+//! same items in the same order. One that would do nothing now is left out of
+//! the row menu, and disabled in the menu bar, whose items keep their places.
 
 use std::rc::Rc;
 
@@ -9,7 +9,7 @@ use allmedia_core::JobId;
 use gpui::{Action, Context, Window};
 
 use super::{
-    MainView, keys,
+    MainView, each, keys,
     model::{Downloads, Toggle},
     words::{self, key},
 };
@@ -33,14 +33,11 @@ pub(super) enum Command {
 /// The commands in the order of the menus, with a line between the groups.
 ///
 /// The first is what Space does, `toggle`: it pauses, or resumes when nothing
-/// can be paused, or tries again when all there is to resume has failed. In
-/// that case Retry is not there a second time.
+/// can be paused, or tries again when all there is to resume has failed.
 pub(super) fn groups(toggle: Command) -> [Vec<Command>; 3] {
     use Command as C;
-    let retry = (toggle != C::Retry).then_some(C::Retry);
-    let first = [toggle].into_iter().chain(retry);
     [
-        first.chain([C::StartNow, C::ChooseQuality]).collect(),
+        vec![toggle, C::StartNow, C::ChooseQuality],
         vec![C::Open, C::Reveal, C::CopyLink, C::CopyDetails],
         vec![C::Remove, C::DeleteFiles],
     ]
@@ -121,8 +118,7 @@ impl Downloads {
                 ids.iter().any(|&id| self.position(id).is_some())
             }
             Command::ChooseQuality => !self.waiting_of(ids).is_empty(),
-            // The core can't start one before its turn.
-            Command::StartNow => false,
+            Command::StartNow => !self.queued(ids).is_empty(),
         }
     }
 
@@ -177,23 +173,23 @@ impl MainView {
         offers
     }
 
-    /// The items of the row menu for these downloads. They act on the ones
-    /// it was opened for, whatever is selected when one is chosen.
+    /// The items of the row menu for these downloads: those that would do
+    /// something, and a line only between two of them. They act on the
+    /// downloads it was opened for, whatever is selected when one is chosen.
     pub(super) fn row_menu_entries(&self, ids: &[JobId], cx: &mut Context<Self>) -> Vec<MenuEntry> {
         let mut entries = Vec::new();
         let toggle = self.list.toggle_command(ids);
-        for group in groups(toggle) {
-            if !entries.is_empty() {
+        for mut group in groups(toggle) {
+            group.retain(|&command| self.list.allows(command, ids));
+            if !entries.is_empty() && !group.is_empty() {
                 entries.push(MenuEntry::Separator);
             }
             for command in group {
                 let (main, ids) = (cx.weak_entity(), ids.to_vec());
-                let mut item = MenuItem::new(command.label())
-                    .disabled(!self.list.allows(command, &ids))
-                    .on_choose(move |window, cx| {
-                        // The window is there, or there would be no menu.
-                        let _ = main.update(cx, |main, cx| main.perform(command, &ids, window, cx));
-                    });
+                let mut item = MenuItem::new(command.label()).on_choose(move |window, cx| {
+                    // The window is there, or there would be no menu.
+                    let _ = main.update(cx, |main, cx| main.perform(command, &ids, window, cx));
+                });
                 if let Some(shortcut) = command.shortcut(toggle) {
                     item = item.shortcut(shortcut);
                 }
@@ -245,8 +241,12 @@ impl MainView {
             Command::Remove => self.ask_to_remove(ids, window, cx),
             Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
             Command::ChooseQuality => self.choose_quality(ids, window, cx),
-            // Never on offer: see `Downloads::allows`.
-            Command::StartNow => {}
+            Command::StartNow => {
+                let ids = self.list.queued(ids);
+                self.run(cx, async move |core| {
+                    each(ids, "started", async |id| core.start_now(id).await).await
+                });
+            }
         }
     }
 

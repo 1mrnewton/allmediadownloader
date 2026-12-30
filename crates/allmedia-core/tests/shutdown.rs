@@ -27,17 +27,11 @@ const REFUSES_CHANGES: &[u8] = include_bytes!("fixtures/refuses-changes.sqlite3"
 /// A config whose database is [`REFUSES_CHANGES`].
 fn on_a_full_disk(dir: &TestDir) -> CoreConfig {
     let mut cfg = config(dir);
-    cfg.connections = 1;
+    cfg.connections = Some(1);
     let database = dir.join("amd.sqlite3");
     std::fs::write(&database, REFUSES_CHANGES).unwrap();
     cfg.database = Some(database);
     cfg
-}
-
-/// From here on the database takes changes: it now has the setting that its
-/// triggers look for.
-async fn make_room(core: &CoreHandle) {
-    core.set_max_active(3).await.unwrap();
 }
 
 fn assert_not_saved(answer: Result<(), CoreError>) {
@@ -134,7 +128,7 @@ async fn a_shutdown_saves_what_could_not_be_saved_before() {
     let cfg = on_a_full_disk(&dir);
     let core = Core::spawn(cfg.clone()).await.unwrap();
     let ended = three_ends(&core, &small, &big).await;
-    make_room(&core).await;
+    make_room(&cfg);
     let before = core.list().await.unwrap();
     core.shutdown().await.unwrap();
     drop(core);
@@ -197,7 +191,7 @@ async fn a_list_whose_items_cannot_be_saved_stays_one_job() {
     expect_failure(&core, id, FailureKind::Disk).await;
     assert_eq!(core.list().await.unwrap().len(), 1);
 
-    make_room(&core).await;
+    make_room(&cfg);
     core.resume(id).await.unwrap();
     let all_done = |jobs: &[allmedia_core::JobView]| {
         jobs.len() == 3 && jobs.iter().all(|j| j.state == JobState::Completed)
@@ -229,5 +223,47 @@ async fn the_database_is_free_when_the_shutdown_is_answered() {
         let free = lock.try_lock();
         assert!(free.is_ok(), "round {round}: {free:?}");
         drop(core);
+    }
+}
+
+/// The app is told to quit twice at once, and something else is asked for at
+/// that moment. The order in which these come to the core is another one each
+/// time; that a call can end in each of them is tested with the core's own
+/// tests, where it is forced.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_that_are_made_while_the_core_ends_all_end() {
+    /// Only a call that never ends takes so long.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let server = serve(ServerConfig::new(64 * KIB)).await;
+    let dir = temp_dir("shutdown-calls");
+    for round in 0..50 {
+        let core = Core::spawn(config(&dir)).await.unwrap();
+        let id = core.add(AddRequest::new(server.url())).await.unwrap();
+        let at_once = std::sync::Arc::new(tokio::sync::Barrier::new(7));
+        let call = |which: usize| {
+            let (core, at_once) = (core.clone(), at_once.clone());
+            let link = server.url().to_string();
+            tokio::spawn(async move {
+                at_once.wait().await;
+                match which {
+                    0 | 1 => core.shutdown().await,
+                    2 => core.list().await.map(drop),
+                    3 => core.inspect(&link).await.map(drop),
+                    4 => core.remove(id, true).await.map(drop),
+                    5 => core.add(AddRequest::new(link)).await.map(drop),
+                    _ => core.pause_all().await,
+                }
+            })
+        };
+        for (which, call) in (0..7).map(call).collect::<Vec<_>>().into_iter().enumerate() {
+            let ended = tokio::time::timeout(LIMIT, call).await;
+            let ended = ended.unwrap_or_else(|_| panic!("round {round}: call {which} never ends"));
+            let ended = ended.unwrap();
+            if which < 2 {
+                let is_known = matches!(ended, Ok(()) | Err(CoreError::Shutdown));
+                assert!(is_known, "round {round}: {ended:?}");
+            }
+        }
+        assert!(matches!(core.list().await, Err(CoreError::Shutdown)));
     }
 }

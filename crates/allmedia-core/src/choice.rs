@@ -12,7 +12,12 @@ use allmedia_extract::{
 };
 use tokio::sync::Mutex;
 
-use crate::{Failure, Inspection, media::Media, pick::Playlists};
+use crate::{
+    Failure, Inspection, Offers,
+    list::empty,
+    media::{Look, Media},
+    pick::Playlists,
+};
 
 /// How long an extraction is good to choose from. The links in it expire
 /// and the list may change, so an older one is made again.
@@ -28,6 +33,14 @@ struct Seen {
     fresh_until: Instant,
 }
 
+/// The answer of a look at a link.
+pub(crate) struct Found<T> {
+    pub(crate) what: T,
+    /// A server was asked for it now. `false` for what was here already,
+    /// which says nothing about the network.
+    pub(crate) was_asked: bool,
+}
+
 /// What there is to choose from.
 #[derive(Clone)]
 pub(crate) enum Offering {
@@ -39,6 +52,8 @@ pub(crate) enum Offering {
     },
     /// The items of a list.
     List(Arc<Playlist>),
+    /// Nothing: the link led to something else before, and now to a file.
+    File(Arc<Inspection>),
 }
 
 impl Seen {
@@ -74,43 +89,100 @@ impl Offer {
     }
 
     /// What there is to choose, from memory or, when that is empty or too
-    /// old, from another look at `link`. Callers that come while one is
-    /// looking wait for its answer instead of asking the site again.
+    /// old, from another look at `link`. An error is why there is nothing to
+    /// choose from any more.
     pub(crate) async fn inspect(
         &self,
         media: &Media,
         engine: &Engine,
         link: SourceRequest,
         selector: &Selector,
-    ) -> Result<Inspection, Failure> {
+    ) -> Result<Found<Inspection>, Failure> {
         let mut seen = self.0.lock().await;
-        if let Some(seen) = seen.as_mut().filter(|s| Instant::now() < s.fresh_until) {
-            return Ok(match &mut seen.what {
-                Offering::Media { info, playlists } => {
-                    let pick = media.pick(info, playlists, &link, selector).await;
-                    let info = Box::new(MediaInfo::clone(info));
-                    Inspection::Media { info, pick }
-                }
-                Offering::List(list) => Inspection::Playlist(Playlist::clone(list)),
-            });
-        }
-        let mut playlists = Playlists::default();
-        let looked = media
-            .inspect(engine, link, &mut playlists, selector)
-            .await?;
-        let what = match &looked {
-            Inspection::Media { info, .. } => Some(Offering::Media {
-                info: Arc::new(MediaInfo::clone(info)),
-                playlists,
-            }),
-            Inspection::Playlist(list) => Some(Offering::List(Arc::new(list.clone()))),
-            _ => None,
+        let seen = refreshed(&mut seen, media, engine, &link).await?;
+        let was_asked = seen.was_asked;
+        let what = match seen.what {
+            Offering::Media { info, playlists } => {
+                let pick = media.pick(info, playlists, &link, selector).await;
+                let info = Box::new(MediaInfo::clone(info));
+                Inspection::Media { info, pick }
+            }
+            Offering::List(list) => Inspection::Playlist(Playlist::clone(list)),
+            Offering::File(file) => Inspection::clone(file),
         };
-        if let Some(what) = what {
-            *seen = Some(Seen::now(what));
-        }
-        Ok(looked)
+        Ok(Found { what, was_asked })
     }
+
+    /// The same with a word about each of `selectors` and every format. What
+    /// it finds out for that is kept, so that a choice is judged by it.
+    pub(crate) async fn offers(
+        &self,
+        media: &Media,
+        engine: &Engine,
+        link: SourceRequest,
+        selectors: &[Selector],
+    ) -> Result<Found<Offers>, Failure> {
+        let mut seen = self.0.lock().await;
+        let seen = refreshed(&mut seen, media, engine, &link).await?;
+        let was_asked = seen.was_asked;
+        let what = match seen.what {
+            Offering::Media { info, playlists } => {
+                let (qualities, formats) = media.offers(info, playlists, &link, selectors).await;
+                Offers::Media {
+                    info: Box::new(MediaInfo::clone(info)),
+                    qualities,
+                    formats,
+                }
+            }
+            Offering::List(list) => Offers::Playlist(Playlist::clone(list)),
+            Offering::File(_) => Offers::File,
+        };
+        Ok(Found { what, was_asked })
+    }
+
+    /// Whether these share what they hold.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What was `seen`, or, when that is nothing or too old, what another look at
+/// `link` finds. Callers that come while one is looking wait for its answer
+/// instead of asking the site again: it holds the lock on `seen`.
+async fn refreshed<'a>(
+    seen: &'a mut Option<Seen>,
+    media: &Media,
+    engine: &Engine,
+    link: &SourceRequest,
+) -> Result<Found<&'a mut Offering>, Failure> {
+    let fresh = seen.take_if(|seen| Instant::now() < seen.fresh_until);
+    let was_asked = fresh.is_none();
+    let fresh = match fresh {
+        Some(fresh) => fresh,
+        None => Seen::now(look(media, engine, link).await?),
+    };
+    let what = &mut seen.insert(fresh).what;
+    if let Offering::Media { playlists, .. } = what {
+        playlists.reach_again();
+    }
+    Ok(Found { what, was_asked })
+}
+
+/// Fails with what a run of the job would fail with that finds nothing to ask
+/// about.
+async fn look(media: &Media, engine: &Engine, link: &SourceRequest) -> Result<Offering, Failure> {
+    Ok(match media.look(engine, link.clone()).await? {
+        Look::Media(info) => {
+            media.can_choose(&info).await?;
+            Offering::Media {
+                info: Arc::new(*info),
+                playlists: Playlists::default(),
+            }
+        }
+        Look::Other(Inspection::Playlist(list)) if list.entries.is_empty() => return Err(empty()),
+        Look::Other(Inspection::Playlist(list)) => Offering::List(Arc::new(list)),
+        Look::Other(file) => Offering::File(Arc::new(file)),
+    })
 }
 
 #[cfg(test)]
@@ -120,12 +192,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use allmedia_extract::{
-        BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry, types::Headers,
+        BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry,
+        types::{Format, FormatKind, Headers, Protocol},
     };
+    use allmedia_media_ffmpeg::Discovery;
     use allmedia_net::{Net, NetConfig, Url};
 
     use super::*;
-    use crate::{CoreConfig, tools::Tools};
+    use crate::{live::Sites, tools::Tools};
 
     /// A site whose media is titled after the number of the visit.
     #[derive(Clone, Default)]
@@ -142,7 +216,24 @@ mod tests {
             timestamp: None,
             duration_ms: None,
             thumbnails: vec![],
-            formats: vec![],
+            formats: vec![Format {
+                id: "file".into(),
+                kind: FormatKind::Muxed,
+                protocol: Protocol::Http,
+                url: url.join("/1.mp4").unwrap(),
+                track: None,
+                ext: "mp4".into(),
+                vcodec: None,
+                acodec: None,
+                width: None,
+                height: None,
+                fps: None,
+                tbr_kbps: None,
+                filesize: None,
+                language: None,
+                note: None,
+                http_headers: Headers::new(),
+            }],
             subtitles: vec![],
             http_headers: Headers::new(),
             drm: false,
@@ -177,25 +268,30 @@ mod tests {
         let mut registry = Registry::new();
         registry.add(site.clone());
         let engine = Engine::new(net.clone());
-        let tools = Tools::new(engine.clone(), net.clone(), &CoreConfig::new("unused"));
-        let media = Media::new(ExtractCx::new(net), registry, "b", tools).unwrap();
+        let tools = Tools::new(engine.clone(), net.clone(), None, Discovery::new(), None);
+        let sites = Sites::fixed(ExtractCx::new(net), registry);
+        let media = Media::new(sites, Selector::parse("b").unwrap(), tools);
         let url = Url::parse("https://site.example/watch/1").unwrap();
         let selector = Selector::parse("b").unwrap();
+        // The title, and whether the site was asked for it.
         let title = async |offer: &Offer| {
             let link = SourceRequest::new(url.clone());
-            match offer.inspect(&media, &engine, link, &selector).await {
-                Ok(Inspection::Media { info, .. }) => info.title,
+            let found = offer.inspect(&media, &engine, link, &selector).await;
+            let Found { what, was_asked } = found.unwrap();
+            match what {
+                Inspection::Media { info, .. } => (info.title, was_asked),
                 other => panic!("{other:?}"),
             }
         };
+        let visit = |n: usize, was_asked: bool| (format!("visit {n}"), was_asked);
 
         let offer = Offer::media(info(&url, 0));
-        assert_eq!(title(&offer).await, "visit 0", "from memory");
+        assert_eq!(title(&offer).await, visit(0, false), "from memory");
         offer.0.lock().await.as_mut().unwrap().fresh_until = Instant::now();
         // Two ask at once: the site is asked once.
-        let (a, b) = tokio::join!(title(&offer), title(&offer));
-        assert_eq!((a.as_str(), b.as_str()), ("visit 1", "visit 1"));
-        assert_eq!(title(&offer).await, "visit 1", "kept for the next");
+        let both = tokio::join!(title(&offer), title(&offer));
+        assert_eq!(both, (visit(1, true), visit(1, false)));
+        assert_eq!(title(&offer).await, visit(1, false), "kept for the next");
         let Some(Offering::Media { info: seen, .. }) = offer.last_seen() else {
             panic!("nothing seen");
         };
@@ -204,6 +300,6 @@ mod tests {
         // After a restart there is nothing in memory.
         let offer = Offer::default();
         assert!(offer.last_seen().is_none());
-        assert_eq!(title(&offer).await, "visit 2");
+        assert_eq!(title(&offer).await, visit(2, true));
     }
 }

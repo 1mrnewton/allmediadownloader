@@ -33,7 +33,7 @@ async fn media_comes_with_the_format_a_download_takes() {
     let mut cfg = config(&dir);
     cfg.extractors = site.registry();
     // The app's own choice, not the best: the answer must follow it.
-    cfg.format = "b[height<=360]".into();
+    cfg.format = Some("b[height<=360]".into());
     let core = Core::spawn(cfg).await.unwrap();
     let mut events = core.subscribe();
     let link = format!("{}/watch/1", server.base);
@@ -225,9 +225,16 @@ async fn a_link_that_cannot_be_looked_at_fails_with_its_kind() {
         let refused = core.add(AddRequest::new(bad)).await;
         assert!(matches!(refused, Err(CoreError::InvalidUrl(_))), "{bad}");
     }
+    // There is no page behind it. It can be added, if it names a torrent.
+    let magnet = " MAGNET:?xt=urn:btih:abc ";
+    let refused = core.inspect(magnet).await;
+    assert!(matches!(
+        refused,
+        Err(CoreError::UnsupportedLink { scheme: "magnet" })
+    ));
+    let refused = core.add(AddRequest::new(magnet)).await;
+    assert!(matches!(refused, Err(CoreError::InvalidUrl(_))));
     for (link, kind) in [
-        ("magnet:?xt=urn:btih:abc", "magnet"),
-        (" MAGNET:?xt=urn:btih:abc ", "magnet"),
         ("ftp://x.test/a", "ftp"),
         ("ftps://bob:hunter2@x.test/a", "ftps"),
     ] {

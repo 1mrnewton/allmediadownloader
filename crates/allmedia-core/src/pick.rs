@@ -8,10 +8,10 @@ use allmedia_extract::{
 };
 use allmedia_media::Container;
 use allmedia_net::Url;
-use allmedia_stream::dash::DashManifest;
+use allmedia_stream::{StreamError, dash::DashManifest};
 
 use crate::{
-    CoreError, Failure, FailureKind, FormatPick,
+    CoreError, Failure, FailureKind, FormatOffer, FormatPick,
     tools::{Kit, PartShape},
 };
 
@@ -31,6 +31,13 @@ pub(crate) enum Pieces {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Playlists {
     read: Vec<Playlist>,
+    /// The formats whose playlist can't be read for now, by their ids, and
+    /// why. They can't be had until the next look, but nothing else is taken
+    /// in their place: that would be for good.
+    out_of_reach: Vec<(String, Failure)>,
+    /// The formats whose own playlist failed at an earlier look, by their
+    /// ids. At the next one the others come first.
+    failed_before: Vec<String>,
     manifests: Vec<(Url, DashManifest)>,
 }
 
@@ -42,8 +49,10 @@ struct Playlist {
     pieces: Pieces,
 }
 
-/// After this many HLS playlists the rest are taken to be like the last one.
-const ENOUGH: usize = 3;
+/// After this many HLS playlists that tell the same, another one is taken to be
+/// like them if that means that it can be had. And after this many failures a
+/// server is left alone.
+pub(crate) const ENOUGH: usize = 3;
 
 impl Playlists {
     pub(crate) fn add(&mut self, format: &Format, pieces: Pieces) {
@@ -75,33 +84,81 @@ impl Playlists {
 
     /// Whether this format is a stream whose playlist has not been read.
     pub(crate) fn lack(&self, format: &Format) -> bool {
-        format.protocol != Protocol::Http && !self.read.iter().any(|read| read.id == format.id)
+        format.protocol != Protocol::Http
+            && !self.read.iter().any(|read| read.id == format.id)
+            && self.why_out_of_reach(format).is_none()
+    }
+
+    /// Notes that the playlist of `format` can't be read for now.
+    pub(crate) fn put_out_of_reach(&mut self, format: &Format, why: Failure) {
+        self.out_of_reach.push((format.id.clone(), why));
+    }
+
+    /// Notes that it was the playlist of `format` itself that failed, or the
+    /// manifest it is in, and not that of another on its server.
+    pub(crate) fn note_failure(&mut self, format: &Format) {
+        if !self.has_failed(format) {
+            self.failed_before.push(format.id.clone());
+        }
+    }
+
+    /// Whether its own playlist has failed at this look or an earlier one.
+    pub(crate) fn has_failed(&self, format: &Format) -> bool {
+        self.failed_before.contains(&format.id)
+    }
+
+    /// Forgets what could not be read, so that it is tried again.
+    pub(crate) fn reach_again(&mut self) {
+        self.out_of_reach.clear();
+    }
+
+    pub(crate) fn why_out_of_reach(&self, format: &Format) -> Option<&Failure> {
+        let mut noted = self.out_of_reach.iter();
+        noted.find(|(id, _)| *id == format.id).map(|(_, why)| why)
     }
 
     /// `format` as a part of a download, by what is known about it.
     pub(crate) fn shape(&self, format: &Format) -> PartShape {
-        match self.pieces_of(format) {
-            Some(Pieces::In(container)) => PartShape::of(format, container),
+        match self.told(format) {
+            Some(Pieces::In(container)) => PartShape::of(format, *container),
             _ => PartShape::of(format, None),
         }
     }
 
-    /// What is known about the pieces of `format`. The HLS playlists of one
-    /// media are all made by the same program, so a few of them tell for the
-    /// rest, and a site is not asked for dozens. A manifest tells about all
-    /// of its own formats, and nothing about another manifest.
-    fn pieces_of(&self, format: &Format) -> Option<Pieces> {
-        if let Some(read) = self.read.iter().find(|read| read.id == format.id) {
-            return Some(read.pieces.clone());
-        }
+    /// What the playlist of `format` told about its pieces, if it has been
+    /// read.
+    fn told(&self, format: &Format) -> Option<&Pieces> {
+        let mut read = self.read.iter();
+        read.find(|read| read.id == format.id)
+            .map(|read| &read.pieces)
+    }
+
+    /// The container that the pieces of `format` are taken to be in as long
+    /// as its own playlist has not been read. The HLS playlists of one media
+    /// are nearly always made by the same program, so when a few of them tell
+    /// the same, a site is not asked for dozens.
+    ///
+    /// This is a guess, and good for a yes only: no format is refused, or
+    /// passed over, for what others are ([`Offered::unsure`]). A manifest
+    /// tells about all of its own formats, and nothing about another one.
+    fn guess(&self, format: &Format) -> Option<Option<Container>> {
         if format.protocol != Protocol::Hls {
             return None;
         }
         let has_video = format.kind.has_video();
-        let mut alike = (self.read.iter().rev())
+        let mut alike = (self.read.iter())
             .filter(|read| read.protocol == Protocol::Hls && read.has_video == has_video);
-        let last = alike.next()?;
-        (alike.count() + 1 >= ENOUGH).then(|| last.pieces.clone())
+        let Pieces::In(container) = &alike.next()?.pieces else {
+            return None;
+        };
+        let mut count = 1;
+        for read in alike {
+            if read.pieces != Pieces::In(*container) {
+                return None;
+            }
+            count += 1;
+        }
+        (count >= ENOUGH).then_some(*container)
     }
 }
 
@@ -195,26 +252,50 @@ impl<'a, 'k> Offered<'a, 'k> {
 
     /// The download of these formats, first the picture and then the sound,
     /// or why it cannot be had.
+    fn take(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
+        self.is_over(&formats)?;
+        let pick = self.join(formats)?;
+        self.is_in_reach(&pick.formats)?;
+        Ok(pick)
+    }
+
+    /// Nothing can be had of a stream while it is live.
+    fn is_over(&self, formats: &[&Format]) -> Result<(), Failure> {
+        let has_stream = formats.iter().any(|f| f.protocol != Protocol::Http);
+        if self.info.is_live && has_stream {
+            return Err(StreamError::Live.into());
+        }
+        Ok(())
+    }
+
+    /// `Err` if the playlist of one of these could not be read just now.
+    fn is_in_reach(&self, formats: &[&Format]) -> Result<(), Failure> {
+        let mut whys = formats.iter().map(|f| self.playlists.why_out_of_reach(f));
+        whys.find_map(Option::<&Failure>::cloned)
+            .map_or(Ok(()), Err)
+    }
+
+    /// These formats as one download, if a backend can make it, whatever
+    /// stands in the way at the moment.
     ///
     /// A file is always one. A stream, and a picture with its sound, need a
     /// media backend that makes one file of them. As long as the playlist of
     /// a stream has not been read, its pieces are taken to be what a backend
-    /// can use.
-    fn take(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
+    /// can use, whatever others on the page are.
+    fn join(&self, formats: Vec<&'a Format>) -> Result<Pick<'a>, Failure> {
         let mut shapes = Vec::with_capacity(formats.len());
         let mut hopeful = Vec::with_capacity(formats.len());
         for format in &formats {
             if is_whole_manifest(format) {
                 return Err(whole_manifest());
             }
-            let pieces = match format.protocol {
-                Protocol::Http => None,
-                _ => self.playlists.pieces_of(format),
-            };
-            let (known, hoped) = match pieces {
-                Some(Pieces::No(why)) => return Err(why),
-                Some(Pieces::In(container)) => (container, container),
-                None => (None, Some(hoped_for(format))),
+            let (known, hoped) = match self.playlists.told(format) {
+                Some(Pieces::No(why)) => return Err(why.clone()),
+                Some(Pieces::In(container)) => (*container, *container),
+                None => (
+                    self.playlists.guess(format).flatten(),
+                    Some(hoped_for(format)),
+                ),
             };
             shapes.push(PartShape::of(format, known));
             hopeful.push(PartShape::of(format, hoped));
@@ -228,6 +309,30 @@ impl<'a, 'k> Offered<'a, 'k> {
             }
         };
         Ok(Pick { formats, container })
+    }
+
+    /// A stream that `pick` takes only in the hope that its pieces can be
+    /// used: its playlist has not been read, and what others told is not
+    /// enough to say so.
+    pub(crate) fn unsure(&self, pick: &FormatPick) -> Option<&'a Format> {
+        let formats = self.by_ids(&pick.ids)?;
+        let unread = |f: &&&Format| self.playlists.lack(f);
+        let first = formats.iter().find(unread)?;
+        let mut shapes = Vec::with_capacity(formats.len());
+        for format in &formats {
+            let container = match self.playlists.told(format) {
+                Some(Pieces::In(container)) => *container,
+                Some(Pieces::No(_)) => None,
+                None if format.protocol == Protocol::Http => None,
+                None => match self.playlists.guess(format) {
+                    Some(container) => container,
+                    None if self.playlists.lack(format) => return Some(format),
+                    None => None,
+                },
+            };
+            shapes.push(PartShape::of(format, container));
+        }
+        self.ask(shapes).is_none().then_some(*first)
     }
 
     fn ask(&self, mut shapes: Vec<PartShape>) -> Option<Container> {
@@ -285,6 +390,47 @@ impl<'a, 'k> Offered<'a, 'k> {
             .map_err(CoreError::Failed)
     }
 
+    /// What there is to say about one of the formats before it is chosen.
+    /// [`Offered::chosen`] says the same of these ids.
+    pub(crate) fn offer(&self, format: &Format) -> FormatOffer {
+        let of = |ids: Vec<String>| {
+            let label = String::new();
+            self.same(&FormatPick { ids, label })
+                .map(|pick| pick.summary())
+        };
+        let with = |sound| of(vec![format.id.clone(), sound]);
+        FormatOffer {
+            alone: of(vec![format.id.clone()]),
+            with_sound: self.sound_for(format).map(|sound| sound.and_then(with)),
+        }
+    }
+
+    /// The best sound that `video` can be joined with, by its id, or why
+    /// there is none that goes with it. `None` for a format that is no silent
+    /// video, or if the media has no sound on its own.
+    fn sound_for(&self, video: &Format) -> Option<Result<String, Failure>> {
+        if video.kind != FormatKind::VideoOnly {
+            return None;
+        }
+        let best = Selector::parse("ba").ok()?;
+        let mut left: Vec<Format> = (self.info.formats.iter())
+            .filter(|f| f.kind == FormatKind::AudioOnly)
+            .cloned()
+            .collect();
+        let mut why = None;
+        while let Some(ids) = selected(&best, &left, self.info.duration_ms) {
+            let sound = ids.first()?;
+            match self.join(self.by_ids(&[video.id.clone(), sound.clone()])?) {
+                Ok(_) => return Some(Ok(sound.clone())),
+                Err(no) => {
+                    why.get_or_insert(no);
+                }
+            }
+            left.retain(|f| f.id != *sound);
+        }
+        why.map(Err)
+    }
+
     /// What `selector` downloads. The job path and [`crate::CoreHandle::inspect`]
     /// both choose here, so what a UI shows before a download is what the
     /// download takes.
@@ -304,6 +450,8 @@ impl<'a, 'k> Offered<'a, 'k> {
     /// - A media with no sound anywhere (a GIF post, a silent clip) is whole
     ///   in each of its videos, so a selector that asks for one with sound
     ///   gets the video it would have picked.
+    /// - A media with no picture anywhere (a song, a podcast) is whole in each
+    ///   of its sounds in the same way.
     /// - A sound-only format is not taken in place of a video that exists
     ///   but cannot be had. A selector that asks for sound alone still gets
     ///   it.
@@ -312,12 +460,20 @@ impl<'a, 'k> Offered<'a, 'k> {
     ///   still gets it.
     /// - When nothing is left, the failure is why the first choice could not
     ///   be had: [`FailureKind::NeedsFfmpeg`] where ffmpeg would do it.
+    /// - What can't be had only for now, a live stream or one whose server
+    ///   doesn't answer, is a failure. Another format would be for good.
     pub(crate) fn pick(&self, selector: &Selector) -> Result<Pick<'a>, Failure> {
         self.can_choose()?;
         let offered = &self.info.formats;
         let duration = self.info.duration_ms;
         let has_sound = offered.iter().any(|f| f.kind.has_audio());
         let has_video = offered.iter().any(|f| f.kind.has_video());
+        // What the media is whole in, if there is nothing else.
+        let alone = if has_video {
+            FormatKind::VideoOnly
+        } else {
+            FormatKind::AudioOnly
+        };
 
         let mut left: Vec<Format> = offered
             .iter()
@@ -327,13 +483,13 @@ impl<'a, 'k> Offered<'a, 'k> {
         let mut why = None;
         let pick = loop {
             let mut ids = selected(selector, &left, duration);
-            if ids.is_none() && !has_sound {
-                ids = selected(selector, &as_whole_files(&left), duration);
+            if ids.is_none() && !(has_sound && has_video) {
+                ids = selected(selector, &as_whole_files(&left, alone), duration);
             }
             let Some(formats) = ids.and_then(|ids| self.by_ids(&ids)) else {
                 break None;
             };
-            match self.take(formats.clone()) {
+            match self.join(formats.clone()) {
                 Ok(pick) => break Some(pick),
                 Err(no) => {
                     why.get_or_insert(no);
@@ -345,7 +501,7 @@ impl<'a, 'k> Offered<'a, 'k> {
         // What the selector would take if everything could be had: with the
         // formats as they are, and with every video counted as whole.
         let as_is = selected(selector, offered, duration).and_then(|ids| self.by_ids(&ids));
-        let as_whole = selected(selector, &as_whole_files(offered), duration)
+        let as_whole = selected(selector, &as_whole_files(offered, alone), duration)
             .and_then(|ids| self.by_ids(&ids));
         let only = |wanted: &Option<Vec<&Format>>, kind| matches!(wanted.as_deref(), Some([f]) if f.kind == kind);
         let out_of_reach = || {
@@ -380,6 +536,8 @@ impl<'a, 'k> Offered<'a, 'k> {
                 return Err(out_of_reach());
             }
         }
+        self.is_over(&pick.formats)?;
+        self.is_in_reach(&pick.formats)?;
         Ok(pick)
     }
 
@@ -394,7 +552,7 @@ impl<'a, 'k> Offered<'a, 'k> {
         let goes_with = |sound: &Format| {
             let ids = [video.id.clone(), sound.id.clone()];
             self.by_ids(&ids)
-                .is_some_and(|formats| self.take(formats).is_ok())
+                .is_some_and(|formats| self.join(formats).is_ok())
         };
         let sounds = |f: &Format| f.kind == FormatKind::AudioOnly;
         if left.iter().any(|f| sounds(f) && goes_with(f)) {
@@ -464,11 +622,12 @@ fn selected(
     })
 }
 
-/// `formats` with every video-only one counted as a file with sound.
-fn as_whole_files(formats: &[Format]) -> Vec<Format> {
+/// `formats` with every one of `kind` counted as a file with picture and
+/// sound.
+fn as_whole_files(formats: &[Format], kind: FormatKind) -> Vec<Format> {
     let mut formats = formats.to_vec();
     for format in &mut formats {
-        if format.kind == FormatKind::VideoOnly {
+        if format.kind == kind {
             format.kind = FormatKind::Muxed;
         }
     }
@@ -698,6 +857,145 @@ mod tests {
         assert_eq!(picked(&page, "ba"), Err(FailureKind::Other));
     }
 
+    /// The core's default and the preset "Best" are two texts, and one choice.
+    #[test]
+    fn the_best_is_the_same_by_either_name() {
+        let webm = |id: &str, height| codec(video(id, height), "webm", "vp9");
+        let opus = |id: &str| codec(sound(id), "webm", "opus");
+        let stream = |id: &str, height| hls(id, FormatKind::Muxed, Some(height));
+        let silent = |id: &str, height| hls(id, FormatKind::VideoOnly, Some(height));
+        let track = |id: &str, kind, height| Format {
+            track: Some(id.into()),
+            ..format(id, kind, Protocol::Dash, height)
+        };
+        let (bv, ba) = (FormatKind::VideoOnly, FormatKind::AudioOnly);
+        let mut protected = info(vec![file("720", 720)]);
+        protected.drm = true;
+
+        // What is on the page, and what is taken of it without ffmpeg and
+        // with it.
+        let needs = Err(FailureKind::NeedsFfmpeg);
+        for (what, page, without, with) in [
+            (
+                "one file",
+                info(vec![file("360", 360), file("720", 720)]),
+                Ok("720"),
+                Ok("720"),
+            ),
+            (
+                "a pair and a file",
+                info(vec![file("360", 360), video("v", 1080), sound("a")]),
+                Ok("v+a"),
+                Ok("v+a"),
+            ),
+            (
+                "a pair for ffmpeg and a file",
+                info(vec![file("360", 360), webm("v", 1080), opus("a")]),
+                Ok("360"),
+                Ok("v+a"),
+            ),
+            (
+                "a pair for ffmpeg",
+                info(vec![webm("v", 1080), opus("a")]),
+                needs,
+                Ok("v+a"),
+            ),
+            (
+                "no sound",
+                info(vec![video("v360", 360), video("v720", 720)]),
+                Ok("v720"),
+                Ok("v720"),
+            ),
+            ("sound only", info(vec![sound("a")]), Ok("a"), Ok("a")),
+            (
+                "a stream",
+                info(vec![stream("s360", 360), stream("s720", 720)]),
+                Ok("s720"),
+                Ok("s720"),
+            ),
+            (
+                "a stream in two parts",
+                info(vec![silent("sv", 720), hls("sa", ba, None)]),
+                Ok("sv+sa"),
+                Ok("sv+sa"),
+            ),
+            (
+                "a stream without sound",
+                info(vec![silent("sv", 720)]),
+                Ok("sv"),
+                Ok("sv"),
+            ),
+            (
+                "a stream of sound",
+                info(vec![hls("sa", ba, None)]),
+                Ok("sa"),
+                Ok("sa"),
+            ),
+            (
+                "a manifest",
+                info(vec![track("tv", bv, Some(720)), track("ta", ba, None)]),
+                Ok("tv+ta"),
+                Ok("tv+ta"),
+            ),
+            (
+                "a manifest of sound",
+                info(vec![track("ta", ba, None)]),
+                Ok("ta"),
+                Ok("ta"),
+            ),
+            (
+                "a whole manifest",
+                info(vec![whole("d")]),
+                Err(FailureKind::NeedsStreams),
+                Err(FailureKind::NeedsStreams),
+            ),
+            (
+                "protected",
+                protected,
+                Err(FailureKind::Drm),
+                Err(FailureKind::Drm),
+            ),
+            (
+                "nothing",
+                info(vec![]),
+                Err(FailureKind::NoMedia),
+                Err(FailureKind::NoMedia),
+            ),
+        ] {
+            for (ffmpeg, expected) in [(false, without), (true, with)] {
+                let expected = expected.map(str::to_owned);
+                for selector in [DEFAULT_FORMAT, &Preset::Best.selector()] {
+                    let taken = picked_with(&page, selector, ffmpeg, &Playlists::default());
+                    assert_eq!(taken, expected, "{what}, {selector}, ffmpeg: {ffmpeg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_quality_takes_the_sound_of_a_media_without_a_picture() {
+        let page = info(vec![sound("low"), sound("high")]);
+        for selector in [
+            DEFAULT_FORMAT.to_owned(),
+            DEFAULT_SELECTOR.to_owned(),
+            Preset::MaxHeight(480).selector(),
+            Preset::Compatible.selector(),
+            Preset::Audio.selector(),
+        ] {
+            assert!(picked(&page, &selector).is_ok(), "{selector}");
+        }
+        // Who asks for a picture is not given a song.
+        assert_eq!(picked(&page, "bv"), Err(FailureKind::Other));
+        // One that cannot be had says why.
+        let page = info(vec![codec(
+            hls("a", FormatKind::AudioOnly, None),
+            "webm",
+            "opus",
+        )]);
+        let alike = [DEFAULT_FORMAT, DEFAULT_SELECTOR].map(|selector| picked(&page, selector));
+        assert_eq!(alike[0], alike[1]);
+    }
+
     #[test]
     fn audio_alone_downloads_as_audio() {
         let page = info(vec![sound("low"), sound("high")]);
@@ -748,23 +1046,50 @@ mod tests {
     }
 
     #[test]
-    fn a_few_playlists_tell_for_the_rest() {
+    fn a_few_playlists_that_agree_tell_for_the_rest() {
         let formats: Vec<Format> = (1..=20)
             .map(|n| hls(&n.to_string(), FormatKind::Muxed, Some(n * 10)))
             .collect();
-        let mut playlists = Playlists::default();
         let ts = Pieces::In(Some(Container::Ts));
-        for format in &formats[..2] {
-            playlists.add(format, ts.clone());
-            assert_eq!(playlists.pieces_of(&formats[19]), None);
+        let mp4 = Pieces::In(Some(Container::Mp4));
+        let protected = Pieces::No(ExtractError::Drm.into());
+        let read = |pieces: &[&Pieces]| {
+            let mut playlists = Playlists::default();
+            for (format, pieces) in formats.iter().zip(pieces) {
+                playlists.add(format, Pieces::clone(pieces));
+            }
+            playlists
+        };
+        for (pieces, guess) in [
+            (vec![&ts, &ts], None),
+            (vec![&ts, &ts, &ts], Some(Some(Container::Ts))),
+            (vec![&mp4, &ts, &ts, &ts], None),
+            (vec![&ts, &ts, &ts, &protected], None),
+            (vec![&protected, &protected, &protected], None),
+        ] {
+            assert_eq!(read(&pieces).guess(&formats[19]), guess, "{pieces:?}");
         }
-        playlists.add(&formats[2], ts.clone());
-        assert_eq!(playlists.pieces_of(&formats[19]), Some(ts));
+        let playlists = read(&[&ts, &ts, &ts]);
         // Of the sound they tell nothing, and it has not been read itself.
         let audio = hls("a", FormatKind::AudioOnly, None);
-        assert_eq!(playlists.pieces_of(&audio), None);
+        assert_eq!(playlists.guess(&audio), None);
         assert!(playlists.lack(&formats[19]) && !playlists.lack(&formats[0]));
         assert!(!playlists.lack(&file("f", 100)));
+
+        // What they tell is enough for a yes. For a no it is not: then the
+        // format is hoped for until its own playlist has been read.
+        let page = info(formats.clone());
+        for (ffmpeg, unsure) in [(true, None), (false, Some("20"))] {
+            let kit = Kit::of_test(ffmpeg);
+            let offered = Offered::new(&page, &kit, &playlists);
+            let pick = offered.chosen(vec!["20".into()]).unwrap();
+            let format = offered.unsure(&pick).map(|f| &*f.id);
+            assert_eq!(format, unsure, "with ffmpeg: {ffmpeg}");
+        }
+        assert_eq!(
+            picked_with(&page, DEFAULT_FORMAT, false, &playlists).unwrap(),
+            "20"
+        );
     }
 
     /// A track of the manifest `/film.mpd`.
@@ -833,11 +1158,11 @@ mod tests {
         for track in &tracks[..4] {
             playlists.add(track, Pieces::No(ExtractError::Drm.into()));
         }
-        assert_eq!(playlists.pieces_of(&tracks[4]), None);
+        assert_eq!(playlists.told(&tracks[4]), None);
         assert!(playlists.lack(&tracks[4]) && !playlists.lack(&tracks[3]));
         // Nor about HLS, of the same media.
         let stream = hls("h", picture, Some(720));
-        assert_eq!(playlists.pieces_of(&stream), None);
+        assert_eq!(playlists.told(&stream), None);
     }
 
     /// A manifest as one format, which no extractor has taken apart.

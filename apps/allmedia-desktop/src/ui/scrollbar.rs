@@ -54,9 +54,8 @@ impl Scrollbar {
     /// For a list that tracks `list`. Such a list scrolls by the plain handle
     /// inside its own, which knows the height of all rows and not only of
     /// those that are drawn. The list has no padding of its own at the top and
-    /// the bottom: gpui would count it twice, and the thumb would never come
-    /// to the end.
-    #[allow(dead_code)] // For the download list, which has no bar yet.
+    /// the bottom: gpui counts it twice, so the list would scroll on past its
+    /// last row and leave a gap there twice as high as the padding.
     pub(crate) fn of_list(list: &UniformListScrollHandle) -> Self {
         Self::new(list.0.borrow().base_handle.clone())
     }
@@ -76,7 +75,8 @@ impl Scrollbar {
         cx.notify();
     }
 
-    fn is_shown(&self) -> bool {
+    /// Whether there is a thumb, as long as there is more to see.
+    pub(crate) fn is_shown(&self) -> bool {
         self.moved || self.in_lane || self.held.is_some()
     }
 

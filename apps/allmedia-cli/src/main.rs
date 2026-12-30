@@ -12,9 +12,14 @@ mod dest;
 mod failure;
 mod get;
 mod info;
+mod items;
+mod kind;
 mod link;
 mod log;
 mod paths;
+mod record;
+mod session;
+mod several;
 mod stop;
 mod ui;
 mod wait;
@@ -34,7 +39,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             ui::message(format_args!("error: {e}\n\nRun `amd --help` for usage."));
-            return ExitCode::from(2);
+            return ExitCode::from(Stop::usage(e).code());
         }
     };
     let result = match command {
@@ -59,11 +64,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     if let Some(words) = stop.words() {
-        let why = log::bare_links(&words.why);
+        let why = ui::printable(&log::bare_links(&words.why));
         log::failed(&why);
         ui::message(format_args!("error: {why}"));
         if let Some(next) = &words.next {
-            ui::message(log::bare_links(next));
+            ui::message(ui::printable(&log::bare_links(next)));
         }
     }
     ExitCode::from(stop.code())

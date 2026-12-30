@@ -1,13 +1,16 @@
 //! The list of downloads: virtualized, with rows of one height.
 
-use gpui::{Context, Div, Pixels, Window, div, prelude::*, px, uniform_list};
+use gpui::{Context, Div, Pixels, ScrollStrategy, Window, div, prelude::*, px, uniform_list};
 
 use super::{
     MainView,
     keys::{TabPlace, TabPlaceExt},
     model::Area,
 };
-use crate::theme::{ROW_H, Theme};
+use crate::{
+    theme::{ROW_H, Theme},
+    ui::Scrollbar,
+};
 
 impl MainView {
     /// The list's place in the window. It is there with or without rows, so
@@ -30,21 +33,42 @@ impl MainView {
         if area != Area::Rows {
             return place.children(self.render_no_rows(area, window, &Theme::of(cx)));
         }
-        place.child(
-            uniform_list(
-                "downloads",
-                self.visible.len(),
-                cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                    let t = Theme::of(cx);
-                    range
-                        .filter_map(|ix| this.visible.get(ix).copied())
-                        .map(|row| this.render_row(row, &t, window, cx))
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(self.scroll.clone())
-            .flex_1(),
+        let bar = self.scrollbar.clone();
+        let rows = uniform_list(
+            "downloads",
+            self.visible.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                let t = Theme::of(cx);
+                range
+                    .filter_map(|ix| this.visible.get(ix).copied())
+                    .map(|row| this.render_row(row, &t, window, cx))
+                    .collect::<Vec<_>>()
+            }),
         )
+        .track_scroll(self.scroll.clone())
+        .on_scroll_wheel(move |_, _, cx| bar.update(cx, Scrollbar::show))
+        .size_full();
+        place.child(
+            div()
+                .debug_selector(|| "the list".into())
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(rows)
+                .child(self.scrollbar.clone()),
+        )
+    }
+
+    /// Brings the row at this place of the list into view.
+    pub(super) fn scroll_to(
+        &mut self,
+        at: usize,
+        strategy: ScrollStrategy,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll.scroll_to_item(at, strategy);
+        self.scrollbar.update(cx, Scrollbar::show);
     }
 
     /// Whether the list is scrolled further than this many rows allow: the

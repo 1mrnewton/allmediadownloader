@@ -9,20 +9,22 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{CoreError, JobId};
+use allmedia_core::{CoreError, FailureKind, JobId};
 use gpui::{
-    Context, DismissEvent, Div, Entity, SharedString, Subscription, Window, div, prelude::*,
+    Context, DismissEvent, Div, Entity, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use tracing::warn;
 
 use super::{
     MainView, each, failures,
     keys::{TabPlace, TabPlaceExt},
-    model::{Question, Row},
+    model::Question,
     words,
 };
 use crate::{
-    instance::Refused,
+    refused::Refused,
+    settings::{PathKind, Row, save_to},
+    settings_window,
     ui::{Banner, BannerKind, Button, Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
@@ -59,8 +61,7 @@ impl MainView {
     /// another process has handed to it. Whoever asked it has written the
     /// log's line.
     pub(crate) fn opened_links_refused(&mut self, refused: &Refused, cx: &mut Context<Self>) {
-        let Refused { why, texts, of } = refused;
-        self.complain(words::opened_with(texts, *of, why), cx);
+        self.complain(refused.toast(), cx);
     }
 
     // ---- questions ----------------------------------------------------------
@@ -152,7 +153,7 @@ impl MainView {
         let (core, count) = (self.core.clone(), ids.len());
         cx.spawn(async move |this, cx| {
             let removed = each(ids, "removed", async |id| {
-                core.remove(id, with_file.contains(&id)).await
+                core.remove(id, with_file.contains(&id)).await.map(drop)
             })
             .await;
             let _ = this.update(cx, |this, cx| match removed {
@@ -171,13 +172,36 @@ impl MainView {
     /// written to, the next download will fail as well, and the window says
     /// so until it is over.
     pub(super) fn note_failure(&mut self, id: JobId, cx: &mut Context<Self>) {
-        let of_folder = self.list.get(id).is_some_and(|row: &Row| {
-            let details = &row.job.details;
-            failures::is_about_folder(details.failure, &details.facts)
-        });
-        if !of_folder || self.folder_watch.is_some() {
+        let Some(row) = self.list.get(id) else {
             return;
+        };
+        let details = &row.job.details;
+        let of_folder = failures::is_about_folder(details.failure, &details.facts);
+        if details.failure == Some(FailureKind::NeedsFfmpeg) {
+            // Whatever was found before.
+            self.has_ffmpeg = false;
         }
+        if of_folder && self.folder_watch.is_none() {
+            self.watch_folder(cx);
+        }
+    }
+
+    pub(super) fn look_for_ffmpeg(&self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            // It is an error if the core is stopping.
+            if let Ok(found) = core.ffmpeg(false).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.has_ffmpeg = found.used.is_some();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Looks whether files can be saved, until they can.
+    pub(super) fn watch_folder(&mut self, cx: &mut Context<Self>) {
         let folder = self.folder.clone();
         self.folder_watch = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -203,13 +227,59 @@ impl MainView {
         }));
     }
 
+    /// Asks for a folder with the system's picker, and does `then` with the
+    /// answer: `None` if no folder was chosen. The picker is a window of its
+    /// own, and this one can be used while it is open. So the answer can come
+    /// when nobody wants it any more: whoever asks drops the task then.
+    pub(super) fn pick_folder(
+        &mut self,
+        then: impl FnOnce(&mut Self, Option<PathBuf>, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let picked = (self.pick_path.clone())(PathKind::Folder, window, cx);
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |this, cx| then(this, picked, cx));
+        })
+    }
+
+    /// Has files saved in another folder from now on. While the picker is open
+    /// there is no second one for this.
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking.is_some() {
+            return;
+        }
+        let set = |this: &mut Self, folder, cx: &mut Context<Self>| {
+            this.picking = None;
+            if let Some(folder) = folder {
+                let change = save_to(folder, &this.downloads.system);
+                this.run(cx, async move |core| core.change_setting(change).await);
+            }
+        };
+        self.picking = Some(self.pick_folder(set, window, cx));
+    }
+
     /// The one lasting matter of the whole app, under the toolbar: a problem
     /// before downloads that wait for their quality.
     pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let banner = if self.folder_blocked {
-            // It gets "Choose folder…" with the settings that can change it.
             let text = words::folder_blocked(&self.folder_name);
-            Banner::new("folder", BannerKind::Error, text)
+            // Another folder would change nothing for as long as the
+            // environment names this one. The settings say so.
+            let choose = match &self.downloads.given {
+                Some(_) => Button::new("folder-settings", "Settings…")
+                    .on_press(|_, _, cx| settings_window::open(Some(Row::SaveTo), cx)),
+                None => Button::new("choose-folder", "Choose folder…")
+                    .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
+            };
+            Banner::new("folder", BannerKind::Error, text).button(choose)
+        } else if let count @ 1.. = self.list.need_ffmpeg()
+            && !self.has_ffmpeg
+        {
+            let settings = Button::new("ffmpeg-settings", "Settings…")
+                .on_press(|_, _, cx| settings_window::open(Some(Row::Ffmpeg), cx));
+            Banner::new("ffmpeg", BannerKind::Warning, words::need_ffmpeg(count)).button(settings)
         } else {
             let waiting = self.waiting_banner()?;
             let choose = Button::new("choose-waiting", "Choose…")
@@ -232,7 +302,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// Whether a new file can be made in the folder. The way to know is to make
 /// one: rights, a full table of files and a disk that was pulled out all look
 /// different from outside.
-fn can_write(folder: &Path) -> bool {
+pub(crate) fn can_write(folder: &Path) -> bool {
     let probe: PathBuf = folder.join(format!(".allmedia-write-test-{}", process::id()));
     let made = fs::create_dir_all(folder).and_then(|()| {
         fs::OpenOptions::new()

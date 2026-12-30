@@ -28,6 +28,9 @@ pub(crate) fn parse(text: &str, command: &str, has_options: bool) -> Result<Url>
         return Err(Stop::usage("`https://` is missing in front of the link").with_next(next));
     }
     match parsed {
+        Ok(url) if url.scheme() == "magnet" => Err(Stop::usage(
+            "magnet links can't be downloaded from the command line yet",
+        )),
         // In `name:password@host` the scheme is the name.
         Ok(url) if !text.contains('@') && !text.contains("%40") => Err(Stop::usage(format!(
             "only http and https links are supported, not {}",
@@ -35,11 +38,29 @@ pub(crate) fn parse(text: &str, command: &str, has_options: bool) -> Result<Url>
         ))),
         Ok(_) => Err(Stop::usage("only http and https links are supported")),
         // The words name the part that is wrong, and never what is in it.
-        Err(e) if text.contains("://") => Err(Stop::usage(format!("the link can't be used: {e}"))),
+        Err(e) if text.contains("://") => {
+            let why = match e.to_string() {
+                _ if server(text).contains(char::is_whitespace) => {
+                    "there is a space in the name of the server".to_owned()
+                }
+                why if why.contains("domain") => "the name of the server isn't valid".to_owned(),
+                why => why,
+            };
+            Err(Stop::usage(format!("the link can't be used: {why}")))
+        }
         Err(_) => Err(Stop::usage(
             "this is no link; one starts with https:// or http://",
         )),
     }
+}
+
+/// What stands where the server's name and port belong in a text that has a
+/// `://` and is still no link.
+fn server(text: &str) -> &str {
+    let rest = text.split_once("://").map_or("", |(_, rest)| rest);
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let login = rest[..end].rfind('@').map_or(0, |at| at + 1);
+    &rest[login..end]
 }
 
 /// The link that `text` is with `https://` in front, if what it starts with
@@ -152,9 +173,30 @@ mod tests {
             assert_eq!(next, None, "{text}");
         }
         let (why, _) = refused("magnet:?xt=urn:btih:abc");
-        assert_eq!(why, "only http and https links are supported, not magnet");
+        assert_eq!(
+            why,
+            "magnet links can't be downloaded from the command line yet"
+        );
         let (why, _) = refused("http://h.test:x/v");
         assert_eq!(why, "the link can't be used: invalid port number");
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_is_named_as_what_is_wrong() {
+        const SPACE: &str = "the link can't be used: there is a space in the name of the server";
+        const NAME: &str = "the link can't be used: the name of the server isn't valid";
+        for (text, want) in [
+            ("https://exa mple.com/a.zip", SPACE),
+            ("https:// example.com/a.zip", SPACE),
+            ("https://u:t0p secret@exa mple.com:80?a", SPACE),
+            ("https://a b", SPACE),
+            // The space is somewhere else, and no fault.
+            ("https://exa%mple.com/a b.zip", NAME),
+            ("https://u:t0p secret@a<b.com/", NAME),
+            ("https://xn--a.com/", NAME),
+        ] {
+            assert_eq!(refused(text), (want.to_owned(), None), "{text}");
+        }
     }
 
     #[test]

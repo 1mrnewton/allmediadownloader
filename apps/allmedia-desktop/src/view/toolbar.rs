@@ -1,15 +1,18 @@
-//! The toolbar: the link field, the Download button and pause all or
-//! resume all.
+//! The toolbar: the link field, the Download button, pause all or resume
+//! all, and the settings.
 
-use gpui::{App, ClickEvent, Context, Div, Focusable, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    App, ClickEvent, Context, Div, Focusable, SharedString, Stateful, Window, div, prelude::*, px,
+};
 
 use super::{
     MainView,
     keys::{TabPlace, TabPlaceExt},
     model,
-    words::{self, key},
+    words::key,
 };
 use crate::{
+    settings_window,
     theme::{
         self, BORDER, BUTTON_PRIMARY_MIN_W, CONTROL_LG, FeaturesExt, R_MD, Ring, SIDEBAR_W, SP_4,
         SP_6, SP_8, SP_12, SP_16, TEXT_SM, TOOLBAR_H, TextExt, Theme,
@@ -56,7 +59,12 @@ impl MainView {
                                 }
                             })),
                     )
-                    .child(self.render_pause_all(cx)),
+                    .child(self.render_pause_all(cx))
+                    .child(
+                        IconButton::new("settings", "settings", "Settings")
+                            .shortcut(key::SETTINGS)
+                            .on_press(|_, _, cx| settings_window::open(None, cx)),
+                    ),
             )
     }
 
@@ -72,7 +80,7 @@ impl MainView {
         let focused = focus.is_focused(window) && window.is_window_active();
         let text = self.input.read(cx).text();
         let (filled, is_link) = (!text.is_empty(), model::looks_like_link(text));
-        let refused = self.refused_text(cx).is_some();
+        let refused = self.refusal(cx).is_some();
         let strong = t.border_strong;
         self.link_field_actions(div().id("link-field"), cx)
             .debug_selector(|| "link field".to_owned())
@@ -142,34 +150,46 @@ impl MainView {
             })
     }
 
-    /// The text the core refused as a link, while the field still holds it.
-    fn refused_text(&self, cx: &App) -> Option<&str> {
-        let refused = self.not_a_link.as_deref()?;
-        (refused == self.input.read(cx).text()).then_some(refused)
+    /// What is wrong with the text in the field, while it holds what the core
+    /// refused.
+    fn refusal(&self, cx: &App) -> Option<SharedString> {
+        let refused = self.not_a_link.as_ref()?;
+        (refused.text == self.input.read(cx).text()).then(|| refused.why.clone())
     }
 
     /// The message under the link field while it holds text that can't be
     /// downloaded: 4 px under the field, left edges in line, over the list.
+    /// In a small window it takes a second line.
     pub(super) fn render_link_message(&self, t: &Theme, cx: &App) -> Option<Div> {
-        let message = words::refused_link(self.refused_text(cx)?);
+        let message = self.refusal(cx)?;
+        let mark = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(TEXT_SM.line))
+            .child(ui::mark("mark-failed", t.state_failed));
+        let text = div()
+            .min_w_0()
+            .text(TEXT_SM)
+            .text_color(t.text_primary)
+            .child(message);
+        let message = ui::floating(R_MD, t)
+            .debug_selector(|| "link message".to_owned())
+            .min_w_0()
+            .flex()
+            .gap(px(SP_6))
+            .px(px(SP_8))
+            .py(px(SP_6))
+            .child(mark)
+            .child(text);
         Some(
-            ui::floating(R_MD, t)
-                .debug_selector(|| "link message".to_owned())
+            div()
                 .absolute()
                 .left(px(SIDEBAR_W + SP_16))
+                .right(px(SP_16))
                 .top(px((TOOLBAR_H - CONTROL_LG) / 2. + CONTROL_LG + SP_4))
                 .flex()
-                .items_center()
-                .gap(px(SP_6))
-                .px(px(SP_8))
-                .py(px(SP_6))
-                .child(ui::mark("mark-failed", t.state_failed))
-                .child(
-                    div()
-                        .text(TEXT_SM)
-                        .text_color(t.text_primary)
-                        .child(message),
-                ),
+                .child(message),
         )
     }
 

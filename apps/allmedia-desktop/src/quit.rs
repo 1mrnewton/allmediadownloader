@@ -179,7 +179,7 @@ mod tests {
             ..ServerConfig::new(LEN)
         }));
         let folders = Folders::new("quit");
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         let mut events = core.subscribe();
         wait_for(core.add(AddRequest::new(server.url())), PATIENCE)
             .unwrap()
@@ -204,7 +204,7 @@ mod tests {
         // The app starts again.
         server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
         let ranges_before = server.state.range_log.lock().unwrap().len();
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         let found = only_job(&core);
         assert!(!matches!(found.state, JobState::Paused), "{found:?}");
         let kept = usize::try_from(found.downloaded).unwrap();
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn two_ways_out_at_once_share_one_save() {
         let folders = Folders::new("twice");
-        let last_save = LastSave::new(start_core(&folders.0).unwrap(), QUIT_WAIT);
+        let last_save = LastSave::new(start_core(&folders.0.paths()).unwrap(), QUIT_WAIT);
         // The core stops for the first of them. The other must not take a
         // core that is gone for a loss.
         thread::scope(|scope| {
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn a_core_that_stopped_by_itself_is_reported() {
         let folders = Folders::new("gone");
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
         assert!(!LastSave::new(core, QUIT_WAIT).run());
     }
@@ -328,7 +328,7 @@ mod tests {
         let server = server_runtime.block_on(serve(ServerConfig::new(1024)));
         let folders = Folders::new("full-disk");
         fs::write(folders.0.data.join("downloads.sqlite3"), REFUSES_CHANGES).unwrap();
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         wait_for(core.add(AddRequest::new(server.url())), PATIENCE)
             .unwrap()
             .unwrap();

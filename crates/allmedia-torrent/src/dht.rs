@@ -71,8 +71,12 @@ pub use saved::Saved;
 /// bootstrap addresses. Nothing in this crate uses them unless the caller
 /// passes them on.
 pub const WELL_KNOWN_BOOTSTRAP: [&str; 4] = [
+    // BitTorrent, Inc. (Rainberry), which makes the BitTorrent client.
     "router.bittorrent.com:6881",
+    // The Transmission project.
     "dht.transmissionbt.com:6881",
+    // BitTorrent, Inc. again, for its client uTorrent.
     "router.utorrent.com:6881",
+    // Arvid Norberg, who maintains the libtorrent library.
     "dht.libtorrent.org:25401",
 ];

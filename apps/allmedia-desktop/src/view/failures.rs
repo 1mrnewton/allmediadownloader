@@ -5,7 +5,7 @@
 //! That text is for the log and for "Copy details", and nothing here gets to
 //! see it.
 
-use allmedia_core::{DiskProblem, FailureFacts, FailureKind};
+use allmedia_core::{DiskProblem, FailureFacts, FailureKind, Url};
 
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
@@ -15,13 +15,22 @@ const LONGEST: usize = 100;
 /// The most of a host or a folder that leaves room for the sentence.
 const NAME_MAX: usize = 28;
 
-/// The sentence for a failure. `host` is the server the link names, and
-/// `folder` where files are saved, as shown.
+/// The folder that the file of a failed download was to go to.
+#[derive(Clone, Copy)]
+pub(super) struct Place<'a> {
+    /// As it is shown.
+    pub(super) folder: &'a str,
+    /// The download has begun there, and can go to no other.
+    pub(super) is_kept: bool,
+}
+
+/// The sentence for a failure. `host` is the server the `link` names.
 pub(super) fn sentence(
     kind: Option<FailureKind>,
     facts: &FailureFacts,
+    link: &str,
     host: Option<&str>,
-    folder: &str,
+    place: Place<'_>,
 ) -> String {
     use FailureKind as K;
     let who = host.map_or_else(|| "The server".to_owned(), short);
@@ -47,7 +56,7 @@ pub(super) fn sentence(
              format marked “Video + sound”."
                 .to_owned()
         }
-        Some(K::Drm) => "This video is DRM-protected and can’t be downloaded.".to_owned(),
+        Some(K::Drm) => format!("{} DRM-protected and can’t be downloaded.", protected(link)),
         Some(K::SignInNeeded) => "This post is private or needs a login.".to_owned(),
         Some(K::GeoBlocked) => "This video isn’t available in your country.".to_owned(),
         Some(K::Unsupported) if facts.list_too_long => {
@@ -55,7 +64,10 @@ pub(super) fn sentence(
              items."
                 .to_owned()
         }
-        Some(K::Unsupported) => "The app can’t download from this link yet.".to_owned(),
+        Some(K::Unsupported) => match &facts.not_handled {
+            Some(name) => not_handled(name, facts.instead.as_deref()),
+            None => "The app can’t download from this link yet.".to_owned(),
+        },
         Some(K::RateLimited) => {
             format!("{who} is limiting downloads at the moment. Retry later.")
         }
@@ -72,20 +84,72 @@ pub(super) fn sentence(
                 let space = missing.map_or_else(|| "some space".to_owned(), at_least);
                 format!("Not enough space on the disk. Free up {space}, then retry.")
             }
+            // The settings would change nothing for this one.
+            _ if place.is_kept => format!(
+                "The download stays in {}. Make the folder writable, or add the link again.",
+                short(place.folder)
+            ),
             _ => format!(
                 "Can’t write to {}. Choose another folder in Settings.",
-                short(folder)
+                short(place.folder)
             ),
         },
         Some(K::Internal) if facts.page_not_understood => {
-            "Couldn’t read this page. The site may have changed; check for an app update."
-                .to_owned()
+            "Couldn’t read this page. The site may have changed.".to_owned()
         }
         // Also the kinds that later versions of the core add.
         _ => UNKNOWN.to_owned(),
     };
     debug_assert!(text.chars().count() <= LONGEST, "too long: {text}");
     text
+}
+
+/// What a link leads to that is protected. The core has one kind for all of
+/// it; the services that have songs can be told by their address.
+fn protected(link: &str) -> &'static str {
+    let link = Url::parse(link).ok();
+    let host = link.as_ref().and_then(Url::host_str).unwrap_or_default();
+    let is_music = |part| matches!(part, "music" | "spotify" | "tidal" | "deezer");
+    if !host.split('.').any(is_music) {
+        return "This video is";
+    }
+    let mut path = link.iter().filter_map(Url::path_segments).flatten();
+    let is_list = path.any(|part| {
+        let kind = part.trim_end_matches('s');
+        matches!(
+            kind,
+            "album" | "playlist" | "user-playlist" | "artist" | "mix"
+        )
+    });
+    // A song of Apple Music is one in its album: `/album/name/1?i=2`.
+    let is_one_of_them = link
+        .iter()
+        .any(|link| link.query_pairs().any(|(key, _)| key == "i"));
+    if is_list && !is_one_of_them {
+        "These songs are"
+    } else {
+        "This song is"
+    }
+}
+
+/// A page of a kind that the app knows and doesn't handle, in the core's
+/// words: what it is, and what to do instead if there is room for it.
+fn not_handled(name: &str, instead: Option<&str>) -> String {
+    let what = format!("{} can’t be downloaded yet.", capital(name));
+    let whole = instead.map(|instead| format!("{what} {}.", capital(instead)));
+    [whole, Some(what)]
+        .into_iter()
+        .flatten()
+        .find(|text| text.chars().count() <= LONGEST)
+        .unwrap_or_else(|| "The app can’t download from this link yet.".to_owned())
+}
+
+/// The words of the core as a sentence of the window begins with them.
+fn capital(words: &str) -> String {
+    let words = words.replace('\'', "’");
+    let mut rest = words.chars();
+    let first = rest.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(rest).collect()
 }
 
 /// What a server's answer means. A code follows where it helps a search.
@@ -141,10 +205,15 @@ mod tests {
 
     use super::*;
 
+    const LINK: &str = "https://example.com/watch/1";
     const HOST: Option<&str> = Some("example.com");
+    const PLACE: Place<'_> = Place {
+        folder: "~/Downloads",
+        is_kept: false,
+    };
 
     fn said(kind: FailureKind, facts: &FailureFacts) -> String {
-        sentence(Some(kind), facts, HOST, "~/Downloads")
+        sentence(Some(kind), facts, LINK, HOST, PLACE)
     }
 
     fn facts(learn: impl FnOnce(&mut FailureFacts)) -> FailureFacts {
@@ -230,7 +299,7 @@ mod tests {
             (
                 K::Internal,
                 facts(|facts| facts.page_not_understood = true),
-                "Couldn’t read this page. The site may have changed; check for an app update.",
+                "Couldn’t read this page. The site may have changed.",
             ),
             (
                 K::SignInNeeded,
@@ -279,6 +348,20 @@ mod tests {
             ),
             (
                 K::Unsupported,
+                facts(|facts| facts.not_handled = Some("folders this large".to_owned())),
+                "Folders this large can’t be downloaded yet.",
+            ),
+            (
+                K::Unsupported,
+                facts(|facts| {
+                    facts.not_handled = Some("GitHub repositories".to_owned());
+                    facts.instead = Some("open a release and copy the link of a file".to_owned());
+                }),
+                "GitHub repositories can’t be downloaded yet. Open a release and copy the link of \
+                 a file.",
+            ),
+            (
+                K::Unsupported,
                 facts(|facts| facts.list_too_long = true),
                 "This list is too long to download at once. Add a shorter one, or links to \
                  single items.",
@@ -305,7 +388,56 @@ mod tests {
         }
         // Saved by a version that did not know kinds.
         let none = FailureFacts::default();
-        assert_eq!(sentence(None, &none, HOST, "~/Downloads"), UNKNOWN);
+        assert_eq!(sentence(None, &none, LINK, HOST, PLACE), UNKNOWN);
+    }
+
+    #[test]
+    fn a_song_is_no_video() {
+        for (link, what) in [
+            ("https://www.netflix.com/title/1", "This video is"),
+            ("https://tv.apple.com/us/movie/a/1", "This video is"),
+            ("https://open.spotify.com/track/1", "This song is"),
+            ("https://open.spotify.com/album/1?si=2", "These songs are"),
+            (
+                "https://open.spotify.com/user/a/playlist/1",
+                "These songs are",
+            ),
+            ("https://music.apple.com/us/song/a/1", "This song is"),
+            ("https://music.apple.com/us/album/a/1", "These songs are"),
+            ("https://music.apple.com/us/album/a/1?i=2", "This song is"),
+            ("https://tidal.com/browse/mix/1", "These songs are"),
+            ("https://www.deezer.com/en/track/1", "This song is"),
+            ("https://music.amazon.de/artists/1", "These songs are"),
+            ("https://music.amazon.de/tracks/1", "This song is"),
+            ("no link", "This video is"),
+        ] {
+            let none = FailureFacts::default();
+            assert_eq!(
+                sentence(Some(FailureKind::Drm), &none, link, HOST, PLACE),
+                format!("{what} DRM-protected and can’t be downloaded."),
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hint_that_is_too_long_is_left_out() {
+        let what = "Lists of all kinds can’t be downloaded yet.";
+        let hint = "open one and copy the link of a file that is in it";
+        assert_eq!(
+            not_handled("lists of all kinds", Some(hint)),
+            format!("{what} Open one and copy the link of a file that is in it.")
+        );
+        let long = hint.repeat(2);
+        assert_eq!(not_handled("lists of all kinds", Some(&long)), what);
+        assert_eq!(
+            not_handled(&long, None),
+            "The app can’t download from this link yet."
+        );
+        assert_eq!(
+            not_handled("pages", Some("copy the file's link")),
+            "Pages can’t be downloaded yet. Copy the file’s link."
+        );
     }
 
     #[test]
@@ -340,6 +472,19 @@ mod tests {
         let room = Some(DiskFull { needed: 5, free: 9 });
         let over = disk(DiskProblem::Full { room });
         assert_eq!(said(FailureKind::Disk, &over), text);
+    }
+
+    #[test]
+    fn a_download_that_has_begun_is_not_sent_to_the_settings() {
+        let place = Place {
+            is_kept: true,
+            ..PLACE
+        };
+        let facts = disk(DiskProblem::NoPermission);
+        assert_eq!(
+            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
+            "The download stays in ~/Downloads. Make the folder writable, or add the link again."
+        );
     }
 
     #[test]
@@ -386,7 +531,7 @@ mod tests {
         let link = "https://bob:hunter2@media.example.com/watch?token=tok3n#frag";
         let host = crate::format::host(link);
         for (kind, facts, _) in every_kind() {
-            let text = sentence(Some(kind), &facts, host.as_deref(), "~/Downloads");
+            let text = sentence(Some(kind), &facts, link, host.as_deref(), PLACE);
             for secret in ["bob", "hunter2", "tok3n", "token", "frag", "?", "@", "://"] {
                 assert!(!text.contains(secret), "{text}");
             }
@@ -398,8 +543,10 @@ mod tests {
         let host = format!("{}.cdn.example.com", "a".repeat(200));
         let folder = format!("/Volumes/{}/Downloads", "Müller ".repeat(40));
         for (kind, facts, _) in every_kind() {
-            for host in [HOST, Some(host.as_str()), None] {
-                let text = sentence(Some(kind), &facts, host, &folder);
+            for (host, is_kept) in [(HOST, false), (Some(host.as_str()), true), (None, false)] {
+                let folder = &folder;
+                let place = Place { folder, is_kept };
+                let text = sentence(Some(kind), &facts, LINK, host, place);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");
                 assert!(!text.contains('\'') && !text.contains('!'), "{text}");

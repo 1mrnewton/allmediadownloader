@@ -8,6 +8,7 @@ A small async HTTP layer for download tools, built on `reqwest` + `rustls` (ring
   backoff, honouring `Retry-After`. A `POST` is never carried out twice.
 - **Streaming bodies** chunk by chunk, so large files never sit in memory.
 - **Pages in any encoding of the web** as readable text, not only UTF-8.
+- **File names as they are meant**, in every form that servers write them in.
 - **Errors that say what went wrong**: host not found, connection refused, timed
   out, a bad certificate or other TLS failure, too many redirects, a reply cut
   short or not HTTP at all, an invalid header. After a redirect they name the
@@ -58,6 +59,17 @@ if !res.status().is_success() {
 
 Both take one host slot and follow the same retry rules.
 
+## Options for one request
+
+`send_with` and `send_any_with` take `SendOptions` as well:
+
+| Option | What it does |
+|---|---|
+| `for_origin(names)` | These headers are for the origin of the link, and stay behind when a redirect leaves it |
+| `https_only()` | A link or a redirect that is not `https` is `NetError::NotHttps`, and no request goes there |
+| `file()` | The reply's bytes as the server sends them. Without it, one packed with gzip is unpacked |
+| `file_part()` | The same, over a connection of its own: HTTP/1.1, because over HTTP/2 all requests to a server share one. A server that has only HTTP/2, or takes no further connection, is asked with that |
+
 ## `send_once`, for links you don't trust
 
 A link that a web page names can lead to the user's router, also by a redirect
@@ -106,6 +118,25 @@ Reading text never fails for its encoding: bytes that mean nothing in it become
 `U+FFFD`. A limit is on the bytes received. The text they make takes at most
 three times as many.
 
+## File names
+
+`disposition_names` reads the names in a `Content-Disposition` header, the
+better one first:
+
+| The server sends | The name |
+|---|---|
+| `filename="a; b.zip"` | `a; b.zip` |
+| `filename*=UTF-8''%C3%A9.zip`, or another charset | `é.zip` |
+| `filename="%C3%A9.zip"`, encoded like a link | `é.zip` |
+| `filename="=?UTF-8?B?w6kuemlw?="`, or `?Q?`, encoded like a mail header | `é.zip` |
+| the bytes of `é.zip` in UTF-8 or ISO-8859-1 | `é.zip` |
+| `filename="100%.zip"`, or any other encoding that can't be read | as it is written |
+
+A name is text from a stranger, not a path: it can be `../../x`. Make it safe
+before you save anything under it. `is_attachment` says whether the server wants
+the reply saved. `text_of_name` reads the bytes of a name from elsewhere, such as
+the end of a link.
+
 ## What is retried
 
 | Method | Sent again after |
@@ -124,9 +155,11 @@ three times as many.
 
 Credentials
 
-- `Cookie`, `Authorization` and a login in the link go to the link's own origin
-  (scheme, host and port) and to no other. A redirect to another origin leaves
-  them behind, and a redirect back does not bring them back.
+- `Cookie`, `Authorization`, the others that `is_credential` recognises, those
+  named with `SendOptions::for_origin`, and a login in the link go to the link's
+  own origin (scheme, host and port) and to no other. A redirect to another
+  origin leaves them behind, and a redirect back does not bring them back
+  (`NetResponse::left_origin` tells that it happened).
 - A login in a link that a server redirects to is not sent. It is part of
   `NetResponse::url`, so the caller can use it.
 - The proxy's login goes to the proxy only, with every request it sees.
@@ -139,7 +172,8 @@ Credentials
 
 - The client never makes one up.
 - One that you set stays on a redirect within the origin and is left behind on a
-  redirect to another. Other headers of yours always go along.
+  redirect to another, like a credential.
+- Other headers of yours go along, unless you name them for the origin.
 
 Redirects
 

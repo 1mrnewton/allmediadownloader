@@ -1,18 +1,24 @@
 //! One run of one job, in its own task, and the messages it sends back to the
 //! actor. The task never touches job state or the database itself.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, Progress, RangeProgress, Segment,
-    Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
+    Segment, Source, SourceRequest, UrlSource,
 };
-use allmedia_extract::{Extractor, Generic, types::Playlist};
+use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use allmedia_net::Url;
+use allmedia_settings::AskQuality;
 use allmedia_store::JobId;
 use allmedia_stream::{BoxFuture, StreamError, StreamRequest, aes::Aes128};
+use allmedia_torrent::Metainfo;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
@@ -22,6 +28,7 @@ use tracing::{error, info, warn};
 use crate::{
     Failure, FailureKind, JobRange,
     actor::Tried,
+    caught::{Caught, Decided},
     choice::Offer,
     failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
@@ -32,6 +39,10 @@ use crate::{
     saved::Saved,
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
+    torrents::{
+        MOST_BYTES, failures, is_torrent_file,
+        run::{Event, Step},
+    },
 };
 
 /// How many names one run tries for its file. Each one but the last was free
@@ -40,6 +51,13 @@ const MOST_NAMES: usize = 20;
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
+    /// Which of its links a job that was caught on a page goes for. Sent
+    /// before anything else.
+    Decided {
+        id: JobId,
+        generation: u64,
+        decided: Decided,
+    },
     /// The link was a page, and this is what it told: the title, the site,
     /// the format chosen. Sent before anything else, so a job that fails
     /// later (no format to download, a probe that is refused) still has its
@@ -79,6 +97,9 @@ pub(crate) enum Internal {
         generation: u64,
         /// The size, if it is known already.
         total: Option<u64>,
+        /// The data goes into a work folder, and the partial file only keeps
+        /// the name.
+        has_parts: bool,
         /// Filenames for it, the best first.
         names: Vec<String>,
         reply: oneshot::Sender<Option<Place>>,
@@ -105,6 +126,23 @@ pub(crate) enum Internal {
     /// The task panicked, so no `Finished` will come. Sent by the watcher
     /// that [`JobTask::spawn`] starts.
     Crashed { id: JobId, generation: u64 },
+    /// From no run of a job: the page of a job that waits for a choice had to
+    /// be read again for somebody who wants to see it, and that failed.
+    CannotOffer {
+        id: JobId,
+        /// What the job had to offer then, to tell whether it still waits
+        /// for the same.
+        offer: Offer,
+        failure: Failure,
+        /// Whether a server has answered during that.
+        was_answered: bool,
+        /// Dropped once the job has failed.
+        done: oneshot::Sender<()>,
+    },
+    /// About the torrents.
+    Torrent(Event),
+    /// From no run of a job: a server has said something to a look at a link.
+    Answered,
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),
@@ -210,6 +248,15 @@ impl RunControl {
         matches!(self.download, Running::Parts(_))
     }
 
+    /// It was told to stop and only waits for a slow disk: what
+    /// [`saved`](Self::saved) says has everything already.
+    pub(crate) fn awaits_disk(&self) -> bool {
+        match &self.download {
+            Running::File(control) => control.awaits_disk(),
+            Running::Parts(control) => control.awaits_disk(),
+        }
+    }
+
     /// What the next run can go on from, if this one ended now.
     pub(crate) fn saved(&self) -> Option<Saved> {
         match &self.download {
@@ -245,11 +292,14 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// The page it was caught on, until [`JobTask::look`] has settled what
+    /// that means for the job.
+    pub(crate) caught: Option<Caught>,
     /// How the job chooses its format.
     pub(crate) plan: Plan,
-    /// Stop once a media or a list has been found, so that the user can
-    /// choose its format or its items.
-    pub(crate) ask: bool,
+    /// Whether to stop once a media or a list has been found, so that the
+    /// user can choose its format or its items.
+    pub(crate) ask: AskQuality,
     /// The user chose what `plan` says, and no run has begun a file with it.
     /// The choice may have been made without knowing what the page offers.
     pub(crate) chosen: bool,
@@ -258,6 +308,11 @@ pub(crate) struct JobTask {
     /// What a list behind the link is to the job.
     pub(crate) lists: Lists,
     pub(crate) connections: usize,
+    /// If the link leads to a torrent file, the torrent is wanted, and not
+    /// the file.
+    pub(crate) opens_torrents: bool,
+    /// See [`crate::CoreConfig::save_interval`].
+    pub(crate) sync_every: Duration,
     pub(crate) resume: Option<Saved>,
 }
 
@@ -295,8 +350,10 @@ impl JobTask {
         abort
     }
 
-    async fn run(self) {
+    async fn run(mut self) {
         let (id, generation) = (self.id, self.generation);
+        let asks_all = self.ask == AskQuality::Always;
+        let looked = self.look(!asks_all).await;
         let finish = |result| {
             let _ = self.itx.send(Internal::Finished {
                 id,
@@ -311,7 +368,7 @@ impl JobTask {
             list,
             download,
             ..
-        } = self.media.resolve(&self.link, &self.plan, !self.ask).await;
+        } = looked;
         // If no format can be downloaded there is nothing to ask, and the
         // job fails below with the reason.
         let choosable = match media {
@@ -319,7 +376,7 @@ impl JobTask {
             None => None,
         };
         let has_others = choosable.is_some();
-        let offered = choosable.filter(|_| self.ask);
+        let offered = choosable.filter(|_| asks_all);
         if offered.is_some()
             && let Some(facts) = &mut facts
         {
@@ -371,9 +428,13 @@ impl JobTask {
             Err(e) => return finish(Err(e.into())),
         };
         let ended = match download {
-            Download::File { request, name } => {
+            Download::File {
+                request,
+                name,
+                is_media,
+            } => {
                 let is_seen = was_asked && request.url == self.link.url;
-                self.run_file(request, name, again, is_seen).await
+                self.run_file(request, name, again, is_seen, is_media).await
             }
             Download::Parts {
                 parts,
@@ -410,7 +471,7 @@ impl JobTask {
                 generation,
                 result: Err(failure.into()),
             }
-        } else if self.ask {
+        } else if self.ask != AskQuality::Never {
             Internal::Offered {
                 id,
                 generation,
@@ -433,12 +494,18 @@ impl JobTask {
     /// Asks the actor where the file goes. `None`: the actor has already
     /// dealt with this job (paused, removed, failed to create the folder,
     /// shutting down).
-    async fn destination(&self, names: Vec<String>, total: Option<u64>) -> Option<Place> {
+    async fn destination(
+        &self,
+        names: Vec<String>,
+        total: Option<u64>,
+        has_parts: bool,
+    ) -> Option<Place> {
         let (reply, answer) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id: self.id,
             generation: self.generation,
             total,
+            has_parts,
             names,
             reply,
         });
@@ -483,14 +550,16 @@ impl JobTask {
     }
 
     /// Downloads one file and leaves it as it is. `is_seen`: the look at the
-    /// job's link asked for this file, and got it. `Ok(None)`: the actor has
-    /// already dealt with the job.
+    /// job's link asked for this file, and got it. `is_media`: it is not kept
+    /// if it is protected. `Ok(None)`: the actor has already dealt with the
+    /// job.
     async fn run_file(
         &self,
         request: SourceRequest,
         name: Option<String>,
         again: Option<Plan>,
         is_seen: bool,
+        is_media: bool,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
@@ -503,15 +572,23 @@ impl JobTask {
             Err(e) if is_seen => return Err(after_a_look(e).into()),
             Err(e) => return Err(e.into()),
         };
-        let names = name.into_iter().chain([probe.filename.clone()]).collect();
-        let Some(Place { dest, replace }) = self.destination(names, probe.total).await else {
+        let kind = probe.content_type.as_deref();
+        if self.opens_torrents && links.is_none() && is_torrent_file(&probe.filename, kind) {
+            self.open_torrent().await?;
+            return Ok(None);
+        }
+        let names = self.media.names(name, &probe.filename);
+        let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
+        else {
             return Ok(None);
         };
 
         let mut request = DownloadRequest::new(source, dest.clone());
         request.options.connections = self.connections;
+        request.options.sync_every = self.sync_every;
         request.options.part_path = Some(part_path(&dest));
         request.options.replace = replace;
+        request.options.check = is_media.then(|| FileCheck::new(not_protected));
         request.resume = match &self.resume {
             Some(Saved::File(state)) => Some(state.clone()),
             Some(Saved::Parts(_)) | None => None,
@@ -525,6 +602,10 @@ impl JobTask {
             }
             Ok(allmedia_engine::Outcome::Paused(state)) => {
                 Ok(Some(Ended::Paused(state.map(Saved::File))))
+            }
+            Err(EngineError::Rejected(mark)) => {
+                info!(id = %self.id, mark, "the file is protected, so it is not kept");
+                Err(Failure::from(ExtractError::Drm).into())
             }
             Err(e) => {
                 // The engine only says that the link expired; the source
@@ -542,6 +623,20 @@ impl JobTask {
         }
     }
 
+    /// Reads the torrent file behind the link, and leaves the job to the
+    /// actor.
+    async fn open_torrent(&self) -> Result<(), Failure> {
+        let bytes = self.media.fetch(&self.link, MOST_BYTES).await?;
+        let bytes = bytes.ok_or_else(failures::too_large)?;
+        let metainfo = Metainfo::from_bytes(&bytes).map_err(|e| failures::unreadable(&e))?;
+        let _ = self.itx.send(Internal::Torrent(Event::Run {
+            id: self.id,
+            generation: self.generation,
+            step: Step::Found(Box::new(metainfo)),
+        }));
+        Ok(())
+    }
+
     /// Downloads `parts` into the job's work folder and has them made one
     /// file. `Ok(None)`: the actor has already dealt with the job.
     async fn run_parts(
@@ -551,7 +646,7 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, RunFailure> {
-        let Some(Place { dest, replace }) = self.destination(vec![name], None).await else {
+        let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
             return Ok(None);
         };
         let kit = self.media.tools().kit().await;
@@ -574,7 +669,8 @@ impl JobTask {
         }
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
-        assembly.options.files.connections = self.connections;
+        assembly.options.connections = Some(self.connections);
+        assembly.options.files.sync_every = self.sync_every;
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
         assembly.options.overwrite = replace;
@@ -634,6 +730,11 @@ impl JobTask {
         let mut failed = RunFailure::from(error);
         if let Some(why) = why {
             failed = failed.because(why);
+        }
+        if !dest_folder_is_there(&work) {
+            // On a disk that was pulled out, maybe, with all that is in it.
+            // The actor keeps the record for when it is back.
+            return Err(failed);
         }
         if failed.data == Data::Kept && !work.exists() {
             failed.data = Data::Gone;
@@ -704,9 +805,23 @@ impl JobTask {
         let aes = Aes128::new(kit.net.clone(), &request)?;
         let stream = HlsStream::new(kit.net.clone(), request)
             .refresh_with(refresh)
+            .with_bandwidth(part.bandwidth)
             .decrypt_with(Arc::new(aes));
         Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
     }
+}
+
+/// Looks at a video or audio that is a file as it came, for a page need not
+/// say that it is protected. A media backend looks at everything it makes a
+/// file of, but this one goes past it. Nobody can play one that is protected.
+/// The error is the mark it is known by.
+fn not_protected(file: &Path) -> Result<(), String> {
+    allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
+}
+
+/// Whether the folder is there that `work` was made in.
+fn dest_folder_is_there(work: &Path) -> bool {
+    work.parent().is_some_and(Path::is_dir)
 }
 
 /// Whether a tool that knows more formats could do something with the part

@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use super::handles::{Handle, Handles, Key, read_all_at, write_all_at};
+use super::owners::{Owner, Owners, Watch};
 use super::parts::{Folder, Parts};
 use super::pieces::{At, Files, Found, Pieces};
 use super::root::Root;
 use super::saved::{Saved, Stamp, reaches};
 use super::{CheckProgress, Error, Layout, Selection, Storage, names};
-use crate::peer::{Bitfield, Block};
+use crate::peer::{BLOCK_SIZE, Bitfield, Block};
 use crate::{Info, InfoHash};
 
 /// Keeps the files of a torrent in a folder.
@@ -31,7 +32,8 @@ use crate::{Info, InfoHash};
 /// A file that is there already is taken for an earlier download of the same
 /// file: what is wrong in it is written over, and what is too much at its end
 /// is cut off, with the first write to it. Choosing a folder where that harms
-/// nobody is up to the caller.
+/// nobody is up to the caller, or [`open_among`](Self::open_among) is told
+/// whose the files are.
 ///
 /// # Files that are not selected
 ///
@@ -81,6 +83,8 @@ struct Disk {
     /// Held for reading while a file is read or written, and for writing
     /// while bytes move from the side file to the real one.
     selection: RwLock<Selection>,
+    /// Whose the files are. `None`: all that is there is the torrent's.
+    watch: Option<Watch>,
     /// How often bytes moved out of the side file. Changes only while
     /// `selection` is held for writing.
     moves: AtomicU64,
@@ -100,18 +104,48 @@ impl DiskStorage {
     /// One torrent must not be written to by two storages in the same folder
     /// at once.
     pub fn open(root: impl AsRef<Path>, info: &Info, selection: Selection) -> Result<Self, Error> {
+        Self::open_in(root.as_ref(), info, selection, None)
+    }
+
+    /// As [`open`](Self::open), in a folder where some files may be somebody
+    /// else's: only those are written to that are the torrent's by `owners`,
+    /// or that this storage makes.
+    ///
+    /// A file of the torrent that another has taken the place of is not
+    /// written to either, as far as its length or the system shows that when
+    /// it is opened. What this cannot prevent is another program that writes
+    /// to the same file while it is open here.
+    pub fn open_among(
+        root: impl AsRef<Path>,
+        info: &Info,
+        selection: Selection,
+        owners: Owners,
+    ) -> Result<Self, Error> {
+        Self::open_in(root.as_ref(), info, selection, Some(owners))
+    }
+
+    fn open_in(
+        root: &Path,
+        info: &Info,
+        selection: Selection,
+        owners: Option<Owners>,
+    ) -> Result<Self, Error> {
         let pieces = Pieces::new(info)?;
         names::check(info)?;
         let folder = Folder {
-            root: Root::new(root.as_ref())?,
+            root: Root::new(root)?,
             handles: Handles::new(Self::MAX_OPEN_FILES),
         };
         let paths: Vec<_> = (0..info.files().len())
             .map(|file| info.safe_path(file))
             .collect();
         let mut folders = HashSet::new();
-        for path in paths.iter().flatten() {
-            folder.root.look_remembering(path, &mut folders)?;
+        let mut found = Vec::with_capacity(paths.len());
+        for path in &paths {
+            found.push(match path {
+                Some(path) => folder.root.look_remembering(path, &mut folders)?,
+                None => None,
+            });
         }
         // The first part of every path is the name of the torrent.
         let name = paths.iter().flatten().next().and_then(|path| first(path));
@@ -124,6 +158,7 @@ impl DiskStorage {
             lengths: info.files().iter().map(|file| file.length()).collect(),
             parts,
             selection: RwLock::new(selection),
+            watch: owners.map(|owners| Watch::new(owners, found)),
             moves: AtomicU64::new(0),
         };
         files.unpark(pieces.layout(), &files.selection())?;
@@ -138,6 +173,15 @@ impl DiskStorage {
     /// Where a file is, or will be once it is written. `None` for padding.
     pub fn path(&self, file: usize) -> Option<PathBuf> {
         let path = self.files.paths.get(file)?.as_ref()?;
+        Some(self.files.folder.root.full(path))
+    }
+
+    /// The file beside the torrent's own with the bytes of files that are not
+    /// selected, if there is one now. It is of no use to anybody but a storage
+    /// of this torrent, so whoever deletes the torrent's files deletes it too,
+    /// once no storage uses it.
+    pub fn side_file(&self) -> Option<PathBuf> {
+        let path = self.files.parts.as_ref()?.path()?;
         Some(self.files.folder.root.full(path))
     }
 
@@ -252,7 +296,167 @@ impl DiskStorage {
         }
         let known = found.known();
         self.pieces.replace_found(found);
-        self.pieces.check(files, &known, progress, cancel)
+        let have = self.pieces.check(files, &known, progress, cancel)?;
+        self.note_whole(0..layout.file_count());
+        Ok(have)
+    }
+
+    /// The files that were left unfinished when a state was
+    /// [saved](Self::save_state): each lacks a piece, and is just as it was
+    /// then. One that somebody has changed since is not among them, and neither
+    /// is one of which nothing is known for sure.
+    ///
+    /// This is for whoever tidies up after a torrent that is given up. As
+    /// [`resume`](Self::resume), it is for before the first block is written.
+    pub fn left_in_part(&self, saved: &[u8]) -> Result<Vec<usize>, Error> {
+        let layout = self.pieces.layout();
+        let state = Saved::from_bytes(saved, self.info_hash, layout);
+        let Some((then, known, had)) = state else {
+            return Ok(Vec::new());
+        };
+        self.files.folder.handles.close_idle();
+        let now = self.files.stamps(&self.files.selection())?;
+        let mut found = Vec::new();
+        for file in (0..layout.file_count()).filter(|file| now.is_same_file(&then, *file)) {
+            for piece in layout.pieces_of(file) {
+                let is_missing = if known.get(piece) {
+                    !had.get(piece)
+                } else {
+                    // It was being written, so it says something only if all
+                    // of it is as it was.
+                    let mut spans = layout.spans(piece, 0..u64::MAX);
+                    spans.all(|span| now.is_as_it_was(&then, span.file)) && !self.verify(piece)?
+                };
+                if is_missing {
+                    found.push(file);
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The files that are there and not as they were when a state was
+    /// [saved](Self::save_state), or that somebody else had changed by then.
+    /// `None` if the bytes are no state of this torrent.
+    ///
+    /// As [`resume`](Self::resume), it is for before the first block is
+    /// written.
+    pub fn changed_since(&self, saved: &[u8]) -> Result<Option<Vec<usize>>, Error> {
+        let layout = self.pieces.layout();
+        let Some((then, ..)) = Saved::from_bytes(saved, self.info_hash, layout) else {
+            return Ok(None);
+        };
+        self.files.folder.handles.close_idle();
+        let now = self.files.stamps(&self.files.selection())?;
+        let files = 0..layout.file_count();
+        let is_changed = |file: &usize| {
+            let is_there = !matches!(now.files[*file], Stamp::Absent | Stamp::Parked);
+            is_there && !now.is_same_file(&then, *file)
+        };
+        Ok(Some(files.filter(is_changed).collect()))
+    }
+
+    /// Whether a file that has [changed](Self::changed_since) still has what
+    /// it had by the state, and nothing else: it is as long as it was, every
+    /// piece of it that was there is right, and there was one. Each of the
+    /// others has come since, or still has a block without a byte, which no
+    /// peer had sent.
+    ///
+    /// It reads the file. `cancel` ends that, as it does a
+    /// [check](Storage::check).
+    pub fn still_has(&self, saved: &[u8], file: usize, cancel: &AtomicBool) -> Result<bool, Error> {
+        let layout = self.pieces.layout();
+        let state = Saved::from_bytes(saved, self.info_hash, layout);
+        let Some((then, known, had)) = state else {
+            return Ok(false);
+        };
+        let now = self.files.stamps(&self.files.selection())?;
+        let length = then.files[file].length();
+        if length.is_some() && length != now.files[file].length() {
+            return Ok(false);
+        }
+        let mut has_any = false;
+        for piece in layout.pieces_of(file) {
+            let was_there = known.get(piece) && had.get(piece);
+            has_any |= was_there;
+            let is_as_left = !was_there && self.has_gap(piece, file)?;
+            if !is_as_left
+                && !self
+                    .pieces
+                    .verify_unless(&self.files, piece, cancel, || {})?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(has_any)
+    }
+
+    /// Whether a file that was written to since a state was
+    /// [saved](Self::save_state) can still be the one of that state: one of
+    /// the pieces it had is right, or it had none. Stops at the first.
+    pub fn has_some_of(
+        &self,
+        saved: &[u8],
+        file: usize,
+        cancel: &AtomicBool,
+    ) -> Result<bool, Error> {
+        let layout = self.pieces.layout();
+        let state = Saved::from_bytes(saved, self.info_hash, layout);
+        let Some((_, known, had)) = state else {
+            return Ok(true);
+        };
+        let was_there = |piece: &u32| known.get(*piece) && had.get(*piece);
+        let mut had_none = true;
+        for piece in layout.pieces_of(file).filter(was_there) {
+            had_none = false;
+            if (self.pieces).verify_unless(&self.files, piece, cancel, || {})? {
+                return Ok(true);
+            }
+        }
+        Ok(had_none)
+    }
+
+    /// Whether a block of this piece lacks all of its bytes in this file:
+    /// they are zeros, or the file ends before.
+    fn has_gap(&self, piece: u32, file: usize) -> Result<bool, Error> {
+        let block = u64::from(BLOCK_SIZE);
+        let mut buffer = [0; BLOCK_SIZE as usize];
+        for span in self.layout().spans(piece, 0..u64::MAX) {
+            if span.file != file {
+                continue;
+            }
+            let mut start = span.at.start;
+            while start < span.at.end {
+                let end = span.at.end.min((start / block + 1) * block);
+                let bytes = &mut buffer[..(end - start) as usize];
+                let at = At {
+                    file,
+                    offset: span.range.start + (start - span.at.start),
+                    piece,
+                    in_piece: start,
+                };
+                if !self.files.read(at, bytes)? || bytes.iter().all(|byte| *byte == 0) {
+                    return Ok(true);
+                }
+                start = end;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Tells the owner which of these files are the torrent's and have all of
+    /// their pieces, if that is news.
+    fn note_whole(&self, files: impl Iterator<Item = usize>) {
+        let Some(watch) = &self.files.watch else {
+            return;
+        };
+        for file in files {
+            let has_all = || self.pieces.has_all(self.layout().pieces_of(file));
+            if self.files.parked_in(file).is_none() && has_all() {
+                watch.note_whole(file);
+            }
+        }
     }
 }
 
@@ -278,7 +482,10 @@ impl Storage for DiskStorage {
     }
 
     fn set_selection(&self, selection: Selection) -> Result<(), Error> {
-        self.files.select(self.pieces.layout(), selection)
+        self.files.select(self.pieces.layout(), selection)?;
+        // The last bytes of a file can have come out of the side file.
+        self.note_whole(0..self.layout().file_count());
+        Ok(())
     }
 
     fn write_block(&self, block: Block, data: &[u8]) -> Result<(), Error> {
@@ -290,7 +497,13 @@ impl Storage for DiskStorage {
     }
 
     fn verify(&self, piece: u32) -> Result<bool, Error> {
-        self.pieces.verify(&self.files, piece)
+        let is_good = self.pieces.verify(&self.files, piece)?;
+        self.files.look_at_places(self.layout(), piece, is_good)?;
+        if is_good {
+            let spans = self.layout().spans(piece, 0..u64::MAX);
+            self.note_whole(spans.map(|span| span.file));
+        }
+        Ok(is_good)
     }
 
     fn check(
@@ -301,7 +514,9 @@ impl Storage for DiskStorage {
         // A file may have been replaced by another since it was opened.
         self.files.folder.handles.close_idle();
         let known = Bitfield::none(self.layout().piece_count());
-        self.pieces.check(&self.files, &known, progress, cancel)
+        let have = self.pieces.check(&self.files, &known, progress, cancel)?;
+        self.note_whole(0..self.layout().file_count());
+        Ok(have)
     }
 }
 
@@ -339,12 +554,36 @@ impl Disk {
     /// Opens a file for writing, and makes it if it is not there.
     fn writing(&self, file: usize) -> Result<Option<Handle<'_>>, Error> {
         let open = || {
-            let opened = self.folder.root.open_or_create(self.path(file))?;
+            let opened = match &self.watch {
+                Some(watch) => self.open_or_make(file, watch)?,
+                None => self.folder.root.open_or_create(self.path(file))?,
+            };
             self.cut_to_length(file, &opened)
                 .map_err(|error| self.error(file, error))?;
             Ok(Some(opened))
         };
         self.folder.handles.get(Key::File(file), true, open)
+    }
+
+    /// Opens a file for writing if it is the torrent's, or else makes it.
+    fn open_or_make(&self, file: usize, watch: &Watch) -> Result<File, Error> {
+        let path = self.path(file);
+        if watch.owner(file) == Owner::Torrent
+            && let Some(opened) = self.folder.root.open_to_write(path)?
+        {
+            watch.look(file, &opened, &self.folder.root.full(path))?;
+            return Ok(opened);
+        }
+        let made = self.folder.root.create(path)?;
+        let made = made.ok_or_else(|| Error::InTheWay(self.folder.root.full(path)))?;
+        let noted = watch.note_made(file, &made);
+        noted.map_err(|error| self.error(file, error))?;
+        Ok(made)
+    }
+
+    fn owner(&self, file: usize) -> Owner {
+        let watch = self.watch.as_ref();
+        watch.map_or(Owner::Torrent, |watch| watch.owner(file))
     }
 
     /// Takes away what a file has past the length it should have.
@@ -355,10 +594,43 @@ impl Disk {
         Ok(())
     }
 
+    /// Fails if somebody has put another file at the place of one that this
+    /// piece is in. As long as that is open here nothing else tells: the bytes
+    /// go to the one that has lost its place.
+    fn look_at_places(&self, layout: &Layout, piece: u32, is_good: bool) -> Result<(), Error> {
+        let Some(watch) = &self.watch else {
+            return Ok(());
+        };
+        for span in layout.spans(piece, 0..u64::MAX) {
+            let file = span.file;
+            if span.is_empty() || self.parked_in(file).is_some() {
+                continue;
+            }
+            let path = self.path(file);
+            let Some(found) = self.folder.root.look(path)? else {
+                continue;
+            };
+            // Nobody writes to a file of the user's here. If it is not right
+            // any more, the piece never is.
+            let is_known = || is_good || watch.owner(file) != Owner::User;
+            if watch.is_replaced(file, &found) || !is_known() && watch.is_other(file, found) {
+                return Err(Error::InTheWay(self.folder.root.full(path)));
+            }
+        }
+        Ok(())
+    }
+
     fn write_real(&self, file: usize, offset: u64, data: &[u8]) -> Result<(), Error> {
+        if self.owner(file) == Owner::User {
+            return Ok(());
+        }
         match self.writing(file)? {
             Some(handle) => {
-                write_all_at(&handle, data, offset).map_err(|error| self.error(file, error))
+                let written = write_all_at(&handle, data, offset);
+                if let Some(watch) = &self.watch {
+                    watch.note_written(file, &handle);
+                }
+                written.map_err(|error| self.error(file, error))
             }
             None => Err(Error::Missing(self.folder.root.full(self.path(file)))),
         }
@@ -367,8 +639,18 @@ impl Disk {
     fn create_empty_files(&self, selection: &Selection) -> Result<(), Error> {
         for (file, path) in self.paths.iter().enumerate() {
             if path.is_some() && self.lengths[file] == 0 && selection.is_selected(file) {
-                self.writing(file)?;
+                self.make_empty(file)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Makes a file that has no bytes. If somebody has put some into it, they
+    /// stay.
+    fn make_empty(&self, file: usize) -> Result<(), Error> {
+        let is_known = self.watch.is_some() && self.owner(file) != Owner::Unknown;
+        if !is_known || self.folder.root.look(self.path(file))?.is_none() {
+            self.writing(file)?;
         }
         Ok(())
     }
@@ -446,12 +728,21 @@ impl Disk {
         for (file, path) in self.paths.iter().enumerate() {
             files.push(match path {
                 None => Stamp::Absent,
-                Some(_) if self.parked_in(file).is_some() => Stamp::Parked,
-                Some(path) => Stamp::of(self.folder.root.look_remembering(path, &mut folders)?),
+                Some(path) => {
+                    let found = self.folder.root.look_remembering(path, &mut folders)?;
+                    match (self.parked_in(file), &self.watch) {
+                        (None, None) => Stamp::of(found.as_ref()),
+                        (None, Some(watch)) => watch.stamp(file, Stamp::of(found.as_ref())),
+                        (Some(_), _) if found.is_none() => Stamp::Parked,
+                        // Some of its bytes are in the one, and some in the
+                        // other.
+                        (Some(_), _) => Stamp::Timeless,
+                    }
+                }
             });
         }
         let parts = match &self.parts {
-            Some(parts) => Stamp::of(parts.look(&self.folder)?),
+            Some(parts) => Stamp::of(parts.look(&self.folder)?.as_ref()),
             None => Stamp::Absent,
         };
         Ok(Saved { parts, files })
@@ -469,16 +760,20 @@ impl Files for Disk {
         if data.is_empty() {
             // Without bytes it is only made, and only if it is wanted.
             return if is_selected {
-                self.writing(at.file).map(|_| ())
+                self.make_empty(at.file)
             } else {
                 Ok(())
             };
         }
         if let Some(parts) = &self.parts {
-            // A file that is there keeps getting its bytes, selected or not.
-            if parts.is_parked(at.file)
-                || !is_selected && self.folder.root.look(self.path(at.file))?.is_none()
-            {
+            // A file that is there keeps getting its bytes, selected or not,
+            // unless it is somebody else's.
+            let has_place = || match self.owner(at.file) {
+                Owner::Torrent => Ok(self.folder.root.look(self.path(at.file))?.is_some()),
+                Owner::User => Ok(true),
+                Owner::Unknown => Ok(false),
+            };
+            if parts.is_parked(at.file) || !is_selected && !has_place()? {
                 parts.park(&self.folder, at.file)?;
                 return parts.write(&self.folder, at.piece, at.in_piece, data);
             }
@@ -488,7 +783,8 @@ impl Files for Disk {
 
     fn read(&self, at: At, buffer: &mut [u8]) -> Result<bool, Error> {
         let _staying = self.selection();
-        if let Some(parts) = self.parked_in(at.file) {
+        // Beside what is parked somebody else can have the file.
+        if let Some(parts) = self.parked_in(at.file).filter(|parts| parts.has(at.piece)) {
             return parts.read(&self.folder, at.piece, at.in_piece, buffer);
         }
         let Some(handle) = self.reading(at.file)? else {
@@ -499,8 +795,11 @@ impl Files for Disk {
 
     fn has(&self, at: At, length: u64) -> Result<bool, Error> {
         let _staying = self.selection();
-        if let Some(parts) = self.parked_in(at.file) {
-            return Ok(parts.has(at.piece));
+        if self
+            .parked_in(at.file)
+            .is_some_and(|parts| parts.has(at.piece))
+        {
+            return Ok(true);
         }
         let Some(handle) = self.reading(at.file)? else {
             return Ok(false);

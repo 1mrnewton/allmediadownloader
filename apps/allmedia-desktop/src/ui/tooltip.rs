@@ -13,9 +13,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId, HitboxBehavior,
-    HitboxId, InspectorElementId, LayoutId, Pixels, SharedString, Stateful, TextAlign, Window,
-    WrapBoundary, WrappedLine, canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, Div, Element, ElementId, FontFeatures, GlobalElementId,
+    HitboxBehavior, HitboxId, InspectorElementId, LayoutId, Pixels, SharedString, Stateful,
+    TextAlign, Window, WrapBoundary, WrappedLine, canvas, div, prelude::*, px,
 };
 
 use super::surface::floating;
@@ -28,7 +28,7 @@ use crate::theme::{
 pub(crate) trait TooltipExt: StatefulInteractiveElement + ParentElement + Sized {
     fn tip(self, text: impl Into<SharedString>) -> Self {
         let text = text.into();
-        with_tooltip(self, move || Some(text.clone()))
+        with_tooltip(self, move || Some((text.clone(), features_ui())))
     }
 }
 impl<E: StatefulInteractiveElement + ParentElement> TooltipExt for E {}
@@ -37,8 +37,12 @@ impl<E: StatefulInteractiveElement + ParentElement> TooltipExt for E {}
 /// last. A tooltip outlives the frame that made it, so the two share this.
 type Source = Rc<Cell<Option<HitboxId>>>;
 
-/// Adds a tooltip with what `text` gives when it opens, if it gives anything.
-fn with_tooltip<E>(element: E, text: impl Fn() -> Option<SharedString> + 'static) -> E
+/// Adds a tooltip with what `text` gives when it opens, if it gives anything,
+/// set with these features.
+fn with_tooltip<E>(
+    element: E,
+    text: impl Fn() -> Option<(SharedString, FontFeatures)> + 'static,
+) -> E
 where
     E: StatefulInteractiveElement + ParentElement,
 {
@@ -75,33 +79,37 @@ pub(crate) fn tip_text(action: &str, shortcut: Option<&str>) -> SharedString {
 }
 
 /// Text of at most `lines` lines that ends in "…" when it does not fit, and
-/// then has all of it in a tooltip. It needs a box of a definite width: in a
-/// row, give it `flex_1()`.
+/// then has all of it in a tooltip, where a name looks like a name too. It
+/// needs a box of a definite width: in a row, give it `flex_1()`.
 pub(crate) fn cut_text(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     lines: usize,
 ) -> Stateful<Div> {
     let text = text.into();
-    let cut = Rc::new(Cell::new(false));
+    let cut = Cut::default();
     let line = fitted(text.clone(), lines, cut.clone()).id(id).min_w_0();
-    with_tooltip(line, move || cut.get().then(|| text.clone()))
+    with_tooltip(line, move || Some((text.clone(), cut.borrow().clone()?)))
 }
 
 /// All of a text, on as many lines as it takes.
 pub(crate) fn whole_text(text: impl Into<SharedString>) -> Div {
-    fitted(text.into(), usize::MAX, Rc::default())
+    fitted(text.into(), usize::MAX, Cut::default())
 }
 
+/// The features of a text that was cut as it was drawn last. `None` if it was
+/// not.
+type Cut = Rc<RefCell<Option<FontFeatures>>>;
+
 /// Text of at most `lines` lines, ended by "…" where it does not fit. `cut`
-/// is set to whether that was needed.
+/// tells whether that was needed.
 ///
 /// gpui's own `text_ellipsis()` is not used: once it has cut a text for a
 /// narrow box, it cannot draw more of it when the same layout pass settles on
 /// a wider one, and the text then ends early and without the "…". So the
 /// whole text only takes the room, unseen, and what fits is worked out when
 /// the size is final.
-fn fitted(text: SharedString, lines: usize, cut: Rc<Cell<bool>>) -> Div {
+fn fitted(text: SharedString, lines: usize, cut: Cut) -> Div {
     let whole = div().invisible().line_clamp(lines).child(text.clone());
     // While painting, because only then the text style of the parents holds.
     let drawn = canvas(
@@ -125,7 +133,8 @@ fn fitted(text: SharedString, lines: usize, cut: Rc<Cell<bool>>) -> Div {
                 }
             }
             let shown = fit(&text, |text| count(text) <= lines);
-            cut.set(shown != text);
+            let features = || window.text_style().font_features;
+            *cut.borrow_mut() = (shown != text).then(features);
             let line_height = window.line_height();
             let mut origin = bounds.origin;
             for line in shape(shown, width, window) {
@@ -222,14 +231,14 @@ fn space_before_torn(text: &str, at: usize) -> Option<usize> {
 /// What a tooltip shows. Without a text it draws nothing: the text it stands
 /// for was not cut.
 struct Tooltip {
-    text: Option<SharedString>,
+    text: Option<(SharedString, FontFeatures)>,
     source: Source,
 }
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx as &App);
-        div().children(self.text.clone().map(|text| {
+        div().children(self.text.clone().map(|(text, features)| {
             // The space above clears the arrow of the pointer.
             let card = div().pt(px(SP_16)).child(
                 floating(R_MD, &t)
@@ -239,11 +248,11 @@ impl Render for Tooltip {
                     // A tooltip is drawn outside the window's root element,
                     // so it brings the font itself.
                     .font_family(FONT_UI)
-                    .features(features_ui())
+                    .features(features)
                     .text(TEXT_SM)
                     .text_color(t.text_primary)
                     .debug_selector(|| format!("tip {text}"))
-                    .child(fitted(text, TOOLTIP_MAX_LINES, Rc::default())),
+                    .child(fitted(text, TOOLTIP_MAX_LINES, Cut::default())),
             );
             Uncovered {
                 child: card.into_any_element(),

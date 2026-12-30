@@ -3,14 +3,19 @@
 
 use gpui::{Div, Hsla, SharedString, div, prelude::*, px};
 
-use crate::theme::{BORDER, R_SM, SP_6, STATE_DOT, TAG_H, TEXT_SM, TEXT_XS, TextExt, Theme};
+use crate::{
+    format,
+    theme::{BORDER, R_SM, SP_6, STATE_DOT, TAG_H, TEXT_SM, TEXT_XS, TextExt, Theme},
+};
 
 /// What a tag says about the thing it stands beside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TagKind {
     /// A plain fact: "HDR", "60 fps".
+    #[allow(dead_code)] // Drawn as §5.18 has it. No window has such a tag yet.
     Neutral,
     /// The one that is chosen for you: "Default".
+    #[allow(dead_code)] // As above.
     Accent,
     /// It needs something first: "Needs ffmpeg".
     Warning,
@@ -48,11 +53,12 @@ pub(crate) fn count(n: usize, color: Hsla) -> Option<Div> {
             .flex_none()
             .text(TEXT_SM)
             .text_color(color)
-            .child(n.to_string())
+            .child(format::count(n))
     })
 }
 
 /// A dot in a state colour, where a 12 px mark does not fit.
+#[allow(dead_code)] // For an error in the Log tab, which shows none yet.
 pub(crate) fn state_dot(color: Hsla) -> Div {
     div()
         .flex_none()

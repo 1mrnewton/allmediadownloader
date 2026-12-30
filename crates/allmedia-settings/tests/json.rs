@@ -6,8 +6,8 @@
 mod common;
 
 use allmedia_settings::{
-    Category, Change, Days, Field, Invalid, MAX_CATEGORIES, MAX_TIMES, OnClose, Problem, Quality,
-    Settings, Slot, ThemeChoice, Time, standard,
+    Category, Change, Days, Field, FileKind, Invalid, MAX_CATEGORIES, MAX_TIMES, OnClose, Problem,
+    Quality, Settings, Slot, ThemeChoice, Time, standard,
 };
 use common::{Random, change};
 use serde_json::Value;
@@ -61,6 +61,7 @@ fn the_form_is_this_one() {
         Change::DefaultQuality(Quality::UpTo(1080)),
         Change::Subtitles(Some("en".into())),
         Change::Times(vec![night]),
+        Change::TorrentPort(Some(51_413)),
         Change::Categories(vec![standard().swap_remove(1), clips]),
     ]);
     let json = concat!(
@@ -74,6 +75,8 @@ fn the_form_is_this_one() {
         r#""categories":[{"name":"Audio","kind":"audio","#,
         r#""types":["mp3","m4a","aac","opus","ogg","flac","wav"],"sites":[],"folder":"Audio"},"#,
         r#"{"name":"Clips","kind":"other","types":[],"sites":["youtube.com"],"folder":null}],"#,
+        r#""torrent_port":51413,"seed_ratio":{"on":true,"tenths":10},"#,
+        r#""seed_time":{"on":false,"minutes":60},"upload_slots":4,"find_peers":true,"#,
         r#""check_updates":true}"#,
     );
     assert_eq!(settings.to_json(), json);
@@ -232,6 +235,12 @@ fn a_wrong_value_is_reported_with_its_name_and_what_it_was() {
         r#""subtitles":"en_US""#,
         r#""times":{}"#,
         r#""categories":"Video""#,
+        r#""torrent_port":80"#,
+        r#""torrent_port":65536"#,
+        r#""seed_ratio":1.5"#,
+        r#""seed_ratio":{"on":true,"tenths":0}"#,
+        r#""seed_time":{"on":true,"minutes":0}"#,
+        r#""upload_slots":21"#,
     ] {
         let field = wrong.split('"').nth(1).unwrap();
         let (settings, names) = read_wrong(&format!("{{{wrong}}}"));
@@ -263,7 +272,7 @@ fn only_the_wrong_row_of_a_list_is_lost() {
 
     let json = r#"{"categories":[
         {"name":"Films","types":["mkv"]},
-        {"name":"Torrents","kind":"something new","types":["torrent"]},
+        {"name":"Torrents","types":"torrent"},
         {"name":"films"},
         {"name":"Songs","types":["MP3"]},
         {"name":"Clips","sites":["youtube.com"],"colour":"red"}
@@ -282,6 +291,43 @@ fn only_the_wrong_row_of_a_list_is_lost() {
     assert_eq!((settings, names.len()), (Settings::default(), 2));
     // Unless the user has deleted them all.
     assert_eq!(read(r#"{"categories":[]}"#).categories, []);
+}
+
+#[test]
+fn a_category_of_an_unknown_kind_stays_with_its_rules() {
+    for kind in [
+        r#""font""#,
+        r#""Video""#,
+        "null",
+        "7",
+        "1e999",
+        r#"{"font":{"x":[1]}}"#,
+    ] {
+        let json = format!(
+            r#"{{"categories":[
+                {{"name":"Fonts","kind":{kind},"types":["ttf"],"sites":["a.example"],"folder":"Fonts"}},
+                {{"name":"Films","kind":"video","types":["mkv"]}}
+            ]}}"#
+        );
+        // It is no problem: nothing is lost but the glyph.
+        let settings = read(&json);
+        let fonts = Category {
+            name: "Fonts".into(),
+            kind: FileKind::Other,
+            types: vec!["ttf".into()],
+            sites: vec!["a.example".into()],
+            folder: Some("Fonts".into()),
+        };
+        assert_eq!(settings.categories[0], fonts, "{kind}");
+        assert_eq!(settings.categories[1].kind, FileKind::Video);
+        // From then on it is saved as what it was read as.
+        assert!(
+            settings
+                .to_json()
+                .contains(r#""name":"Fonts","kind":"other""#)
+        );
+        assert_eq!(read(&settings.to_json()), settings);
+    }
 }
 
 #[test]

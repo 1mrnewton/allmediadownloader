@@ -7,7 +7,8 @@
 //! closed, which is the first step of quitting.
 //!
 //! Links hold logins and headers hold cookies. The log gets the number of
-//! links and their hosts, and an answer is one of a few fixed sentences.
+//! links and their hosts, and an answer is one of a few sentences that repeat
+//! nothing of them.
 
 use std::{
     ffi::OsString,
@@ -16,9 +17,10 @@ use std::{
     time::Duration,
 };
 
-use allmedia_core::{AddRequest, CoreError, CoreHandle};
+use allmedia_core::{AddRequest, Ask, CaughtPage, CoreError, CoreHandle};
 use allmedia_ipc::{
-    Answer, Claim, Client, Endpoint, Error, Event, Link, Listener, Reason, Reply, Request, claim,
+    Answer, Claim, Client, Endpoint, Error, Event, LeftOut, Link, Listener, Reason, Reply, Request,
+    claim,
 };
 use tokio::{
     runtime::{Builder, Runtime},
@@ -30,6 +32,7 @@ use tracing::{info, warn};
 
 use crate::{
     quit::wait_for,
+    refused::{Refused, why},
     startup::{Cause, Failure},
 };
 
@@ -43,6 +46,8 @@ const TRIES: usize = 3;
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// The log names at most this many hosts of a hand-over.
 const MOST_HOSTS: usize = 5;
+/// A second start tells of at most this many links by their place.
+const MOST_PLACES: usize = 3;
 
 /// What this process is to the app of its data folder.
 #[derive(Debug)]
@@ -51,15 +56,16 @@ pub(crate) enum Place {
     App(Result<Claimed, Error>),
     /// Another process is, and it has taken over what there was to do.
     HandedOver,
-    /// Another process is, and this one could give it nothing.
+    /// Another process is, and the user has to hear of what became of the
+    /// request.
     Failed(Failure),
 }
 
 /// The links of a command line, as another process can use them too.
 pub(crate) fn links(args: impl IntoIterator<Item = OsString>) -> Vec<Link> {
     args.into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .filter(|arg| !arg.trim().is_empty())
+        .map(|arg| arg.to_string_lossy().trim().to_owned())
+        .filter(|arg| !arg.is_empty())
         .map(|arg| Link::new(from_anywhere(arg)))
         .collect()
 }
@@ -118,8 +124,13 @@ enum Decision {
 enum NotTaken {
     /// It was about to end, and let the request go.
     Ended,
-    /// It said no, with this sentence.
+    /// It said no, with this sentence, and has its window say so too.
     Declined(String),
+    /// It made nothing of the request, and says so in this sentence.
+    NotUnderstood(String),
+    /// It has taken the links, but for these, and has not shown its window.
+    /// They must not be sent again.
+    NotShown(Vec<LeftOut>),
     Error(Error),
 }
 
@@ -154,20 +165,34 @@ async fn decide(data: &Path, links: &[Link]) -> Decision {
 /// in a request of its own.
 async fn hand_over(app: &Client, links: &[Link]) -> Result<(), NotTaken> {
     if links.is_empty() {
-        return ask(app, &Request::Show).await;
+        return ask(app, &Request::Show).await.map(drop);
     }
     let links = links.to_vec();
-    ask(app, &Request::Add { links }).await?;
-    // The links are there, which is what counts.
-    let _ = ask(app, &Request::Show).await;
-    Ok(())
+    let added = match ask(app, &Request::Add { links }).await {
+        // From here on the links are the running app's, whatever becomes of
+        // its window: they are there also if it has ended since.
+        Ok(left_out) => NotTaken::NotShown(left_out),
+        Err(declined @ NotTaken::Declined(_)) => declined,
+        Err(why) => return Err(why),
+    };
+    match ask(app, &Request::Show).await {
+        // The window tells which links were refused, and why.
+        Ok(_) => Ok(()),
+        // Without it the answer is all there is.
+        Err(_) => Err(added),
+    }
 }
 
-async fn ask(app: &Client, request: &Request) -> Result<(), NotTaken> {
+/// The links that the running app has left out of the request it took.
+async fn ask(app: &Client, request: &Request) -> Result<Vec<LeftOut>, NotTaken> {
     match app.send(request, ANSWER_WAIT).await {
-        Ok(Reply::Accepted) => Ok(()),
-        Ok(Reply::Refused(refusal)) if refusal.reason == Reason::Unanswered => Err(NotTaken::Ended),
-        Ok(Reply::Refused(refusal)) => Err(NotTaken::Declined(refusal.message)),
+        Ok(Reply::Accepted) => Ok(Vec::new()),
+        Ok(Reply::AcceptedWithout(left_out)) => Ok(left_out),
+        Ok(Reply::Refused(refusal)) => Err(match refusal.reason {
+            Reason::Unanswered => NotTaken::Ended,
+            Reason::Declined => NotTaken::Declined(refusal.message),
+            _ => NotTaken::NotUnderstood(refusal.message),
+        }),
         Err(Error::NotRunning) => Err(NotTaken::Ended),
         Err(e) => Err(NotTaken::Error(e)),
     }
@@ -177,8 +202,13 @@ async fn ask(app: &Client, request: &Request) -> Result<(), NotTaken> {
 fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
     let cant_start = |cause, error: String| Failure::new(cause, data.to_owned(), error);
     match why {
-        NotTaken::Declined(message) if links > 0 => Failure::not_added(links, message, None),
-        NotTaken::Declined(message) => cant_start(Cause::NoAnswer, message),
+        NotTaken::Declined(message) | NotTaken::NotUnderstood(message) => match links {
+            0 => cant_start(Cause::NoAnswer, message),
+            _ => Failure::not_added(links, message, None),
+        },
+        NotTaken::NotShown(left_out) => {
+            Failure::not_shown(links, left_out.len(), places(&left_out))
+        }
         NotTaken::Ended => cant_start(
             Cause::NoAnswer,
             "the running app ended before it answered, several times".to_owned(),
@@ -196,12 +226,29 @@ fn failure(why: NotTaken, links: usize, data: &Path) -> Failure {
     }
 }
 
+/// Which links were left out, and why.
+fn places(left_out: &[LeftOut]) -> Option<String> {
+    let first = left_out.iter().take(MOST_PLACES);
+    let mut places: Vec<_> = first
+        .map(|link| {
+            format!(
+                "link {}: {}",
+                link.number,
+                link.message.trim_end_matches('.')
+            )
+        })
+        .collect();
+    if let more @ 1.. = left_out.len().saturating_sub(MOST_PLACES) {
+        places.push(format!("and {more} more"));
+    }
+    (!places.is_empty()).then(|| places.join("; "))
+}
+
 /// What the window is to do about another process.
 pub(crate) enum WindowTask {
     /// Come forward, and answer.
     Show(Answer),
-    /// Tell the user of these links. The other process hears only that the
-    /// rest of them were taken.
+    /// Tell the user of these links that were not added.
     Tell(Refused),
 }
 
@@ -303,91 +350,92 @@ async fn receive(
     listener.close().await;
 }
 
-/// Adds the links that the core takes, and answers. If it takes none of them,
-/// the answer says why, in a sentence for the user that repeats nothing of
-/// the links. If it takes some, there is no room for the others in the answer,
-/// and they are returned.
+/// Adds the links that the core takes, and answers. The others are returned,
+/// for the window to tell the user of them. If there are only those, the
+/// answer says why, in the same words.
 async fn add_for_another(core: &CoreHandle, links: Vec<Link>, answer: Answer) -> Option<Refused> {
+    // Those too broken for the core to see count as well.
+    let left_out = answer.left_out().len();
+    let of = links.len() + left_out;
     info!(
         links = links.len(),
+        left_out,
         hosts = hosts(&links),
         "links from another process"
     );
-    let refused = add_each(core, links).await;
-    let (waited, untold) = match refused {
-        Some(all) if all.texts.len() == all.of => (answer.refuse(sentence(&all.why)), None),
-        some => (answer.accept(), some),
+    let refused = try_each(core, links).await;
+    let reasons = refused
+        .iter()
+        .map(|(index, text, e)| (*index, why(text, e)));
+    let reasons: Vec<_> = reasons.collect();
+    let refused = tell_of(refused, left_out, of);
+    let waited = match &refused {
+        Some(all) if all.is_all() => match all.fault() {
+            Some(fault) => answer.refuse_with(fault),
+            None => answer.refuse(&all.reason()),
+        },
+        _ => answer.accept_without(reasons),
     };
     if !waited {
         warn!("the other process left before it had its answer");
     }
-    untold
-}
-
-/// What the core did not take of several links.
-pub(crate) struct Refused {
-    /// The error that matters most.
-    pub(crate) why: CoreError,
-    /// The links it did not take. They may be anything, a password too, so
-    /// they are neither shown nor logged.
-    pub(crate) texts: Vec<String>,
-    /// How many links there were.
-    pub(crate) of: usize,
+    refused
 }
 
 /// Adds the links that the core takes, and tells of the others.
 pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refused> {
     let of = links.len();
-    let (mut errors, mut texts) = (Vec::new(), Vec::new());
-    for link in links {
-        let text = link.url.clone();
-        if let Err(e) = core.add(request_for(link)).await {
-            errors.push(e);
-            texts.push(text);
-        }
-    }
-    let is_about_the_link = |e: &CoreError| {
-        matches!(
-            e,
-            CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. }
-        )
-    };
-    // A list that can't be saved matters more than a link that is none.
-    let worst = errors.iter().position(|e| !is_about_the_link(e));
-    let why = errors.into_iter().nth(worst.unwrap_or(0))?;
-    let kind = if is_about_the_link(&why) {
-        // The core's text can repeat how the link starts, and that may be the
-        // start of a password.
-        "invalid link".to_owned()
-    } else {
-        why.to_string()
-    };
-    warn!(links = texts.len(), of, "links not added: {kind}");
-    Some(Refused { why, texts, of })
+    tell_of(try_each(core, links).await, 0, of)
 }
 
-/// The title and the page of a link have no place in the core.
+/// A link that the core did not take: its index, its text and why.
+type NotAdded = (usize, String, CoreError);
+
+async fn try_each(core: &CoreHandle, links: Vec<Link>) -> Vec<NotAdded> {
+    let mut refused = Vec::new();
+    for (index, link) in links.into_iter().enumerate() {
+        let text = link.url.clone();
+        if let Err(e) = core.add(request_for(link)).await {
+            refused.push((index, text, e));
+        }
+    }
+    refused
+}
+
+/// For the window and the log: what of the `of` links was not added.
+/// `left_out` of them never reached this process.
+fn tell_of(refused: Vec<NotAdded>, left_out: usize, of: usize) -> Option<Refused> {
+    let refused = refused.into_iter().map(|(_, text, e)| (text, e));
+    let refused = Refused::new(refused.collect(), of);
+    let refused = Refused::and_left_out(refused, left_out, of)?;
+    warn!("{}", refused.log_line());
+    Some(refused)
+}
+
+/// What the core is to do with a link of another process. Which of the link
+/// and its page is downloaded is for the core to decide.
 fn request_for(link: Link) -> AddRequest {
     let headers = link.headers.into_iter();
+    // What was caught or picked from the menu has the title of its tab. The
+    // browser's own download only has the link of the page it was started on,
+    // and often no name yet. The user has chosen this very file.
+    let wants_link = link.page_url.is_some() && link.page_title.is_none();
+    // A page that has no address on the web can still have a title.
+    let has_page = link.page_url.is_some() || link.page_title.is_some();
+    let page = has_page.then(|| CaughtPage {
+        url: link.page_url.unwrap_or_default(),
+        title: link.page_title,
+        wants_link,
+    });
     AddRequest {
         headers: headers.map(|h| (h.name, h.value)).collect(),
         // It can be `../../evil`. The core makes every name safe.
         filename: link.file_name,
-        // One that leads to media waits for the user to pick the quality.
-        ask: true,
+        page,
+        // One that leads to media waits for the user to pick the quality,
+        // unless the settings say that nobody is asked.
+        ask: Ask::AsSet,
         ..AddRequest::new(link.url)
-    }
-}
-
-/// Why the core has not taken a link, for the user of the other process.
-fn sentence(error: &CoreError) -> &'static str {
-    match error {
-        CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. } => {
-            "The app can’t download links of this kind."
-        }
-        CoreError::Store(_) => "The app can’t save its download list. Its log has the details.",
-        CoreError::Shutdown => "The app is closing.",
-        _ => "The app can’t add downloads at the moment. Its log has the details.",
     }
 }
 
@@ -412,7 +460,11 @@ fn hosts(links: &[Link]) -> String {
 mod tests {
     use std::{env, fs, thread};
 
-    use allmedia_core::{JobState, JobView};
+    use allmedia_core::{
+        AskQuality, Change, Core, CoreConfig, Format, FormatKind, Headers, JobState, JobView,
+        MediaInfo, Protocol, Registry, Url,
+    };
+    use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic};
     use allmedia_ipc::{Header, Refusal};
     use allmedia_testkit::{Server, ServerConfig, serve};
 
@@ -446,7 +498,7 @@ mod tests {
         }
 
         fn serve(claimed: Claimed, folders: &Folders) -> (Self, Tasks) {
-            let core = start_core(&folders.0).unwrap();
+            let core = start_core(&folders.0.paths()).unwrap();
             let (reception, tasks) = claimed.serve(core.clone());
             let last_save = LastSave::new(core.clone(), QUIT_WAIT).closing(Some(reception));
             (Self { core, last_save }, tasks)
@@ -521,6 +573,8 @@ mod tests {
             "é",
         ];
         assert_eq!(urls(args(&typed)), typed);
+        let around = typed.map(|text| format!(" {text}\r\n"));
+        assert_eq!(urls(args(&around.each_ref().map(String::as_str))), typed);
         // A second start with nothing but these is one without links.
         assert_eq!(args(&["", " "]), []);
     }
@@ -576,14 +630,337 @@ mod tests {
             panic!("taken");
         };
         assert_eq!(reason, Reason::Declined);
-        assert_eq!(message, "The app can’t download links of this kind.");
+        assert_eq!(message, "FTP links can’t be downloaded yet.");
         assert_eq!(app.jobs(), []);
 
         // One of two is enough. The good one is there.
         let (_runtime, server) = file_server();
         let mixed = vec![bad("hunter3:rest"), Link::new(server.url())];
-        assert_eq!(send(&folders, mixed).unwrap(), Reply::Accepted);
+        assert_eq!(
+            send(&folders, mixed).unwrap(),
+            without(&[(1, "This isn’t a link. Links start with http:// or https://")])
+        );
         assert_eq!(only_job(&app.core).url, server.url().as_str());
+    }
+
+    /// The answer to a hand-over of which these links were not added.
+    fn without(links: &[(usize, &str)]) -> Reply {
+        let left_out = links.iter().map(|&(number, message)| LeftOut {
+            number,
+            message: message.to_owned(),
+        });
+        Reply::AcceptedWithout(left_out.collect())
+    }
+
+    #[test]
+    fn a_link_with_a_line_break_costs_the_other_two_nothing() {
+        let folders = Folders::new("line-break");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let good = |n| format!("{}?{n}", server.url());
+        let broken = format!("{}?hunter2\nhunter3", server.url());
+        let links = |urls: &[&str]| urls.iter().copied().map(Link::new).collect::<Vec<_>>();
+
+        let three = links(&[&good(1), &good(2), &broken]);
+        let answer = send(&folders, three).unwrap();
+        assert_eq!(answer, without(&[(3, "a link is not valid")]));
+        let mut added: Vec<_> = app.jobs().into_iter().map(|job| job.url).collect();
+        added.sort();
+        assert_eq!(added, [good(1), good(2)]);
+        let said = |tasks: &mut Tasks| match tasks.try_recv() {
+            Ok(WindowTask::Tell(refused)) => refused.toast(),
+            _ => panic!("the window is not told"),
+        };
+        assert_eq!(
+            said(&mut tasks),
+            "1 of 3 links wasn’t added. This link has a mistake in it. Copy it again."
+        );
+
+        // One that the core refuses is named by its place among all of them.
+        let mixed = links(&[&broken, "magnet:?hunter2", &good(3)]);
+        assert_eq!(
+            send(&folders, mixed).unwrap(),
+            without(&[
+                (1, "a link is not valid"),
+                (2, "Magnet links can’t be downloaded yet."),
+            ])
+        );
+        assert_eq!(
+            said(&mut tasks),
+            "2 of 3 links weren’t added. Magnet links can’t be downloaded yet."
+        );
+        assert_eq!(app.jobs().len(), 3);
+
+        // Without a good one the whole is refused.
+        let sent = send(&folders, links(&[&broken, &broken]));
+        assert!(matches!(sent, Err(Error::Request(_))), "{sent:?}");
+        let Reply::Refused(refusal) = send(&folders, links(&[&broken, "magnet:?hunter2"])).unwrap()
+        else {
+            panic!("taken");
+        };
+        assert_eq!(refusal.message, "Magnet links can’t be downloaded yet.");
+        assert_eq!(
+            said(&mut tasks),
+            "2 links weren’t added. Magnet links can’t be downloaded yet."
+        );
+        assert_eq!(app.jobs().len(), 3);
+    }
+
+    /// The links are there, so the user is told that, and they are not sent a
+    /// second time.
+    #[test]
+    fn a_window_that_stays_away_is_told_and_the_links_are_there_once() {
+        let folders = Folders::new("unseen");
+        let (app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let (_runtime, server) = file_server();
+        let good = |n| format!("{}?{n}", server.url());
+        let mut start = |urls: &[&str]| {
+            let links = args(urls);
+            let mut asked = 0;
+            let place = thread::scope(|scope| {
+                let second = scope.spawn(|| take_place(&folders.0.data, &links));
+                while !second.is_finished() {
+                    match tasks.try_recv() {
+                        // As if the window were gone.
+                        Ok(WindowTask::Show(answer)) => {
+                            asked += 1;
+                            drop(answer);
+                        }
+                        Ok(WindowTask::Tell(_)) => {}
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+                second.join().unwrap()
+            });
+            assert_eq!(asked, 1);
+            match place {
+                Place::Failed(failure) => failure.to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            start(&[&good(1)]),
+            "The link was added. The running app didn’t show its window. \
+             Start it again to see it in the list."
+        );
+        assert_eq!(app.jobs().len(), 1);
+        let broken = format!("{}?hunter2\nhunter3", server.url());
+        assert_eq!(
+            start(&[&good(2), "magnet:?hunter2", &good(3), &broken]),
+            "2 of 4 links were added. The running app didn’t show its window. \
+             Start it again to see them in the list. (link 2: Magnet links can’t be \
+             downloaded yet; link 4: a link is not valid)"
+        );
+        assert_eq!(app.jobs().len(), 3);
+    }
+
+    #[test]
+    fn a_link_goes_to_the_core_with_its_page() {
+        let caught = |title: Option<&str>, name: Option<&str>| {
+            let link = Link {
+                page_url: Some("https://page.example/watch".to_owned()),
+                page_title: title.map(str::to_owned),
+                file_name: name.map(str::to_owned),
+                ..Link::new("https://cdn.example/v.mp4")
+            };
+            let request = request_for(link);
+            assert_eq!(request.filename.as_deref(), name);
+            request.page.unwrap()
+        };
+        let page = |title: Option<&str>, wants_link| CaughtPage {
+            url: "https://page.example/watch".to_owned(),
+            title: title.map(str::to_owned),
+            wants_link,
+        };
+        assert_eq!(caught(Some("A"), None), page(Some("A"), false));
+        assert_eq!(caught(Some("A"), Some("v.mp4")), page(Some("A"), false));
+        // What the browser was about to download itself. It can have no name
+        // for the file yet.
+        assert_eq!(caught(None, Some("v.mp4")), page(None, true));
+        assert_eq!(caught(None, None), page(None, true));
+        let bare = || Link::new("https://a.example/");
+        assert!(request_for(bare()).page.is_none());
+        // The extension leaves out an address that is not of the web.
+        let titled = request_for(Link {
+            page_title: Some("A".to_owned()),
+            ..bare()
+        });
+        let page = titled.page.unwrap();
+        assert_eq!((&*page.url, page.title.as_deref()), ("", Some("A")));
+    }
+
+    /// The messages that the native host's tests send through the host.
+    const FROM_EXTENSION: &str =
+        include_str!("../../allmedia-native-host/tests/from-extension.json");
+
+    /// The links of each of them, which this server has.
+    fn from_extension(server: &Server) -> Vec<Vec<Link>> {
+        let here = FROM_EXTENSION
+            .replace("https://cdn.test", &server.base)
+            .replace("https://files.test", &server.base);
+        let messages: Vec<serde_json::Value> = serde_json::from_str(&here).unwrap();
+        let links = messages.into_iter().map(|mut m| m["links"].take());
+        links.map(|m| serde_json::from_value(m).unwrap()).collect()
+    }
+
+    #[test]
+    fn what_the_extension_sends_is_in_the_core_with_everything() {
+        let folders = Folders::new("from-extension");
+        let app = App::start(&folders);
+        let (_runtime, server) = file_server();
+        let stream = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n1.ts\n#EXT-X-ENDLIST\n";
+        let bodies = [
+            ("/v/master.m3u8?sig=s3cr3t", stream.as_bytes().to_vec()),
+            ("/v/The%20clip.mp4?sig=s3cr3t", vec![2; 2000]),
+            ("/get/7?sig=s3cr3t", vec![3; 3000]),
+            ("/Report.pdf?sig=s3cr3t", vec![4; 4000]),
+            ("/get/8?sig=s3cr3t", vec![5; 5000]),
+        ];
+        for (path, body) in &bodies {
+            server.add_body(path, body.clone(), path);
+        }
+        let messages = from_extension(&server);
+        let secret = "session=s3cr3t";
+        let (site, watch) = ("https://site.test/", "https://site.test/watch?v=7");
+        let expected = [
+            ("A talk_ part 1_2", Some(secret), Some(site)),
+            ("The clip.mp4", Some(secret), Some(site)),
+            ("Slides (1).zip", None, Some(watch)),
+            ("Report.pdf", None, None),
+            ("8", None, Some(watch)),
+        ];
+        assert_eq!(messages.len(), expected.len());
+        for ((links, (path, body)), (name, cookie, referer)) in
+            messages.into_iter().zip(&bodies).zip(expected)
+        {
+            let url = links[0].url.clone();
+            assert_eq!(send(&folders, links).unwrap(), Reply::Accepted);
+            let job = || app.jobs().into_iter().find(|job| job.url == url).unwrap();
+            let is_file = !path.contains(".m3u8");
+            wait_until("the server to be asked", || match is_file {
+                true => job().state == JobState::Completed,
+                false => !server.state.requests_to(path).is_empty(),
+            });
+            let job = job();
+            assert!(job.name.starts_with(name), "{job:?}");
+            assert_eq!(job.details.page_host.as_deref(), Some("site.test"));
+            if is_file {
+                let file = job.dest.unwrap();
+                assert_eq!(file.file_name().unwrap(), name);
+                assert_eq!(fs::read(file).unwrap(), *body);
+            }
+            for request in server.state.requests_to(path) {
+                assert_eq!(request.header("cookie"), cookie, "{path}");
+                assert_eq!(request.header("referer"), referer, "{path}");
+            }
+        }
+    }
+
+    /// The site of the page that all of the messages name. Every page of it
+    /// has this one video.
+    struct Site(Url);
+
+    impl Extractor for Site {
+        fn id(&self) -> &'static str {
+            "testsite"
+        }
+
+        fn matches(&self, url: &Url) -> bool {
+            url.host_str() == Some("site.test")
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            url: &'a Url,
+        ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+            let format = Format {
+                id: "720".into(),
+                kind: FormatKind::Muxed,
+                protocol: Protocol::Http,
+                url: self.0.clone(),
+                track: None,
+                ext: "mp4".into(),
+                vcodec: None,
+                acodec: None,
+                width: None,
+                height: Some(720),
+                fps: None,
+                tbr_kbps: None,
+                filesize: None,
+                language: None,
+                note: None,
+                http_headers: Headers::default(),
+            };
+            let info = MediaInfo {
+                extractor: "testsite".into(),
+                id: "7".into(),
+                title: "Sunset".into(),
+                webpage_url: url.clone(),
+                description: None,
+                uploader: None,
+                timestamp: None,
+                duration_ms: None,
+                thumbnails: vec![],
+                formats: vec![format],
+                subtitles: vec![],
+                http_headers: Headers::default(),
+                is_live: false,
+                drm: false,
+            };
+            Box::pin(async { Ok(Extraction::Media(Box::new(info))) })
+        }
+    }
+
+    #[test]
+    fn a_page_of_a_site_replaces_what_was_caught_and_not_what_was_chosen() {
+        let folders = Folders::new("from-site");
+        let (runtime, server) = file_server();
+        let own = "/own.mp4";
+        server.add_body(own, vec![9; 9000], own);
+        let mut extractors = Registry::new();
+        extractors.add(Site(server.url_for(own)));
+        extractors.set_fallback(Generic);
+        let config = CoreConfig {
+            extractors,
+            ..CoreConfig::new(&folders.0.downloads)
+        };
+        let core = Core::start(config).unwrap();
+        let ask = Change::AskQuality(AskQuality::Never);
+        runtime.block_on(core.change_setting(ask)).unwrap();
+
+        // Caught: a stream and a file. Chosen: a download of the browser, a
+        // link from the menu, and a download without a name.
+        let paths = [
+            None,
+            None,
+            Some("/get/7?sig=s3cr3t"),
+            Some("/Report.pdf?sig=s3cr3t"),
+            Some("/get/8?sig=s3cr3t"),
+        ];
+        let messages = from_extension(&server);
+        assert_eq!(messages.len(), paths.len());
+        for (n, (links, path)) in messages.into_iter().zip(paths).enumerate() {
+            let body = vec![n as u8; 1000];
+            if let Some(path) = path {
+                server.add_body(path, body.clone(), path);
+            }
+            let caught = links[0].url.clone();
+            assert!(runtime.block_on(add_each(&core, links)).is_none());
+            let job = || {
+                let jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
+                jobs.into_iter().find(|job| job.url == caught).unwrap()
+            };
+            wait_until("the download to end", || {
+                let job = job();
+                assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+                job.state == JobState::Completed
+            });
+            let expected = if path.is_some() { body } else { vec![9; 9000] };
+            let saved = fs::read(job().dest.unwrap()).unwrap();
+            assert!(saved == expected, "{caught}");
+        }
+        wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
     }
 
     #[test]
@@ -632,12 +1009,11 @@ mod tests {
             // Before it comes forward, so that this is what the user sees.
             match tasks.blocking_recv() {
                 Some(WindowTask::Tell(refused)) => {
-                    assert!(matches!(
-                        refused.why,
-                        CoreError::UnsupportedLink { scheme: "magnet" }
-                    ));
-                    assert_eq!(refused.texts, ["magnet:?xt=urn:btih:abc", "notalink"]);
-                    assert_eq!(refused.of, 3);
+                    assert_eq!(refused.texts(), ["magnet:?xt=urn:btih:abc", "notalink"]);
+                    assert_eq!(
+                        refused.toast(),
+                        "2 of 3 links weren’t added. Magnet links can’t be downloaded yet."
+                    );
                 }
                 _ => panic!("the window is not told"),
             }
@@ -648,19 +1024,38 @@ mod tests {
     }
 
     #[test]
-    fn a_second_start_tells_by_itself_when_all_its_links_were_refused() {
+    fn the_window_tells_also_when_all_links_of_a_second_start_were_refused() {
         let folders = Folders::new("all-bad");
         let (app, mut tasks) = App::serve(claimed(&folders), &folders);
-        let links = args(&["magnet:?xt=urn:btih:abc", "notalink"]);
-        let Place::Failed(failure) = take_place(&folders.0.data, &links) else {
-            panic!("the links were taken");
+        let links = args(&["notalink", "magnet:?xt=urn:btih:abc"]);
+        let said = "2 links weren’t added. This isn’t a link. \
+                    Links start with http:// or https://";
+        let start = || take_place(&folders.0.data, &links);
+        let told = |tasks: &mut Tasks| match tasks.blocking_recv() {
+            Some(WindowTask::Tell(refused)) => assert_eq!(refused.toast(), said),
+            _ => panic!("the window is not told"),
         };
-        assert_eq!(
-            failure.to_string(),
-            "The links weren’t added. The app can’t download links of this kind."
-        );
-        // Once is enough.
-        assert!(tasks.try_recv().is_err());
+        thread::scope(|scope| {
+            let second = scope.spawn(start);
+            told(&mut tasks);
+            come_forward(&mut tasks);
+            // Once is enough.
+            assert!(matches!(second.join().unwrap(), Place::HandedOver));
+        });
+
+        // A window that does not come forward has told nobody.
+        thread::scope(|scope| {
+            let second = scope.spawn(start);
+            told(&mut tasks);
+            match tasks.blocking_recv() {
+                Some(WindowTask::Show(answer)) => drop(answer),
+                _ => panic!("nobody has asked for the window"),
+            }
+            match second.join().unwrap() {
+                Place::Failed(failure) => assert_eq!(failure.to_string(), said),
+                other => panic!("{other:?}"),
+            }
+        });
         assert_eq!(app.jobs(), []);
     }
 
@@ -699,7 +1094,7 @@ mod tests {
     #[test]
     fn a_start_during_quitting_waits_and_is_the_app() {
         let folders = Folders::new("next");
-        let core = start_core(&folders.0).unwrap();
+        let core = start_core(&folders.0.paths()).unwrap();
         let (reception, _tasks) = claimed(&folders).serve(core.clone());
         reception.close();
         // The place is free, and the download list is not yet.
@@ -788,7 +1183,12 @@ mod tests {
         let error = NotTaken::Error;
         assert_eq!(
             said(NotTaken::Declined("The app is closing.".to_owned()), 2),
-            "The links weren’t added. The app is closing."
+            "2 links weren’t added. The app is closing."
+        );
+        // An app of an older build may have other limits.
+        assert_eq!(
+            said(NotTaken::NotUnderstood("too many links".to_owned()), 1),
+            "The link wasn’t added. too many links"
         );
         // Whether to add it again is for the user to find out.
         assert_eq!(
@@ -799,7 +1199,7 @@ mod tests {
         let too_many = Request::add(["a"; allmedia_ipc::MAX_LINKS + 1]).check();
         assert_eq!(
             said(error(Error::Request(too_many.unwrap_err())), 1001),
-            "The links weren’t added. This can’t be handed to the running app. \
+            "1,001 links weren’t added. This can’t be handed to the running app. \
              (more than 1000 links)"
         );
         let no_answer = "All Media Downloader can’t start. The app is already running, but it \

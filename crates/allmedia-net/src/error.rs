@@ -43,6 +43,10 @@ pub enum NetError {
     /// The server redirected to a link that is neither `http` nor `https`
     /// (`ftp://`, `magnet:`...). `to` is the full link, so don't log it.
     BadRedirect { to: Url },
+    /// The request, or a redirect it got, would have gone to a link that is
+    /// not `https`, and [`SendOptions::https_only`](crate::SendOptions::https_only)
+    /// was set. That one was not sent. `url` is the full link, so don't log it.
+    NotHttps { url: Url },
     /// None of the addresses of the link's host is one the caller of
     /// [`Net::send_once`](crate::Net::send_once) allows. Nothing was sent.
     /// `url` is the full link, so don't log it.
@@ -62,6 +66,50 @@ impl NetError {
             Self::Transport(e) => tunnel_failure(e),
             _ => None,
         }
+    }
+
+    /// The link of the server that could not be reached, if that is what went
+    /// wrong: its name was not found, or no connection to it was made in time
+    /// or at all. For a proxy that could not be reached
+    /// ([`NetError::proxy_failure`]) this is the proxy's address. Of the link
+    /// only the server counts: the rest can be missing.
+    ///
+    /// `None` when somebody was there: a connection that broke off, also while
+    /// it was being made secure, one that is not secure, a server that is
+    /// silent, or an answer.
+    ///
+    /// One case looks like a server that is not there and is none: it takes the
+    /// connection and then says nothing while that is to be made secure. The
+    /// time for connecting ([`NetConfig::connect_timeout`]) covers both steps,
+    /// and the error doesn't say in which of them it ran out.
+    ///
+    /// [`NetConfig::connect_timeout`]: crate::NetConfig::connect_timeout
+    pub fn unreached(&self) -> Option<&Url> {
+        match self {
+            Self::Transport(e)
+                if e.is_connect() && tunnel_failure(e).is_none() && !is_tls_failure(e) =>
+            {
+                e.url()
+            }
+            Self::Proxy {
+                failure: ProxyFailure::Unreachable,
+                proxy,
+                source,
+            } if !source.as_ref().is_some_and(is_tls_failure) => Some(proxy),
+            _ => None,
+        }
+    }
+
+    /// The connection was refused: the machine is most likely there, but
+    /// nothing on it answers at that port. Goes with
+    /// [`NetError::unreached`].
+    pub fn is_refused_connection(&self) -> bool {
+        let e = match self {
+            Self::Transport(e) => Some(e),
+            Self::Proxy { source, .. } => source.as_ref(),
+            _ => None,
+        };
+        e.is_some_and(is_refused_connection)
     }
 
     /// The error of a request that went through `proxy`: the proxy's failure,
@@ -141,6 +189,11 @@ impl fmt::Display for NetError {
                 "network error: the server redirected to a link that can't be fetched ({})",
                 ShortUrl(to)
             ),
+            Self::NotHttps { url } => write!(
+                f,
+                "not sent: only https links are allowed here ({})",
+                ShortUrl(url)
+            ),
             Self::AddressNotAllowed { url } => write!(
                 f,
                 "not connected: the address of the server is not allowed ({})",
@@ -174,6 +227,10 @@ impl fmt::Debug for NetError {
             Self::BadRedirect { to } => f
                 .debug_struct("BadRedirect")
                 .field("to", &ShortUrl(to))
+                .finish(),
+            Self::NotHttps { url } => f
+                .debug_struct("NotHttps")
+                .field("url", &ShortUrl(url))
                 .finish(),
             Self::AddressNotAllowed { url } => f
                 .debug_struct("AddressNotAllowed")
@@ -261,15 +318,7 @@ fn cause(e: &reqwest::Error) -> Option<String> {
     }
 
     let kind = innermost_io(e).map(io::Error::kind);
-    let cut = matches!(
-        kind,
-        Some(
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::BrokenPipe
-        )
-    );
+    let cut = kind.is_some_and(broke_off);
     let http = || chain(e).filter_map(|e| e.downcast_ref::<hyper::Error>());
     // A connection closed before the first byte of a reply has no `io::Error`
     // behind it, only hyper's own error.
@@ -327,12 +376,58 @@ fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
     let io = innermost_io(e)?;
     Some(match io.kind() {
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
-        // TCP connects without reading, so this is the TLS handshake.
-        io::ErrorKind::UnexpectedEof => {
+        // There was a connection, so this is the TLS handshake.
+        kind if broke_off(kind) => {
             format!("the secure connection (TLS) failed: the {peer} closed the connection")
         }
         _ => format!("could not connect: {io}"),
     })
+}
+
+/// Whether a connection was made and then no secure one. Both are the same
+/// step for `reqwest`.
+fn is_tls_failure(e: &reqwest::Error) -> bool {
+    // Only what is connected can break off, so such an end is that of the
+    // handshake. A server that closes the connection without having read all
+    // of it resets it.
+    let is_cut = |io: &io::Error| broke_off(io.kind());
+    tls_failure(e, "server").is_some() || innermost_io(e).is_some_and(is_cut)
+}
+
+/// Whether this is the end of a connection that there was.
+fn broke_off(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn is_refused_connection(e: &reqwest::Error) -> bool {
+    innermost_io(e).is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+}
+
+/// Whether a request that failed with `e` may have failed because the server
+/// does not speak the version of HTTP it was sent with. `false` where the
+/// server was not reached, or was reached and took too long.
+pub(crate) fn may_be_the_version(e: &reqwest::Error) -> bool {
+    !(e.is_builder()
+        || e.is_redirect()
+        || e.is_timeout()
+        || e.is_dns()
+        || tunnel_failure(e).is_some()
+        || is_refused_connection(e))
+}
+
+/// Whether a request failed with `e` because the server said that it has none
+/// of the versions of HTTP it was offered.
+pub(crate) fn is_about_the_version(e: &reqwest::Error) -> bool {
+    let alert = rustls::AlertDescription::NoApplicationProtocol;
+    chain(e)
+        .filter_map(|e| e.downcast_ref::<rustls::Error>())
+        .any(|e| *e == rustls::Error::AlertReceived(alert))
 }
 
 /// What was wrong with the secure connection to `peer`.
@@ -491,6 +586,7 @@ mod tests {
             },
             NetError::BadRedirect { to: headless },
             NetError::BadRedirect { to: link.clone() },
+            NetError::NotHttps { url: link.clone() },
         ] {
             for text in [e.to_string(), format!("{e:?}"), format!("{e:#?}")] {
                 assert!(text.contains("files.example"), "{text}");
