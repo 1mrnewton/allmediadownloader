@@ -740,17 +740,50 @@ async fn every_period_says_when_its_segments_play() {
     let periods: Vec<_> = fetched
         .periods
         .iter()
-        .map(|period| (period.first, period.start, period.shift))
+        .map(|period| (period.first, period.start, period.shift, period.end))
         .collect();
     assert_eq!(
         periods,
         [
-            (0, Some(0.0), Some(-100.5)),
-            (2, Some(8.0), Some(8.0)),
-            (4, Some(20.0), Some(14.5))
+            (0, Some(0.0), Some(-100.5), Some(8.0)),
+            (2, Some(8.0), Some(8.0), Some(16.0)),
+            (4, Some(20.0), Some(14.5), Some(24.0))
         ]
     );
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Ten seconds in two periods, and a list that goes on for one second more.
+#[tokio::test]
+async fn what_is_listed_past_the_end_takes_no_time() {
+    let template = |start: u32, count: u32| {
+        format!(
+            "<SegmentTemplate initialization='init.mp4' media='s-$Number$.m4s' \
+             startNumber='{}' presentationTimeOffset='{start}'><SegmentTimeline>\
+             <S t='{start}' d='1' r='{}'/></SegmentTimeline></SegmentTemplate>",
+            start + 1,
+            count - 1
+        )
+    };
+    let period = |start, count, seconds| {
+        let period = video("v", &template(start, count));
+        format!("<Period duration='PT{seconds}S'>{period}</Period>")
+    };
+    let files = || {
+        let (init, segments) = media(60, 11);
+        numbered("/v/", &init, &segments)
+    };
+    for (name, periods) in [
+        ("one", period(0, 11, 10)),
+        ("two", [period(0, 4, 4), period(4, 7, 6)].concat()),
+    ] {
+        let server = serve(&on_demand(10, &periods), files()).await;
+        let folder = folder(&format!("dash-past-{name}"));
+        let fetched = fetch(&server, "v", &folder).await.unwrap();
+        assert_eq!(fetched.duration, Duration::from_secs(10), "{name}");
+        assert_eq!(fetched.periods.last().unwrap().end, Some(10.0), "{name}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
 
 #[tokio::test]

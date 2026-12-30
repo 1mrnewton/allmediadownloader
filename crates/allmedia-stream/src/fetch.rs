@@ -156,6 +156,10 @@ pub struct PeriodTimes {
     /// What to add to a time in its segments to get the time in the whole
     /// stream, in seconds. `None` as for `start`.
     pub shift: Option<f64>,
+    /// When the period ends in the whole stream, in seconds, when the
+    /// manifest says. Its list can go on for longer: segments that begin after
+    /// this are fetched like all others, and are no part of what plays.
+    pub end: Option<f64>,
 }
 
 /// A stream's pieces on disk, in playback order.
