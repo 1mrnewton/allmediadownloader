@@ -31,6 +31,7 @@ use crate::{
     naming::name_from_path,
 };
 pub(crate) use names::PageTitle;
+pub(crate) use way::asked_first;
 
 /// The page a link was caught on ([`crate::AddRequest::page`]). Its `Debug`
 /// output has only the host of it.

@@ -15,6 +15,7 @@ use crate::{
     list::{Item, none_had},
     live::Sites,
     media::{Download, Looked},
+    meta::JobMeta,
     naming::name_from_path,
     task::{Internal, JobTask},
 };
@@ -142,6 +143,20 @@ impl JobTask {
             generation: self.generation,
             decided: Decided { way, item },
         });
+    }
+}
+
+/// The link that a run of the job would ask first: `link`, which it was added
+/// with, or its page's. `None` if it would end without asking anybody.
+pub(crate) fn asked_first(meta: &JobMeta, link: Url, sites: &Sites) -> Option<Url> {
+    let caught = meta.caught.as_ref();
+    let Some((caught, page)) = caught.and_then(|caught| Some((caught, caught.page()?))) else {
+        return Some(link);
+    };
+    match caught.reading(&page, &link, sites) {
+        Some(Reading::First | Reading::Only) => Some(page),
+        Some(Reading::Neither) => None,
+        None => Some(link),
     }
 }
 
