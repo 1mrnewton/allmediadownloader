@@ -167,6 +167,9 @@ mod tests {
         ]);
         let (link, noted) = cookies.with(link(&[]));
         let to = "https://example.com/clip.mp4";
+        for shown in [format!("{cookies:?}"), format!("{link:?} {noted:?}")] {
+            assert!(!shown.contains("saved"), "{shown}");
+        }
         assert_eq!(sent(&link, "https://elsewhere.example/", &["a=1"]), ["a=1"]);
         assert!(!noted.0.load(Ordering::Relaxed));
         assert_eq!(sent(&link, to, &[]), ["sid=saved; lang=en"]);
