@@ -51,6 +51,10 @@
 //! way around that, and on YouTube it is none around any other answer. Which
 //! of the two links a job went for stays with it.
 //!
+//! For the user's categories a download is from the site of its page as well
+//! as from that of its link: a site's videos are often on a host of another
+//! name.
+//!
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
