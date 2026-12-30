@@ -571,6 +571,63 @@ async fn the_partial_file_of_another_program_is_left_alone() {
     }
 }
 
+/// Two programs that have the same list, as when the app was copied with its
+/// data: each takes the partial file for its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_that_know_the_same_partial_file_gives_it_up() {
+    for is_removed in [false, true] {
+        let mut s = Setup::new("two-alike", LONG).await;
+        let gate = s.server.hold("/file.bin", MIB);
+        let id = s.add("/file.bin").await;
+        wait_for(&s.core, id, "some of it", |j| j.downloaded == MIB).await;
+        s.core.pause(id).await.unwrap();
+        wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+        let next = s.server.hold("/file.bin", MIB);
+        gate.open();
+        s.core.shutdown().await.unwrap();
+        let mut cfg = s.cfg.clone();
+        cfg.database = Some(s.dir.join("other.sqlite3"));
+        std::fs::copy(s.dir.join("amd.sqlite3"), s.dir.join("other.sqlite3")).unwrap();
+        s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+        let other = Core::spawn(cfg).await.unwrap();
+
+        s.core.resume(id).await.unwrap();
+        let goes_on = |j: &JobView| j.state == JobState::Downloading && j.downloaded > MIB;
+        wait_for(&s.core, id, "more of it", goes_on).await;
+        assert_eq!(s.files(), ["file.bin.amdpart"]);
+        // The other one waits a little, and then begins anew.
+        other.resume(id).await.unwrap();
+        let begins = |j: &JobView| j.name == "file (1).bin" && j.downloaded > 0;
+        wait_for(&other, id, "another name", begins).await;
+
+        let mut left = vec!["file (1).bin", "file.bin"];
+        if is_removed {
+            // It has given the file up, whoever is at work on it now.
+            s.core.pause(id).await.unwrap();
+            wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+            other.remove(id, true).await.unwrap();
+            let is_alone = || s.files() == ["file.bin.amdpart"];
+            wait_until("only the first one's file is left", is_alone).await;
+            s.core.resume(id).await.unwrap();
+            left.remove(0);
+        }
+        next.open();
+        s.completes(id).await;
+        if !is_removed {
+            wait_for(&other, id, "completion", is(JobState::Completed)).await;
+        }
+        for name in &left {
+            assert!(
+                std::fs::read(s.path(name)).unwrap() == *s.server.body,
+                "{name}"
+            );
+        }
+        assert_eq!(s.files(), left);
+        other.shutdown().await.unwrap();
+        s.core.shutdown().await.unwrap();
+    }
+}
+
 /// A folder that comes from a backup, or was moved to another disk. A copy that
 /// has not kept the time can't be told from the file of another program.
 #[tokio::test(flavor = "multi_thread")]
