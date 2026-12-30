@@ -7,6 +7,7 @@
 mod support;
 
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -17,8 +18,9 @@ use allmedia_core::{
     JobId, JobRange, JobState, JobView,
 };
 use allmedia_testkit::{Server, ServerConfig, body_salted, serve};
+use cutlass_isobmff::{Demux, IsoBmff, SliceSource};
 use support::{
-    av::{movie, serve_stream, streamed},
+    av::{PIECES, fixture, movie, playlist, serve_stream, streamed},
     clock::Fed,
     *,
 };
@@ -399,6 +401,146 @@ async fn a_stream_goes_on_with_the_same_stream() {
     let done = wait_for(&b.core, id, "completion", is(JobState::Completed)).await;
     let bytes = std::fs::read(done.dest.unwrap()).unwrap();
     assert_eq!(movie(&bytes).video, streamed().video);
+    b.core.shutdown().await.unwrap();
+}
+
+/// A piece of a second video: it is as long as the first one's, and shows
+/// something else.
+fn of_another(mut piece: Vec<u8>) -> Vec<u8> {
+    if let Some(media) = piece.windows(4).position(|four| four == b"mdat") {
+        piece[media + 4..].iter_mut().for_each(|byte| *byte ^= 0x55);
+    }
+    piece
+}
+
+/// Everything there is to see and hear in an MP4 file: its samples, by track.
+fn samples(file: &[u8]) -> BTreeMap<u32, Vec<Vec<u8>>> {
+    let mut source = SliceSource::new(file);
+    let mut file = IsoBmff::open(&mut source).unwrap();
+    let mut samples = BTreeMap::<_, Vec<_>>::new();
+    while let Some(packet) = file.read_packet(&mut source).unwrap() {
+        let of_track = samples.entry(packet.track_id).or_default();
+        of_track.push(packet.payload.clone());
+    }
+    samples
+}
+
+fn pieces(change: impl Fn(Vec<u8>) -> Vec<u8>) -> Vec<Vec<u8>> {
+    let piece = |name| change(fixture(&format!("segments/{name}")));
+    PIECES.map(piece).into()
+}
+
+/// Another video whose pieces have the names of [`serve_stream`]'s. Its three
+/// segments last `seconds` each.
+fn serve_another(server: &Server, folder: &str, query: &str, seconds: &str) {
+    for (name, piece) in PIECES.iter().zip(pieces(of_another)) {
+        server.add_body(&format!("{folder}{name}{query}"), piece, "");
+    }
+    let list = playlist("", query).replace("#EXTINF:0.4", &format!("#EXTINF:{seconds}"));
+    let path = format!("{folder}index.m3u8{query}");
+    server.add_body(&path, list.into_bytes(), "");
+}
+
+impl Bench {
+    /// A download of the stream at `<folder>index.m3u8<query>`, whose links
+    /// expire when all but one of its pieces are there.
+    async fn expired_stream(&self, folder: &str, query: &str, page: &str) -> JobView {
+        serve_stream(&self.server, folder, query);
+        let gate = self.server.hold(&format!("{folder}seg1.m4s{query}"), 0);
+        let link = self.link(&format!("{folder}index.m3u8{query}"));
+        let id = self.core.add(caught(&link, page)).await.unwrap();
+        gate.holds(1).await;
+        let all = pieces(|piece| piece);
+        let there = all.iter().map(Vec::len).sum::<usize>() - all[2].len();
+        wait_for(&self.core, id, "all but one", |j| {
+            j.downloaded == there as u64
+        })
+        .await;
+        for name in PIECES.iter().chain(&["index.m3u8"]) {
+            self.server.expire(&format!("{folder}{name}{query}"));
+        }
+        gate.open();
+        expect_failure(&self.core, id, FailureKind::LinkExpired).await;
+        self.core.wait_for_fresh_link(id).await.unwrap();
+        job(&self.core, id).await
+    }
+
+    /// The job has failed and waits, with everything that it had.
+    async fn still_waits(&self, before: &JobView, what: &str) {
+        let after = job(&self.core, before.id).await;
+        assert_eq!(after.state, before.state, "{what}");
+        assert_eq!(after.downloaded, before.downloaded, "{what}");
+        assert!(self.is_awaited(before.id).await, "{what}");
+    }
+
+    async fn has_exactly(&self, id: JobId, wanted: &[Vec<u8>]) {
+        let done = wait_for(&self.core, id, "completion", is(JobState::Completed)).await;
+        let file = std::fs::read(done.dest.unwrap()).unwrap();
+        assert!(samples(&file) == samples(&wanted.concat()));
+    }
+}
+
+/// Links to another video whose pieces have the same names: where they are, how
+/// long each of its segments is, and the page they come from. The job has
+/// [`EPISODE`] from [`WATCH`].
+const OTHER_VIDEOS: [(&str, &str, &str, &str); 6] = [
+    // The same link but for the query.
+    ("/play/", "?id=2", "0.9", "https://tv.example/watch/two"),
+    ("/play/", "?id=3", "0.9", WATCH),
+    // Equally long.
+    ("/ep2/", "", "0.4", "https://tv.example/watch?v=2"),
+    ("/ep3/", "", "0.4", WATCH),
+    // Both.
+    ("/play/", "?id=4", "0.4", "https://tv.example/watch?v=4"),
+    ("/play/", "?id=5", "0.4", WATCH),
+];
+const EPISODE: (&str, &str) = ("/play/", "?id=1");
+const WATCH: &str = "https://tv.example/watch?v=1";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_stream_from_the_browser_is_an_ordinary_download() {
+    let b = Bench::new("other-streams").await;
+    let before = b.expired_stream(EPISODE.0, EPISODE.1, WATCH).await;
+    for (folder, query, seconds, page) in OTHER_VIDEOS {
+        let what = format!("{folder}{query} from {page}");
+        serve_another(&b.server, folder, query, seconds);
+        let added = b.add(&format!("{folder}index.m3u8{query}"), page).await;
+        assert!(!added.goes_on, "{what}");
+        b.has_exactly(added.id, &pieces(of_another)).await;
+        b.still_waits(&before, &what).await;
+    }
+
+    // Its own is known by its bytes, wherever it comes from.
+    serve_stream(&b.server, "/moved/", "?s=1");
+    let elsewhere = "https://tv.example/player";
+    let added = b.add("/moved/index.m3u8?s=1", elsewhere).await;
+    assert_eq!((added.id, added.goes_on), (before.id, true));
+    b.has_exactly(before.id, &pieces(|piece| piece)).await;
+    // What it had was asked for once at most, to compare it.
+    let asked = |name: &str| b.asked_of(&format!("/moved/{name}?s=1")).len();
+    assert_eq!(PIECES.map(asked).iter().max(), Some(&1));
+    assert_eq!(asked("init.mp4"), 0);
+    b.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_stream_by_hand_is_refused() {
+    let b = Bench::new("other-streams-by-hand").await;
+    let before = b.expired_stream(EPISODE.0, EPISODE.1, WATCH).await;
+    for (folder, query, seconds, _) in OTHER_VIDEOS {
+        let what = format!("{folder}{query}, {seconds}");
+        serve_another(&b.server, folder, query, seconds);
+        let link = b.link(&format!("{folder}index.m3u8{query}"));
+        let answer = b.core.use_link(before.id, &link).await;
+        let is_another = matches!(answer, Err(CoreError::AnotherFile { .. }));
+        assert!(is_another, "{what}: {answer:?}");
+        b.still_waits(&before, &what).await;
+    }
+
+    serve_stream(&b.server, "/moved/", "");
+    let link = b.link("/moved/index.m3u8");
+    b.core.use_link(before.id, &link).await.unwrap();
+    b.has_exactly(before.id, &pieces(|piece| piece)).await;
     b.core.shutdown().await.unwrap();
 }
 
