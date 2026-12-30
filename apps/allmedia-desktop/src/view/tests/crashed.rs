@@ -255,3 +255,35 @@ fn a_start_that_fails_is_no_crash_and_shows_no_report() {
     assert_eq!(run(&folders, End::Quit).as_deref(), Some("before"));
     assert_eq!(run(&folders, End::Quit), None);
 }
+
+/// Links hold logins, saved headers hold cookies, and the log and the reports
+/// say what was downloaded.
+#[cfg(unix)]
+#[test]
+fn what_a_run_keeps_can_be_opened_by_its_user_only() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    fn look(path: &Path, seen: &mut Vec<String>) {
+        let about = fs::symlink_metadata(path).unwrap();
+        let wanted = if about.is_dir() { 0o700 } else { 0o600 };
+        let mode = about.permissions().mode() & 0o777;
+        assert_eq!(mode, wanted, "{} has {mode:o}", path.display());
+        seen.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+        if about.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                look(&entry.unwrap().path(), seen);
+            }
+        }
+    }
+
+    let folders = Folders::new("crashed-private");
+    // The app makes it.
+    fs::remove_dir(&folders.0.data).unwrap();
+    assert_eq!(run(&folders, End::Crash), None);
+    let mut seen = Vec::new();
+    look(&folders.0.data, &mut seen);
+    for name in ["ipc", "allmedia.log", "crashes", "downloads.sqlite3"] {
+        assert!(seen.iter().any(|seen| seen == name), "{name}: {seen:?}");
+    }
+    assert!(seen.iter().any(|name| name.starts_with("crash-")));
+}

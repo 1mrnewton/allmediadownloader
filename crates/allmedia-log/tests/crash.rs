@@ -371,6 +371,8 @@ fn role(name: &str, folder: &Path) {
             let installed = start();
             fs::remove_dir_all(crashes(folder)).unwrap();
             let _ = thread::spawn(|| panic!("without a folder")).join();
+            #[cfg(unix)]
+            assert_eq!(mode(&crashes(folder)), 0o700);
             // The folder above is not ours to make.
             fs::remove_dir_all(folder).unwrap();
             let _ = thread::spawn(|| panic!("without the one above")).join();
@@ -606,11 +608,7 @@ fn a_panic_on_the_main_thread() {
         assert!(!trace.contains("rust_begin_unwind"), "{text}");
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let rights = fs::metadata(report.path()).unwrap().permissions().mode();
-        assert_eq!(rights & 0o777, 0o600);
-    }
+    assert_eq!((mode(&app.crashes()), mode(report.path())), (0o700, 0o600));
     // The link has the start of the report, and its end.
     let body = issue(&report);
     let shown = body.strip_prefix("```text\n").unwrap();
@@ -854,6 +852,14 @@ fn a_folder_that_was_deleted() {
     assert!(run.0.status.success(), "{run}");
     let report = app.only_report();
     assert!(report.text().contains("with a folder again"));
+}
+
+/// Who may do what with a file or folder.
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
 fn a_folder_that_cannot_be_made() {

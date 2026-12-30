@@ -26,7 +26,6 @@ mod ui;
 mod view;
 
 use std::{
-    fs,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -35,7 +34,7 @@ use std::{
 };
 
 use allmedia_core::{Core, CoreConfig, CoreHandle, Settings};
-use allmedia_ipc::Link;
+use allmedia_ipc::{Endpoint, Link};
 use allmedia_log::crash::Report;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
@@ -102,7 +101,7 @@ impl Start {
     /// `None` if the app runs already and this process has nothing left to do.
     fn new(paths: &Paths, links: Vec<Link>) -> Option<Self> {
         // The log would be in this folder.
-        let made = fs::create_dir_all(&paths.data)
+        let made = Endpoint::make_data_folder(&paths.data)
             .map_err(|e| Failure::new(Cause::DataFolder, paths.data.clone(), e));
         // Before the log, the crash reports and the download list, which
         // belong to the app that runs: another process may be that.
