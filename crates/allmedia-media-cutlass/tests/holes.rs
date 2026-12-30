@@ -328,9 +328,9 @@ fn clips_with_a_stretch_of_sound_missing_keep_picture_and_sound_where_they_were(
 }
 
 /// The clock of a clip, the bit of its first sound that is wrong, the fixture,
-/// the frames in a PES packet, the length of a piece, and whether the first
-/// picture is decoded early.
-type Flip = (f64, u32, &'static str, usize, f64, bool);
+/// the pictures in a second, the frames in a PES packet, the length of a piece,
+/// and whether the first picture is decoded early.
+type Flip = (f64, u32, &'static str, f64, usize, f64, bool);
 
 #[test]
 fn a_wrong_bit_in_the_first_sound_of_a_clip_moves_none_of_its_pictures() {
@@ -340,37 +340,50 @@ fn a_wrong_bit_in_the_first_sound_of_a_clip_moves_none_of_its_pictures() {
             for fixture in FIXTURES {
                 for (packed, long) in [(8, 2.0), (8, f64::MAX), (60, f64::MAX)] {
                     for early in [false, true] {
-                        cases.push((clock, bit, fixture, packed, long, early));
+                        cases.push((clock, bit, fixture, 25.0, packed, long, early));
                     }
+                }
+                // With all sound of the clip in one packet no other sound says
+                // that it is wrong by less than what tells clips apart.
+                let is_far = bit > 20;
+                for early in [false, true].into_iter().filter(|_| is_far) {
+                    cases.push((clock, bit, fixture, 25.0, usize::MAX, f64::MAX, early));
+                }
+                for rate in [10.0, 50.0].into_iter().filter(|_| (20..25).contains(&bit)) {
+                    cases.push((clock, bit, fixture, rate, 8, 2.0, false));
+                    cases.push((clock, bit, fixture, rate, 8, f64::MAX, false));
                 }
             }
         }
     }
-    none_wrong(&cases, |&(clock, bit, fixture, packed, long, early)| {
-        let mut whole = moving(fixture, 5.0, long, clock, early);
-        whole.pack_sound(packed, |_| true);
-        // As encoders have it: a picture says once when it is decoded and shown.
-        whole.drop_same_times();
-        let mut left = whole.clone();
-        assert!(left.damage_time(ts::SOUND, 0, true, bit));
-        let is_cut = long < 9.0;
-        let name = format!("first-{fixture}-{clock}-{bit}-{packed}-{is_cut}-{early}");
-        // The clip before has another pace, so that says nothing of this one,
-        // and a clock that is ahead or behind.
-        for ahead in [50.0, -90.0] {
-            let mut first = paced(fixture, 10.0, 5.0, 2.0, clock + ahead, false);
-            first.pack_sound(packed, |_| true);
-            let clip = Clip {
-                whole: whole.clone(),
-                left: left.clone(),
-                missing: 0,
-            };
-            if let Some(wrong) = wrong(&name, &[Clip::whole(first), clip]) {
-                return Some(format!("{name}-{ahead}: {wrong}"));
+    none_wrong(
+        &cases,
+        |&(clock, bit, fixture, rate, packed, long, early)| {
+            let mut whole = paced(fixture, rate, 5.0, long, clock, early);
+            whole.pack_sound(packed, |_| true);
+            // As encoders have it: a picture says once when it is decoded and shown.
+            whole.drop_same_times();
+            let mut left = whole.clone();
+            assert!(left.damage_time(ts::SOUND, 0, true, bit));
+            let is_cut = long < 9.0;
+            let name = format!("first-{fixture}-{clock}-{bit}-{rate}-{packed}-{is_cut}-{early}");
+            // The clip before has another pace, so that says nothing of this one,
+            // and a clock that is ahead or behind.
+            for ahead in [50.0, -90.0] {
+                let mut first = paced(fixture, 15.0, 5.0, 2.0, clock + ahead, false);
+                first.pack_sound(packed, |_| true);
+                let clip = Clip {
+                    whole: whole.clone(),
+                    left: left.clone(),
+                    missing: 0,
+                };
+                if let Some(wrong) = wrong(&name, &[Clip::whole(first), clip]) {
+                    return Some(format!("{name}-{ahead}: {wrong}"));
+                }
             }
-        }
-        None
-    });
+            None
+        },
+    );
 }
 
 /// Puts a clip whose first picture is shown at 2 s, as the fixtures' is, to
