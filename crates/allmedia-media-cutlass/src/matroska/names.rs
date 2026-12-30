@@ -8,6 +8,7 @@ use crate::language;
 // Elements of RFC 9559 that Cutlass has no name for.
 pub(super) const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
 pub(super) const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+pub(super) const DISPLAY_UNIT: u32 = 0x54B2;
 pub(super) const PROJECTION: u32 = 0x7670;
 pub(super) const PROJECTION_TYPE: u32 = 0x7671;
 pub(super) const PROJECTION_POSE_YAW: u32 = 0x7673;

@@ -96,7 +96,7 @@ impl Known {
 }
 
 impl Job {
-    fn new(
+    pub(crate) fn new(
         name: &'static str,
         setup: impl Fn(&Sources, &Path) -> io::Result<MediaOp> + Send + Sync + 'static,
     ) -> Self {
@@ -112,7 +112,7 @@ impl Job {
         }
     }
 
-    fn needs(mut self, needs: &[Made]) -> Self {
+    pub(crate) fn needs(mut self, needs: &[Made]) -> Self {
         self.needs.extend(needs);
         self
     }
@@ -129,11 +129,11 @@ impl Job {
         self
     }
 
-    fn picture(self, file: &'static str) -> Self {
+    pub(crate) fn picture(self, file: &'static str) -> Self {
         self.track(Kind::Video, file)
     }
 
-    fn sound(self, file: &'static str) -> Self {
+    pub(crate) fn sound(self, file: &'static str) -> Self {
         self.track(Kind::Audio, file)
     }
 
@@ -149,7 +149,7 @@ impl Job {
         self.last(|track| track.becomes = Some(codec))
     }
 
-    fn language(self, language: &'static str) -> Self {
+    pub(crate) fn language(self, language: &'static str) -> Self {
         self.last(|track| track.language = Some(language))
     }
 
@@ -172,7 +172,7 @@ impl Job {
         self
     }
 
-    fn known(
+    pub(crate) fn known(
         mut self,
         backend: &'static str,
         about: &'static [About],
@@ -188,7 +188,7 @@ impl Job {
     }
 
     /// The same of the installed ffmpeg, which is not ours to mend.
-    fn known_of_ffmpeg(self, about: &'static [About], reason: &'static str) -> Self {
+    pub(crate) fn known_of_ffmpeg(self, about: &'static [About], reason: &'static str) -> Self {
         let mut job = self.known("ffmpeg", about, reason);
         if let Some(known) = job.known.last_mut() {
             known.seen_in = Some("8.1.1");
@@ -197,7 +197,7 @@ impl Job {
     }
 }
 
-fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
+pub(crate) fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
     match codec.into() {
         Codec::Video(codec) => StreamDesc::video(codec),
         Codec::Audio(codec) => StreamDesc::audio(codec),
@@ -207,7 +207,7 @@ fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
 }
 
 /// A file with one stream in it.
-type One = (&'static str, StreamDesc);
+pub(crate) type One = (&'static str, StreamDesc);
 
 fn out(dir: &Path, container: Container) -> Output {
     Output::new(
@@ -216,7 +216,7 @@ fn out(dir: &Path, container: Container) -> Output {
     )
 }
 
-fn merge(name: &'static str, video: One, audio: One, to: Container) -> Job {
+pub(crate) fn merge(name: &'static str, video: One, audio: One, to: Container) -> Job {
     let (picture, sound) = (video.0, audio.0);
     Job::new(name, move |sources, dir| {
         Ok(MediaOp::Merge {
@@ -235,7 +235,7 @@ fn merge(name: &'static str, video: One, audio: One, to: Container) -> Job {
 
 /// Pieces in this order, with an init piece before them unless `init` is
 /// empty.
-fn join(
+pub(crate) fn join(
     name: &'static str,
     init: &'static str,
     pieces: Vec<String>,
@@ -265,7 +265,12 @@ fn join(
     })
 }
 
-fn remux(name: &'static str, file: &'static str, streams: Vec<StreamDesc>, to: Container) -> Job {
+pub(crate) fn remux(
+    name: &'static str,
+    file: &'static str,
+    streams: Vec<StreamDesc>,
+    to: Container,
+) -> Job {
     Job::new(name, move |sources, dir| {
         Ok(MediaOp::Remux {
             input: Input::new(sources.place(file, dir)?, streams.clone()),
@@ -274,7 +279,7 @@ fn remux(name: &'static str, file: &'static str, streams: Vec<StreamDesc>, to: C
     })
 }
 
-fn extract(
+pub(crate) fn extract(
     name: &'static str,
     file: &'static str,
     streams: Vec<StreamDesc>,
@@ -362,7 +367,7 @@ pub fn all() -> Vec<Job> {
     };
     let ts = || -> Vec<String> { (0..PIECES).map(|n| format!("piece{n}.ts")).collect() };
 
-    vec![
+    let mut all = vec![
         merge(
             "merge H.264 + AAC into MP4",
             ("h264.mp4", h264()),
@@ -682,5 +687,7 @@ pub fn all() -> Vec<Job> {
             "subrip",
         )
         .needs(&[Made::Vp9, Made::Opus]),
-    ]
+    ];
+    all.extend(crate::webm::all());
+    all
 }

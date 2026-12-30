@@ -42,15 +42,34 @@ extract AAC from MP4 into raw AAC                         -        pass    -
 convert AAC from MP4 into MP3                             -        pass    -
 extract Opus from WebM into Ogg                           -        pass    -
 merge H.264 + Opus into MP4                               -        pass    -
-merge VP9 + Opus into WebM                                -        pass    -
-merge VP9 + Opus into MKV                                 -        pass    -
-merge AV1 + Opus into WebM                                -        pass    -
+merge VP9 + Opus into WebM                                pass     pass    same
+merge VP9 + Opus into MKV                                 pass     pass    same
+merge AV1 + Opus into WebM                                pass     pass    same
 join HLS pieces (MPEG-TS) into MP4                        pass     pass    same
 join HLS pieces (MPEG-TS), the sound alone, into M4A      pass     pass    same
 write tags and a cover into MP4                           -        pass    -
 write tags and a cover into M4A                           -        pass    -
 merge H.264 + AAC + WebVTT into MP4                       -        pass    -
 merge VP9 + Opus + SRT into MKV                           -        pass    -
+merge VP8 + Vorbis into WebM                              pass     pass    same
+merge AV1 from WebM + Opus into WebM                      pass     pass    same
+merge VP9 in HDR that is turned + Opus into WebM          pass     pass    same
+merge H.264 + Opus into MKV                               pass     pass    same
+merge HEVC + Opus, in French, into MKV                    pass     known   known
+merge VP9 + AAC into MKV                                  pass     known   known
+remux WebM into MKV                                       pass     pass    same
+remux MKV into WebM                                       pass     pass    same
+remux MKV with H.264 + AAC into MKV                       pass     pass    same
+remux MP4 into MKV                                        pass     known   known
+remux MP4 whose picture is turned into MKV                pass     known   known
+remux MP4 whose picture is mirrored and turned into MKV   pass     known   known
+remux MP4 whose pixels are not square into MKV            pass     known   known
+extract Opus from WebM into WebM                          pass     pass    same
+extract AAC from MKV into MKV                             pass     pass    same
+join WebM pieces (picture) into WebM                      pass     pass    same
+join WebM pieces (picture) with one missing into WebM     pass     pass    same
+join WebM pieces (sound) into WebM                        pass     pass    same
+join WebM pieces whose clock starts again into WebM       pass     known   known
 ```
 
 - `pass`: the output is what its inputs say it should be.
@@ -114,7 +133,7 @@ What it names is something about the output, or words of the error when the
 backend says that it does the job and then fails in it. The mark covers what it
 names and nothing else, and it fails the test on the day the backend gets it
 right, so it cannot outlive its reason. The marks are in
-[`src/jobs.rs`](src/jobs.rs).
+[`src/jobs.rs`](src/jobs.rs) and [`src/webm.rs`](src/webm.rs).
 
 A mark on ffmpeg is about the release it was seen in, 8.1.1, and not about code
 of this repository. When another release gets it right, that is printed under
@@ -125,7 +144,9 @@ the table and the test passes.
 | remux a file with a title | Cutlass | The title is lost: its writer has no place for text. |
 | merge a picture in CMAF fragments | ffmpeg | The picture comes a frame or more late. |
 | merge tracks that start late and apart | ffmpeg | The first packet of sound, some 20 ms, is not heard. |
-| join fMP4 pieces whose clock starts again | ffmpeg | All that follows is squeezed into an instant. |
+| join fMP4 or WebM pieces whose clock starts again | ffmpeg | All that follows is squeezed into an instant. |
+| put HEVC into MKV | ffmpeg | The mark is taken off that says the parameter sets in the header are all there are. The sets are the same. |
+| put AAC from an MP4 into MKV | ffmpeg | The silence that the encoder began with, 23 ms, is heard, and the picture waits for it. |
 
 ## Without ffmpeg
 
@@ -147,7 +168,8 @@ that ffmpeg makes from them or from its own test pictures and tones. All of it
 is made under `target/tmp` and removed when the test is over. A test that fails
 leaves its files there and says where; the next run clears them.
 
-To add a job, add it to the list in [`src/jobs.rs`](src/jobs.rs). A file that
+To add a job, add it to the list in [`src/jobs.rs`](src/jobs.rs), or to the one
+in [`src/webm.rs`](src/webm.rs) when it is about WebM or Matroska. A file that
 has to be made for it gets its recipe in [`src/sources.rs`](src/sources.rs).
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).

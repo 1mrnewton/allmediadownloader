@@ -40,10 +40,14 @@ pub enum Made {
     Opus,
     /// `cover.jpg`
     Cover,
+    /// `vp9.mkv`: `av.webm` as a Matroska file.
+    Mkv,
+    /// The picture and the sound of a DASH stream in WebM, each in pieces.
+    WebmDash,
 }
 
 impl Made {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Dash,
         Self::Ts,
         Self::Cmaf,
@@ -56,6 +60,8 @@ impl Made {
         Self::Vp9,
         Self::Opus,
         Self::Cover,
+        Self::Mkv,
+        Self::WebmDash,
     ];
 
     /// ffmpeg's arguments, split at spaces, in a folder that has the
@@ -90,6 +96,12 @@ impl Made {
                  opus.webm"
             }
             Self::Cover => "-f lavfi -i color=red:size=32x32 -frames:v 1 cover.jpg",
+            Self::Mkv => "-i av.webm -c copy vp9.mkv",
+            Self::WebmDash => {
+                "-i av.webm -c copy -f dash -seg_duration 0.3 -dash_segment_type webm \
+                 -init_seg_name webm$RepresentationID$-init.webm \
+                 -media_seg_name webm$RepresentationID$-$Number$.webm webm.mpd"
+            }
         }
     }
 }
@@ -103,9 +115,9 @@ const WORDS: [(&str, &str); 2] = [
     ("words.srt", "1\n00:00:00,200 --> 00:00:00,800\nHello\n"),
 ];
 
-/// Pieces laid end to end, which any reader of MP4 takes as one file: what a
+/// Pieces laid end to end, which any reader takes as one file: what a
 /// join is measured against, and files whose clock does not start at zero.
-const JOINED: [(&str, Option<Made>, &[&str]); 7] = [
+const JOINED: [(&str, Option<Made>, &[&str]); 10] = [
     (
         "stream.mp4",
         None,
@@ -143,6 +155,31 @@ const JOINED: [(&str, Option<Made>, &[&str]); 7] = [
         Some(Made::Dash),
         &["dash1-init.mp4", "dash1-2.m4s", "dash1-3.m4s"],
     ),
+    (
+        "webm0.webm",
+        Some(Made::WebmDash),
+        &[
+            "webm0-init.webm",
+            "webm0-1.webm",
+            "webm0-2.webm",
+            "webm0-3.webm",
+        ],
+    ),
+    (
+        "webm1.webm",
+        Some(Made::WebmDash),
+        &[
+            "webm1-init.webm",
+            "webm1-1.webm",
+            "webm1-2.webm",
+            "webm1-3.webm",
+        ],
+    ),
+    (
+        "webm0-hole.webm",
+        Some(Made::WebmDash),
+        &["webm0-init.webm", "webm0-1.webm", "webm0-3.webm"],
+    ),
 ];
 
 /// The init piece of the HLS stream among the fixtures.
@@ -161,7 +198,9 @@ impl Sources {
         fs::create_dir_all(&folder)?;
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../allmedia-media-cutlass/tests/fixtures");
-        for from in [fixtures.clone(), fixtures.join("segments")] {
+        // Two of the last folder make way for those of `Made`.
+        let more = ["segments", "webm"].map(|name| fixtures.join(name));
+        for from in [fixtures.clone()].into_iter().chain(more) {
             for entry in fs::read_dir(&from)? {
                 let path = entry?.path();
                 if let (true, Some(name)) = (path.is_file(), path.file_name()) {

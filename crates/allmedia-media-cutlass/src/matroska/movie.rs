@@ -162,7 +162,7 @@ pub(super) fn open<'a>(
             MediaKind::Video(video) => {
                 let stored = (video.width, video.height);
                 let light = Light::read(&movie, params.track_id);
-                let video = look::video(stored, found.look.as_ref(), params.color, &light)
+                let video = look::video(stored, found.look.as_ref(), params.color, &light, out)
                     .map_err(|reason| unfit(reason.into()))?;
                 elements.push((ids::VIDEO, video));
                 elements.push((ids::CODEC_PRIVATE, settings.clone()));

@@ -4,6 +4,7 @@
 //! it was graded on in boxes of the sample entry. Matroska has elements for
 //! each of them in the track's `Video`. What has no element there is refused.
 
+use allmedia_media::Container;
 use cutlass_isobmff::ColorTags;
 use cutlass_matroska::{
     ebml::{put_float, put_master, put_uint},
@@ -11,7 +12,8 @@ use cutlass_matroska::{
 };
 
 use super::names::{
-    PROJECTION, PROJECTION_POSE_PITCH, PROJECTION_POSE_ROLL, PROJECTION_POSE_YAW, PROJECTION_TYPE,
+    DISPLAY_UNIT, PROJECTION, PROJECTION_POSE_PITCH, PROJECTION_POSE_ROLL, PROJECTION_POSE_YAW,
+    PROJECTION_TYPE,
 };
 use crate::{
     entry::Look,
@@ -98,14 +100,19 @@ pub(super) fn video(
     look: Option<&Look>,
     color: Option<ColorTags>,
     light: &Light,
+    out: Container,
 ) -> Result<Vec<u8>, &'static str> {
+    let is_webm = out == Container::WebM;
     let mut out = Vec::new();
     put_uint(&mut out, ids::PIXEL_WIDTH, u64::from(stored.0));
     put_uint(&mut out, ids::PIXEL_HEIGHT, u64::from(stored.1));
-    let shown = look.map(|look| shown_size(stored, look)).transpose()?;
-    if let Some([width, height]) = shown.flatten() {
-        put_uint(&mut out, ids::DISPLAY_WIDTH, width);
-        put_uint(&mut out, ids::DISPLAY_HEIGHT, height);
+    let shown = look.map(|look| shown_size(stored, look, is_webm));
+    if let Some(shown) = shown.transpose()?.flatten() {
+        put_uint(&mut out, ids::DISPLAY_WIDTH, shown.size[0]);
+        put_uint(&mut out, ids::DISPLAY_HEIGHT, shown.size[1]);
+        if shown.is_ratio {
+            put_uint(&mut out, DISPLAY_UNIT, 3);
+        }
     }
     let colours = colour(color, light);
     if !colours.is_empty() {
@@ -123,10 +130,23 @@ pub(super) fn video(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    size: [u64; 2],
+    /// The size is no number of pixels, and says the shape alone.
+    is_ratio: bool,
+}
+
 /// The size a picture is shown at, if that is not the size it is stored in.
 /// The shape of its pixels counts before the size in the track's header, as in
-/// players.
-fn shown_size(stored: (u32, u32), look: &Look) -> Result<Option<[u64; 2]>, &'static str> {
+/// players. When it comes to a part of a pixel, Matroska can have the exact
+/// shape in place of the size. The guidelines of WebM allow pixels alone, so
+/// there it is the next whole number of them.
+fn shown_size(
+    stored: (u32, u32),
+    look: &Look,
+    is_webm: bool,
+) -> Result<Option<Shown>, &'static str> {
     let [width, height] = [stored.0, stored.1].map(u64::from);
     if let Some(clap) = look.contents(b"clap") {
         let at = |n: usize| number(clap, 4 * n).map(u32::from_be_bytes).map(u64::from);
@@ -139,6 +159,7 @@ fn shown_size(stored: (u32, u32), look: &Look) -> Result<Option<[u64; 2]>, &'sta
             return Err("a part of its picture is cut off, which can't be carried over yet");
         }
     }
+    let mut is_ratio = false;
     let size = if let Some(pasp) = look.contents(b"pasp") {
         let side = |at| {
             number(pasp, at)
@@ -146,7 +167,14 @@ fn shown_size(stored: (u32, u32), look: &Look) -> Result<Option<[u64; 2]>, &'sta
                 .map_or(1, u64::from)
         };
         let (across, down) = (side(0), side(4).max(1));
-        [(width * across + down / 2) / down, height]
+        is_ratio = !is_webm && width * across % down != 0;
+        if is_ratio {
+            let ratio = [width * across, height * down];
+            let by = common(ratio[0], ratio[1]);
+            ratio.map(|side| side / by)
+        } else {
+            [(width * across + down / 2) / down, height]
+        }
     } else if let (_, Some(size)) = look.shown() {
         size.map(|side| (u64::from(side) + (1 << 15)) >> 16)
     } else {
@@ -155,7 +183,12 @@ fn shown_size(stored: (u32, u32), look: &Look) -> Result<Option<[u64; 2]>, &'sta
     if size.contains(&0) || size.iter().any(|side| *side > u64::from(u32::MAX)) {
         return Err("the shape of its pixels is one that can't be carried over");
     }
-    Ok((size != [width, height]).then_some(size))
+    Ok((size != [width, height]).then_some(Shown { size, is_ratio }))
+}
+
+/// The largest number that both can be divided by.
+fn common(a: u64, b: u64) -> u64 {
+    if b == 0 { a.max(1) } else { common(b, a % b) }
 }
 
 /// Whether the picture is mirrored (180) or not (0), and how far it is turned
@@ -250,7 +283,14 @@ mod tests {
         ] {
             let look = Look::of(numbers, None, Vec::new());
             assert_eq!(turn(&look), Ok(wanted), "{numbers:?}");
-            let video = video((64, 48), Some(&look), None, &Light::default()).expect("carried");
+            let video = video(
+                (64, 48),
+                Some(&look),
+                None,
+                &Light::default(),
+                Container::Mkv,
+            )
+            .expect("carried");
             let turned = part(&video, PROJECTION);
             assert_eq!(turned.is_some(), wanted.is_some());
             if let (Some(turned), Some((yaw, roll))) = (turned, wanted) {
@@ -291,14 +331,25 @@ mod tests {
     #[test]
     fn the_shape_of_pixels_becomes_a_size() {
         let pasp = |across, down| sized(b"pasp", &[across, down]);
-        let size = |size, boxes| shown_size((64, 48), &Look::of(UP, size, boxes));
+        let shown = |size, boxes, is_webm| {
+            let shown = shown_size((64, 48), &Look::of(UP, size, boxes), is_webm)?;
+            Ok::<_, &str>(shown.map(|shown| (shown.size, shown.is_ratio)))
+        };
+        // Not a whole number of pixels.
+        let pixels = pasp(4, 3);
+        assert_eq!(
+            shown(None, pixels.clone(), true),
+            Ok(Some(([85, 48], false)))
+        );
+        assert_eq!(shown(None, pixels, false), Ok(Some(([16, 9], true))));
+        let size = |size, boxes| Ok::<_, &str>(shown(size, boxes, false)?.map(|shown| shown.0));
         assert_eq!(size(None, Vec::new()), Ok(None));
         assert_eq!(size(Some([64 << 16, 48 << 16]), Vec::new()), Ok(None));
         let wide = Some([128 << 16, 48 << 16]);
         assert_eq!(size(wide, Vec::new()), Ok(Some([128, 48])));
         // The pixels count before the size.
         assert_eq!(size(wide, pasp(1, 1)), Ok(None));
-        assert_eq!(size(None, pasp(4, 3)), Ok(Some([85, 48])));
+        assert_eq!(size(None, pasp(3, 2)), Ok(Some([96, 48])));
         for (across, down) in [(0, 1), (u32::MAX, 1)] {
             assert!(size(None, pasp(across, down)).is_err());
         }
@@ -350,7 +401,7 @@ mod tests {
         }
 
         let colours = part(
-            &video((64, 48), None, None, &light).expect("carried"),
+            &video((64, 48), None, None, &light, Container::Mkv).expect("carried"),
             ids::COLOUR,
         );
         let colours = colours.expect("colours");
