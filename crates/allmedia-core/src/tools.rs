@@ -376,7 +376,7 @@ impl Source for Nowhere {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Tools {
     /// The app's own backends, with ffmpeg looked for in `folder` alone.
     pub(crate) fn of_test(folder: &std::path::Path) -> Self {
