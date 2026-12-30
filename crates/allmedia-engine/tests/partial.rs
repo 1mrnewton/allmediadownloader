@@ -12,8 +12,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(windows))]
+use allmedia_engine::EngineError;
 use allmedia_engine::{
-    DownloadHandle, DownloadRequest, Engine, EngineError, Outcome, ResumeState, UrlSource, reserve,
+    DownloadHandle, DownloadRequest, Engine, Outcome, ResumeState, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, Url};
 use allmedia_testkit::{ServerConfig, serve};
