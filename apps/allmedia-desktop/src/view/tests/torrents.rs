@@ -980,3 +980,17 @@ fn a_torrent_that_is_there_already_is_told_of_without_a_window(cx: &mut TestAppC
     assert_eq!(screen.until_messages(2)[0], same);
     assert!(!screen.read(|view| view.choosing.is_open()));
 }
+
+#[gpui::test]
+fn files_that_hang_over_the_window_are_forgotten_with_it(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-window-drag", cx);
+    goes_on(&mut screen);
+    screen.show("a.zip", JobState::Downloading);
+    screen.drag_files(&["/nowhere/a.torrent".into()]);
+    assert!(screen.is_drop_target());
+    screen.close();
+    assert!(screen.is_hidden());
+    screen.show_again();
+    assert!(!screen.has_drawn("drop target"));
+    assert!(!screen.cx.update(|_, cx| cx.has_active_drag()));
+}

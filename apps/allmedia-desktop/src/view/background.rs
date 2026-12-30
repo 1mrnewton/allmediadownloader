@@ -39,7 +39,7 @@ impl MainView {
     /// on, for the next window, if nothing covered it.
     pub(crate) fn leave_window(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
         let is_covered = self.row_menu.is_some()
@@ -52,6 +52,11 @@ impl MainView {
         self.asking = None;
         self.crashed = None;
         self.leave_sheets(cx);
+        // Files that hang over the window are let go somewhere else. gpui
+        // would hand them to the next window, in place of those that are
+        // dragged over that.
+        self.dragged.clear();
+        cx.stop_active_drag(window);
         self.toasts.update(cx, |toasts, cx| toasts.let_go(cx));
         cx.notify();
         on
