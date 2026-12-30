@@ -821,7 +821,26 @@ fn own_elements(raw: &[u8], out: Container) -> Elements {
         };
         elements.push((part.id, contents));
     }
+    // WebM has no place to say that blocks have more to them, as those of a
+    // see-through picture do. Matroska takes it that they have not.
+    if out == Container::Mkv && is_see_through(&elements) {
+        let id = names::MAX_BLOCK_ADDITION_ID;
+        let is_more = |(_, most): &(u32, Vec<u8>)| ebml::uint(id, most).is_ok_and(|most| most > 0);
+        if !elements.iter().any(|said| said.0 == id && is_more(said)) {
+            elements.retain(|said| said.0 != id);
+            elements.push((id, vec![1]));
+        }
+    }
     elements
+}
+
+fn is_see_through(elements: &Elements) -> bool {
+    let mut video = elements.iter().filter(|(id, _)| *id == ids::VIDEO);
+    video.any(|(_, contents)| {
+        Children::new(contents).flatten().any(|part| {
+            part.id == names::ALPHA_MODE && ebml::uint(part.id, part.data).is_ok_and(|on| on > 0)
+        })
+    })
 }
 
 /// What Cutlass says of a failed read, whether it came at the start or later.

@@ -127,6 +127,60 @@ fn same_blocks(got: &Track, want: &Track, later: i64) {
 
 /// All that the file of a real encoder says of a picture in HDR10. VP9 has no
 /// settings of its own that would make room for it.
+/// How see-through a picture is lies beside each block. Only Matroska wants to
+/// be told so in front.
+#[test]
+fn a_picture_that_is_see_through_stays_so() {
+    const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
+    let dir = support::scratch("webm-alpha");
+    let mut segment = Segment::fixture("webm/alpha.webm");
+    let from = dir.join("in.webm");
+    let additions = |path: &Path| -> Vec<Vec<u8>> {
+        let segment = Segment::of(&fs::read(path).expect("read"));
+        let mut all = Vec::new();
+        for cluster in segment.clusters() {
+            let groups = Children::new(cluster).flatten();
+            for group in groups.filter(|part| part.id == ids::BLOCK_GROUP) {
+                let found = Children::new(group.data).flatten();
+                let mut found = found.filter(|part| part.id == ids::BLOCK_ADDITIONS);
+                all.extend(found.next().map(|part| part.data.to_vec()));
+            }
+        }
+        all
+    };
+    for stated in [None, Some(0), Some(4)] {
+        segment.change_tracks(|entry| {
+            let mut changed = Vec::new();
+            for part in Children::new(entry).flatten() {
+                if part.id != MAX_BLOCK_ADDITION_ID {
+                    put_bytes(&mut changed, part.id, part.data);
+                }
+            }
+            if let Some(most) = stated {
+                put_bytes(&mut changed, MAX_BLOCK_ADDITION_ID, &[most]);
+            }
+            *entry = changed;
+        });
+        fs::write(&from, segment.whole()).expect("write");
+        let want = additions(&from);
+        assert_eq!(want.len(), 25);
+        for (container, most) in [
+            (Container::WebM, None),
+            (
+                Container::Mkv,
+                Some(stated.filter(|most| *most > 0).unwrap_or(1)),
+            ),
+        ] {
+            let out = dir.join("out");
+            run(remux(&from, vec![vp9()], &out, container)).expect("remuxed");
+            let got = &read(&out)[0];
+            assert_eq!(additions(&out), want);
+            let said = got.element(&[MAX_BLOCK_ADDITION_ID]);
+            assert_eq!(said, most.map(|most| vec![most]), "{container}, {stated:?}");
+        }
+    }
+}
+
 #[test]
 fn a_picture_in_hdr10_keeps_what_is_said_of_it() {
     let dir = support::scratch("webm-hdr10");
@@ -1295,6 +1349,16 @@ mod ffmpeg {
             let want = entries(&fixture(name), "v", shown);
             assert!(want.contains("smpte2084") && want.contains("3:2"), "{want}");
             assert_eq!(entries(&out, "v", shown), want, "{name}");
+        }
+
+        // One that is see-through, which the decoder has to be asked for.
+        for container in [Container::WebM, Container::Mkv] {
+            let out = dir.join("alpha");
+            let from = fixture("webm/alpha.webm");
+            run(remux(&from, vec![vp9()], &out, container)).expect("remuxed");
+            let decoder = "-nostdin -c:v libvpx-vp9 -i";
+            let see = |path: &Path| asked("ffmpeg", decoder, path, "-pix_fmt yuva420p -f md5 -");
+            assert_eq!(see(&out), see(&from), "{container}");
         }
 
         // From MP4, against what ffmpeg makes of the same file.

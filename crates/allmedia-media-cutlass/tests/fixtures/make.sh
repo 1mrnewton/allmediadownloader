@@ -124,6 +124,9 @@ ff $PICTURE -vf "format=yuv420p10le,$HDR" -c:v libx265 -tag:v hvc1 \
     -x265-params "log-level=error:hdr10=1:$SCREEN" webm/graded.mp4
 ff -i webm/graded.mp4 $VP9 -profile:v 2 -pix_fmt yuv420p10le $PLAIN -cluster_time_limit 320 webm/hdr10.webm
 rm webm/graded.mp4
+# See-through on the left.
+ff $PICTURE -vf "format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='X*4'" \
+    $VP9 -pix_fmt yuva420p -auto-alt-ref 0 $PLAIN webm/alpha.webm
 # And of MP4, in Matroska.
 ff -i av.mp4 -c copy $PLAIN webm/av.mkv
 
