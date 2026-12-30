@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use allmedia_torrent::session::{SeedLimit, TorrentState};
+use allmedia_torrent::session::{Enough, SeedLimit, TorrentState};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::storage_support::{Folder, Torrent};
@@ -85,6 +85,8 @@ async fn a_seed_that_has_given_enough_stops() {
         // The state is there although nobody has asked for the end.
         assert!(!handle.resume_state().await.unwrap().is_empty());
     }
+    assert_eq!(given.stats().enough, Some(Enough::Ratio));
+    assert_eq!(taken.stats().enough, Some(Enough::Time));
     assert_eq!(given.stats().uploaded, torrent.data.len() as u64);
     assert!(taken.stats().seeding >= Duration::from_millis(600));
     stop([giver, taker]).await;
@@ -97,9 +99,14 @@ async fn the_limit_can_come_later() {
     let (giver, given, _folder) = seed(&torrent, |_| {}).await;
     sleep(Duration::from_millis(300)).await;
     assert!(matches!(given.stats().state, TorrentState::Seeding));
+    assert_eq!(given.stats().enough, None);
     let mut limit = SeedLimit::NONE;
     limit.ratio = Some(0.0);
     given.set_seed_limit(limit).await.unwrap();
+    until(&given, "enough", |stats| stats.enough.is_some()).await;
+    // Too late, whether it still hears this or not.
+    let _ = given.set_seed_limit(SeedLimit::NONE).await;
     timeout(LIMIT, given.wait()).await.unwrap().unwrap();
+    assert_eq!(given.stats().enough, Some(Enough::Ratio));
     stop([giver]).await;
 }

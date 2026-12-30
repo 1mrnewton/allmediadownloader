@@ -116,6 +116,7 @@
 //! given enough ([`settings::Values::seed_ratio`],
 //! [`settings::Values::seed_time`]). [`JobDetails::torrent`] says how it is
 //! doing, and [`CoreHandle::torrent`] tells everything about one.
+//! [`CoreHandle::set_torrent_limits`] gives one torrent limits of its own.
 //!
 //! All of them share one session, which has one port and starts with the
 //! first torrent ([`CoreConfig::torrents`]).
@@ -278,9 +279,9 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
 };
 pub use torrents::{
-    FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig, TorrentDetails,
-    TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo, TorrentPeer,
-    TorrentStage, TorrentTracker, TorrentTrouble,
+    FilePriority, LimitsInForce, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig,
+    TorrentDetails, TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo,
+    TorrentLimits, TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
 use torrents::{TorrentCommand, asked::Adding};
 
@@ -624,8 +625,8 @@ pub enum Choice {
         /// meanwhile. This is slower, and less good for the others who
         /// download it.
         sequential: bool,
-        /// When it stops sending. `None` leaves it at the settings, now and
-        /// when these change.
+        /// When it stops sending, as [`TorrentLimits::seeding`]. `None` leaves
+        /// that as it is: at the settings, if nobody has said otherwise.
         seed_limit: Option<SeedLimit>,
     },
 }
@@ -1169,9 +1170,10 @@ impl CoreHandle {
     /// A job that waits for a choice is not started by this
     /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
     ///
-    /// A torrent that is complete sends again. If it had reached a limit
+    /// A torrent that is complete sends again. If it has reached a limit
     /// ([`TorrentFacts::seeding_end`]), that one doesn't count for it any
-    /// more.
+    /// more: it is off in [`TorrentLimits::seeding`]. One that is higher than
+    /// what it has sent by now still counts.
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
@@ -1457,6 +1459,28 @@ impl CoreHandle {
             .await?
     }
 
+    /// Gives a torrent limits of its own, or with `None` in their place those
+    /// of the settings again. All three are set. This counts at once, also
+    /// while it runs, and is saved with the job.
+    ///
+    /// A speed limit counts beside the general one, so the smaller of the two
+    /// is what is seen, and what this torrent leaves of the general one is for
+    /// the others. A seeding limit takes the place of the general one. A
+    /// torrent that sends and has reached it ends; one that has ended stays
+    /// so with a higher limit too, until [`CoreHandle::resume`].
+    ///
+    /// [`CoreError::NotAllowed`]: the job is no torrent.
+    /// [`CoreError::InvalidSetting`]: a limit is out of the range that the
+    /// settings have for it. Nothing has changed then.
+    pub async fn set_torrent_limits(
+        &self,
+        id: JobId,
+        limits: TorrentLimits,
+    ) -> Result<(), CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::SetLimits(id, limits, r)))
+            .await?
+    }
+
     /// Ends the sending of a torrent that is complete, for good or until
     /// [`CoreHandle::resume`]. [`CoreError::NotAllowed`] if it isn't complete,
     /// or has ended already.
@@ -1494,10 +1518,10 @@ impl CoreHandle {
     /// - the categories. Downloads that have no file yet go to the folders of
     ///   the new ones; a file that was begun or is complete stays where it is,
     /// - the command after a download, and what is told to the app with
-    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`].
-    /// - the upload limit, and when torrents stop sending, but for those that
-    ///   have a limit of their own. The upload slots are for torrents that
-    ///   start from now on.
+    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`],
+    /// - the upload limit and the upload slots, for torrents that run too,
+    /// - when torrents stop sending, but for those that have a limit of their
+    ///   own ([`CoreHandle::set_torrent_limits`]).
     ///
     /// The port for torrents and the search for peers without a tracker
     /// ([`settings::Values::find_peers`]) count from the first torrent that
