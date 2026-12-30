@@ -271,12 +271,16 @@ fn disk(job: &JobView, reason: &str, folder: &Path) -> String {
             0 => format!(
                 "the disk with {shown} was full for a moment; {free} are free now, so try again"
             ),
-            missing => format!(
-                "not enough space on the disk with {shown}: {} needed, {free} free; \
-                 free up {} and try again",
-                ui::at_least(room.needed),
-                ui::at_least(missing)
-            ),
+            missing => {
+                // Nobody knows the size of a stream before it is there.
+                let about = if ui::may_be_stream(job) { "about " } else { "" };
+                format!(
+                    "not enough space on the disk with {shown}: {about}{} needed, {free} free; \
+                     free up {about}{} and try again",
+                    ui::at_least(room.needed),
+                    ui::at_least(missing)
+                )
+            }
         };
     }
     let reason = plain(reason);
@@ -518,6 +522,7 @@ mod tests {
         // A stream needs it twice.
         job.details.site = Some("generic".into());
         let words = disk(&job, reason, folder);
-        assert!(words.contains(": 8192 TB needed, "), "{words}");
+        assert!(words.contains(": about 8192 TB needed, "), "{words}");
+        assert!(words.contains("; free up about 8"), "{words}");
     }
 }

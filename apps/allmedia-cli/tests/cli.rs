@@ -620,6 +620,58 @@ async fn a_playlist_has_no_more_connections_than_asked_for() {
     finish(child).ok();
 }
 
+/// A stream of so many pieces that each take up `size`, and its link. Most of
+/// them is in a box that players skip, so the file comes out small.
+#[cfg(target_os = "macos")]
+async fn stream_of(pieces: usize, size: usize) -> (Server, String) {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let [map, mut piece] = hls_pieces("h264.frag.mp4");
+    let rest = u32::try_from(size - piece.len()).unwrap();
+    piece.extend(rest.to_be_bytes());
+    piece.extend(b"free");
+    piece.resize(size, 0);
+    server.add_body("/v/map.mp4", map, "\"map\"");
+    let mut list = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:9\n\
+        #EXT-X-MAP:URI=\"map.mp4\"\n"
+        .to_owned();
+    for index in 0..pieces {
+        server.add_body(&format!("/v/{index}.m4s"), piece.clone(), "\"piece\"");
+        list.push_str(&format!("#EXTINF:9,\n{index}.m4s\n"));
+    }
+    list.push_str("#EXT-X-ENDLIST\n");
+    server.add_body("/v/list.m3u8", list.into_bytes(), "\"list\"");
+    let link = server.url_for("/v/list.m3u8").to_string();
+    (server, link)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_does_not_fit_is_told_with_the_folder() {
+    // At least 182 TB by its own words, and as much again for the file.
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000000000,RESOLUTION=64x64,\
+        CODECS=\"avc1.64000a\"\nlist.m3u8\n";
+    let list = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:800\n\
+        #EXT-X-MAP:URI=\"map.mp4\"\n#EXTINF:800,\npiece.m4s\n#EXT-X-ENDLIST\n";
+    let hls = "application/vnd.apple.mpegurl";
+    let [map, piece] = hls_pieces("h264.frag.mp4");
+    let base = serve_pages(vec![
+        Page::new("/show.m3u8", hls, master),
+        Page::new("/list.m3u8", hls, list),
+        Page::new("/map.mp4", "video/mp4", map),
+        Page::new("/piece.m4s", "video/mp4", piece),
+    ])
+    .await;
+    let sandbox = Sandbox::new("stream-no-room");
+    let ran = sandbox.run(&["get", &format!("{base}/show.m3u8")]);
+    let why = format!(
+        "error: not enough space on the disk with {}: about ",
+        sandbox.path("out").display()
+    );
+    let err = ran.fails_with(&why).err;
+    assert!(err.contains(": about 364 TB needed, "), "{err}");
+    assert!(err.contains("; free up about 3"), "{err}");
+    assert_eq!(sandbox.files("out"), [""; 0]);
+}
+
 /// Stops `amd get` once `is_time`, and looks at what is left.
 #[cfg(unix)]
 async fn is_stopped_with_nothing(sandbox: &Sandbox, link: &str, is_time: impl Fn() -> bool) {
@@ -3326,6 +3378,46 @@ impl Drop for Disk {
         // It may be out already.
         let mut detach = Command::new("hdiutil");
         let _ = detach.args(["detach", "-force"]).arg(&self.at).output();
+    }
+}
+
+/// Two streams: one that is too large for the disk, and one that would fit if
+/// nobody else wrote to it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts disk images"]
+async fn a_disk_that_is_full_during_a_stream_is_named() {
+    let sandbox = Sandbox::new("full-stream");
+    let at = sandbox.path("disk");
+    let disk = Disk::new(&sandbox, "HFS+", "48m", &at);
+    disk.connect();
+    let folder = at.join("clips");
+    let shown = folder.to_str().unwrap();
+    let why = format!("error: not enough space on the disk with {shown}: about ");
+
+    let (_large, link) = stream_of(12, 3 * MIB).await;
+    let ran = sandbox.run(&["get", &link, "-c", "1", "-d", shown]);
+    let err = ran.fails_with(&why).err;
+    assert!(err.contains(" MB free; free up about "), "{err}");
+    assert!(!err.contains(".amd-"), "names a piece: {err}");
+
+    let (server, link) = stream_of(5, 2 * MIB).await;
+    let args = ["get", &link, "-c", "1", "-d", shown];
+    let gate = server.hold("/v/3.m4s", MIB as u64);
+    let child = sandbox.command(&args).spawn().unwrap();
+    gate.holds(1).await;
+    let filler = disk.fill();
+    gate.open();
+    let err = finish(child).fails_with(&why).err;
+    assert!(err.contains(" free; free up about "), "{err}");
+    assert!(!err.contains(".amd-"), "names a piece: {err}");
+
+    // With that much room it goes on.
+    std::fs::remove_file(filler).unwrap();
+    sandbox.run(&args).ok();
+    for index in 0..3 {
+        let asked = server.state.requests_to(&format!("/v/{index}.m4s"));
+        assert_eq!(asked.len(), 1, "piece {index}");
     }
 }
 

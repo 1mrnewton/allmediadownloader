@@ -58,11 +58,8 @@ pub(crate) enum Size {
 impl Size {
     /// The size of `job`, which is not running, or at its start.
     pub(crate) fn of(job: &JobView) -> Self {
-        // The core has ranges for what it has of a file, and none for a
-        // stream. A link straight to a file is never one.
         let has_begun = job.downloaded > 0 || job.details.out_of_reach.is_some();
-        let may_be_stream = job.details.site.is_some() && job.details.ranges.is_none();
-        let is_guess = has_begun && may_be_stream && job.state != JobState::Completed;
+        let is_guess = has_begun && may_be_stream(job) && job.state != JobState::Completed;
         Self::new(job.total, is_guess)
     }
 
@@ -80,6 +77,12 @@ impl Size {
             Some(size) => Self::Exact(size),
         }
     }
+}
+
+/// The core has ranges for what it has of a file, and none for a stream. A
+/// link straight to a file is never one.
+pub(crate) fn may_be_stream(job: &JobView) -> bool {
+    job.details.site.is_some() && job.details.ranges.is_none()
 }
 
 impl Display for Size {
