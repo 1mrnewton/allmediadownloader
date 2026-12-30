@@ -146,7 +146,7 @@ fn speeds(count: usize, of: fn(u64) -> Speed) -> crate::details::Speeds {
 
 fn line(ago: i64, text: &str) -> LogLine {
     LogLine {
-        at: now() - ago * 1000,
+        at: Some(now() - ago * 1000),
         text: text.to_owned().into(),
         is_error: false,
     }

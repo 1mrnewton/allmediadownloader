@@ -12,7 +12,7 @@ use allmedia_core::{
     CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState, JobView, Settings,
 };
 
-use super::{failures, words};
+use super::{failures, history::History, words};
 use crate::{
     format::{self, Day},
     paths,
@@ -46,6 +46,8 @@ pub(super) struct Row {
     /// the row or with it, if the window saw that. Until a hand can have
     /// seen it too, a press there was meant for what stood there before.
     pub(super) remove_moved: Option<Instant>,
+    /// Its speed so far, and what happened to it.
+    pub(super) history: History,
 }
 
 impl Row {
@@ -60,15 +62,18 @@ impl Row {
             completing: false,
             changed: None,
             remove_moved: None,
+            history: History::default(),
         }
     }
 
     /// One the window hears of while it is there to look into it.
     fn told(job: JobView) -> Self {
-        Self {
+        let mut row = Self {
             unopened: State::of(&job) == State::ChooseQuality,
             ..Self::new(job)
-        }
+        };
+        row.log_added();
+        row
     }
 
     /// Takes what the core says of this download now.
@@ -95,6 +100,7 @@ impl Row {
         let now = Instant::now();
         if self.state() != state {
             self.changed = Some(now);
+            self.log_state();
         }
         if self.is_more_last() != was_last || self.has_cancel() != was_cancel {
             self.remove_moved = Some(now);
@@ -156,9 +162,8 @@ impl Row {
     /// of what has not begun.
     pub(super) fn ranges(&self) -> Option<(&Arc<[JobRange]>, u64)> {
         let total = self.job.total.filter(|&total| total > 0)?;
-        let ranges = self.job.details.ranges.as_ref()?;
-        let is_whole = !ranges.is_empty() || self.job.downloaded == 0;
-        is_whole.then_some((ranges, total))
+        let ranges = self.job.details.ranges.as_ref();
+        Some((ranges.filter(|ranges| !ranges.is_empty())?, total))
     }
 
     /// What the bar shows: the ranges on disk, and one from the start where
@@ -973,16 +978,29 @@ impl Downloads {
         self.known = Known::Yes;
         // What the window knows and the core doesn't stays.
         let before = std::mem::take(&mut self.rows).into_iter();
-        let mut waited: HashMap<JobId, Row> = before
-            .filter(|row| row.job.details.awaiting_choice)
-            .map(|row| (row.job.id, row))
-            .collect();
-        let row = |job: JobView| match waited.remove(&job.id) {
-            Some(mut row) => {
+        let mut before: HashMap<JobId, Row> = before.map(|row| (row.job.id, row)).collect();
+        let row = |job: JobView| match before.remove(&job.id) {
+            Some(mut row) if row.job.details.awaiting_choice => {
                 row.set_job(job);
                 row
             }
-            None if is_first => Row::new(job),
+            Some(was) => {
+                let state = was.state();
+                let mut row = Row {
+                    history: was.history,
+                    unopened: State::of(&job) == State::ChooseQuality,
+                    ..Row::new(job)
+                };
+                if row.state() != state {
+                    row.log_state();
+                }
+                row
+            }
+            None if is_first => {
+                let mut row = Row::new(job);
+                row.log_failed_before();
+                row
+            }
             None => Row::told(job),
         };
         self.rows = jobs.into_iter().map(row).collect();
@@ -1104,6 +1122,15 @@ impl Downloads {
     /// The speed limit over all downloads, if one is set.
     pub(super) fn speed_limit(&self) -> Option<u64> {
         (self.speed_limit > 0).then_some(self.speed_limit)
+    }
+
+    /// Notes the speed of each download, once a second.
+    pub(super) fn second(&mut self, now: Instant, at: i64) {
+        for row in &mut self.rows {
+            let runs = row.job.state == JobState::Downloading;
+            let running = runs.then_some((row.speed, row.job.downloaded));
+            row.history.second(running, now, at);
+        }
     }
 
     fn progress(&mut self, p: &JobProgress) {
@@ -1899,6 +1926,86 @@ mod tests {
             head: false,
         };
         assert_eq!(d.rows()[0].bar(), one);
+    }
+
+    /// The log of the only download, with a mark at what is an error.
+    fn log_of(d: &Downloads) -> Vec<String> {
+        let lines = d.rows()[0].history.log();
+        let text = |line: &crate::details::LogLine| match line.is_error {
+            true => format!("! {}", line.text),
+            false => line.text.to_string(),
+        };
+        lines.map(text).collect()
+    }
+
+    #[test]
+    fn the_log_says_what_happened_while_the_window_was_there() {
+        let mut d = Downloads::default();
+        d.reset(Vec::new());
+        let mut job = job(JobState::Queued);
+        job.url = "https://bob:hunter2@files.test/b.zip?token=tok3n".to_owned();
+        job.downloaded = 0;
+        d.apply(CoreEvent::Added(job.clone()));
+        let mut change = |state, downloaded| {
+            job.state = state;
+            (job.downloaded, job.total) = (downloaded, Some(1000));
+            d.apply(CoreEvent::Changed(job.clone()));
+            log_of(&d).last().cloned().unwrap()
+        };
+        assert_eq!(change(JobState::Probing, 0), "Finding media.");
+        assert_eq!(change(JobState::Downloading, 0), "Downloading.");
+        // It is the same state: nothing happened.
+        assert_eq!(change(JobState::Downloading, 400), "Downloading.");
+        let paused = "Paused. 400 B of 1000 B on disk.";
+        assert_eq!(change(JobState::Paused, 400), paused);
+        let reason = "GET https://bob:hunter2@files.test/b.zip?token=tok3n: 403".to_owned();
+        let failed = JobState::Failed { reason };
+        let why = "! Failed: GET https://files.test/b.zip: 403";
+        assert_eq!(change(failed, 400), why);
+        let begins = ["Added https://files.test/b.zip", "Queued."];
+        assert_eq!(log_of(&d)[..2], begins);
+        assert_eq!(log_of(&d).len(), 6);
+
+        // The window was too far behind, and reads the list again.
+        let log = log_of(&d);
+        d.reset(vec![job.clone()]);
+        assert_eq!(log_of(&d), log);
+        job.state = JobState::Queued;
+        d.reset(vec![job.clone()]);
+        assert_eq!(log_of(&d).len(), log.len() + 1);
+        // What was removed and added again is another download.
+        d.apply(CoreEvent::Removed(job.id));
+        d.apply(CoreEvent::Added(job));
+        assert_eq!(log_of(&d), begins);
+    }
+
+    #[test]
+    fn the_log_of_an_earlier_failure_says_why() {
+        let mut d = Downloads::default();
+        d.reset(vec![job(failed())]);
+        let lines: Vec<_> = d.rows()[0].history.log().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].is_error && lines[0].at.is_none());
+        assert!(lines[0].text.starts_with("Failed: "), "{}", lines[0].text);
+        // Of any other nothing is known.
+        d = Downloads::default();
+        d.reset(vec![job(JobState::Paused)]);
+        assert_eq!(d.rows()[0].history.log().count(), 0);
+    }
+
+    #[test]
+    fn the_seconds_are_noted_of_what_transfers_and_go_with_the_row() {
+        let (running, paused) = (job(JobState::Downloading), job(JobState::Paused));
+        let mut d = Downloads::default();
+        d.reset(vec![running.clone(), paused]);
+        d.apply(progress(running.id, 600));
+        d.second(Instant::now(), 5000);
+        let samples = |d: &Downloads, ix: usize| d.rows()[ix].history.speeds().samples().len();
+        assert_eq!((samples(&d, 0), samples(&d, 1)), (1, 0));
+        assert_eq!(d.rows()[0].history.speeds().samples()[0].down, 300);
+        d.apply(CoreEvent::Removed(running.id));
+        d.apply(CoreEvent::Added(running));
+        assert_eq!(samples(&d, 1), 0);
     }
 
     #[test]

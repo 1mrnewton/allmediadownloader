@@ -49,7 +49,7 @@ impl Details {
 pub(crate) struct Download {
     /// Tells one download from another. With a new one, the pane begins at
     /// the top again.
-    pub(crate) id: u64,
+    pub(crate) id: u128,
     pub(crate) name: SharedString,
     pub(crate) state: State,
     /// The whole message of a download that failed or needs something from
@@ -184,8 +184,14 @@ impl Speeds {
         self.newest_at = at;
     }
 
-    pub(super) fn samples(&self) -> &VecDeque<Sample> {
+    pub(crate) fn samples(&self) -> &VecDeque<Sample> {
         &self.samples
+    }
+
+    /// Nothing was transferred in all of that time.
+    pub(crate) fn is_flat(&self) -> bool {
+        let nothing = Sample::default();
+        self.samples.iter().all(|&sample| sample == nothing)
     }
 }
 
@@ -238,8 +244,8 @@ pub(crate) enum TrackerStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LogLine {
-    /// In Unix milliseconds.
-    pub(crate) at: i64,
+    /// In Unix milliseconds. `None` when nobody knows when that was.
+    pub(crate) at: Option<i64>,
     pub(crate) text: SharedString,
     pub(crate) is_error: bool,
 }

@@ -75,7 +75,7 @@ impl DetailsPane {
         let state = download.state;
         if state.is_complete() {
             return if self.is_completing() {
-                let id = ("completed", download.id as usize);
+                let id = ("completed", download.id as u64);
                 bar_place(details_bar(id, BarFill::Completed, None, t))
             } else {
                 bar_place(div().h(px(DETAILS_BAR_H + BAR_TICK_H)))

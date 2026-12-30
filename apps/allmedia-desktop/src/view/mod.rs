@@ -41,6 +41,7 @@ mod commands;
 mod empty;
 mod failures;
 mod header;
+mod history;
 mod keys;
 mod list;
 mod menu;
@@ -453,6 +454,7 @@ impl MainView {
     }
 
     fn sample_speed(&mut self, cx: &mut Context<Self>) {
+        self.list.second(Instant::now(), history::now());
         let now = Sample {
             down: self.list.total_speed(),
             up: 0,

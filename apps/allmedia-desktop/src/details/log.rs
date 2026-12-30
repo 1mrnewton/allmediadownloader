@@ -52,7 +52,7 @@ impl DetailsPane {
 }
 
 fn log_line(line: &LogLine, t: &Theme) -> Div {
-    let time = format::clock(line.at).unwrap_or_default();
+    let time = line.at.and_then(format::clock).unwrap_or_default();
     let ink = if line.is_error {
         t.state_failed
     } else {
