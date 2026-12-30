@@ -1,6 +1,7 @@
 //! Subtitle text.
 
 mod error;
+mod join;
 mod model;
 mod mp4;
 mod scan;
@@ -12,6 +13,7 @@ mod write;
 mod xml;
 
 pub use error::{At, Error, ErrorKind, Place};
+pub use join::{Clock, Joiner};
 pub use model::{Cue, Span, Style, Text, Track};
 pub use mp4::Mp4Track;
 pub use sink::Limits;
@@ -36,7 +38,7 @@ pub struct Subtitles {
 /// Reads a WebVTT file with the default [`Limits`].
 ///
 /// An `X-TIMESTAMP-MAP` in it is passed over: it only means something for a
-/// piece of a track, which goes to a joiner.
+/// piece of a track, which goes to a [`Joiner`].
 ///
 /// # Errors
 ///
