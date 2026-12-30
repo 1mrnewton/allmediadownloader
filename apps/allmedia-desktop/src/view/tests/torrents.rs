@@ -994,3 +994,27 @@ fn files_that_hang_over_the_window_are_forgotten_with_it(cx: &mut TestAppContext
     assert!(!screen.has_drawn("drop target"));
     assert!(!screen.cx.update(|_, cx| cx.has_active_drag()));
 }
+
+#[gpui::test]
+fn the_pieces_of_a_torrent_are_not_asked_for_without_a_window(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-window-pieces", cx);
+    goes_on(&mut screen);
+    let file = write(&screen, "x.torrent", &Torrent::three("runs").bytes());
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_state(id, "Downloading");
+    let asks = |screen: &mut Screen| {
+        screen.until("the last answer", |view| view.asking_pieces.is_none());
+        screen.view.update(screen.cx, |view, cx| {
+            view.ask_for_pieces(cx);
+            view.asking_pieces.is_some()
+        })
+    };
+    assert!(asks(&mut screen));
+    screen.close();
+    assert!(!asks(&mut screen));
+    screen.show_again();
+    assert!(asks(&mut screen));
+}

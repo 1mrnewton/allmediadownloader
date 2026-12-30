@@ -75,6 +75,7 @@ impl MainView {
             .update(cx, |toasts, cx| toasts.enter(window, cx));
         self.pane.enter(window, cx);
         self.refresh_details(cx);
+        self.ask_for_pieces(cx);
         let on = on.filter(|on| self.can_have_keyboard(on, cx)).cloned();
         window.focus(&on.unwrap_or_else(|| {
             if self.order().is_empty() {
