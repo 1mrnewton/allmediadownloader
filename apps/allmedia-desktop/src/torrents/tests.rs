@@ -1,7 +1,12 @@
 //! The sheet as a person uses it: with keys and a mouse, in a window that is
 //! never on screen.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, IntoElement, Modifiers, MouseButton, Pixels,
@@ -73,6 +78,7 @@ fn open_with(torrent: Torrent, space: Option<DiskSpace>, cx: &mut TestAppContext
     let events = Rc::new(RefCell::new(Vec::new()));
     let sheet = cx.update(|window, cx| {
         let sheet = cx.new(|cx| TorrentSheet::new(&torrent, options, window, cx));
+        sheet.update(cx, |sheet, _| sheet.came_up(long_ago()));
         let heard = events.clone();
         cx.subscribe(&sheet, move |_, event: &TorrentEvent, _| {
             heard.borrow_mut().push(event.clone());
@@ -91,6 +97,12 @@ fn open_with(torrent: Torrent, space: Option<DiskSpace>, cx: &mut TestAppContext
         sheet,
         events,
     }
+}
+
+/// Somebody has had the time to see a sheet that came up then.
+fn long_ago() -> Instant {
+    let ago = Instant::now().checked_sub(Duration::from_secs(5));
+    ago.expect("the clock is older than that")
 }
 
 impl Harness<'_> {
