@@ -733,6 +733,9 @@ fn through_gpui_a_long_text_and_a_picture_are_not_kept(cx: &mut TestAppContext) 
 /// them, and nothing here looks at the one that Copy writes to.
 #[cfg(target_os = "macos")]
 mod pasteboard {
+    use std::ops::Deref;
+
+    use objc2::rc::Retained;
     use objc2_app_kit::{NSPasteboard, NSPasteboardType};
 
     use super::*;
@@ -740,8 +743,26 @@ mod pasteboard {
 
     const TEXT: &str = "public.utf8-plain-text";
 
-    fn board(holds: &[(&str, &str)]) -> objc2::rc::Retained<NSPasteboard> {
-        let board = NSPasteboard::pasteboardWithUniqueName();
+    /// The system keeps what is on a pasteboard when the process that made it
+    /// has ended. So it is emptied when its test is over, also by a failure.
+    struct Board(Retained<NSPasteboard>);
+
+    impl Deref for Board {
+        type Target = NSPasteboard;
+
+        fn deref(&self) -> &NSPasteboard {
+            &self.0
+        }
+    }
+
+    impl Drop for Board {
+        fn drop(&mut self) {
+            self.0.clearContents();
+        }
+    }
+
+    fn board(holds: &[(&str, &str)]) -> Board {
+        let board = Board(NSPasteboard::pasteboardWithUniqueName());
         put(&board, holds);
         board
     }
