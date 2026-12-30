@@ -85,9 +85,10 @@ struct Keeper {
     open: Option<Open>,
     /// The look for ffmpeg that counts.
     look: Option<Task<()>>,
-    /// How many folders were chosen for downloads, and which of these choices
-    /// the core has been given last. One look can take much longer than the
-    /// next, and an older choice never comes after a newer one.
+    /// How many folders were chosen for downloads, here or in the banner of
+    /// the main window, and which of these choices the core has been given
+    /// last. One look can take much longer than the next, and an older choice
+    /// never comes after a newer one.
     folders_chosen: u64,
     folder_made: u64,
     /// The changes of the window that the core has made.
@@ -313,6 +314,18 @@ pub(crate) fn close(cx: &mut App) {
             window.remove_window();
         });
     }
+}
+
+/// The main window gives the core another folder for downloads. That is newer
+/// than what was chosen in the settings and is still looked at.
+pub(crate) fn folder_chosen_elsewhere(cx: &mut App) {
+    let Some(TheKeeper(keeper)) = cx.try_global() else {
+        return;
+    };
+    keeper.clone().update(cx, |this, _| {
+        this.folders_chosen += 1;
+        this.folder_made = this.folders_chosen;
+    });
 }
 
 /// Sets the theme from the window's appearance, now and whenever the system

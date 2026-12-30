@@ -17,6 +17,7 @@ use super::{MainView, each, failures, model::Question, words};
 use crate::{
     refused::Refused,
     settings::{PathKind, save_to},
+    settings_window,
     ui::{Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
@@ -253,6 +254,7 @@ impl MainView {
         let set = |this: &mut Self, folder, cx: &mut Context<Self>| {
             this.picking = None;
             if let Some(folder) = folder {
+                settings_window::folder_chosen_elsewhere(cx);
                 let change = save_to(folder, &this.downloads.system);
                 this.run(cx, async move |core| core.change_setting(change).await);
             }

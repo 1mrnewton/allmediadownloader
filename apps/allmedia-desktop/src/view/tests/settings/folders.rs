@@ -573,3 +573,39 @@ fn an_older_choice_of_a_folder_is_answered_quietly(cx: &mut TestAppContext) {
     desk.until_set("the first", |now| now.save_to.as_ref() == Some(&other));
     close_folder(&shut, 0o755);
 }
+
+/// The banner's button chooses the same folder as the settings do, and what
+/// was chosen last counts, whichever window it was in.
+#[cfg(unix)]
+#[gpui::test]
+fn a_folder_chosen_in_the_banner_is_newer_than_one_that_is_looked_at(cx: &mut TestAppContext) {
+    let ground = Ground::new("folders-banner-last");
+    let config = config(&ground);
+    let downloads = ground.folders.0.downloads.clone();
+    let [one, two, three] = ["one", "two", "three"].map(|it| ground.folders.0.data.join(it));
+    close_folder(&downloads, 0o555);
+    let mut desk = start(ground, config, cx);
+    let id = desk.add("/first.bin", 3000);
+    desk.until_failed(id);
+    desk.until_blocked(Some(&downloads));
+
+    let (open, gate) = oneshot::channel();
+    desk.held.borrow_mut().insert(one.clone(), gate);
+    desk.open_at(Row::SaveTo).keys("tab");
+    desk.pick(&one);
+    desk.picks.replace(Some(two.clone()));
+    desk.screen.press_banner();
+    desk.screen.until("the second", |view| view.folder == two);
+    open.send(()).unwrap();
+    desk.until_set("both answers", |now| now.save_to.as_ref() == Some(&two));
+    desk.screen.a_while();
+    assert_eq!(desk.settings().save_to.as_ref(), Some(&two));
+    let pane = desk.pane().unwrap();
+    assert_eq!(pane.values().unwrap().save_to.as_ref(), Some(&two));
+    assert_eq!(pane.error(Row::SaveTo), None);
+
+    // And the settings again after the banner.
+    desk.pick(&three);
+    desk.until_set("the last", |now| now.save_to.as_ref() == Some(&three));
+    close_folder(&downloads, 0o755);
+}
