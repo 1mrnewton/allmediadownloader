@@ -5,49 +5,74 @@
 //! The texts are not repeated, neither to the user nor in the log: there is
 //! no telling what they were.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, mem};
 
-use allmedia_core::CoreError;
+use allmedia_core::{CoreError, JobId, TorrentProblem};
 
 use crate::{format, view::error_text};
 
 /// Said of a text that is no link at all. It ends as the links begin, and a
 /// full stop would look like part of them.
-const NOT_A_LINK: &str = "This isn’t a link. Links start with http:// or https://";
-const NO_MAGNETS: &str = "Magnet links can’t be downloaded yet.";
+const NOT_A_LINK: &str = "This isn’t a link. Links start with http://, https:// or magnet:";
 const NO_FTP: &str = "FTP links can’t be downloaded yet.";
 const NOT_ADDED: &str = "The app couldn’t add this link.";
 const DAMAGED_LINK: &str = "This link has a mistake in it. Copy it again.";
+const NO_TORRENT_FILE: &str = "The app opens torrent files only.";
+/// Also said of a download that has failed because of it, as is the next.
+pub(crate) const UNREADABLE_TORRENT: &str =
+    "This torrent file can’t be read. Download it again from its page.";
+pub(crate) const SAME_TORRENT: &str = "This torrent is already in the list.";
 
-/// What is wrong with a text that the core did not take for a link.
+/// What is wrong with a text or a file that the core did not take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     NoLink,
-    Magnet,
     Ftp,
     Damaged,
+    /// A file of another kind.
+    NoTorrentFile,
+    UnreadableTorrent,
+    /// Nothing at all: the torrent is there already.
+    SameTorrent(JobId),
 }
 
 impl Fault {
-    /// The core has one error for all of them, so the way the text begins has
-    /// to tell.
-    fn of(text: &str) -> Self {
+    /// The core has one error for every bad link, so the way the text begins
+    /// has to tell.
+    fn of_link(text: &str) -> Self {
         match known_scheme(text) {
-            "magnet" => Self::Magnet,
             "ftp" | "ftps" | "sftp" => Self::Ftp,
             // It begins as a link does and goes wrong after that.
-            "http" | "https" => Self::Damaged,
+            "http" | "https" | "magnet" => Self::Damaged,
             _ => Self::NoLink,
         }
     }
 
-    /// Of one link, and of several with the same fault.
+    /// `None` if what was given is not to blame.
+    fn of(text: &str, error: &CoreError) -> Option<Self> {
+        match error {
+            CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. } => {
+                Some(Self::of_link(text))
+            }
+            CoreError::SameTorrent(id) => Some(Self::SameTorrent(*id)),
+            CoreError::Failed(failure)
+                if failure.facts.torrent == Some(TorrentProblem::Unreadable) =>
+            {
+                Some(Self::UnreadableTorrent)
+            }
+            _ => None,
+        }
+    }
+
+    /// Of one, and of several with the same fault.
     fn said(self) -> &'static str {
         match self {
             Self::NoLink => NOT_A_LINK,
-            Self::Magnet => NO_MAGNETS,
             Self::Ftp => NO_FTP,
             Self::Damaged => DAMAGED_LINK,
+            Self::NoTorrentFile => NO_TORRENT_FILE,
+            Self::UnreadableTorrent => UNREADABLE_TORRENT,
+            Self::SameTorrent(_) => SAME_TORRENT,
         }
     }
 
@@ -57,29 +82,45 @@ impl Fault {
         let said = match self {
             Self::NoLink if one => "isn’t a link",
             Self::NoLink => "aren’t links",
-            Self::Magnet if one => "is a magnet link, which can’t be downloaded yet",
-            Self::Magnet => "are magnet links, which can’t be downloaded yet",
             Self::Ftp if one => "is an FTP link, which can’t be downloaded yet",
             Self::Ftp => "are FTP links, which can’t be downloaded yet",
             Self::Damaged if one => "has a mistake in it",
             Self::Damaged => "have a mistake in them",
+            Self::NoTorrentFile if one => "isn’t a torrent file",
+            Self::NoTorrentFile => "aren’t torrent files",
+            Self::UnreadableTorrent => "can’t be read",
+            Self::SameTorrent(_) if one => "is already in the list",
+            Self::SameTorrent(_) => "are already in the list",
         };
         format!("{} of them {said}.", format::count(count))
+    }
+
+    /// Whether it is the same for the count of them: each torrent is another.
+    fn is_like(self, other: Self) -> bool {
+        mem::discriminant(&self) == mem::discriminant(&other)
+    }
+
+    /// For the log, which has nothing of the text.
+    fn in_log(self, error: &CoreError) -> &'static str {
+        match self {
+            _ if matches!(error, CoreError::UnsupportedLink { .. }) => "unsupported link",
+            Self::NoLink | Self::Ftp | Self::Damaged => "invalid link",
+            Self::NoTorrentFile => "no torrent file",
+            Self::UnreadableTorrent => "unreadable torrent file",
+            Self::SameTorrent(_) => "torrent already in the list",
+        }
     }
 }
 
 /// Why the core did not take a text for a link.
 pub(crate) fn reason(text: &str) -> &'static str {
-    Fault::of(text).said()
+    Fault::of_link(text).said()
 }
 
 /// Why the core has not added one of several links, for the process it came
 /// from. Has nothing of the link in it.
 pub(crate) fn why(text: &str, error: &CoreError) -> &'static str {
-    match is_about_the_link(error) {
-        true => reason(text),
-        false => NOT_ADDED,
-    }
+    Fault::of(text, error).map_or(NOT_ADDED, Fault::said)
 }
 
 /// What the text begins with, if that is a scheme from this list. The word
@@ -92,29 +133,56 @@ fn known_scheme(text: &str) -> &'static str {
         .unwrap_or("other")
 }
 
-/// That `count` of the `of` links given were not added. The full stop is the
-/// caller's: it can be a heading.
-pub(crate) fn not_added(count: usize, of: usize) -> String {
-    let verb = if count == 1 { "wasn’t" } else { "weren’t" };
-    let which = match count {
-        _ if count < of => format!("{} of {} links", format::count(count), format::count(of)),
-        1 => "The link".to_owned(),
-        _ => format!("{} links", format::count(count)),
-    };
-    format!("{which} {verb} added")
+/// What was given to the app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Given {
+    #[default]
+    Links,
+    /// Dropped on the window, or picked.
+    Files,
 }
 
-/// What the core did not take of several links.
+impl Given {
+    /// That `count` of the `of` links given were not added. The full stop is
+    /// the caller's: it can be a heading.
+    fn not_added(self, count: usize, of: usize) -> String {
+        let (one, several) = match self {
+            Self::Links => ("link", "links"),
+            Self::Files => ("file", "files"),
+        };
+        let verb = if count == 1 { "wasn’t" } else { "weren’t" };
+        let which = match count {
+            _ if count < of => {
+                format!(
+                    "{} of {} {several}",
+                    format::count(count),
+                    format::count(of)
+                )
+            }
+            1 => format!("The {one}"),
+            _ => format!("{} {several}", format::count(count)),
+        };
+        format!("{which} {verb} added")
+    }
+}
+
+/// As [`Given::not_added`], of links.
+pub(crate) fn not_added(count: usize, of: usize) -> String {
+    Given::Links.not_added(count, of)
+}
+
+/// What the core did not take of several links or files.
 pub(crate) struct Refused {
     /// The error that matters most.
     why: CoreError,
-    /// The links it did not take, in the order they were given. They may be
-    /// anything, a password too.
-    texts: Vec<String>,
+    given: Given,
+    /// Those it did not take, in the order they were given, and what is wrong
+    /// with each. They may be anything, a password too.
+    texts: Vec<(String, Option<Fault>)>,
     /// How many links were too broken to be handed to this process. Nothing
     /// is known of them but that.
     left_out: usize,
-    /// How many links there were.
+    /// How many there were.
     of: usize,
 }
 
@@ -122,16 +190,45 @@ impl Refused {
     /// `refused` are those of the `of` links that were not taken. `None` if
     /// all of them were.
     pub(crate) fn new(refused: Vec<(String, CoreError)>, of: usize) -> Option<Self> {
+        let faults = refused.iter().map(|(text, e)| Fault::of(text, e));
+        let faults: Vec<_> = faults.collect();
+        // A list that can't be saved matters more than a link that is none,
+        // and that more than one that is there already.
+        let place = |wanted: &dyn Fn(&Option<Fault>) -> bool| faults.iter().position(wanted);
+        let worst = place(&|fault| fault.is_none())
+            .or_else(|| place(&|fault| !matches!(fault, Some(Fault::SameTorrent(_)))));
         let (texts, errors): (Vec<_>, Vec<_>) = refused.into_iter().unzip();
-        // A list that can't be saved matters more than a link that is none.
-        let worst = errors.iter().position(|e| !is_about_the_link(e));
         let why = errors.into_iter().nth(worst.unwrap_or(0))?;
         Some(Self {
             why,
-            texts,
+            given: Given::Links,
+            texts: texts.into_iter().zip(faults).collect(),
             left_out: 0,
             of,
         })
+    }
+
+    /// The same for files. `others` of the `of` are no torrent files, and were
+    /// not given to the core.
+    pub(crate) fn of_files(
+        refused: Vec<(String, CoreError)>,
+        others: usize,
+        of: usize,
+    ) -> Option<Self> {
+        let no_torrent = || (String::new(), Some(Fault::NoTorrentFile));
+        let refused = Self::new(refused, of).or_else(|| {
+            (others > 0).then(|| Self {
+                why: CoreError::InvalidUrl(String::new()),
+                given: Given::Files,
+                texts: Vec::new(),
+                left_out: 0,
+                of,
+            })
+        });
+        let mut refused = refused?;
+        refused.given = Given::Files;
+        refused.texts.extend((0..others).map(|_| no_torrent()));
+        Some(refused)
     }
 
     /// The same with `left_out` links more that never got here.
@@ -139,6 +236,7 @@ impl Refused {
         let refused = refused.or_else(|| {
             (left_out > 0).then(|| Self {
                 why: CoreError::InvalidUrl(String::new()),
+                given: Given::Links,
                 texts: Vec::new(),
                 left_out,
                 of,
@@ -155,25 +253,46 @@ impl Refused {
         self.texts.len() + self.left_out
     }
 
-    pub(crate) fn texts(&self) -> &[String] {
-        &self.texts
+    /// Those that are for the user to look at again. A torrent that is in the
+    /// list is not.
+    pub(crate) fn texts(&self) -> Vec<&str> {
+        self.to_look_at().map(|(text, _)| text).collect()
+    }
+
+    fn to_look_at(&self) -> impl Iterator<Item = (&str, Option<Fault>)> {
+        let texts = self.texts.iter();
+        let texts = texts.filter(|(_, fault)| !matches!(fault, Some(Fault::SameTorrent(_))));
+        texts.map(|(text, fault)| (&**text, *fault))
     }
 
     pub(crate) fn is_all(&self) -> bool {
         self.count() == self.of
     }
 
-    /// The fault that most of the links have, and how many have it. Of two that
-    /// are as frequent it is the one that came first. `None` if the links are
-    /// not to blame.
-    fn most_frequent(&self) -> Option<(Fault, usize)> {
-        if !is_about_the_link(&self.why) {
+    /// The download that has the torrent already, if that is all there is to
+    /// say.
+    pub(crate) fn same_torrent(&self) -> Option<JobId> {
+        if self.left_out > 0 || self.to_look_at().next().is_some() {
             return None;
         }
-        let of_texts = self.texts.iter().map(|text| (Fault::of(text), 1));
+        self.texts.iter().find_map(|(_, fault)| match fault {
+            Some(Fault::SameTorrent(id)) => Some(*id),
+            _ => None,
+        })
+    }
+
+    /// The fault that most of them have, and how many have it. Of two that
+    /// are as frequent it is the one that came first. `None` if they are not
+    /// to blame.
+    fn most_frequent(&self) -> Option<(Fault, usize)> {
+        let of_texts = self.texts.iter().map(|(_, fault)| fault.map(|f| (f, 1)));
+        let of_texts: Vec<(Fault, usize)> = of_texts.collect::<Option<_>>()?;
         let mut faults: Vec<(Fault, usize)> = Vec::new();
-        for (fault, more) in of_texts.chain([(Fault::Damaged, self.left_out)]) {
-            match faults.iter_mut().find(|(known, _)| *known == fault) {
+        for (fault, more) in of_texts
+            .into_iter()
+            .chain([(Fault::Damaged, self.left_out)])
+        {
+            match faults.iter_mut().find(|(known, _)| known.is_like(fault)) {
                 Some((_, count)) => *count += more,
                 None => faults.push((fault, more)),
             }
@@ -195,17 +314,24 @@ impl Refused {
     /// Under the link field, which keeps them: why the first one was not
     /// added. `None` if nothing is wrong with what was typed.
     pub(crate) fn in_field(&self) -> Option<String> {
-        let first = self.texts.first()?;
-        let fault = is_about_the_link(&self.why).then(|| reason(first))?;
-        Some(match self.texts.len() {
+        self.most_frequent()?;
+        let (_, first) = self.to_look_at().next()?;
+        let fault = first?.said();
+        Some(match self.to_look_at().count() {
             1 => fault.to_owned(),
-            count => format!("{}. {fault}", not_added(count, count)),
+            count => format!("{}. {fault}", self.given.not_added(count, count)),
         })
     }
 
     /// In a toast, where they can't be seen.
     pub(crate) fn toast(&self) -> String {
-        let what = not_added(self.count(), self.of);
+        if self.same_torrent().is_some() {
+            return match self.count() {
+                1 => SAME_TORRENT.to_owned(),
+                count => format!("{} torrents are already in the list.", format::count(count)),
+            };
+        }
+        let what = self.given.not_added(self.count(), self.of);
         format!("{what}. {}", self.reason())
     }
 
@@ -214,24 +340,21 @@ impl Refused {
     /// this file's words alone.
     pub(crate) fn log_line(&self) -> String {
         let (count, of) = (self.count(), self.of);
-        let why = match &self.why {
-            CoreError::InvalidUrl(_) => "invalid link".to_owned(),
-            CoreError::UnsupportedLink { .. } => "unsupported link".to_owned(),
-            why => why.to_string(),
+        let of_worst = Fault::of("", &self.why);
+        let why = match self.texts.first() {
+            Some((_, Some(fault @ Fault::NoTorrentFile))) => fault.in_log(&self.why).to_owned(),
+            _ => of_worst.map_or_else(
+                || self.why.to_string(),
+                |fault| fault.in_log(&self.why).to_owned(),
+            ),
         };
-        let scheme = self
-            .texts
-            .first()
-            .map_or("other", |text| known_scheme(text));
+        if self.given == Given::Files {
+            return format!("{count} of {of} files not added: {why}");
+        }
+        let first = self.texts.first();
+        let scheme = first.map_or("other", |(text, _)| known_scheme(text));
         format!("{count} of {of} links not added: {why} (scheme of the first: {scheme})")
     }
-}
-
-fn is_about_the_link(error: &CoreError) -> bool {
-    matches!(
-        error,
-        CoreError::InvalidUrl(_) | CoreError::UnsupportedLink { .. }
-    )
 }
 
 #[cfg(test)]
@@ -259,11 +382,8 @@ mod tests {
     #[test]
     fn a_refused_link_is_told_why_by_its_kind() {
         for (text, said) in [
-            (MAGNET, "Magnet links can’t be downloaded yet."),
-            (
-                "MAGNET:?xt=urn:btih:abc",
-                "Magnet links can’t be downloaded yet.",
-            ),
+            (MAGNET, "This link has a mistake in it. Copy it again."),
+            ("MAGNET:?", "This link has a mistake in it. Copy it again."),
             (FTP, "FTP links can’t be downloaded yet."),
             ("ftps://h.test/v.mp4", "FTP links can’t be downloaded yet."),
             ("sftp://h.test/v.mp4", "FTP links can’t be downloaded yet."),
@@ -281,7 +401,7 @@ mod tests {
         // Only what the app can download is given as an example.
         assert_eq!(
             NOT_A_LINK,
-            "This isn’t a link. Links start with http:// or https://"
+            "This isn’t a link. Links start with http://, https:// or magnet:"
         );
     }
 
@@ -290,7 +410,7 @@ mod tests {
         for (texts, of, count, why) in [
             (&["hunter2"][..], 1, "The link wasn’t added.", NOT_A_LINK),
             (&["hunter2", "bob"], 2, "2 links weren’t added.", NOT_A_LINK),
-            (&[MAGNET], 3, "1 of 3 links wasn’t added.", NO_MAGNETS),
+            (&[MAGNET], 3, "1 of 3 links wasn’t added.", DAMAGED_LINK),
             (&[FTP, FTP], 3, "2 of 3 links weren’t added.", NO_FTP),
             (&[DAMAGED], 1, "The link wasn’t added.", DAMAGED_LINK),
         ] {
@@ -330,7 +450,7 @@ mod tests {
                 &[MAGNET, MAGNET, FTP],
                 3,
                 "3 links weren’t added.",
-                "2 of them are magnet links, which can’t be downloaded yet.",
+                "2 of them have a mistake in them.",
             ),
             (
                 &[MAGNET, FTP, FTP],
@@ -355,13 +475,13 @@ mod tests {
                 &[MAGNET, FTP],
                 2,
                 "2 links weren’t added.",
-                "1 of them is a magnet link, which can’t be downloaded yet.",
+                "1 of them has a mistake in it.",
             ),
             (
                 &[DAMAGED, MAGNET, "hunter2"],
                 3,
                 "3 links weren’t added.",
-                "1 of them has a mistake in it.",
+                "2 of them have a mistake in them.",
             ),
         ] {
             let refused = refused(texts, of);
@@ -376,6 +496,64 @@ mod tests {
         // The longest there will be.
         let many = [vec![MAGNET; 1200], vec![FTP; 4]].concat();
         check(&refused(&many, 1205).toast());
+    }
+
+    #[test]
+    fn a_torrent_that_is_in_the_list_is_no_mistake() {
+        let (first, second) = (JobId::new(), JobId::new());
+        let same = |id| (MAGNET.to_owned(), CoreError::SameTorrent(id));
+        let one = Refused::new(vec![same(first)], 1).unwrap();
+        assert_eq!(one.toast(), "This torrent is already in the list.");
+        assert_eq!(one.same_torrent(), Some(first));
+        assert_eq!(one.in_field(), None);
+        assert!(one.texts().is_empty());
+        let two = Refused::new(vec![same(first), same(second)], 5).unwrap();
+        assert_eq!(two.toast(), "2 torrents are already in the list.");
+        assert_eq!(two.same_torrent(), Some(first));
+        // Beside a link that is wrong the field keeps only that.
+        let ftp = (FTP.to_owned(), CoreError::InvalidUrl(String::new()));
+        let mixed = Refused::new(vec![same(first), ftp], 2).unwrap();
+        assert_eq!(mixed.texts(), [FTP]);
+        assert_eq!(mixed.in_field(), Some(NO_FTP.to_owned()));
+        assert_eq!(mixed.same_torrent(), None);
+        assert_eq!(
+            mixed.toast(),
+            "2 links weren’t added. 1 of them is already in the list."
+        );
+        assert_eq!(why(MAGNET, &CoreError::SameTorrent(first)), SAME_TORRENT);
+    }
+
+    #[test]
+    fn files_are_counted_as_files() {
+        let same = || (String::new(), CoreError::SameTorrent(JobId::new()));
+        for (refused, others, of, said) in [
+            (
+                vec![],
+                1,
+                1,
+                "The file wasn’t added. The app opens torrent files only.",
+            ),
+            (
+                vec![],
+                2,
+                3,
+                "2 of 3 files weren’t added. The app opens torrent files only.",
+            ),
+            (
+                vec![same()],
+                2,
+                3,
+                "3 files weren’t added. 2 of them aren’t torrent files.",
+            ),
+            (vec![same()], 0, 1, "This torrent is already in the list."),
+        ] {
+            let refused = Refused::of_files(refused, others, of).unwrap();
+            assert_eq!(refused.toast(), said);
+            check(&refused.toast());
+        }
+        assert!(Refused::of_files(vec![], 0, 2).is_none());
+        let line = Refused::of_files(vec![], 1, 1).unwrap().log_line();
+        assert_eq!(line, "1 of 1 files not added: no torrent file");
     }
 
     #[test]
@@ -401,12 +579,12 @@ mod tests {
             "1 of 3 links not added: invalid link (scheme of the first: other)"
         );
         assert_eq!(
-            with(&[MAGNET], 1, 3).toast(),
-            "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
+            with(&[FTP], 1, 3).toast(),
+            "2 of 3 links weren’t added. 1 of them is an FTP link, which can’t be downloaded yet."
         );
         // They were damaged, and count with those that are.
         assert_eq!(
-            with(&[MAGNET, DAMAGED], 2, 4).toast(),
+            with(&[FTP, DAMAGED], 2, 4).toast(),
             "4 links weren’t added. 3 of them have a mistake in them."
         );
         assert!(Refused::and_left_out(None, 0, 3).is_none());

@@ -13,12 +13,12 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
-    path::{self, Path},
+    path::{self, Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::Duration,
 };
 
-use allmedia_core::{AddRequest, Ask, CaughtPage, CoreError, CoreHandle};
+use allmedia_core::{AddRequest, Ask, CaughtPage, CoreError, CoreHandle, TorrentFile};
 use allmedia_ipc::{
     Answer, Claim, Client, Endpoint, Error, Event, LeftOut, Link, Listener, Reason, Reply, Request,
     claim,
@@ -77,8 +77,7 @@ fn from_anywhere(arg: String) -> String {
     let magnet = arg.get(..7);
     let is_link =
         arg.contains("://") || magnet.is_some_and(|start| start.eq_ignore_ascii_case("magnet:"));
-    let extension = Path::new(&arg).extension();
-    if is_link || !extension.is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+    if is_link || !is_torrent_file(Path::new(&arg)) {
         return arg;
     }
     match path::absolute(&arg) {
@@ -389,13 +388,54 @@ pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refu
     tell_of(try_each(core, links).await, 0, of)
 }
 
+/// Adds the torrents of these files, each as a download of its own, and tells
+/// of what is none. The core reads each file once and up to 32 MiB, on a
+/// thread for that: afterwards the user can do with them what they like.
+pub(crate) async fn add_files(core: &CoreHandle, files: Vec<PathBuf>) -> Option<Refused> {
+    let of = files.len();
+    let (files, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_torrent_file(f));
+    let texts = files.iter().map(|_| String::new()).collect();
+    let refused = try_all(
+        core,
+        texts,
+        files.into_iter().map(request_for_file).collect(),
+    )
+    .await;
+    let refused = refused.into_iter().map(|(_, text, e)| (text, e));
+    let refused = Refused::of_files(refused.collect(), others.len(), of)?;
+    warn!("{}", refused.log_line());
+    Some(refused)
+}
+
+/// By its name. What is in it is for the core to say.
+pub(crate) fn is_torrent_file(path: &Path) -> bool {
+    let extension = path.extension();
+    extension.is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+}
+
+fn request_for_file(file: PathBuf) -> AddRequest {
+    AddRequest {
+        // What is asked about media is asked about torrents.
+        ask: Ask::AsSet,
+        ..AddRequest::torrent(TorrentFile::Path(file))
+    }
+}
+
 /// A link that the core did not take: its index, its text and why.
 type NotAdded = (usize, String, CoreError);
 
 async fn try_each(core: &CoreHandle, links: Vec<Link>) -> Vec<NotAdded> {
-    let texts: Vec<_> = links.iter().map(|link| link.url.clone()).collect();
+    let texts = links.iter().map(|link| link.url.clone()).collect();
+    try_all(core, texts, links.into_iter().map(request_for).collect()).await
+}
+
+/// `texts` are what is told of each of the `requests` if it is refused.
+async fn try_all(
+    core: &CoreHandle,
+    texts: Vec<String>,
+    requests: Vec<AddRequest>,
+) -> Vec<NotAdded> {
     // In one go: the window asks about them together.
-    let requests = links.into_iter().map(request_for).collect();
     let jobs = match core.add_many(requests).await {
         Ok(batch) => batch.jobs,
         // The core has stopped, and takes none of them.
@@ -420,6 +460,11 @@ fn tell_of(refused: Vec<NotAdded>, left_out: usize, of: usize) -> Option<Refused
 /// What the core is to do with a link of another process. Which of the link
 /// and its page is downloaded is for the core to decide.
 fn request_for(link: Link) -> AddRequest {
+    // From another process, or typed. See `from_anywhere`.
+    let file = Path::new(&link.url);
+    if file.is_absolute() && is_torrent_file(file) {
+        return request_for_file(file.to_owned());
+    }
     let headers = link.headers.into_iter();
     // What was caught or picked from the menu has the title of its tab. The
     // browser's own download only has the link of the page it was started on,
@@ -646,7 +691,10 @@ mod tests {
         let mixed = vec![bad("hunter3:rest"), Link::new(server.url())];
         assert_eq!(
             send(&folders, mixed).unwrap(),
-            without(&[(1, "This isn’t a link. Links start with http:// or https://")])
+            without(&[(
+                1,
+                "This isn’t a link. Links start with http://, https:// or magnet:"
+            )])
         );
         assert_eq!(only_job(&app.core).url, server.url().as_str());
     }
@@ -690,12 +738,12 @@ mod tests {
             send(&folders, mixed).unwrap(),
             without(&[
                 (1, "a link is not valid"),
-                (2, "Magnet links can’t be downloaded yet."),
+                (2, "This link has a mistake in it. Copy it again."),
             ])
         );
         assert_eq!(
             said(&mut tasks),
-            "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
+            "2 of 3 links weren’t added. This link has a mistake in it. Copy it again."
         );
         assert_eq!(app.jobs().len(), 3);
 
@@ -706,7 +754,7 @@ mod tests {
         else {
             panic!("taken");
         };
-        let why = "1 of them is a magnet link, which can’t be downloaded yet.";
+        let why = "1 of them has a mistake in it.";
         assert_eq!(refusal.message, why);
         assert_eq!(said(&mut tasks), format!("2 links weren’t added. {why}"));
         assert_eq!(app.jobs().len(), 3);
@@ -754,8 +802,8 @@ mod tests {
         assert_eq!(
             start(&[&good(2), "magnet:?hunter2", &good(3), &broken]),
             "2 of 4 links were added. The running app didn’t show its window. \
-             Start it again to see them in the list. (link 2: Magnet links can’t be \
-             downloaded yet; link 4: a link is not valid)"
+             Start it again to see them in the list. (link 2: This link has a \
+             mistake in it. Copy it again; link 4: a link is not valid)"
         );
         assert_eq!(app.jobs().len(), 3);
     }
@@ -1018,7 +1066,7 @@ mod tests {
                     assert_eq!(refused.texts(), ["magnet:?xt=urn:btih:abc", "notalink"]);
                     assert_eq!(
                         refused.toast(),
-                        "2 of 3 links weren’t added. 1 of them is a magnet link, which can’t be downloaded yet."
+                        "2 of 3 links weren’t added. 1 of them has a mistake in it."
                     );
                 }
                 _ => panic!("the window is not told"),
