@@ -109,6 +109,45 @@ fn accept_all(mut listener: Listener) -> mpsc::UnboundedReceiver<Request> {
     requests
 }
 
+/// What the extension writes, letter for letter: for a stream and a file that
+/// were caught, a download of the browser, a link from the menu, and a
+/// download that the browser has no name for yet. The app's tests take the
+/// same links on, into its core.
+const FROM_EXTENSION: &str = include_str!("from-extension.json");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_extension_writes_arrives_as_it_is() {
+    let folder = Folder::new();
+    let mut requests = accept_all(folder.listen().await);
+    let mut host = Host::start(&folder);
+    let messages: Vec<Value> = serde_json::from_str(FROM_EXTENSION).unwrap();
+    assert_eq!(messages.len(), 5);
+    for message in messages {
+        assert_eq!(host.ask(&message), json!({"id": message["id"], "ok": true}));
+        let Some(Request::Add { links }) = requests.recv().await else {
+            panic!("no links");
+        };
+        let fields = |link: &Link| {
+            let header = |h: &Header| json!({"name": h.name, "value": h.value});
+            json!({
+                "url": link.url,
+                "page_url": link.page_url,
+                "page_title": link.page_title,
+                "file_name": link.file_name,
+                "headers": link.headers.iter().map(header).collect::<Vec<_>>(),
+            })
+        };
+        let mut sent = message["links"].clone();
+        for name in ["page_title", "file_name"] {
+            // Left out, or `null`: the same is meant.
+            let sent = sent[0].as_object_mut().unwrap();
+            sent.entry(name).or_insert(Value::Null);
+        }
+        assert_eq!(json!(links.iter().map(fields).collect::<Vec<_>>()), sent);
+    }
+    assert_eq!(host.finish(), "");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_arrive_unchanged_and_answers_have_their_ids() {
     let folder = Folder::new();

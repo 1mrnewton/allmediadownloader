@@ -13,8 +13,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, CookieReason, CookieSource, CookiesError, CookiesFrom, Core, CoreConfig, CoreError,
-    CoreHandle, FailureKind, Inspection, JobState,
+    AddRequest, CaughtPage, CookieReason, CookieSource, CookiesError, CookiesFrom, Core,
+    CoreConfig, CoreError, CoreHandle, FailureKind, Inspection, JobState,
 };
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
@@ -490,6 +490,41 @@ async fn a_cookie_that_came_with_the_link_wins_at_its_own_server() {
             assert_eq!(request.header("cookie"), Some(cookie), "{}", request.path);
         }
     }
+    log_hides();
+}
+
+/// A video that was caught in the browser: the page it was on is read first,
+/// with that site's cookies, and not with those that came with the video.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_caught_link_gets_them() {
+    LazyLock::force(&LOG);
+    let site = MembersOnly::start(Some(format!("sid=right-{SECRET}"))).await;
+    let cdn = serve(ServerConfig::new(1000)).await;
+    let caught = cdn.base.replace("127.0.0.1", "localhost") + "/caught.mp4";
+    let dir = temp_dir("cookies-caught");
+    let mut cfg = config(&dir);
+    cfg.extractors = members();
+    let core = Core::spawn(cfg).await.unwrap();
+    let file = cookies_txt(&dir, "c.txt", &[("127.0.0.1", "sid", "right")]);
+    import(&core, &file, "127.0.0.1").await;
+    let request = AddRequest {
+        headers: vec![("Cookie".into(), "cdn=1".into())],
+        page: Some(CaughtPage {
+            url: site.page(),
+            title: None,
+            wants_link: false,
+        }),
+        ..AddRequest::new(caught)
+    };
+    let id = core.add(request).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(fs::read(done.dest.unwrap()).unwrap(), b"the video");
+    core.shutdown().await.unwrap();
+    let cookie = format!("\r\ncookie: sid=right-{SECRET}\r\n");
+    for request in site.requests() {
+        assert!(request.contains(&cookie) && !request.contains("cdn=1"));
+    }
+    assert!(cdn.state.request_log.lock().unwrap().is_empty());
     log_hides();
 }
 

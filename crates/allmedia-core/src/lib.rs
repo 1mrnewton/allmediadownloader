@@ -39,6 +39,22 @@
 //! page that an extractor doesn't understand any more is tried once more when
 //! there is something new.
 //!
+//! ## Links caught in a browser
+//!
+//! A link can come with the page it was caught on ([`AddRequest::page`]). If
+//! the page's site has an extractor, the page is read first, and what it has
+//! is the download. If it has nothing (it is a feed, the post is gone, the
+//! site wants a sign-in), the caught link is used instead. It is used at once
+//! for a page of any other site, and if it is a document, a picture or
+//! another file that no player loads. The page's title then names what has no
+//! name of its own. Protected media stays protected: the caught link is no
+//! way around that, and on YouTube it is none around any other answer. Which
+//! of the two links a job went for stays with it.
+//!
+//! For the user's categories a download is from the site of its page as well
+//! as from that of its link: a site's videos are often on a host of another
+//! name.
+//!
 //! ## What a job knows
 //!
 //! [`JobView::details`] carries what the core has learned about a job: the
@@ -161,6 +177,7 @@
 //! call [`CoreHandle::list`] and [`CoreHandle::conditions`] to resync.
 
 mod actor;
+mod caught;
 mod choice;
 mod cookies;
 mod error;
@@ -204,6 +221,7 @@ pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
+pub use caught::CaughtPage;
 pub use cookies::{
     CookiePlace, CookieReason, CookieSite, CookieSource, CookiesError, CookiesFile, CookiesFrom,
     RefusedCookie, SiteInFile,
@@ -377,8 +395,9 @@ pub struct FfmpegProgram {
     pub version: String,
 }
 
-/// A new download.
-#[derive(Debug, Clone)]
+/// A new download. Its `Debug` output has the hosts of its links and the names
+/// of its headers, and nothing else of them.
+#[derive(Clone)]
 pub struct AddRequest {
     pub url: String,
     /// Request headers that came with the link, such as the `Cookie` and
@@ -388,6 +407,11 @@ pub struct AddRequest {
     /// Headers that belong to a single request (`Host`, `Range`,
     /// `Accept-Encoding`, `Connection`) are left out.
     pub headers: Vec<(String, String)>,
+    /// The page the link was caught on, if a browser gave it. What that
+    /// means is said [above](crate#links-caught-in-a-browser). The headers
+    /// are those of the link: the page gets them only if it is on the same
+    /// origin.
+    pub page: Option<CaughtPage>,
     /// Folder. The file goes there whatever its category is.
     ///
     /// Without one it goes to the folder of its category
@@ -452,6 +476,7 @@ impl Default for AddRequest {
         Self {
             url: String::new(),
             headers: Vec::new(),
+            page: None,
             dir: None,
             filename: None,
             replace: false,
@@ -583,6 +608,9 @@ pub struct JobDetails {
     pub site: Option<String>,
     /// Host of the job's link, without a leading `www.`.
     pub host: Option<String>,
+    /// Host of the page the link was caught on ([`AddRequest::page`]), the
+    /// site the user knows it from. Without a leading `www.`.
+    pub page_host: Option<String>,
     /// Link to the media's largest thumbnail.
     pub thumbnail: Option<String>,
     /// That thumbnail as a file on this machine, once it has been fetched.

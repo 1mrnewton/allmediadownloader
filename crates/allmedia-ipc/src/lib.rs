@@ -50,7 +50,7 @@ pub use endpoint::Endpoint;
 pub use error::{ClientError, Error, FolderProblem};
 pub use frame::MAX_FRAME;
 pub use listener::{Answer, Event, Listener, MAX_CLIENTS};
-pub use message::{Reason, Refusal, Reply, VERSION};
+pub use message::{LeftOut, Reason, Refusal, Reply, VERSION};
 pub use request::{
     Header, Link, MAX_FILE_NAME, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_LINKS,
     MAX_TITLE, MAX_URL, Problem, Request,

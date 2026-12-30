@@ -20,6 +20,7 @@ use tracing::debug;
 use super::{Actor, Entry, Phase, Run, jobs::parse_link};
 use crate::{
     Conditions, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts,
+    caught::{as_followed, asked_first},
     choice::Found,
     failure::RunFailure,
     naming::{part_path, work_path},
@@ -179,7 +180,20 @@ impl Actor {
         if !is_wanted || entry.removing.is_some() {
             return None;
         }
-        server_of(entry)
+        self.server_of(entry)
+    }
+
+    /// The server a job needs first: the one it could not reach, or else that
+    /// of the link it goes for.
+    fn server_of(&self, entry: &Entry) -> Option<String> {
+        let unreached = entry.meta.facts.unreached.as_ref();
+        if let Some(unreached) = unreached.filter(|unreached| !unreached.is_proxy) {
+            return Some(unreached.server.clone());
+        }
+        let link = parse_link(&entry.rec.url).ok()?;
+        let link = asked_first(&entry.meta, link, self.media.sites())?;
+        let is_web = matches!(link.scheme(), "http" | "https");
+        is_web.then(|| link.origin().ascii_serialization())
     }
 
     /// The user wants this job to run, so if there is no network, its server
@@ -233,7 +247,7 @@ impl Actor {
     /// network, the job would wait for it again and again.
     async fn network_is_back(&mut self, found: Option<String>) {
         for id in self.visible_where(Entry::waits_for_network) {
-            let server = self.jobs.get(&id).and_then(server_of);
+            let server = self.jobs.get(&id).and_then(|entry| self.server_of(entry));
             let has_answered = (server.zip(found.as_ref()))
                 .is_some_and(|(server, found)| is_same_host(&server, found));
             self.end_wait(id, JobState::Queued).await;
@@ -417,18 +431,6 @@ impl Actor {
     }
 }
 
-/// The server a job needs first: the one it could not reach, or else that of
-/// its link.
-fn server_of(entry: &Entry) -> Option<String> {
-    let unreached = entry.meta.facts.unreached.as_ref();
-    if let Some(unreached) = unreached.filter(|unreached| !unreached.is_proxy) {
-        return Some(unreached.server.clone());
-    }
-    let link = parse_link(&entry.rec.url).ok()?;
-    let is_web = matches!(link.scheme(), "http" | "https");
-    is_web.then(|| link.origin().ascii_serialization())
-}
-
 /// What a job that runs writes to.
 fn written_by(entry: &Entry) -> Option<Written> {
     let dest = entry.rec.dest.as_deref()?;
@@ -471,19 +473,23 @@ fn wanted_picture(entry: &Entry) -> Option<ThumbRequest> {
         return None;
     }
     let link = parse_link(entry.meta.thumbnail.as_deref()?).ok()?;
-    let page = parse_link(&entry.rec.url).ok()?;
-    Some(picture_request(link, &page, &entry.rec.headers))
+    // The page that has told it, with the headers that are for that.
+    let rec = as_followed(&entry.rec, &entry.meta);
+    let page = parse_link(&rec.url).ok()?;
+    Some(picture_request(link, &page, &rec.headers))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use allmedia_extract::Registry;
+    use allmedia_extract::{
+        BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry, Url,
+    };
     use tokio::sync::broadcast::{self, Receiver};
 
     use super::*;
-    use crate::{AddRequest, CoreConfig, FailureKind, Unreached, meta::JobMeta};
+    use crate::{AddRequest, CaughtPage, CoreConfig, FailureKind, Unreached, meta::JobMeta};
 
     /// An actor nobody runs, with a job for each of `N` servers. All of them
     /// run, and none does anything.
@@ -514,7 +520,7 @@ mod tests {
 
     /// The run of a job ends because its server says nothing.
     async fn ends_unreached(actor: &mut Actor, id: JobId) {
-        let server = server_of(&actor.jobs[&id]).unwrap();
+        let server = actor.server_of(&actor.jobs[&id]).unwrap();
         let facts = FailureFacts {
             unreached: Some(Box::new(Unreached {
                 server,
@@ -554,6 +560,91 @@ mod tests {
         actor.look_around().await;
         assert!(!actor.row_facts.network.is_down());
         assert_eq!(told_of_the_end(&mut heard), 0);
+    }
+
+    /// Knows the pages of one host, and nobody asks it for more.
+    struct Site;
+
+    impl Extractor for Site {
+        fn id(&self) -> &'static str {
+            "testsite"
+        }
+
+        fn matches(&self, url: &Url) -> bool {
+            url.host_str() == Some("site.example")
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            _: &'a Url,
+        ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+            Box::pin(async { Err(ExtractError::NotFound) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caught_link_needs_the_server_of_the_link_it_goes_for() {
+        let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
+        config.extractors = Registry::new();
+        config.extractors.add(Site);
+        let (events, _heard) = broadcast::channel(16);
+        let mut actor = Actor::load(config, events).await.unwrap();
+        // Nothing runs, and so nobody is asked for anything.
+        actor.max_active = 0;
+        let (site, cdn) = ("https://site.example", "https://cdn.example");
+        let stream = "https://r1.googlevideo.com/videoplayback";
+        for (link, page, wants_link, server) in [
+            // Its page is read first, or it is not.
+            (
+                "https://cdn.example/7",
+                "https://site.example/7",
+                false,
+                Some(site),
+            ),
+            (
+                "https://cdn.example/7",
+                "https://site.example/7",
+                true,
+                Some(cdn),
+            ),
+            (
+                "https://cdn.example/7",
+                "https://blog.example/7",
+                false,
+                Some(cdn),
+            ),
+            // It ends without a word from anybody.
+            (stream, "https://www.youtube.com/", false, None),
+        ] {
+            let page = CaughtPage {
+                url: page.into(),
+                title: None,
+                wants_link,
+            };
+            let request = AddRequest {
+                page: Some(page),
+                ..AddRequest::new(link)
+            };
+            let id = actor.add(request).await.unwrap();
+            let wanted = actor.wanted_server(&actor.jobs[&id]);
+            assert_eq!(wanted.as_deref(), server, "{link}");
+        }
+
+        // It has gone for the page. That one told of the picture, too.
+        let request = AddRequest {
+            headers: vec![("Cookie".into(), "k=1".into())],
+            ..AddRequest::new("http://127.0.0.1:9/7")
+        };
+        let id = actor.add(request).await.unwrap();
+        let entry = actor.jobs.get_mut(&id).unwrap();
+        entry.meta.thumbnail = Some("http://127.0.0.1:9/7.jpg".into());
+        let picture = wanted_picture(entry).unwrap();
+        assert!(picture.page_is_local && !picture.headers.is_empty());
+        entry.meta.caught = Some(crate::caught::example());
+        let picture = wanted_picture(entry).unwrap();
+        assert!(!picture.page_is_local && picture.headers.is_empty());
+        assert_eq!(actor.wanted_server(&actor.jobs[&id]).as_deref(), Some(site));
     }
 
     #[tokio::test]

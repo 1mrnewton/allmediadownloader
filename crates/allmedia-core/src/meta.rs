@@ -11,6 +11,7 @@ use tracing::warn;
 
 use crate::{
     FailureFacts, FailureKind,
+    caught::Caught,
     failure::DiskProblem,
     list::{Item, Member},
     saved::{FileId, FileMark},
@@ -106,6 +107,10 @@ pub(crate) struct JobMeta {
     /// another folder ([`crate::CoreHandle::set_folder`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wanted_name: Option<String>,
+    /// The page the link was caught on, and which of the two the job goes
+    /// for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) caught: Option<Caught>,
     /// The partial file that was made for this job, by which it is known
     /// again whatever its length.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +192,7 @@ impl JobMeta {
             items: field(id, &mut map, "items"),
             released: field(id, &mut map, "released").unwrap_or_default(),
             wanted_name: field(id, &mut map, "wanted_name"),
+            caught: field(id, &mut map, "caught"),
             part: field(id, &mut map, "part"),
             file: field(id, &mut map, "file"),
             found_name: field(id, &mut map, "found_name"),
@@ -288,6 +294,7 @@ mod tests {
             items: Some(vec![0, 2]),
             released: true,
             wanted_name: Some("clip.mp4".into()),
+            caught: Some(crate::caught::example()),
             part: FileId::at(here),
             file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),

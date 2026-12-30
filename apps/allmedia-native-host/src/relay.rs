@@ -114,7 +114,8 @@ impl Relay {
 
 fn taken(sent: Result<Reply, Error>) -> Result<(), Failure> {
     match sent? {
-        Reply::Accepted => Ok(()),
+        // Its window tells of the links that it could not take.
+        Reply::Accepted | Reply::AcceptedWithout(_) => Ok(()),
         Reply::Refused(refusal) => Err(Failure::Refused(refusal.message)),
     }
 }

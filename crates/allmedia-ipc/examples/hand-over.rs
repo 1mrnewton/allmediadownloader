@@ -46,6 +46,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             match client.send(&request, Duration::from_secs(10)).await? {
                 Reply::Accepted => println!("The running app took it."),
+                Reply::AcceptedWithout(left_out) => {
+                    println!("The running app took the others.");
+                    for link in left_out {
+                        println!("Not link {}: {}", link.number, link.message);
+                    }
+                }
                 Reply::Refused(refusal) => println!("The running app refused: {}", refusal.message),
             }
         }
