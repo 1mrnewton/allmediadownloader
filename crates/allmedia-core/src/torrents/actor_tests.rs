@@ -17,7 +17,11 @@ use tokio::sync::broadcast;
 use super::*;
 use crate::{
     Command,
-    torrents::{TorrentFile, record::OnDisk, test_dir::TestDir},
+    torrents::{
+        TorrentFile,
+        record::{OnDisk, Proof},
+        test_dir::TestDir,
+    },
 };
 
 const PIECE: usize = 16 * 1024;
@@ -393,4 +397,84 @@ async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
     closed.await.unwrap().unwrap();
     core.await.unwrap();
     giver.stop().await;
+}
+
+/// The disk is slow to say that it has something, and a torrent can have
+/// thousands of files.
+#[tokio::test]
+async fn the_disk_is_not_waited_for_once_for_each_file() {
+    const FILES: usize = 600;
+    let dir = TestDir::new("many-files");
+    let names: Vec<String> = (0..FILES).map(|at| format!("{at}")).collect();
+    let files: Vec<(&str, usize)> = names.iter().map(|name| (&**name, 4096)).collect();
+    let torrent = torrent(&files);
+    let has_it = config(&dir.join("seeder"));
+    std::fs::create_dir_all(has_it.download_dir.join("Test")).unwrap();
+    for name in &names {
+        let path = has_it.download_dir.join("Test").join(name);
+        std::fs::write(path, [0; 4096]).unwrap();
+    }
+    let seeder = crate::Core::spawn(has_it).await.unwrap();
+    let file = || AddRequest::torrent(TorrentFile::Bytes(torrent.to_bytes().into()));
+    let id = seeder.add(file()).await.unwrap();
+    let address = loop {
+        let listens = seeder.torrent(id).await.unwrap().listens_at;
+        let is_seeding = seeder.list().await.unwrap().iter().any(|job| {
+            let torrent = job.details.torrent.as_ref();
+            torrent.is_some_and(TorrentFacts::is_seeding)
+        });
+        match listens.filter(|_| is_seeding) {
+            Some(address) => break address,
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+
+    let wants_it = config(&dir.join("other"));
+    let downloads = wants_it.download_dir.clone();
+    let (sender, mut events) = broadcast::channel(1024);
+    let mut actor = Actor::load(wants_it, sender).await.unwrap();
+    let kept = actor.torrents.hub.kept.clone();
+    let magnet = torrent.magnet().with_peer(&address.to_string());
+    let since = Instant::now();
+    let id = actor
+        .add(AddRequest::new(magnet.to_string()))
+        .await
+        .unwrap();
+    let (commands, received) = mpsc::unbounded_channel();
+    let running = tokio::spawn(actor.run(received));
+    let is_done = |event: &CoreEvent| match event {
+        CoreEvent::Changed(job) => {
+            assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+            job.id == id && job.state == JobState::Completed
+        }
+        _ => false,
+    };
+    loop {
+        match events.recv().await {
+            Ok(event) if is_done(&event) => break,
+            Err(broadcast::error::RecvError::Closed) => panic!("it has ended"),
+            _ => {}
+        }
+    }
+    let (reply, ended) = oneshot::channel();
+    assert!(commands.send(Command::Shutdown(reply)).is_ok());
+    ended.await.unwrap().unwrap();
+    running.await.unwrap();
+
+    // Each second, at the end, and for the lists at the beginning.
+    let flushes = kept.flushes.load(Ordering::Relaxed) as u64;
+    let most = since.elapsed().as_secs() + 4;
+    assert!(flushes <= most, "{flushes} for {FILES} files");
+    let proofs = kept.proofs(id).await;
+    assert_eq!(proofs.len(), FILES);
+    assert!(
+        proofs
+            .values()
+            .all(|proof| matches!(proof, Proof::Whole(_)))
+    );
+    assert_eq!(
+        std::fs::read_dir(downloads.join("Test")).unwrap().count(),
+        FILES
+    );
+    seeder.shutdown().await.unwrap();
 }
