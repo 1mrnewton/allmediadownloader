@@ -343,6 +343,7 @@ fn open_main(
             data: paths.data.clone(),
             quit: Rc::new(move |cx| quit(last_save.clone(), cx)),
             reveal: Rc::new(|file, cx| cx.reveal_path(file)),
+            minimise: Rc::new(|window| window.minimize_window()),
             system: tray::System::here(),
         };
         tray::begin(window, setup, cx)?;

@@ -17,7 +17,7 @@ use std::{
 };
 
 use allmedia_tray::{Events, LimitChoice, Panel, Tray, TrayEvent, TrayState};
-use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, WindowHandle};
+use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, Window, WindowHandle};
 use tracing::info;
 
 use self::{notice::Notice, window::Place};
@@ -29,6 +29,8 @@ use crate::{refused::Refused, settings::Row, settings_window, view::MainView};
 
 /// Shows a file in its folder.
 type Reveal = dyn Fn(&Path, &mut App);
+/// Minimises the main window.
+type Minimise = dyn Fn(&mut Window);
 
 /// What this needs of the app.
 pub(crate) struct Setup {
@@ -37,6 +39,8 @@ pub(crate) struct Setup {
     /// The one way out, which saves.
     pub(crate) quit: Rc<dyn Fn(&mut App)>,
     pub(crate) reveal: Rc<Reveal>,
+    /// For [`Hiding::Minimise`].
+    pub(crate) minimise: Rc<Minimise>,
     pub(crate) system: System,
 }
 

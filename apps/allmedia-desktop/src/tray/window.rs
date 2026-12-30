@@ -32,7 +32,8 @@ use crate::{
 /// Where the main window is.
 pub(super) enum Place {
     Open(WindowHandle<MainView>),
-    /// It is still there, and nobody sees it (Linux).
+    /// It is still there, and out of sight (Linux). It can be closed there
+    /// once more, from the task bar, and a desktop may not minimise at all.
     Minimised(WindowHandle<MainView>),
     /// Closed, and the app goes on.
     Gone(Box<Back>),
@@ -85,7 +86,7 @@ fn close(cx: &mut App) {
     let Some(keeper) = cx.try_global::<Keeper>() else {
         return;
     };
-    if !matches!(keeper.place, Place::Open(_)) {
+    if matches!(keeper.place, Place::Gone(_)) {
         return;
     }
     // A panel can go away while the app runs. Without one, and without a
@@ -103,14 +104,16 @@ fn close(cx: &mut App) {
 /// Takes the window off the screen. The app goes on.
 fn hide(cx: &mut App) {
     let now = with(cx, |keeper| {
-        Some((keeper.place.window()?, keeper.setup.system.hiding))
+        let setup = &keeper.setup;
+        let minimise = setup.minimise.clone();
+        Some((keeper.place.window()?, setup.system.hiding, minimise))
     });
-    let Some((window, hiding)) = now.flatten() else {
+    let Some((window, hiding, minimise)) = now.flatten() else {
         return;
     };
     let place = if hiding == Hiding::Minimise {
         window
-            .update(cx, |_, window, _| window.minimize_window())
+            .update(cx, |_, window, _| minimise(window))
             .map(|()| Place::Minimised(window))
     } else {
         let stand_in = match hiding {

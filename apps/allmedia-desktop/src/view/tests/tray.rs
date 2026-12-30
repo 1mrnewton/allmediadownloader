@@ -2,7 +2,12 @@
 //! the tray does. The icon is a stand-in, and the core and its server are
 //! real.
 
-use std::{cell::RefCell, fs, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    rc::Rc,
+    sync::Arc,
+};
 
 use allmedia_core::settings::{Change, OnClose};
 use allmedia_tray::{LimitChoice, Panel, TrayEvent, TrayState};
@@ -27,6 +32,11 @@ const NO_DOCK: System = System {
     has_dock: false,
     hiding: Hiding::Close,
 };
+/// As on Linux.
+const MINIMISES: System = System {
+    has_dock: false,
+    hiding: Hiding::Minimise,
+};
 const WENT_ON: &str = "The app kept running while its window was closed.";
 
 /// Stands in for the icon.
@@ -35,6 +45,16 @@ struct Seen {
     states: Vec<TrayState>,
     /// The panel that shows it has gone.
     is_lost: bool,
+}
+
+/// What was asked of the system for the main window.
+#[derive(Clone, Default)]
+struct Asked {
+    /// The files to show in their folders.
+    revealed: Rc<RefCell<Vec<PathBuf>>>,
+    /// How often to minimise. Nothing else comes of it, as on a desktop that
+    /// does not do that.
+    minimised: Rc<Cell<usize>>,
 }
 
 struct StandIn(Rc<RefCell<Seen>>);
@@ -68,20 +88,20 @@ impl Screen<'_> {
     /// Gives the window to the keeper, as the app does when it opens. `quit`
     /// is its way out.
     pub(super) fn keep(&mut self, quit: impl Fn(&mut App) + 'static) {
-        self.keep_on(DOCK, Rc::default(), quit);
+        self.keep_on(DOCK, &Asked::default(), quit);
     }
 
-    fn keep_on(
-        &mut self,
-        system: System,
-        revealed: Rc<RefCell<Vec<PathBuf>>>,
-        quit: impl Fn(&mut App) + 'static,
-    ) {
+    fn keep_on(&mut self, system: System, asked: &Asked, quit: impl Fn(&mut App) + 'static) {
         let main = self.cx.window_handle().downcast().unwrap();
+        let Asked {
+            revealed,
+            minimised,
+        } = asked.clone();
         let setup = Setup {
             data: self.folders.0.data.clone(),
             quit: Rc::new(quit),
             reveal: Rc::new(move |file, _| revealed.borrow_mut().push(file.to_owned())),
+            minimise: Rc::new(move |_| minimised.set(minimised.get() + 1)),
             system,
         };
         // Not from inside the window.
@@ -134,7 +154,7 @@ struct Kept<'a> {
     desk: Desk<'a>,
     seen: Rc<RefCell<Seen>>,
     menu: UnboundedSender<TrayEvent>,
-    revealed: Rc<RefCell<Vec<PathBuf>>>,
+    asked: Asked,
     last_save: Arc<LastSave>,
 }
 
@@ -152,12 +172,12 @@ fn kept_on(
 ) -> Kept<'_> {
     let mut desk = start(ground, config, cx);
     let last_save = Arc::new(LastSave::new(desk.screen.core(), QUIT_WAIT));
-    let revealed: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let asked = Asked::default();
     let quit = {
         let last_save = last_save.clone();
         move |cx: &mut App| crate::quit(last_save.clone(), cx)
     };
-    desk.screen.keep_on(system, revealed.clone(), quit);
+    desk.screen.keep_on(system, &asked, quit);
     let seen: Rc<RefCell<Seen>> = Rc::default();
     let (menu, chosen) = unbounded_channel();
     let icon = Box::new(StandIn(seen.clone()));
@@ -166,7 +186,7 @@ fn kept_on(
         desk,
         seen,
         menu,
-        revealed,
+        asked,
         last_save,
     }
 }
@@ -347,9 +367,11 @@ fn closing_quits_where_nobody_could_reach_the_app(cx: &mut TestAppContext) {
 #[gpui::test]
 fn closing_quits_without_an_icon_and_without_a_dock(cx: &mut TestAppContext) {
     let mut screen = open("tray-no-icon", cx);
-    let quits = Rc::new(std::cell::Cell::new(0));
+    let quits = Rc::new(Cell::new(0));
     let count = quits.clone();
-    screen.keep_on(NO_DOCK, Rc::default(), move |_| count.set(count.get() + 1));
+    screen.keep_on(NO_DOCK, &Asked::default(), move |_| {
+        count.set(count.get() + 1)
+    });
     screen.download("/a.bin", LEN, JobState::Downloading);
     screen.close();
     assert_eq!(quits.get(), 1);
@@ -373,6 +395,66 @@ fn an_unseen_window_takes_the_place_of_the_last_one(cx: &mut TestAppContext) {
         app.desk.screen.show_again();
         assert_eq!(app.desk.screen.cx.windows().len(), 1);
     }
+}
+
+/// The app where closing minimises, closed once with a running download. The
+/// window is still there, and can be closed again.
+fn minimised<'a>(name: &str, cx: &'a mut TestAppContext) -> (Kept<'a>, JobId) {
+    let mut app = kept(name, MINIMISES, cx);
+    let screen = &mut app.desk.screen;
+    let id = screen.download("/a.bin", LEN, JobState::Downloading);
+    screen.close();
+    assert_eq!((screen.windows().len(), app.asked.minimised.get()), (1, 1));
+    assert!(!app.has_quit());
+    (app, id)
+}
+
+#[gpui::test]
+fn a_minimised_window_is_minimised_again_and_quits_when_all_is_done(cx: &mut TestAppContext) {
+    let (mut app, id) = minimised("tray-min-done", cx);
+    app.desk.screen.close();
+    assert_eq!(app.asked.minimised.get(), 2);
+    assert!(!app.has_quit());
+    app.ends_right("/a.bin", id);
+    app.desk.screen.close();
+    assert!(app.has_quit() && app.last_save.run());
+    assert_eq!(app.asked.minimised.get(), 2);
+}
+
+#[gpui::test]
+fn closing_a_minimised_window_quits_if_the_user_wants_it(cx: &mut TestAppContext) {
+    let (mut app, _) = minimised("tray-min-quit", cx);
+    app.quit_when_closed();
+    app.desk.screen.close();
+    assert!(app.has_quit());
+}
+
+#[gpui::test]
+fn closing_a_minimised_window_quits_without_an_icon(cx: &mut TestAppContext) {
+    let (mut app, _) = minimised("tray-min-lost", cx);
+    app.seen.borrow_mut().is_lost = true;
+    app.desk.screen.close();
+    assert!(app.has_quit());
+}
+
+#[gpui::test]
+fn a_minimised_window_comes_back_with_and_without_the_app(cx: &mut TestAppContext) {
+    let (mut app, _) = minimised("tray-min-back", cx);
+    // The task bar brings it back: all the app hears is that it is active.
+    app.desk.screen.cx.deactivate_window();
+    assert_eq!(app.desk.screen.told(), [""; 0]);
+    app.desk
+        .screen
+        .cx
+        .update(|window, _| window.activate_window());
+    app.desk.screen.cx.run_until_parked();
+    assert_eq!(app.desk.screen.told(), [WENT_ON]);
+    // The menu does the same, with the same window.
+    app.desk.screen.close();
+    assert_eq!(app.asked.minimised.get(), 2);
+    app.choose(TrayEvent::Open);
+    app.desk.screen.follow();
+    assert!(app.desk.screen.has_drawn("row a.bin") && !app.has_quit());
 }
 
 #[gpui::test]
@@ -508,14 +590,14 @@ fn the_menu_acts_once_for_each_choice(cx: &mut TestAppContext) {
     let recent = app.says().recent;
     assert_eq!(recent.len(), 1);
     app.choose(TrayEvent::ShowFile(recent[0].id.clone()));
-    let file = app.revealed.borrow().clone();
+    let file = app.asked.revealed.borrow().clone();
     assert_eq!(file.len(), 1);
     assert!(file[0].ends_with("a.bin"));
     fs::remove_file(&file[0]).unwrap();
     app.choose(TrayEvent::ShowFile(recent[0].id.clone()));
     app.choose(TrayEvent::ShowFile(JobId::new().to_string()));
     app.choose(TrayEvent::ShowFile("nothing".into()));
-    assert_eq!(app.revealed.borrow().len(), 1);
+    assert_eq!(app.asked.revealed.borrow().len(), 1);
     assert_eq!(
         app.desk.screen.told(),
         [WENT_ON, "The file isn’t in its folder any more."]
