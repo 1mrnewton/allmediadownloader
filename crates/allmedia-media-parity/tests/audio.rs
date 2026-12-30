@@ -8,6 +8,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::pin,
+    process::Command,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
     thread,
@@ -200,6 +201,42 @@ fn mp3_sounds_like_its_input_and_is_as_long() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Apple's own encoder writes no edit list. A note says what it put before and
+/// after the sound.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_m4a_of_apples_encoder_is_as_long_as_what_went_into_it() {
+    let Some(bench) = Bench::new("note") else {
+        return;
+    };
+    for rate in [44_100, 48_000] {
+        let origin = bench.sound(&[TONES, OTHER], rate, "-c:a pcm_s16be", "in.caf");
+        let file = bench.path("in.m4a");
+        let done = Command::new("/usr/bin/afconvert")
+            .args(["-f", "m4af", "-d", "aac", "-b", "128000"])
+            .args([&origin, &file])
+            .output()
+            .expect("run afconvert");
+        assert!(done.status.success(), "{done:?}");
+        let bytes = fs::read(&file).expect("read");
+        assert!(bytes.windows(8).any(|at| at == b"iTunSMPB"), "no note");
+
+        let origin = bench.decode(&origin);
+        let op = |out| to_mp3(&file, aac(Container::M4a), Some(192), out);
+        let [cutlass, ffmpeg] = bench.both(op, "mp3").map(|file| bench.decode(&file));
+        println!(
+            "{rate} Hz: {} samples of {}, ffmpeg {}",
+            cutlass.len(),
+            origin.len(),
+            ffmpeg.len()
+        );
+        assert_eq!(cutlass.len(), origin.len(), "{rate} Hz");
+        for got in [&cutlass, &ffmpeg] {
+            assert_eq!(origin.late(got, 3000), 0, "{rate} Hz");
         }
     }
 }
