@@ -149,6 +149,9 @@ struct Peer {
     /// It is a [source](Picker::join_source) and no peer: it gets whole pieces,
     /// and shares none before the endgame.
     is_source: bool,
+    /// It was looked for something to ask it for, and there was nothing,
+    /// though nothing else is asked of it.
+    is_idle: bool,
 }
 
 impl Peer {
@@ -174,6 +177,7 @@ impl Peer {
             shared: None,
             banned: false,
             is_source: false,
+            is_idle: false,
         }
     }
 
@@ -535,6 +539,21 @@ impl Picker {
         self.tell(peer);
     }
 
+    /// Whatever `peer` has begun can be begun by others now. It stays, and can
+    /// be asked again.
+    pub fn give_back(&mut self, peer: PeerKey) {
+        self.release_all(peer);
+    }
+
+    /// The same for one that has sent next to nothing. It is no longer taken to
+    /// be as fast as it once was.
+    pub fn too_slow(&mut self, peer: PeerKey, now: Duration) {
+        if let Some(known) = self.peers.get_mut(&peer) {
+            known.best_speed = known.speed.per_second(now).max(1);
+        }
+        self.release_all(peer);
+    }
+
     /// We may ask the peer for piece `index` even while it chokes us.
     pub fn allowed_fast(&mut self, peer: PeerKey, index: u32) {
         if let Some(known) = self.peers.get_mut(&peer)
@@ -612,6 +631,11 @@ impl Picker {
             if blocks.len() == before {
                 break;
             }
+        }
+        if let Some(known) = self.peers.get_mut(&peer)
+            && how_many > 0
+        {
+            known.is_idle = known.requests.is_empty();
         }
         blocks
     }
@@ -1350,6 +1374,25 @@ impl Picker {
     pub fn is_requested(&self, peer: PeerKey, block: Block) -> bool {
         let known = self.peers.get(&peer);
         known.is_some_and(|known| known.requests.contains(&block))
+    }
+
+    /// True if a peer could send something that the [source](Self::join_source)
+    /// is to send, and there was nothing to ask that peer for when it was last
+    /// [looked for](Self::next).
+    pub fn keeps_from_peer(&self, source: PeerKey) -> bool {
+        let Some(known) = self.peers.get(&source) else {
+            return false;
+        };
+        let mut idle = self.peers.values().filter(|peer| peer.is_idle).peekable();
+        if idle.peek().is_none() {
+            return false;
+        }
+        let own = known.own.iter().copied();
+        let held: BTreeSet<u32> = own
+            .chain(known.requests.iter().map(|block| block.index))
+            .filter(|index| self.begun.get(index).is_some_and(|b| !b.is_complete()))
+            .collect();
+        idle.any(|peer| held.iter().any(|index| peer.can_send(*index)))
     }
 
     /// The open requests at the peer, in the order of the torrent.

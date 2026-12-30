@@ -54,6 +54,13 @@
 //! part in the endgame, and starts pieces over like a peer on probation.
 //! What it had begun is started over by others in the same way.
 //!
+//! That way has its limits when nobody has sent anything yet: only one such
+//! peer gets a try at each piece. So the caller has to see to it that a source
+//! that sends next to nothing does not keep its pieces.
+//! [`Picker::keeps_from_peer`] says whether a peer has nothing to do because of
+//! it, and [`Picker::too_slow`] and [`Picker::give_back`] make its pieces free
+//! for everybody.
+//!
 //! # Time limits
 //!
 //! The picker does not know how long is too long. The caller decides that and

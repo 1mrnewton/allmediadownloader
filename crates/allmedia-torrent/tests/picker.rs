@@ -1022,6 +1022,61 @@ fn what_a_source_leaves_behind_is_started_over_by_a_peer() {
 }
 
 #[test]
+fn a_peer_with_nothing_to_do_gets_what_a_source_gives_back() {
+    let info = even(5, 2);
+    for is_slow in [false, true] {
+        let mut picker = past_the_start(&info);
+        picker.join_source(A);
+        let whole = run(&mut picker, A, 1);
+        deliver(&mut picker, A, &whole[..1]);
+        for peer in [B, C] {
+            join(&mut picker, peer, Bitfield::all(5));
+        }
+        // Nobody has looked yet whether there is something for them.
+        assert!(!picker.keeps_from_peer(A));
+        assert_eq!(picker.next(B, 9, NOW), []);
+        assert!(picker.keeps_from_peer(A));
+        // One that chokes us is no help, nor one without the piece.
+        picker.choked(B, &[]);
+        assert!(!picker.keeps_from_peer(A));
+        picker.set_pieces(C, some(5, 1..5));
+        assert_eq!(picker.next(C, 9, NOW), []);
+        assert!(!picker.keeps_from_peer(A));
+        picker.unchoked(B);
+        assert!(picker.keeps_from_peer(A));
+
+        if is_slow {
+            picker.too_slow(A, NOW);
+        } else {
+            picker.give_back(A);
+        }
+        assert_eq!(picker.requested(A).len(), 0);
+        assert_eq!(picker.next(B, 9, NOW), whole);
+        assert!(!picker.keeps_from_peer(A));
+        // It is still there, and can have a part in the endgame.
+        assert_eq!(run(&mut picker, A, u32::MAX), whole);
+        // B is busy now.
+        assert!(!picker.keeps_from_peer(A));
+    }
+}
+
+#[test]
+fn a_piece_that_is_being_checked_is_not_given_back() {
+    let info = even(5, 2);
+    let mut picker = past_the_start(&info);
+    picker.join_source(A);
+    let whole = run(&mut picker, A, 1);
+    deliver(&mut picker, A, &whole);
+    join(&mut picker, B, Bitfield::all(5));
+    assert_eq!(picker.next(B, 9, NOW), []);
+    assert!(!picker.keeps_from_peer(A));
+    picker.give_back(A);
+    assert_eq!(picker.next(B, 9, NOW), []);
+    picker.verified(whole[0].index);
+    assert!(picker.is_complete());
+}
+
+#[test]
 fn a_source_takes_part_in_the_endgame_only() {
     let info = even(6, 2);
     let mut picker = past_the_start(&info);
@@ -2662,7 +2717,19 @@ impl Model {
                     known.late.extend(open);
                     return self.compare();
                 }
-                2 | 7..=10 => return,
+                2 => {
+                    // It is there and could go on, but others have to.
+                    if self.random.one_in(2) {
+                        self.picker.give_back(peer);
+                    } else {
+                        self.picker.too_slow(peer, self.now);
+                    }
+                    let known = self.known(peer);
+                    known.open.clear();
+                    known.late.extend(open);
+                    return self.compare();
+                }
+                7..=10 => return,
                 _ => {}
             }
         }
