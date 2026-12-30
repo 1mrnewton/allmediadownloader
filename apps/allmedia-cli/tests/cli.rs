@@ -3812,10 +3812,12 @@ mod unplugged {
         assert!(ran.err.ends_with(&end), "{}", ran.err);
         assert_eq!(sandbox.databases().len(), 1);
 
-        // Tries in between, that don't get as far as the folder.
+        // Tries in between, that don't get as far as the folder. A 403 would be
+        // asked again for a while.
+        media.state.expired_status.store(410, Ordering::SeqCst);
         media.expire(CLIP);
         for _ in 0..2 {
-            let ran = sandbox.run(&args).fails_with("403");
+            let ran = sandbox.run(&args).fails_with("410");
             let end = if is_list { &of_item } else { &starts_over };
             assert!(ran.err.ends_with(end), "{}", ran.err);
             assert_eq!(sandbox.databases().len(), 1);
