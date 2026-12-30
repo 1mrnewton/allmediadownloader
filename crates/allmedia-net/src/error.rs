@@ -87,7 +87,7 @@ impl NetError {
     pub fn unreached(&self) -> Option<&Url> {
         match self {
             Self::Transport(e)
-                if e.is_connect() && tunnel_failure(e).is_none() && !is_tls_failure(e) =>
+                if e.is_connect() && tunnel_failure(e).is_none() && !was_connected(e) =>
             {
                 e.url()
             }
@@ -95,7 +95,7 @@ impl NetError {
                 failure: ProxyFailure::Unreachable,
                 proxy,
                 source,
-            } if !source.as_ref().is_some_and(is_tls_failure) => Some(proxy),
+            } if !source.as_ref().is_some_and(was_connected) => Some(proxy),
             _ => None,
         }
     }
@@ -115,7 +115,7 @@ impl NetError {
     /// The error of a request that went through `proxy`: the proxy's failure,
     /// or the site's if the proxy did its part.
     pub(crate) fn through_proxy(e: reqwest::Error, proxy: Url) -> Self {
-        let https = e.url().is_some_and(|url| url.scheme() == "https");
+        let https = e.url().is_some_and(is_https);
         let failure = match tunnel_failure(&e) {
             Some(failure) => failure,
             // For an `http` link, the only connection is the one to the proxy.
@@ -181,7 +181,7 @@ impl fmt::Display for NetError {
                 source,
             } => {
                 let name = format!("the proxy {}", HostAndPort(proxy));
-                let what = proxy_cause(*failure, &name, source.as_ref());
+                let what = proxy_cause(*failure, &name, is_https(proxy), source.as_ref());
                 write!(f, "network error: {what}")
             }
             Self::BadRedirect { to } => write!(
@@ -296,10 +296,11 @@ fn cause(e: &reqwest::Error) -> Option<String> {
         return Some("too many redirects".into());
     }
     if let Some(failure) = tunnel_failure(e) {
-        return Some(proxy_cause(failure, "the proxy", Some(e)));
+        // Which one it is, and how it is spoken to, isn't known here.
+        return Some(proxy_cause(failure, "the proxy", false, Some(e)));
     }
     if e.is_connect() {
-        return no_connection(e, "server");
+        return no_connection(e, "server", e.url().is_some_and(is_https));
     }
     if e.is_timeout() {
         return Some("timed out waiting for the server".into());
@@ -349,10 +350,16 @@ fn tunnel_failure(e: &reqwest::Error) -> Option<ProxyFailure> {
     })
 }
 
-/// A proxy's failure in words. `name` stands for the proxy in the sentence.
-fn proxy_cause(failure: ProxyFailure, name: &str, e: Option<&reqwest::Error>) -> String {
+/// A proxy's failure in words. `name` stands for the proxy in the sentence,
+/// and `secure` says whether the connection to it has to be.
+fn proxy_cause(
+    failure: ProxyFailure,
+    name: &str,
+    secure: bool,
+    e: Option<&reqwest::Error>,
+) -> String {
     match failure {
-        ProxyFailure::Unreachable => match e.and_then(|e| no_connection(e, "proxy")) {
+        ProxyFailure::Unreachable => match e.and_then(|e| no_connection(e, "proxy", secure)) {
             Some(why) => format!("{name} could not be reached: {why}"),
             None => format!("{name} could not be reached"),
         },
@@ -363,7 +370,8 @@ fn proxy_cause(failure: ProxyFailure, name: &str, e: Option<&reqwest::Error>) ->
 }
 
 /// Why the connection to `peer` ("server" or "proxy") could not be made.
-fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
+/// `secure`: it was to be a secure one.
+fn no_connection(e: &reqwest::Error, peer: &str, secure: bool) -> Option<String> {
     if e.is_timeout() {
         return Some("timed out while connecting".into());
     }
@@ -376,22 +384,28 @@ fn no_connection(e: &reqwest::Error, peer: &str) -> Option<String> {
     let io = innermost_io(e)?;
     Some(match io.kind() {
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
-        // There was a connection, so this is the TLS handshake.
-        kind if broke_off(kind) => {
+        // There was a connection, so this is the TLS handshake if there is
+        // one. Without one, a server that resets the connection at once can
+        // be noticed before `reqwest` counts it as made.
+        kind if broke_off(kind) && secure => {
             format!("the secure connection (TLS) failed: the {peer} closed the connection")
         }
+        kind if broke_off(kind) => format!("the {peer} closed the connection"),
         _ => format!("could not connect: {io}"),
     })
 }
 
-/// Whether a connection was made and then no secure one. Both are the same
-/// step for `reqwest`.
-fn is_tls_failure(e: &reqwest::Error) -> bool {
-    // Only what is connected can break off, so such an end is that of the
-    // handshake. A server that closes the connection without having read all
-    // of it resets it.
+/// Whether somebody was there, though the step that failed is the one of
+/// connecting: for `reqwest` making the connection secure is part of it.
+fn was_connected(e: &reqwest::Error) -> bool {
+    // Only what is connected can break off. A server that closes the
+    // connection without having read all of the handshake resets it.
     let is_cut = |io: &io::Error| broke_off(io.kind());
     tls_failure(e, "server").is_some() || innermost_io(e).is_some_and(is_cut)
+}
+
+fn is_https(url: &Url) -> bool {
+    url.scheme() == "https"
 }
 
 /// Whether this is the end of a connection that there was.
