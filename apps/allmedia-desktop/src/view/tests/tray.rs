@@ -120,7 +120,7 @@ impl Screen<'_> {
     }
 
     /// Goes on with the window that is there now.
-    fn follow(&mut self) {
+    pub(super) fn follow(&mut self) {
         self.cx.run_until_parked();
         let [window] = self.windows()[..] else {
             panic!("{} windows", self.windows().len());

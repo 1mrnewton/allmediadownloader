@@ -12,7 +12,7 @@ use std::{
 
 use allmedia_core::{CookieSource, Core, CoreConfig};
 use gpui::{
-    App, Context, Entity, FocusHandle, IntoElement, Modifiers, Render, Task, TestAppContext,
+    Context, Entity, FocusHandle, IntoElement, Modifiers, Render, Task, TestAppContext,
     VisualTestContext, Window, div, prelude::*, px, size,
 };
 
@@ -366,8 +366,9 @@ fn hand_over(
     let answers = Answers::default();
     let given = answers.clone();
     importer.update_in(cx, |importer, window, cx| {
-        let answer = move |it, _: &mut Window, _: &mut App| given.borrow_mut().push(it);
-        importer.hand_over(json, host.to_owned(), answer, window, cx);
+        let answer = move |it| given.borrow_mut().push(it);
+        let window = window.window_handle();
+        importer.hand_over(json, host.to_owned(), move |_| Some(window), answer, cx);
     });
     answers
 }

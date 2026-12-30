@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use allmedia_ipc::Answer;
 use allmedia_tray::{Events, LimitChoice, Panel, Tray, TrayEvent, TrayState};
 use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, Window, WindowHandle};
 use tracing::info;
@@ -25,7 +26,9 @@ pub(crate) use self::{
     state::{Download, has_work, state},
     window::{close_soon, show, show_if_gone},
 };
-use crate::{refused::Refused, settings::Row, settings_window, view::MainView};
+use crate::{
+    cookies::words::NO_WINDOW, refused::Refused, settings::Row, settings_window, view::MainView,
+};
 
 /// Shows a file in its folder.
 type Reveal = dyn Fn(&Path, &mut App);
@@ -281,6 +284,17 @@ fn act(event: &TrayEvent, cx: &mut App) {
 pub(crate) fn tell_refused(refused: &Refused, cx: &mut App) {
     if let Some(view) = with(cx, |keeper| keeper.view.clone()) {
         view.update(cx, |view, cx| view.opened_links_refused(refused, cx));
+    }
+}
+
+/// Asks the user about the cookies that the browser extension handed over for
+/// the page of `site`, also while the window is closed.
+pub(crate) fn take_cookies(site: String, json: Vec<u8>, answer: Answer, cx: &mut App) {
+    match with(cx, |keeper| keeper.view.clone()) {
+        Some(view) => view.update(cx, |view, cx| view.take_cookies(site, json, answer, cx)),
+        None => {
+            answer.refuse_with(NO_WINDOW);
+        }
     }
 }
 

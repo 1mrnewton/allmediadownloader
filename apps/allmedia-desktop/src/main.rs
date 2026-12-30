@@ -429,18 +429,7 @@ fn do_for_others(mut tasks: UnboundedReceiver<WindowTask>, cx: &mut App) {
                     }
                 }
                 WindowTask::TakeCookies { site, json, answer } => {
-                    let mut answer = Some(answer);
-                    let _ = cx.update(|cx| {
-                        let window = tray::show(cx)?;
-                        let answer = answer.take()?;
-                        let taken = window.update(cx, |view, window, cx| {
-                            view.take_cookies(site, json, answer, window, cx);
-                        });
-                        taken.ok()
-                    });
-                    if let Some(answer) = answer {
-                        answer.refuse_with(cookies::words::NO_WINDOW);
-                    }
+                    let _ = cx.update(|cx| tray::take_cookies(site, json, answer, cx));
                 }
                 WindowTask::Tell(refused) => {
                     let _ = cx.update(|cx| tray::tell_refused(&refused, cx));

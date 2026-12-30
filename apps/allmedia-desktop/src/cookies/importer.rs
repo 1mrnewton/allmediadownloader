@@ -4,8 +4,8 @@
 
 use allmedia_core::CookiesFrom;
 use gpui::{
-    App, AppContext, Context, DismissEvent, Entity, EventEmitter, SharedString, Subscription, Task,
-    Window,
+    AnyWindowHandle, App, AppContext, Context, DismissEvent, Entity, EventEmitter, SharedString,
+    Subscription, Task, Window,
 };
 
 use super::{
@@ -106,39 +106,45 @@ impl Importer {
 
     /// Asks about cookies that did not come out of a file: `json` is what the
     /// browser extension sent for the site of `host`, because the user has
-    /// asked it to. `answer` hears once that the dialog is open, or why there
-    /// is none. That is not said here as well: the user looks at the browser.
+    /// asked it to. `bring` has the window for the dialog, and is called only
+    /// if there is something to ask. `answer` hears once that the dialog is
+    /// open, or why there is none. That is not said here as well: the user
+    /// looks at the browser.
     pub(crate) fn hand_over(
         &mut self,
         json: Vec<u8>,
         host: String,
-        answer: impl FnOnce(Result<(), &'static str>, &mut Window, &mut App) + 'static,
-        window: &mut Window,
+        bring: impl FnOnce(&mut App) -> Option<AnyWindowHandle> + 'static,
+        answer: impl FnOnce(Result<(), &'static str>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
         if self.is_busy() || self.cookies.read(cx).is_busy_elsewhere(&this, cx) {
-            answer(Err(words::ONE_AT_A_TIME), window, cx);
+            answer(Err(words::ONE_AT_A_TIME));
             return;
         }
         let from = CookiesFrom::Extension(json);
         let read = self.cookies.read(cx).look_into(from.clone(), cx);
-        self.working = Some(cx.spawn_in(window, async move |this, cx| {
-            let read = read.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.working = None;
-                // An error has been logged, and its words are about a file.
-                let offer = read.ok();
-                let offer = offer.and_then(|read| Offer::handed_over(from, read, &host));
-                let opened = match offer {
-                    Some(offer) => {
-                        this.ask(offer, window, cx);
-                        Ok(())
-                    }
-                    None => Err(words::NOTHING_HANDED_OVER),
-                };
-                answer(opened, window, cx);
-            });
+        self.working = Some(cx.spawn(async move |this, cx| {
+            // An error has been logged, and its words are about a file.
+            let offer = read.await.ok();
+            let offer = offer.and_then(|read| Offer::handed_over(from, read, &host));
+            // It counts as busy until the dialog is there: no sheet opens in
+            // front of it in a window that is new.
+            let opened = match offer {
+                Some(offer) => {
+                    let asked = cx.update(|cx| {
+                        let ask = |_, window: &mut Window, cx: &mut App| {
+                            this.update(cx, |this, cx| this.ask(offer, window, cx))
+                        };
+                        bring(cx)?.update(cx, ask).ok()?.ok()
+                    });
+                    asked.ok().flatten().ok_or(words::NO_WINDOW)
+                }
+                None => Err(words::NOTHING_HANDED_OVER),
+            };
+            let _ = this.update(cx, |this, _| this.working = None);
+            answer(opened);
         }));
     }
 
