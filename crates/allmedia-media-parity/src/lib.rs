@@ -7,11 +7,13 @@
 //! - [`suite`] runs the jobs and puts the table together.
 //! - [`probe`] reads a media file with ffprobe.
 //! - [`compare`] holds two files against each other.
+//! - [`audio`] holds sound against each other that was encoded again.
 //!
 //! ```sh
 //! cargo test -p allmedia-media-parity -- --nocapture
 //! ```
 
+pub mod audio;
 pub mod compare;
 pub mod jobs;
 pub mod probe;
