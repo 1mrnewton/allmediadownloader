@@ -404,6 +404,31 @@ fn an_empty_file_that_was_about_to_be_made_is_the_torrents() {
     }
 }
 
+/// Somebody has deleted a complete file while the torrent ran, and it was about
+/// to make it anew.
+#[test]
+fn an_empty_file_in_place_of_a_complete_one_is_the_torrents() {
+    let stage = Stage::new("place-made-anew", 2 * PIECE, 2 * PIECE);
+    let first = stage.path(0);
+    let begun = || {
+        let mut past = stage.run(&[0, 1, 2], Stop::Clean);
+        assert_eq!(past.origins.of(0), Origin::Whole);
+        stage.cut_off_making(&mut past, 0);
+        fs::write(&first, b"").unwrap();
+        past
+    };
+    let past = begun();
+    let now = stage.settle(&past, &Told::new()).unwrap();
+    assert_eq!(now, [Origin::Made, Origin::Made]);
+    assert_eq!(COST.take().verified, [0; 0], "there is nothing to read");
+    fs::remove_dir_all(stage.dir.join("t")).unwrap();
+    for all in [true, false] {
+        let past = begun();
+        assert_eq!(stage.remove(&past, all), None);
+        assert!(!stage.dir.join("t").exists(), "{all}");
+    }
+}
+
 #[test]
 fn a_file_with_a_byte_in_it_is_not_the_one_that_was_about_to_be_made() {
     let stage = Stage::with("place-not-made", 2 * BLOCK, &[4096; 8]);
