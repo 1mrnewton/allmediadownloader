@@ -15,7 +15,8 @@ pub struct MediaInfo {
     /// The site's own id for the media.
     pub id: String,
     pub title: String,
-    /// The page the user gave us (after redirects).
+    /// The page the user gave us (after redirects). For a link that is a media
+    /// file itself, that link.
     pub webpage_url: Url,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploader: Option<Author>,
