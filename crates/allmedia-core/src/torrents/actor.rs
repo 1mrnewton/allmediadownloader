@@ -194,7 +194,10 @@ impl Torrents {
         settings: &Settings,
         itx: mpsc::UnboundedSender<Internal>,
     ) -> Self {
-        let kept = Kept::new(config.database.as_deref());
+        let kept = match (&config.database, &config.torrents.folder) {
+            (Some(_), Some(folder)) => Kept::within(Some(folder.clone())),
+            (database, _) => Kept::new(database.as_deref()),
+        };
         let hub = Hub::new(config.torrents.clone(), net, down, kept, itx, of(settings));
         let up = settings.limit_upload.bytes_per_second();
         hub.up.set_rate(up.unwrap_or(0));
@@ -290,7 +293,7 @@ impl Actor {
             info!(%id, "the app was cut off while this torrent was being removed");
             self.purge_torrent(id, delete_files).await;
         }
-        if self.config.resume_on_start {
+        if self.config.resume_on_start && self.config.torrents.seeds {
             for id in self.visible_where(Entry::is_seeding) {
                 self.send(id).await;
             }
@@ -1286,6 +1289,7 @@ impl Actor {
         // A pause that came while the last piece was written holds: the
         // session is about to stop.
         torrent.seeding = match run.pause_requested {
+            _ if !self.config.torrents.seeds => Seeding::Over(SeedingEnd::Stopped),
             true => Seeding::Paused,
             false => Seeding::On,
         };

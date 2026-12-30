@@ -661,6 +661,8 @@ impl TorrentTask {
                     }
                 },
                 done = handle.downloaded(), if !is_complete => match done {
+                    // What is told of it waits until nothing is sent any more.
+                    Ok(()) if !self.hub.config().seeds => break End::Stopped,
                     Ok(()) => {
                         if let Err(failure) = self.complete(&handle, &storage).await {
                             break End::Failed(failure);
