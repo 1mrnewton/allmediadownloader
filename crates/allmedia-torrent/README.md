@@ -90,7 +90,9 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 - **Done** means that every chosen file is complete. It seeds from then on,
   until it is stopped or its `SeedLimit` is reached. One that `set_seed_limit`
   gives counts within a quarter of a second, with all that was sent before; if
-  that is enough already, the torrent ends.
+  that is enough already, the torrent ends. `TorrentStats::enough` says which
+  part of the limit it was. From then on another limit comes too late: the
+  torrent ends, also while it still says goodbye to its trackers.
 - **Upload slots** are how many peers are served at a time, beside one on trial.
   Another number counts at once: more peers get a slot, or some lose theirs.
 - **Starting again.** With the state of the last run only files that have

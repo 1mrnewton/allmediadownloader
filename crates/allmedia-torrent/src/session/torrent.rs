@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::debug;
 
-use super::config::SeedLimit;
+use super::config::{Enough, SeedLimit};
 use super::crowd::{Crowd, Work};
 use super::disk::{Disk, Done, Interest};
 use super::handle::{Command, TorrentState, TorrentStats};
@@ -183,6 +183,8 @@ pub(super) struct Torrent {
     /// the resume state and can be any number.
     earlier: Counters,
     seeding: Duration,
+    /// The limit that it has reached. It ends then, whatever is said later.
+    enough: Option<Enough>,
     last_tick: Duration,
 }
 
@@ -231,6 +233,7 @@ impl Torrent {
                 wasted: 0,
             },
             seeding: saved.seeding,
+            enough: None,
             last_tick: crowd.now(),
             info,
             crowd,
@@ -247,7 +250,6 @@ impl Torrent {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let most_waiting = self.crowd.shared().disk_queue.saturating_mul(2);
         let answer = loop {
-            let mut is_over = false;
             // Peers have to wait as long as the disk is far behind.
             let may_read = self.disk.waiting() < most_waiting;
             tokio::select! {
@@ -259,10 +261,10 @@ impl Torrent {
                 },
                 done = self.disk.next() => self.done(done),
                 news = self.crowd.next(may_read) => self.crowd.take(news),
-                _ = ticks.tick() => is_over = self.tick(),
+                _ = ticks.tick() => self.tick(),
             }
             self.settle();
-            if is_over {
+            if self.enough.is_some() {
                 break None;
             }
         };
@@ -631,23 +633,18 @@ impl Torrent {
 
     // Time passes.
 
-    /// True if the torrent has given enough.
-    fn tick(&mut self) -> bool {
+    fn tick(&mut self) {
         let now = self.crowd.now();
         let passed = now - self.last_tick;
         self.last_tick = now;
         self.crowd.tick();
 
-        let mut is_over = false;
         if matches!(self.phase, Phase::Active) && self.crowd.is_complete() {
             self.seeding = self.seeding.saturating_add(passed);
             let (sent, _) = self.totals();
-            is_over = self
-                .seed_limit
-                .is_reached(sent, self.bytes_have, self.seeding);
+            self.enough = self.seed_limit.reached(sent, self.bytes_have, self.seeding);
         }
         self.publish();
-        is_over
     }
 
     /// Does what the last news have led to.
@@ -705,6 +702,7 @@ impl Torrent {
         }
         (stats.total_uploaded, stats.total_downloaded) = self.totals();
         stats.seeding = self.seeding;
+        stats.enough = self.enough;
         self.channels.stats.send_replace(stats);
     }
 
