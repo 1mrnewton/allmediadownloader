@@ -212,6 +212,35 @@ async fn four_that_trickle_do_not_keep_a_good_one_out() {
     stop([session]).await;
 }
 
+#[tokio::test]
+async fn two_that_trickle_do_not_keep_the_only_piece() {
+    let torrent = Torrent::single("t", 4096 * KIB, 4096 * KIB);
+    let pause = Duration::from_millis(50);
+    for has_good_one in [true, false] {
+        let slow = WebServer::of(&torrent, move |_, _| Does::Trickle(pause)).await;
+        let good = WebServer::good(&torrent).await;
+        let (seeder, _, _seeds) = seed(&torrent, |_| {}).await;
+        let mut links: Vec<String> = (0..2).map(|at| slow.link(&format!("/t?{at}"))).collect();
+        if has_good_one {
+            links.push(good.link("/t"));
+        }
+        let mut config = web_config();
+        config.timing.request = Duration::from_secs(1);
+        let folder = Folder::new();
+        let session = Session::start(config).await.unwrap();
+        let handle = session.add(web_request(&torrent, &folder, &links)).unwrap();
+        if !has_good_one {
+            let peer = address(&seeder);
+            handle.add_peers(PeerSource::Caller, [peer]).await.unwrap();
+        }
+        downloaded(&handle).await;
+        assert_same(&torrent, &folder);
+        slow.stop();
+        good.stop();
+        stop([session, seeder]).await;
+    }
+}
+
 /// Takes the only connection that is allowed to a host, and starts to load
 /// from `links` there and at others.
 async fn start_at_a_busy_host(
