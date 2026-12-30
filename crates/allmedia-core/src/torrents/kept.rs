@@ -72,9 +72,16 @@ impl Kept {
     }
 
     /// Adds what was noted about a file that the torrent has made. Waits for
-    /// the disk.
+    /// the disk, and if the file is complete until even a power failure takes
+    /// nothing back: without the note, what somebody writes to it later would
+    /// pass for the torrent's own. One that was only begun and has no note is
+    /// left alone, so that need not wait.
     pub(crate) fn note(&self, id: JobId, at: usize, proof: Proof) {
-        if let Err(e) = self.0.append(&file(id, MADE), line(at, proof).as_bytes()) {
+        let is_whole = matches!(proof, Proof::Whole(_));
+        if let Err(e) = self
+            .0
+            .append(&file(id, MADE), line(at, proof).as_bytes(), is_whole)
+        {
             warn!(%id, "couldn't save that file {at} of the torrent is its own: {e}");
         }
     }
@@ -185,13 +192,17 @@ impl Place {
         }
     }
 
-    fn append(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    fn append(&self, name: &str, bytes: &[u8], is_to_last: bool) -> io::Result<()> {
         match self {
             Self::Folder(folder) => {
                 fs::create_dir_all(folder)?;
                 let mut file = fs::File::options();
                 let mut file = file.append(true).create(true).open(folder.join(name))?;
-                file.write_all(bytes)
+                file.write_all(bytes)?;
+                match is_to_last {
+                    true => file.sync_data(),
+                    false => Ok(()),
+                }
             }
             Self::Memory(files) => {
                 let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
@@ -289,7 +300,9 @@ mod tests {
             kept.tidy(HashSet::from([id])).await;
             assert_eq!(kept.proofs(id).await, both);
             // The app was cut off in the middle of a line.
-            kept.0.append(&file(id, MADE), b"\n[34,{\"ma").unwrap();
+            kept.0
+                .append(&file(id, MADE), b"\n[34,{\"ma", false)
+                .unwrap();
             assert_eq!(kept.proofs(id).await, both);
             kept.note(id, 3, made);
             assert_eq!(kept.proofs(id).await.len(), 3);
