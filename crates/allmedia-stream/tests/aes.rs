@@ -21,10 +21,10 @@ use std::{
 
 use allmedia_net::{Net, NetConfig, ProxyFailure, RetryPolicy};
 use allmedia_stream::{
-    BoxFuture, Cancel, Decryptor, EncryptedPiece, FetchOptions, Fetched, PieceError, PieceId,
+    BoxFuture, Cancel, Decryptor, EncryptedPiece, FetchOptions, Fetched, Held, PieceError, PieceId,
     ProgressFn, StreamError, StreamRequest, Url,
     aes::{Aes128, Aes128Error},
-    fetch, kept,
+    fetch, holds, kept,
 };
 use tokio::sync::{Notify, watch};
 
@@ -315,6 +315,58 @@ async fn a_stream_without_an_iv_uses_the_sequence_numbers() {
     assert_plain(&fetched, &plain);
     assert_eq!(server.hits("/v/key.bin"), 1);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The pieces are plain on disk and encrypted at the server.
+#[tokio::test]
+async fn pieces_on_disk_are_compared_with_what_the_server_has_encrypted() {
+    // Longer than what is compared of one, and ending with a whole block or
+    // within one.
+    let long = |seed| vec![ts_segment(seed, 400), ts_segment(seed + 1, 401)];
+    let other = [long(1).remove(0), long(8).remove(1)];
+    // Each block is encrypted with the one before it. The first of a short
+    // segment has the IV for that, which goes by the sequence number.
+    let short = segments(2);
+    for (name, plain, other) in [
+        ("aes-holds-long", &long(1), &other[..]),
+        (
+            "aes-holds-short",
+            &short,
+            &[short[1].clone(), short[0].clone()],
+        ),
+    ] {
+        for has_ranges in [true, false] {
+            let files = [one_key(plain, 7, None, "key.bin"), {
+                let files = one_key(other, 7, None, "key.bin").into_iter();
+                let below = |(path, file): (String, _)| (path.replace("/v/", "/other/"), file);
+                files.map(below).collect()
+            }]
+            .concat();
+            let server = Server::start(move |request| {
+                let reply = answer(&files, request);
+                match has_ranges && request.range().is_some() {
+                    true => Reply::file(request, &reply.body),
+                    false => reply,
+                }
+            })
+            .await;
+            let folder = support::folder(name);
+            let request = |place: &str| {
+                let link = server.url(&format!("/{place}/index.m3u8"));
+                StreamRequest::new(link).identity("job 1")
+            };
+            let aes = Aes128::new(support::net(), &request("v")).unwrap();
+            let options = options(aes);
+            fetch(&support::net(), &request("v"), &folder, &options)
+                .await
+                .unwrap();
+            for (place, held) in [("v", Held::Same), ("other", Held::Another)] {
+                let found = holds(&support::net(), &request(place), &folder, &options).await;
+                assert_eq!(found.unwrap(), held, "{name}, {has_ranges}");
+            }
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
