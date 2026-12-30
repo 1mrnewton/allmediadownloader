@@ -39,8 +39,8 @@ use super::{
     facts::{FilePriority, SeedingEnd, TorrentTrouble, all_refuse},
     failures,
     hub::Hub,
-    place::{self, Mending, Past, Place},
-    record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs},
+    place::{self, Mending, Past, Place, Refusal},
+    record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs, Told},
 };
 use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
 
@@ -116,6 +116,8 @@ pub(crate) struct Last {
     /// `None` if the session never had the files.
     pub(crate) numbers: Option<Numbers>,
     pub(crate) files: OnDisk,
+    /// The files that the next run may mend, if the user tries again.
+    pub(crate) told: Told,
 }
 
 /// Whether a torrent starts.
@@ -139,7 +141,7 @@ pub(crate) struct Plan {
     pub(crate) origins: Origins,
     /// Such a run was the last.
     pub(crate) was_cut_off: bool,
-    /// Whether it may write to files that were complete and have changed.
+    /// Which files that were complete and have changed it may write to.
     pub(crate) mending: Mending,
     /// Something of it was there at the end of the last run.
     pub(crate) has_begun: bool,
@@ -248,6 +250,14 @@ enum Before {
     /// The job waits for its user, and the actor knows.
     Waits,
     Ends(End),
+    /// The user is to say something about the files.
+    Refused(Refusal),
+}
+
+impl From<Refusal> for Before {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
 }
 
 impl From<Failure> for Before {
@@ -301,13 +311,21 @@ impl TorrentTask {
 
     async fn run(mut self) {
         let begun = self.begin().await;
+        let mut told = Told::new();
         let (end, numbers) = match begun {
             Ok(joined) => {
                 let (end, numbers) = self.mind(joined).await;
                 (end, Some(numbers))
             }
-            Err(Before::Waits) => return,
-            Err(Before::Ends(end)) => {
+            Err(before) => {
+                let end = match before {
+                    Before::Waits => return,
+                    Before::Ends(end) => end,
+                    Before::Refused(refusal) => {
+                        told = refusal.told;
+                        End::Failed(*refusal.failure)
+                    }
+                };
                 self.hub.forget(self.info_hash).await;
                 // Whatever went wrong while it was being stopped, or because
                 // of that.
@@ -323,7 +341,12 @@ impl TorrentTask {
             }
         }
         let files = self.look().await;
-        self.tell(Step::Ended(end, Last { numbers, files }));
+        let last = Last {
+            numbers,
+            files,
+            told,
+        };
+        self.tell(Step::Ended(end, last));
     }
 
     /// Everything until the session has the torrent and its files.
@@ -497,12 +520,13 @@ impl TorrentTask {
     ) -> Result<Past, Before> {
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let (root, shared) = (root.to_owned(), self.shared.clone());
-        let mending = plan.mending;
+        let mending = plan.mending.clone();
         let settled = blocking(move || {
             let info = metainfo.info();
             let all: Vec<usize> = (0..info.files().len()).collect();
-            let settled = place::settle(&root, info, &marks, &all, &past, mending, &shared.cancel)?;
-            Ok::<_, Failure>(Past {
+            let settled =
+                place::settle(&root, info, &marks, &all, &past, &mending, &shared.cancel)?;
+            Ok::<_, Refusal>(Past {
                 origins: settled.origins.into_iter().collect(),
                 proofs: settled.proofs,
                 ..past
@@ -566,10 +590,9 @@ impl TorrentTask {
                 checked.map_err(|e| failures::of_storage(&e))?;
                 if !place::is_complete(&storage) {
                     let wanted: Vec<usize> = marks.wanted().collect();
-                    let (asks, cancel) = (Mending::Asks, &shared.cancel);
-                    let which = place::settle(&root, info, &marks, &wanted, &past, asks, cancel);
-                    let which = which.err().filter(failures::is_damage);
-                    return Err(which.unwrap_or_else(failures::damaged).into());
+                    let (asks, cancel) = (Mending::Asks(Told::new()), &shared.cancel);
+                    place::settle(&root, info, &marks, &wanted, &past, &asks, cancel)?;
+                    return Err(failures::damaged().into());
                 }
             }
             Ok(Arc::new(storage))

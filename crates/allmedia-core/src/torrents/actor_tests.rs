@@ -169,8 +169,12 @@ impl Stage {
             have: Some(self.have(0..5)),
             ..OnDisk::default()
         };
-        let numbers = Some(Self::numbers());
-        self.tell(Step::Ended(end, Last { numbers, files })).await;
+        let last = Last {
+            numbers: Some(Self::numbers()),
+            files,
+            ..Last::default()
+        };
+        self.tell(Step::Ended(end, last)).await;
     }
 
     fn entry(&self) -> &Entry {
@@ -253,8 +257,11 @@ async fn it_is_not_complete_while_the_session_is_to_hear_of_more_files() {
         have: Some(have),
         ..OnDisk::default()
     };
-    let numbers = Some(Stage::numbers());
-    let last = Last { numbers, files };
+    let last = Last {
+        numbers: Some(Stage::numbers()),
+        files,
+        ..Last::default()
+    };
     stage.tell(Step::Ended(End::Stopped, last)).await;
     let rec = &stage.entry().rec;
     assert_eq!(rec.state, JobState::Paused);

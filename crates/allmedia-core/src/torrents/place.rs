@@ -18,9 +18,9 @@ use tracing::warn;
 
 use super::{
     failures,
-    record::{Marks, OnDisk, Origin, Origins, Proof, Proofs},
+    record::{Marks, OnDisk, Origin, Origins, Proof, Proofs, Told},
 };
-use crate::Failure;
+use crate::{Failure, saved::FileMark};
 
 /// Where the files of a torrent go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,15 +277,41 @@ impl<'a> Sight<'a> {
 
 /// What becomes of a file that the torrent has downloaded, and that somebody
 /// has changed since.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Mending {
-    /// The user knows of it and has tried again: its damaged parts are
+    /// The user is to hear of it first. Of these they have, and then tried
+    /// again: if such a file is still as it was then, its damaged parts are
     /// downloaded anew.
-    Agreed,
-    /// The user is to hear of it first.
-    Asks,
+    Asks(Told),
     /// The user has chosen other files, and that does not go together.
     Refused,
+}
+
+impl Mending {
+    /// Whether the user knows that this file has changed, and how.
+    fn is_agreed(&self, file: usize, now: FileMark) -> bool {
+        let Self::Asks(told) = self else {
+            return false;
+        };
+        told.iter().any(|(at, then)| *at == file && then.is(now))
+    }
+}
+
+/// Why a torrent does not write to its files.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub(crate) failure: Box<Failure>,
+    /// The files that are to be mended if the user tries again.
+    pub(crate) told: Told,
+}
+
+impl From<Failure> for Refusal {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure: Box::new(failure),
+            told: Told::new(),
+        }
+    }
 }
 
 /// What there is at the places of some files.
@@ -300,7 +326,7 @@ pub(crate) struct Settled {
 /// says for each what is there now. Fails if something is at the place of one
 /// that is wanted that is not the torrent's, nor certainly the file. So it
 /// does if a wanted one that was complete has changed, but for one of the
-/// torrent's if that is [agreed](Mending::Agreed).
+/// torrent's if the user [agrees](Mending::Asks).
 ///
 /// Nothing is written.
 pub(crate) fn settle(
@@ -309,14 +335,14 @@ pub(crate) fn settle(
     marks: &Marks,
     files: &[usize],
     past: &Past,
-    mending: Mending,
+    mending: &Mending,
     cancel: &AtomicBool,
-) -> Result<Settled, Failure> {
+) -> Result<Settled, Refusal> {
     let of_storage = |e: Error| failures::of_storage(&e);
     let storage = DiskStorage::open(root, info, Selection::only([])).map_err(of_storage)?;
     let sight = Sight::new(&storage, info, past, cancel).map_err(of_storage)?;
     let mut settled = Settled::default();
-    let mut damaged = Vec::new();
+    let (mut damaged, mut told) = (Vec::new(), Told::new());
     for &file in files {
         let Some(path) = info.safe_path(file) else {
             settled.origins.push((file, Origin::Unknown));
@@ -330,7 +356,7 @@ pub(crate) fn settle(
             Err(e) if e.kind() == io::ErrorKind::NotFound || !is_wanted => None,
             Err(e) => {
                 let words = format!("couldn't look at {}: {e}", path.display());
-                return Err(Failure::disk((&e).into(), words));
+                return Err(Failure::disk((&e).into(), words).into());
             }
         };
         // Whatever comes there now is not what was there.
@@ -354,15 +380,18 @@ pub(crate) fn settle(
             _ if found.is_file() && sight.is_right(file, &path)? => Origin::Found,
             Origin::Found if sight.still_has(file)? => was,
             _ if !is_wanted => Origin::Unknown,
-            Origin::Found => return Err(failures::theirs_changed(&path)),
-            Origin::Whole if is_other => return Err(failures::replaced(&path)),
+            Origin::Found => return Err(failures::theirs_changed(&path).into()),
+            Origin::Whole if is_other => return Err(failures::replaced(&path).into()),
             Origin::Whole => {
-                if mending != Mending::Agreed {
+                let mark = FileMark::of(&found);
+                // What was agreed to once still is when another is told of.
+                told.push((file, mark));
+                if !mending.is_agreed(file, mark) {
                     damaged.push(path);
                 }
                 was
             }
-            Origin::Made | Origin::Unknown => return Err(failures::in_the_way(&path)),
+            Origin::Made | Origin::Unknown => return Err(failures::in_the_way(&path).into()),
         };
         settled.origins.push((file, now));
         if let Some(proof) = proof.filter(|_| matches!(now, Origin::Made | Origin::Whole)) {
@@ -371,8 +400,11 @@ pub(crate) fn settle(
     }
     match (damaged.first(), mending) {
         (None, _) => Ok(settled),
-        (Some(path), Mending::Refused) => Err(failures::would_be_written_over(path)),
-        (Some(path), _) => Err(failures::changed(path, damaged.len() - 1)),
+        (Some(path), Mending::Refused) => Err(failures::would_be_written_over(path).into()),
+        (Some(_), Mending::Asks(_)) => Err(Refusal {
+            failure: Box::new(failures::changed(&damaged)),
+            told,
+        }),
     }
 }
 

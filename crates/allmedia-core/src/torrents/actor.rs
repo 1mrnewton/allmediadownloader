@@ -648,8 +648,9 @@ impl Actor {
                     is_last: !look.is_open,
                 };
                 let (root, marks, files) = (&look.root, &look.marks, &look.files);
-                let refused = Mending::Refused;
-                let settled = place::settle(root, info, marks, files, &past, refused, &ending)?;
+                let settled =
+                    place::settle(root, info, marks, files, &past, &Mending::Refused, &ending);
+                let settled = settled.map_err(|refusal| *refusal.failure)?;
                 let origins = settled.origins;
                 Ok(Looked { origins, have })
             });
@@ -712,6 +713,9 @@ impl Actor {
                 }));
             }
         }
+        // Whatever the user has agreed to was about the files as they were
+        // wanted then.
+        torrent.told.clear();
         let before = std::mem::replace(&mut torrent.files, marks.clone());
         let total = marks.size(known.info());
         entry.rec.total = Some(total);
@@ -1154,10 +1158,7 @@ impl Actor {
         Go::Start(Box::new(Plan {
             origins: torrent.origins.clone(),
             was_cut_off: torrent.is_open,
-            mending: match torrent.is_told_of_damage {
-                true => Mending::Agreed,
-                false => Mending::Asks,
-            },
+            mending: Mending::Asks(torrent.told.clone()),
             marks: torrent.files.clone(),
             sequential: torrent.sequential,
             limit: limit.for_session(),
@@ -1219,7 +1220,7 @@ impl Actor {
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.is_open = true;
             // It was agreed to once.
-            torrent.is_told_of_damage = false;
+            torrent.told.clear();
         }
         self.save_meta(id).await;
         self.set_state(id, JobState::Downloading).await;
@@ -1281,8 +1282,8 @@ impl Actor {
         let run = entry.run.take();
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.origins.note_end(&last.files);
-            if let End::Failed(failure) = &end {
-                torrent.is_told_of_damage = failures::is_damage(failure);
+            if let End::Failed(_) = &end {
+                torrent.told = last.told;
             }
         }
         if let Some(numbers) = last.numbers {

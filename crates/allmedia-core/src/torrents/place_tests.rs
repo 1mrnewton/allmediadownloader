@@ -112,10 +112,12 @@ impl Stage {
         }
     }
 
-    fn settle(&self, past: &Past, mending: Mending) -> Result<Vec<Origin>, Failure> {
+    /// `told` is what the user has agreed to.
+    fn settle(&self, past: &Past, told: &Told) -> Result<Vec<Origin>, Refusal> {
+        let asks = Mending::Asks(told.clone());
         let marks = Marks::all(&self.info);
         let files: Vec<usize> = marks.wanted().collect();
-        let settled = settle(&self.dir, &self.info, &marks, &files, past, mending, &NEVER)?;
+        let settled = settle(&self.dir, &self.info, &marks, &files, past, &asks, &NEVER)?;
         for (file, origin) in &settled.origins {
             let is_own = matches!(origin, Origin::Made | Origin::Whole);
             assert_eq!(settled.proofs.contains_key(file), is_own);
@@ -148,8 +150,16 @@ fn touch(path: &Path) {
     file.set_modified(later).unwrap();
 }
 
-fn words(result: Result<Vec<Origin>, Failure>) -> String {
-    result.unwrap_err().to_string()
+/// For what no leave is asked.
+fn refused(result: Result<Vec<Origin>, Refusal>) -> String {
+    let refusal = result.unwrap_err();
+    assert_eq!(refusal.told, []);
+    refusal.failure.to_string()
+}
+
+/// The leave to mend the first file as it is now.
+fn now_at(path: &Path) -> Told {
+    vec![(0, FileMark::at(path).unwrap())]
 }
 
 const STOPS: [Stop; 3] = [Stop::Clean, Stop::Killed, Stop::KilledEarly];
@@ -170,7 +180,7 @@ fn another_file_at_the_place_of_an_unfinished_one_is_the_users() {
             for content in [&edited[..], b"mine"] {
                 let past = stage.run(pieces, stop);
                 replace(&path, content);
-                let refused = words(stage.settle(&past, Mending::Agreed));
+                let refused = refused(stage.settle(&past, &now_at(&path)));
                 assert!(refused.contains("there is a file"), "{refused}");
                 assert_eq!(stage.remove(&past, false), None);
                 assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
@@ -180,7 +190,7 @@ fn another_file_at_the_place_of_an_unfinished_one_is_the_users() {
             // The very file is what the torrent wants, and the user's.
             let past = stage.run(pieces, stop);
             replace(&path, stage.right(0));
-            assert_eq!(stage.settle(&past, Mending::Asks).unwrap(), [Origin::Found]);
+            assert_eq!(stage.settle(&past, &Told::new()).unwrap(), [Origin::Found]);
             stage.remove(&past, true);
             assert!(path.exists());
             fs::remove_file(&path).unwrap();
@@ -199,7 +209,7 @@ fn an_unfinished_file_is_gone_on_with_whatever_ended_the_run() {
                 if is_touched {
                     touch(&path);
                 }
-                let now = stage.settle(&past, Mending::Asks).unwrap();
+                let now = stage.settle(&past, &Told::new()).unwrap();
                 assert_eq!(now, [Origin::Made], "{stop:?} {pieces:?} {is_touched}");
                 assert_eq!(stage.remove(&past, true), None);
                 assert!(!path.exists());
@@ -221,7 +231,7 @@ fn what_was_written_into_an_unfinished_file_is_the_users() {
     ] {
         let past = stage.run(&[0, 2, 5], stop);
         fs::write(&path, content).unwrap();
-        let refused = words(stage.settle(&past, Mending::Agreed));
+        let refused = refused(stage.settle(&past, &now_at(&path)));
         assert!(refused.contains("there is a file"), "{refused}");
         assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
         assert_eq!(fs::read(&path).unwrap(), content);
@@ -243,9 +253,9 @@ fn a_file_that_was_complete_once_is_known_after_a_crash() {
         };
         let both = [Origin::Whole, Origin::Made];
         let past = begun();
-        assert_eq!(stage.settle(&past, Mending::Asks).unwrap(), both);
+        assert_eq!(stage.settle(&past, &Told::new()).unwrap(), both);
         touch(&path);
-        assert_eq!(stage.settle(&past, Mending::Asks).unwrap(), both);
+        assert_eq!(stage.settle(&past, &Told::new()).unwrap(), both);
         assert_eq!(stage.remove(&past, true), None);
         assert!(!stage.dir.join("t").exists());
 
@@ -254,9 +264,14 @@ fn a_file_that_was_complete_once_is_known_after_a_crash() {
         let mut edited = stage.right(0).to_vec();
         edited[9] ^= 1;
         fs::write(&path, &edited).unwrap();
-        let refused = words(stage.settle(&past, Mending::Asks));
-        assert!(refused.contains("has changed since"), "{refused}");
-        assert_eq!(stage.settle(&past, Mending::Agreed).unwrap(), both);
+        let refusal = stage.settle(&past, &Told::new()).unwrap_err();
+        let words = refusal.failure.to_string();
+        assert!(words.contains("has changed since"), "{words}");
+        assert_eq!(refusal.told, now_at(&path));
+        assert_eq!(stage.settle(&past, &refusal.told).unwrap(), both);
+        // Changed once more: that is not what the user has heard of.
+        touch(&path);
+        assert!(stage.settle(&past, &refusal.told).is_err());
         assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
         assert_eq!(fs::read(&path).unwrap(), edited);
 
@@ -264,12 +279,40 @@ fn a_file_that_was_complete_once_is_known_after_a_crash() {
         fs::remove_dir_all(stage.dir.join("t")).unwrap();
         let past = begun();
         replace(&path, &edited);
-        let refused = words(stage.settle(&past, Mending::Agreed));
+        let refused = refused(stage.settle(&past, &now_at(&path)));
         assert!(refused.contains("isn't the file"), "{refused}");
         assert_eq!(stage.remove(&past, true).as_ref(), Some(&path));
         assert_eq!(fs::read(&path).unwrap(), edited);
         fs::remove_dir_all(stage.dir.join("t")).unwrap();
     }
+}
+
+#[test]
+fn the_user_hears_of_every_file_that_is_to_be_mended() {
+    let stage = Stage::new("place-told", 2 * PIECE, 2 * PIECE);
+    let past = stage.run(&[0, 1, 2, 3], Stop::Clean);
+    let paths = [stage.path(0), stage.path(1)];
+    let edit = |file: usize| {
+        let mut content = stage.right(file).to_vec();
+        content[9] ^= 1;
+        fs::write(&paths[file], content).unwrap();
+    };
+    edit(0);
+    let first = stage.settle(&past, &Told::new()).unwrap_err();
+    assert_eq!(first.told, now_at(&paths[0]));
+    // Of this one nobody has said a word.
+    edit(1);
+    let second = stage.settle(&past, &first.told).unwrap_err();
+    let words = second.failure.to_string();
+    assert!(words.contains(&*paths[1].to_string_lossy()), "{words}");
+    assert!(!words.contains(&*paths[0].to_string_lossy()), "{words}");
+    stage.settle(&past, &second.told).unwrap();
+    let both = stage.settle(&past, &Told::new()).unwrap_err();
+    let words = both.failure.to_string();
+    for path in &paths {
+        assert!(words.contains(&*path.to_string_lossy()), "{words}");
+    }
+    assert_eq!(both.told, second.told);
 }
 
 #[test]
@@ -279,10 +322,10 @@ fn nothing_is_read_any_more_when_it_is_called_off() {
     touch(&stage.path(0));
     let marks = Marks::all(&stage.info);
     let ended = AtomicBool::new(true);
-    let asks = Mending::Asks;
-    let result = settle(&stage.dir, &stage.info, &marks, &[0], &past, asks, &ended);
+    let asks = Mending::Asks(Told::new());
+    let result = settle(&stage.dir, &stage.info, &marks, &[0], &past, &asks, &ended);
     let cancelled = failures::of_storage(&Error::Cancelled);
-    assert_eq!(result.unwrap_err(), cancelled);
+    assert_eq!(*result.unwrap_err().failure, cancelled);
     let removal = Removal {
         root: stage.dir.to_path_buf(),
         info: stage.info.clone(),

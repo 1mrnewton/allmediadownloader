@@ -259,6 +259,9 @@ pub(crate) enum Proof {
     Whole(saved::FileMark),
 }
 
+/// Files that have changed, and how they were when the user was told so.
+pub(crate) type Told = Vec<(usize, saved::FileMark)>;
+
 /// Those that there are, by the number of the file.
 pub(crate) type Proofs = HashMap<usize, Proof>;
 
@@ -379,9 +382,10 @@ pub(crate) struct TorrentMeta {
     /// The session has its files open to write, or had when the app was cut
     /// off: what was saved about them is not the last word.
     pub(crate) is_open: bool,
-    /// The user has heard that files have changed since they were downloaded.
-    /// If they try again, those are downloaded anew where they are damaged.
-    pub(crate) is_told_of_damage: bool,
+    /// The files of which the user has heard that they have changed since they
+    /// were downloaded. If they try again, those are downloaded anew where
+    /// they are damaged.
+    pub(crate) told: Told,
     pub(crate) seeding: Seeding,
     /// Bytes sent, in all runs.
     pub(crate) uploaded: u64,

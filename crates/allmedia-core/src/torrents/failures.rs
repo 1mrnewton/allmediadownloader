@@ -3,7 +3,10 @@
 //! That nobody is there to download from is not among them: the torrent goes
 //! on looking, and [`super::TorrentTrouble`] says so meanwhile.
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use allmedia_torrent::{metainfo, session, storage};
 
@@ -84,18 +87,27 @@ pub(crate) fn damaged() -> Failure {
     )
 }
 
-/// A file that the torrent has downloaded, and as many `others`, are not any
-/// more as they were. The next try writes to them.
-pub(crate) fn changed(path: &Path, others: usize) -> Failure {
-    let path = path.display();
-    let words = match others {
-        0 => format!(
-            "{path} has changed since it was downloaded; try again to download its damaged parts \
+/// How many files are named. A torrent can have thousands.
+const NAMED: usize = 5;
+
+/// Files that the torrent has downloaded are not any more as they were. The
+/// next try writes to them.
+pub(crate) fn changed(paths: &[PathBuf]) -> Failure {
+    let named = paths.iter().take(NAMED);
+    let named: Vec<_> = named.map(|path| path.display().to_string()).collect();
+    let more = match paths.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more of the files"),
+    };
+    let named = named.join(", ") + &more;
+    let words = match paths.len() {
+        1 => format!(
+            "{named} has changed since it was downloaded; try again to download its damaged parts \
              anew, or leave this file out"
         ),
         _ => format!(
-            "{path} and {others} more of the files have changed since they were downloaded; try \
-             again to download the damaged parts anew, or leave these files out"
+            "{named} have changed since they were downloaded; try again to download the damaged \
+             parts anew, or leave these files out"
         ),
     };
     failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
@@ -130,10 +142,6 @@ pub(crate) fn replaced(path: &Path) -> Failure {
         path.display()
     );
     failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
-}
-
-pub(crate) fn is_damage(failure: &Failure) -> bool {
-    failure.facts.torrent == Some(TorrentProblem::DataDamaged)
 }
 
 /// Something is at the place of a file, and it is not known to be right.
