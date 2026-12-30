@@ -687,6 +687,44 @@ fn the_last_picture_before_a_clip_with_its_own_count_stays() {
 }
 
 #[test]
+fn the_last_picture_of_a_clip_of_any_length_stays() {
+    // How the sound is written, and how many of 108 clips may lose the picture.
+    // Those have a short last piece with no sound in it, or none that says
+    // whether the picture is over.
+    for (what, is_held, ahead, longer, most) in [
+        ("held", true, 0.0, 0.0, 7),
+        ("held and longer", true, 0.0, 0.2, 0),
+        ("held and shorter", true, 0.0, -0.2, 46),
+        ("later", false, -0.5, 0.0, 1),
+        ("beside", false, 0.0, 0.0, 7),
+        ("ahead", false, 0.2, 0.0, 13),
+    ] {
+        for frames in [1, 14] {
+            let mut lost = Vec::new();
+            for fixture in ["plain", "h264", "hevc"] {
+                for (counts, pace) in [(88..100, 25.0), (88..100, 30.0), (148..160, 50.0)] {
+                    for count in counts {
+                        let (pictures, end) = moving(count, pace);
+                        let mut clip = clip(fixture, &pictures, end, ahead, frames, longer);
+                        if is_held {
+                            clip.hold_sound();
+                        }
+                        clip.spare_at_the_end(if count % 2 == 0 { 0 } else { 2 });
+                        clip.recount(true);
+                        let both = Pieces([clip.0.clone(), clip.0].concat());
+                        let got = joined("ts-count-any", &both);
+                        if got.video().samples.len() != 2 * pictures.len() {
+                            lost.push((fixture, count, pace));
+                        }
+                    }
+                }
+            }
+            assert!(lost.len() <= most, "{what}, {frames}: {lost:?}");
+        }
+    }
+}
+
+#[test]
 fn wherever_bytes_are_missing_nothing_comes_out_in_part() {
     // From inside one packet to inside another, of any stream, so that the
     // first is filled up with what is behind the hole.
