@@ -21,6 +21,13 @@ pub(crate) fn home() -> Option<PathBuf> {
     var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
+/// What the user `home` keeps on this computer alone, if the environment does
+/// not say where.
+#[cfg(windows)]
+pub(crate) fn local_data(home: &Path) -> PathBuf {
+    home.join("AppData").join("Local")
+}
+
 /// A variable of the environment; an empty one counts as not set.
 pub(crate) fn var(name: &str) -> Option<PathBuf> {
     env::var_os(name)

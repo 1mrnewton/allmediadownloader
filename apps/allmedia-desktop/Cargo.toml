@@ -68,5 +68,19 @@ libc = ">=0.2.186, <0.2.190"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSResponder"] }
 
+# Puts the icon and the version into the program for Windows: build.rs. gpui
+# brings it as well.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+# Cargo goes by the computer that builds when it picks the crates of a build
+# script. This brings the same one where a program for Windows is built on
+# another system, with the GNU tools for Windows.
+[features]
+cross-resource = ["dep:embed-resource"]
+
+[build-dependencies]
+embed-resource = { version = "3", optional = true }
+
 [lints]
 workspace = true

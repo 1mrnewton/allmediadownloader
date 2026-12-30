@@ -9,6 +9,8 @@ mod manifest;
 mod message;
 mod paths;
 mod relay;
+#[cfg(any(windows, test))]
+mod windows;
 
 use std::{
     env,

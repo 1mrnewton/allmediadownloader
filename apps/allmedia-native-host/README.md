@@ -116,8 +116,8 @@ allmedia-native-host uninstall --browser firefox
 `<browser>` is `chrome`, `edge`, `chromium` or `firefox`. `manifest` prints
 the file, `install` writes it for the current user, and `uninstall` removes
 it if it names this host. `--host-path` is the program to start, if not this
-one. `--root` replaces the home folder; tests always use it. `uninstall` takes
-`--id` as well and does not look at it.
+one. `--root` replaces the home folder, and on Windows the registry too; tests
+always use it. `uninstall` takes `--id` as well and does not look at it.
 
 | | macOS, under `~/Library/Application Support/` | Linux, under `~/` |
 |---|---|---|
@@ -126,10 +126,31 @@ one. `--root` replaces the home folder; tests always use it. `uninstall` takes
 | Chromium | `Chromium/NativeMessagingHosts/` | `.config/chromium/NativeMessagingHosts/` |
 | Firefox | `Mozilla/NativeMessagingHosts/` | `.mozilla/native-messaging-hosts/` |
 
-On Windows the manifest can be anywhere and a registry key points to it.
-`install` and `uninstall` print that key there and fail; it is up to the
-installer. A browser whose profile was moved (`--user-data-dir`, or
-`XDG_CONFIG_HOME` on Linux) may look elsewhere.
+A browser whose profile was moved (`--user-data-dir`, or `XDG_CONFIG_HOME` on
+Linux) may look elsewhere.
+
+On Windows the manifest can be anywhere, and the browser finds it by the
+default value of a key of the user, under `HKEY_CURRENT_USER\SOFTWARE\`:
+
+| | Key |
+|---|---|
+| Chrome | `Google\Chrome\NativeMessagingHosts\app.allmedia.host` |
+| Edge | `Microsoft\Edge\NativeMessagingHosts\app.allmedia.host` |
+| Chromium | `Chromium\NativeMessagingHosts\app.allmedia.host` |
+| Firefox | `Mozilla\NativeMessagingHosts\app.allmedia.host` |
+
+- `install` writes the manifest to
+  `AllMediaDownloader\NativeMessagingHosts\<Browser>\app.allmedia.host.json` in
+  the user's local app data (`%LOCALAPPDATA%`), and its path to the key.
+- A key that leads to any other file is somebody else's. `install` and
+  `uninstall` leave it as it is and fail with an error that names it.
+- `uninstall` removes the file, the key, and of the folders above the file
+  those that are empty then. The keys above its own stay.
+- With `--root <folder>` the file `<folder>\HKEY_CURRENT_USER\SOFTWARE\…` stands
+  in for a key and has its value in it, and `<folder>\AppData\Local` is the
+  local app data.
+- The path of this program is written without the `\\?\` in front that Windows
+  sometimes gives it, because other programs read it.
 
 ## Sources
 
@@ -157,6 +178,8 @@ manifest before it starts the program.
   never been run.
 - On Linux: the places of the manifests, and browsers in a sandbox (Snap,
   Flatpak).
+- On Windows: `install` and `uninstall` with the real registry. The rest of
+  them is tested with the stand-in of `--root`, on macOS.
 - On Windows: that the pipes carry the bytes unchanged, that the app outlives
   the browser's job, and that `ALLMEDIA_APP` may be a `.cmd` file as the tests
   have it. The app may also inherit the browser's pipe handles there: the

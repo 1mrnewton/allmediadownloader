@@ -1,20 +1,18 @@
 //! The settings window in the app: over a real core, with the main window
 //! beside it, and again after the app has been started anew.
 
-use std::{cell::RefCell, fs, path::Path, rc::Rc, sync::Arc};
+use std::{cell::RefCell, fs, rc::Rc, sync::Arc};
 
 use allmedia_core::{
-    Format, FormatKind, Settings,
+    Settings,
     settings::{AskQuality, Change, Field, Limit, Quality, Slot, ThemeChoice as Theming, Time},
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
 use tokio::sync::oneshot;
 
-use super::{
-    super::{needs::tests::only, *},
-    choosing::{Site, format},
-    *,
-};
+#[cfg(unix)]
+use super::super::needs::tests::only;
+use super::{super::*, choosing::Site, *};
 use crate::{
     cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
@@ -939,7 +937,7 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
 
 /// Lets nobody write there, as a folder of another user.
 #[cfg(unix)]
-fn close_folder(folder: &Path, mode: u32) {
+fn close_folder(folder: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(folder).unwrap();
     fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
@@ -1501,7 +1499,11 @@ esac
 #[cfg(unix)]
 #[gpui::test]
 fn what_waits_for_ffmpeg_goes_on_once_there_is_one(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    use allmedia_core::{Format, FormatKind};
+
+    use super::choosing::format;
 
     let ground = Ground::new("set-ffmpeg");
     let site = Site::new(&ground.server);

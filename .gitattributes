@@ -1,0 +1,3 @@
+# Every file is the same on every system, byte for byte. Git for Windows would
+# else give text other line ends, and tests compare with what is in the files.
+* -text
