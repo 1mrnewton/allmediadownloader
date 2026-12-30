@@ -262,6 +262,19 @@ fn return_downloads_what_is_ticked_once(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_key_that_was_meant_for_what_was_there_before_does_nothing(cx: &mut TestAppContext) {
+    let mut t = open(nested(), cx);
+    // Up for no time at all, by a clock that runs ahead of the test.
+    let later = Instant::now() + Duration::from_secs(600);
+    t.sheet.update(t.cx, |sheet, _| sheet.came_up(later));
+    t.keys("enter escape");
+    assert!(t.events.borrow().is_empty());
+    t.sheet.update(t.cx, |sheet, _| sheet.came_up(long_ago()));
+    t.keys("enter");
+    assert_eq!(t.events.borrow().len(), 1);
+}
+
+#[gpui::test]
 fn escape_cancels_and_gives_the_focus_back(cx: &mut TestAppContext) {
     let mut sheet = open(nested(), cx);
     let behind = sheet

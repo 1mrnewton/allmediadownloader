@@ -456,6 +456,19 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_option_that_deletes_files_makes_the_button_red(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        let dialog = host.read_with(cx, |host, _| host.dialog.clone().unwrap());
+        assert!(!dialog.read_with(cx, |dialog, _| dialog.is_danger()));
+        dialog.update(cx, |dialog, _| {
+            dialog.option = Some(("Also delete the files".into(), false));
+            assert!(!dialog.is_danger());
+            dialog.option = Some(("Also delete the files".into(), true));
+            assert!(dialog.is_danger());
+        });
+    }
+
+    #[gpui::test]
     fn a_focus_that_has_gone_elsewhere_stays_there(cx: &mut TestAppContext) {
         let (host, cx) = open(cx);
         cx.simulate_keystrokes("escape");

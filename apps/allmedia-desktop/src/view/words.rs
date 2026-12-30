@@ -551,6 +551,31 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_torrents_says_what_stays() {
+        let one = remove_torrents_question(1, Some("a"), 1, 0);
+        assert!(one.is_danger);
+        assert!(one.body.contains("Its incomplete files will be deleted"));
+        assert!(one.body.ends_with("files you added to the folder, stay."));
+        let several = remove_torrents_question(3, None, 2, 1);
+        assert!(several.body.contains(" Incomplete files will be deleted"));
+        for (count, sending, body) in [
+            (3, 1, "One of them stops seeding. The files stay on disk."),
+            (3, 2, "2 of them stop seeding. The files stay on disk."),
+            (3, 3, "They stop seeding. The files stay on disk."),
+        ] {
+            let question = stop_seeding_question(count, None, sending);
+            assert_eq!(question.body, body);
+            assert!(!question.is_danger);
+        }
+        for only in [Some("a"), None] {
+            let question = delete_folders_question(only.map_or(2, |_| 1), only);
+            assert!(question.is_danger);
+            assert!(question.body.contains("Files you added to "));
+            assert!(question.body.contains(" stay. This can’t be undone."));
+        }
+    }
+
+    #[test]
     fn a_report_loses_what_a_link_must_not_show() {
         let clean = |text| without_secrets(text);
         assert_eq!(clean("connection refused"), "connection refused");
