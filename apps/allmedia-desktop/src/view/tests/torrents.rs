@@ -1,0 +1,584 @@
+//! A torrent from its link or its file to its files on disk, and what the
+//! window shows of it meanwhile. Another core has all of it. Both are on
+//! 127.0.0.1, and nobody asks the DHT.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+};
+
+use allmedia_core::{Change, TorrentFile, settings::RatioLimit};
+use allmedia_torrent::{InfoHash, Metainfo, bencode::Item};
+
+use super::{choosing::Site, *};
+use crate::torrents::TorrentSheet;
+
+const KIB: usize = 1024;
+const PIECE: usize = 32 * KIB;
+
+/// A torrent and what is in it.
+struct Torrent {
+    metainfo: Metainfo,
+    /// Below the folder it is saved to.
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl Torrent {
+    /// A folder `name` with these files, whose bytes no other torrent has.
+    fn new(name: &str, files: &[(&str, usize)]) -> Self {
+        let salt = name.bytes().map(usize::from).sum::<usize>();
+        let contents: Vec<Vec<u8>> = files
+            .iter()
+            .enumerate()
+            .map(|(at, (_, length))| allmedia_testkit::body_salted(*length, salt + at))
+            .collect();
+        let hashes: Vec<u8> = contents
+            .concat()
+            .chunks(PIECE)
+            .flat_map(|piece| *InfoHash::of(piece).as_bytes())
+            .collect();
+        let entry = |(path, length): &(&str, usize)| {
+            Item::dict([
+                ("length", Item::from(*length as i64)),
+                ("path", Item::list(path.split('/').map(Item::from))),
+            ])
+        };
+        let info = Item::dict([
+            ("files", Item::list(files.iter().map(entry))),
+            ("name", Item::from(name)),
+            ("piece length", Item::from(PIECE as i64)),
+            ("pieces", Item::from(hashes)),
+        ]);
+        let bytes = [&b"d4:info"[..], &info.encode(), b"e"].concat();
+        let paths = files.iter().map(|(path, _)| PathBuf::from(name).join(path));
+        Self {
+            metainfo: Metainfo::from_bytes(&bytes).unwrap(),
+            files: paths.zip(contents).collect(),
+        }
+    }
+
+    /// Three files, none of which begins or ends where a piece does.
+    fn three(name: &str) -> Self {
+        let files = [
+            ("a.bin", 300 * KIB + 1),
+            ("b.bin", 200 * KIB + 7),
+            ("c.bin", 250 * KIB + 3),
+        ];
+        Self::new(name, &files)
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.metainfo.to_bytes()
+    }
+
+    /// The same with a tracker, which says that this peer has it.
+    fn bytes_with(&self, peer: SocketAddr) -> Vec<u8> {
+        let tracker = Item::from(&*tracker(peer)).encode();
+        let info = self.bytes().strip_prefix(b"d").unwrap().to_vec();
+        [&b"d8:announce"[..], &tracker, &info].concat()
+    }
+
+    /// Its link, which names a peer.
+    fn magnet(&self, peer: SocketAddr) -> String {
+        let magnet = self.metainfo.magnet();
+        magnet.with_peer(&peer.to_string()).to_string()
+    }
+
+    /// Which of its files are in `folder`, byte for byte.
+    fn found_in(&self, folder: &std::path::Path) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (at, (path, content)) in self.files.iter().enumerate() {
+            if let Ok(bytes) = fs::read(folder.join(path)) {
+                assert!(bytes == *content, "{} is wrong", path.display());
+                found.push(at);
+            }
+        }
+        found
+    }
+}
+
+/// A tracker that names this peer to everybody. Returns its link.
+fn tracker(peer: SocketAddr) -> String {
+    let SocketAddr::V4(at) = peer else {
+        panic!("{peer}")
+    };
+    let mut answer = b"d8:intervali60e5:peers6:".to_vec();
+    answer.extend(at.ip().octets());
+    answer.extend(at.port().to_be_bytes());
+    answer.push(b'e');
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let link = format!("http://{}/announce", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+            let head = format!("{head}Content-Length: {}\r\n\r\n", answer.len());
+            let _ = stream.write_all(&[head.as_bytes(), &answer].concat());
+        }
+    });
+    link
+}
+
+/// Torrents stay on this machine: no other address, and no DHT.
+fn stay_here(config: &mut CoreConfig) {
+    config.torrents.ip = Ipv4Addr::LOCALHOST.into();
+    config.torrents.port = Some(0);
+    config.torrents.dht = Some(false);
+    config.timetable = false;
+    config.progress_interval = Duration::from_millis(20);
+    config.save_interval = Duration::from_millis(50);
+}
+
+/// A core that has all of some torrents and gives them to others.
+struct Seeder {
+    core: CoreHandle,
+    address: SocketAddr,
+}
+
+impl Seeder {
+    fn new(screen: &Screen, torrents: &[&Torrent]) -> Self {
+        let dir = screen.folders.0.data.join("seeder");
+        let mut config = CoreConfig::new(dir.join("downloads"));
+        stay_here(&mut config);
+        for (path, content) in torrents.iter().flat_map(|torrent| &torrent.files) {
+            let path = config.download_dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let core = Core::start(config).unwrap();
+        // It gives all of it as often as a test asks.
+        let never = RatioLimit {
+            on: false,
+            tenths: 10,
+        };
+        wait_for(core.change_setting(Change::SeedRatio(never)), PATIENCE)
+            .unwrap()
+            .unwrap();
+        let mut address = None;
+        for torrent in torrents {
+            let file = TorrentFile::Bytes(torrent.bytes().into());
+            let id = wait_for(core.add(AddRequest::torrent(file)), PATIENCE)
+                .unwrap()
+                .unwrap();
+            crate::testing::wait_until("the seeder", || {
+                let jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
+                let job = jobs.into_iter().find(|job| job.id == id).unwrap();
+                job.details.torrent.is_some_and(|t| t.is_seeding())
+            });
+            let details = wait_for(core.torrent(id), PATIENCE).unwrap().unwrap();
+            address = details.listens_at;
+        }
+        let address = address.unwrap();
+        assert!(address.ip().is_loopback());
+        Self { core, address }
+    }
+}
+
+impl Drop for Seeder {
+    fn drop(&mut self) {
+        let _ = wait_for(self.core.shutdown(), PATIENCE);
+    }
+}
+
+/// The window with an empty list, whose torrents stay on this machine.
+fn open_torrents<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
+    let ground = Ground::new(name);
+    let site = Site::new(&ground.server);
+    let mut config = site.config(&ground);
+    stay_here(&mut config);
+    let mut screen = open_on(ground, config, cx);
+    screen.until("the empty list", |view| {
+        view.list.area(Filter::All) == Area::NoDownloads
+    });
+    (screen, site)
+}
+
+impl Screen<'_> {
+    /// Pastes this into the link field and presses Return.
+    fn paste_text(&mut self, text: &str) {
+        self.copy(text);
+        self.keys("secondary-l secondary-v enter");
+    }
+
+    /// Types into the link field without adding it.
+    fn write_link(&mut self, text: &str) {
+        self.copy(text);
+        self.keys("secondary-l secondary-v");
+    }
+
+    fn drop_files(&mut self, files: &[PathBuf]) {
+        let files = files.to_vec();
+        self.view
+            .update(self.cx, |view, cx| view.files_dropped(files, cx));
+    }
+
+    /// The only row of the list.
+    fn until_row(&mut self) -> JobId {
+        self.until("the row", |view| view.list.rows().len() == 1);
+        self.read(|view| view.list.rows()[0].job.id)
+    }
+
+    /// The torrent sheet, which somebody has had the time to see.
+    fn until_files(&mut self) -> Entity<TorrentSheet> {
+        self.until("the sheet", |view| view.choosing.torrent_sheet().is_some());
+        let sheet = self.read(|view| view.choosing.torrent_sheet().unwrap());
+        self.has_seen(&sheet);
+        sheet
+    }
+
+    fn has_seen(&mut self, sheet: &Entity<TorrentSheet>) {
+        let ago = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        sheet.update(self.cx, |sheet, _| sheet.came_up(ago));
+    }
+
+    fn title_of(&mut self, sheet: &Entity<TorrentSheet>) -> String {
+        sheet.read_with(self.cx, |sheet, _| sheet.title().to_string())
+    }
+
+    fn until_closed(&mut self) {
+        self.until("the sheet to close", |view| !view.choosing.is_open());
+    }
+
+    /// Unticks the third file and starts the download with the others.
+    fn take_two(&mut self, torrent: &Torrent, name: &str) -> JobId {
+        let id = self.until_row();
+        let sheet = self.until_files();
+        assert_eq!(self.title_of(&sheet), name);
+        assert_eq!(self.state(id), Some("Choose files"));
+        // The first line is all of them, and the second is their folder.
+        self.keys("down down down down space");
+        let choice = sheet.read_with(self.cx, |sheet, _| sheet.choice());
+        assert_eq!(choice, (vec![0, 1], false));
+        self.keys("enter");
+        self.until_closed();
+        self.until_state(id, "Seeding");
+        let downloads = self.folders.0.downloads.clone();
+        assert_eq!(torrent.found_in(&downloads), [0, 1]);
+        assert!(!downloads.join(&torrent.files[2].0).exists());
+        id
+    }
+}
+
+#[gpui::test]
+fn a_magnet_link_asks_for_its_files_and_the_ticked_ones_arrive(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-magnet", cx);
+    let torrent = Torrent::three("a folder");
+    // Nobody answers yet.
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = torrent.magnet(nobody.local_addr().unwrap());
+    // In any letter case.
+    let silent = silent.replacen("magnet", "MAGNET", 1);
+    screen.paste_text(&silent);
+    let id = screen.until_row();
+    screen.until_state(id, "Getting details");
+    let (facts, is_active) = screen.read(|view| {
+        let row = view.list.get(id).unwrap();
+        (row.facts(), Filter::Active.matches(row.state()))
+    });
+    assert_eq!(facts, ["looking for peers"]);
+    assert!(is_active);
+    assert_eq!(screen.typed(), "");
+    screen.point_at("row a folder");
+    screen.click("more a folder");
+    screen.keys("escape");
+    let core = screen.read_core();
+    wait_for(core.remove(id, false), PATIENCE).unwrap().unwrap();
+    screen.until("the row to go", |view| view.list.rows().is_empty());
+
+    let seeder = Seeder::new(&screen, &[&torrent]);
+    screen.paste_text(&torrent.magnet(seeder.address));
+    let id = screen.take_two(&torrent, "a folder");
+    let counts = screen.read(|view| view.list.counts());
+    assert_eq!((counts.active, counts.done), (1, 0));
+
+    // It sends until the user has it stop.
+    screen.press("row a folder", MouseButton::Right);
+    screen.click("item Stop seeding");
+    screen.until_state(id, "Done");
+    let counts = screen.read(|view| view.list.counts());
+    assert_eq!((counts.active, counts.done), (0, 1));
+    // And has it go on.
+    screen.press("row a folder", MouseButton::Right);
+    screen.click("item Seed again");
+    screen.until_state(id, "Seeding");
+    assert_eq!(screen.told(), Vec::<String>::new());
+}
+
+/// Writes this into the test's folder.
+fn write(screen: &Screen, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = screen.folders.0.data.join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[gpui::test]
+fn a_dropped_file_can_go_as_soon_as_it_is_dropped(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-drop", cx);
+    let torrent = Torrent::three("dropped");
+    let seeder = Seeder::new(&screen, &[&torrent]);
+    let bytes = torrent.bytes_with(seeder.address);
+    let file = write(&screen, "Mine.TORRENT", &bytes);
+    screen.drop_files(std::slice::from_ref(&file));
+    screen.until_row();
+    fs::remove_file(&file).unwrap();
+    screen.take_two(&torrent, "dropped");
+}
+
+#[gpui::test]
+fn a_link_to_a_torrent_file_is_a_torrent(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-link", cx);
+    let torrent = Torrent::three("linked");
+    let seeder = Seeder::new(&screen, &[&torrent]);
+    let bytes = torrent.bytes_with(seeder.address);
+    screen.server.add_body("/linked.torrent", bytes, "\"v1\"");
+    let link = screen.server.url_for("/linked.torrent");
+    screen.paste_text(link.as_str());
+    screen.take_two(&torrent, "linked");
+}
+
+#[gpui::test]
+fn torrent_files_are_picked_and_each_is_a_download(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-pick", cx);
+    let files = ["first", "second"].map(|name| {
+        let torrent = Torrent::three(name);
+        write(&screen, &format!("{name}.torrent"), &torrent.bytes())
+    });
+    let asked = Rc::new(Cell::new(0));
+    let (count, picked) = (asked.clone(), files.to_vec());
+    screen.view.update(screen.cx, |view, _| {
+        view.pick_files = Rc::new(move |_| {
+            count.set(count.get() + 1);
+            Task::ready(picked.clone())
+        });
+    });
+    screen.keys("secondary-o");
+    screen.until("the rows", |view| view.list.rows().len() == 2);
+    assert_eq!(asked.get(), 1);
+    // One sheet after the other, the oldest first.
+    for name in ["first", "second"] {
+        let sheet = screen.until_files();
+        assert_eq!(screen.title_of(&sheet), name);
+        // The core takes none of it as long as nobody has it.
+        screen.keys("enter");
+        screen.until("the next", |view| {
+            view.choosing.torrent_sheet().as_ref() != Some(&sheet)
+        });
+    }
+    screen.until_closed();
+    let facts = screen.read(|view| view.list.rows()[0].facts());
+    assert_eq!(facts, ["no peers yet"]);
+}
+
+#[gpui::test]
+fn a_file_that_is_no_torrent_is_refused(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-refused", cx);
+    let picture = write(&screen, "a.png", b"x");
+    let broken = write(&screen, "b.torrent", b"d4:infode");
+    screen.drop_files(std::slice::from_ref(&picture));
+    let told = |screen: &mut Screen, count| {
+        let end = Instant::now() + PATIENCE;
+        while screen.told().len() < count {
+            assert!(Instant::now() < end, "nothing is told");
+            screen.a_while();
+        }
+        screen.told().pop().unwrap()
+    };
+    assert_eq!(
+        told(&mut screen, 1),
+        "The file wasn’t added. The app opens torrent files only."
+    );
+    screen.drop_files(std::slice::from_ref(&broken));
+    assert_eq!(
+        told(&mut screen, 2),
+        "The file wasn’t added. This torrent file can’t be read. Download it again from its page."
+    );
+    assert!(screen.read(|view| view.list.rows().is_empty()));
+
+    // What is good among others is there all the same.
+    let good = write(&screen, "c.torrent", &Torrent::three("good").bytes());
+    screen.drop_files(&[picture, good, broken]);
+    let sheet = screen.until_files();
+    assert_eq!(screen.title_of(&sheet), "good");
+    assert_eq!(screen.read(|view| view.list.rows().len()), 1);
+    assert!(told(&mut screen, 3).starts_with("2 of 3 files weren’t added."));
+}
+
+#[gpui::test]
+fn the_drop_target_shows_over_the_rows_and_goes(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-target", cx);
+    screen.show("a.zip", JobState::Paused);
+    assert!(!screen.has_drawn("drop target"));
+    screen
+        .view
+        .update(screen.cx, |view, cx| view.show_drop_target(true, cx));
+    screen.cx.run_until_parked();
+    let (list, target) = (screen.place("the list"), screen.place("drop target"));
+    assert_eq!(target.origin, list.origin + point(px(8.), px(8.)));
+    assert_eq!(
+        target.bottom_right(),
+        list.bottom_right() - point(px(8.), px(8.))
+    );
+    // The system says that it has left.
+    screen.cx.simulate_event(gpui::FileDropEvent::Exited);
+    assert!(!screen.read(|view| view.is_drop_target));
+
+    // Nothing that is no torrent brings it up, and a drop ends it.
+    let paths = gpui::ExternalPaths::default();
+    let position = list.center();
+    screen
+        .cx
+        .simulate_event(gpui::FileDropEvent::Entered { position, paths });
+    assert!(!screen.read(|view| view.is_drop_target));
+    screen
+        .view
+        .update(screen.cx, |view, cx| view.show_drop_target(true, cx));
+    screen.cx.run_until_parked();
+    screen
+        .cx
+        .simulate_event(gpui::FileDropEvent::Submit { position });
+    assert!(!screen.read(|view| view.is_drop_target));
+}
+
+#[gpui::test]
+fn sheets_of_torrents_and_videos_come_one_after_another(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-turns", cx);
+    // Under a typing user nothing opens.
+    screen.write_link("https://exam");
+    let files = ["first", "third"].map(|name| {
+        let torrent = Torrent::three(name);
+        write(&screen, &format!("{name}.torrent"), &torrent.bytes())
+    });
+    let links = [
+        files[0].to_str().unwrap().to_owned(),
+        screen.server.url_for("/watch/second").to_string(),
+        files[1].to_str().unwrap().to_owned(),
+    ];
+    let core = screen.read_core();
+    let links = links.into_iter().map(Link::new).collect();
+    let refused = wait_for(add_each(&core, links), PATIENCE).unwrap();
+    assert!(refused.is_none());
+    screen.until("all to wait", |view| view.list.waiting().len() == 3);
+    screen.a_while();
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    let counted = screen.read(|view| view.waiting_banner().map(|waiting| waiting.count));
+    assert_eq!(counted, Some(3));
+    assert_eq!(screen.typed(), "https://exam");
+
+    // Asked for, they come by their age.
+    screen.press_banner();
+    let first = screen.until_files();
+    assert_eq!(screen.title_of(&first), "first");
+    assert!(screen.read(|view| view.choosing.sheet().is_none()));
+    screen.keys("enter");
+    screen.until("the format sheet", |view| view.choosing.sheet().is_some());
+    screen.until_sheet("second");
+    assert!(screen.read(|view| view.choosing.torrent_sheet().is_none()));
+    screen.keys("enter");
+    let third = screen.until_files();
+    assert_eq!(screen.title_of(&third), "third");
+    // Opened by hand, so Cancel changes nothing.
+    screen.keys("escape");
+    screen.until_closed();
+    assert_eq!(screen.read(|view| view.list.waiting().len()), 1);
+}
+
+#[gpui::test]
+fn sheets_that_open_by_themselves_follow_each_other_too(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-turns-alone", cx);
+    let files = ["first", "second"].map(|name| {
+        let torrent = Torrent::three(name);
+        write(&screen, &format!("{name}.torrent"), &torrent.bytes())
+    });
+    screen.drop_files(&files);
+    let first = screen.until_files();
+    assert_eq!(screen.title_of(&first), "first");
+    // It opened by itself: Cancel takes back that it was added.
+    screen.keys("escape");
+    screen.until("the other sheet", |view| {
+        let open = view.choosing.torrent_sheet();
+        open.is_some_and(|open| open != first)
+    });
+    let second = screen.until_files();
+    assert_eq!(screen.title_of(&second), "second");
+    screen.until("the first to go", |view| view.list.rows().len() == 1);
+    assert_eq!(screen.asks(), None);
+}
+
+#[gpui::test]
+fn a_torrent_that_is_there_already_is_shown(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-same", cx);
+    let torrent = Torrent::three("same");
+    let file = write(&screen, "same.torrent", &torrent.bytes());
+    screen.drop_files(std::slice::from_ref(&file));
+    let id = screen.until_row();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_closed();
+    let other = screen.show("other.zip", JobState::Paused);
+    screen.select(&[other]);
+
+    // Again, as a link: the sheet says so, and its button leads to the row.
+    let nobody = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    screen.paste_text(&torrent.magnet(nobody));
+    let sheet = screen.until_files();
+    let said = sheet.read_with(screen.cx, |sheet, _| sheet.message_text());
+    assert_eq!(
+        said.as_deref(),
+        Some("This torrent is already in the list.")
+    );
+    assert_eq!(screen.typed(), "");
+    assert_eq!(screen.refusal(), None);
+    screen.keys("secondary-4 enter");
+    screen.until_closed();
+    assert_eq!(screen.selected(), [id]);
+    assert!(screen.list_has_focus());
+    assert_eq!(screen.read(|view| view.list.rows().len()), 2);
+
+    // Where no sheet may open a toast says so.
+    screen.write_link("https://exam");
+    screen.select(&[other]);
+    screen
+        .view
+        .update(screen.cx, |view, cx| view.set_filter(Filter::Done, cx));
+    screen.drop_files(&[file]);
+    let end = Instant::now() + PATIENCE;
+    while screen.told().is_empty() {
+        assert!(Instant::now() < end, "nothing is told");
+        screen.a_while();
+    }
+    assert_eq!(screen.told(), ["This torrent is already in the list."]);
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    screen.click("toast action");
+    assert_eq!(screen.selected(), [id]);
+}
+
+#[gpui::test]
+fn a_link_to_a_torrent_that_is_there_leads_to_its_row(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-same-link", cx);
+    let torrent = Torrent::three("same");
+    let file = write(&screen, "same.torrent", &torrent.bytes());
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_closed();
+    screen
+        .server
+        .add_body("/x.torrent", torrent.bytes(), "\"v1\"");
+    let link = screen.server.url_for("/x.torrent");
+    screen.paste_text(link.as_str());
+    screen.until("the failure", |view| {
+        view.list.rows().iter().any(|row| row.has_failed())
+    });
+    let (name, why) = screen.read(|view| {
+        let mut rows = view.list.rows().iter();
+        let row = rows.find(|row| row.has_failed()).unwrap();
+        let why = row.failure_message(&view.surroundings()).unwrap();
+        (row.job.name.clone(), why)
+    });
+    assert_eq!(why, "This torrent is already in the list.");
+    let button = format!("show {name}");
+    screen.click(Box::leak(button.into_boxed_str()));
+    assert_eq!(screen.selected(), [id]);
+}

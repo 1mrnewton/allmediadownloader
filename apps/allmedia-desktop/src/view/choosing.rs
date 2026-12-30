@@ -28,7 +28,7 @@ use tracing::warn;
 
 use super::{
     MainView, keys,
-    model::State,
+    model::{Row, State},
     quality::{self, Refusal, failure},
     questions::{Around, LeadsTo, NotTaken, Opened, Questions, Stage},
 };
@@ -307,9 +307,7 @@ impl MainView {
             }
         }
         let list = &self.list;
-        self.choosing
-            .questions
-            .catch_up(|id| stage(list.get(id).map(|row| row.state())));
+        self.choosing.questions.catch_up(|id| stage(list.get(id)));
         self.tell_of_stuck();
         self.look_after_sheets(Vec::new(), cx);
     }
@@ -328,7 +326,7 @@ impl MainView {
     }
 
     fn stage_of(&self, id: JobId) -> Stage {
-        stage(self.list.get(id).map(|row| row.state()))
+        stage(self.list.get(id))
     }
 
     /// Opens a sheet for these downloads if one may open by itself, and takes
@@ -1326,8 +1324,12 @@ fn preset_of(choice: &Choice) -> Option<Preset> {
 }
 
 /// How far a download is, by the state of its row. `None`: it has none.
-fn stage(state: Option<State>) -> Stage {
-    match state {
+fn stage(row: Option<&Row>) -> Stage {
+    if row.is_some_and(Row::is_unopened) {
+        // The core mostly has the answer already.
+        return Stage::Reading;
+    }
+    match row.map(Row::state) {
         Some(State::Queued) => Stage::Queued,
         Some(State::FindingMedia) => Stage::Reading,
         Some(State::GettingDetails) => Stage::AskingPeers,

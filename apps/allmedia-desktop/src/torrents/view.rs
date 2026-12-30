@@ -239,6 +239,11 @@ impl TorrentSheet {
         self.closing
     }
 
+    #[cfg(test)]
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
     /// It came up at this time.
     #[cfg(test)]
     pub(crate) fn came_up(&mut self, at: Instant) {
@@ -275,7 +280,7 @@ impl TorrentSheet {
     }
 
     /// What the message at the top of the body says, if there is one.
-    pub(super) fn message_text(&self) -> Option<String> {
+    pub(crate) fn message_text(&self) -> Option<String> {
         if self.is_listed() {
             return Some(words::LISTED.to_owned());
         }
@@ -555,7 +560,7 @@ impl TorrentSheet {
 
     /// The ticked files, and whether in order.
     #[cfg(test)]
-    pub(super) fn choice(&self) -> (Vec<usize>, bool) {
+    pub(crate) fn choice(&self) -> (Vec<usize>, bool) {
         (self.tree.selected(), self.in_order)
     }
 

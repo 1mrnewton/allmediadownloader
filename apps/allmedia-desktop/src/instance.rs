@@ -754,7 +754,7 @@ mod tests {
         else {
             panic!("taken");
         };
-        let why = "1 of them has a mistake in it.";
+        let why = "This link has a mistake in it. Copy it again.";
         assert_eq!(refusal.message, why);
         assert_eq!(said(&mut tasks), format!("2 links weren’t added. {why}"));
         assert_eq!(app.jobs().len(), 3);

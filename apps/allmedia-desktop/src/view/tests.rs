@@ -21,6 +21,7 @@ mod facts;
 mod offers;
 mod pictures;
 mod settings;
+mod torrents;
 
 use crate::{
     do_for_others, input,
