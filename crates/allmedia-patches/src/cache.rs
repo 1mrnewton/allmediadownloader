@@ -16,6 +16,9 @@ use tracing::warn;
 
 use crate::{Error, look::Noted};
 
+/// The end of the name of a file until it is put in place.
+const UNFINISHED: &str = ".new";
+
 /// Longer than any note written here.
 const MAX_NOTE: usize = 64 * 1024;
 
@@ -111,7 +114,10 @@ impl Cache {
         let file = options.open(&path).map_err(failed(&path))?;
         loop {
             match file.lock() {
-                Ok(()) => break,
+                Ok(()) => {
+                    self.clear_unfinished();
+                    break;
+                }
                 // A signal came while it waited.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 // Some network drives have no locks. Newer values there are
@@ -123,6 +129,23 @@ impl Cache {
             }
         }
         Ok(Hold(file))
+    }
+
+    /// Deletes what programs have left that ended while they wrote. The caller
+    /// holds the lock, so nobody is writing now.
+    fn clear_unfinished(&self) {
+        let Ok(files) = fs::read_dir(&self.folder) else {
+            return;
+        };
+        let kind = format!("{}.", self.kind);
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&kind) && name.ends_with(UNFINISHED) {
+                // The next one tries again.
+                let _ = fs::remove_file(file.path());
+            }
+        }
     }
 
     /// The signed file, not checked in any way. `None` if there is none.
@@ -165,7 +188,7 @@ impl Cache {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         // A name of its own even where the system has no locks.
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let new = path.with_extension(format!("{}-{count}.new", process::id()));
+        let new = path.with_extension(format!("{}-{count}{UNFINISHED}", process::id()));
         let write = || {
             let mut file = File::create(&new)?;
             file.write_all(bytes)?;

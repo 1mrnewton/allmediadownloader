@@ -524,6 +524,34 @@ fn look(at: SystemTime, failures: u32, leave_alone: Duration) -> Look {
     }
 }
 
+/// A command of a second often ends while the cache is being written.
+#[tokio::test]
+async fn what_a_program_has_left_half_written_is_cleared() {
+    let (key, folder) = (test_key(), Folder::new("left-behind"));
+    let patches = start(&nowhere(), &folder, &[&key]);
+    patches
+        .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
+        .await
+        .unwrap();
+    let written = folder.content();
+    let half = |name: &str| fs::write(folder.0.join(name), "{").unwrap();
+    half("patches.1-0.new");
+    half("patches.seen.1-1.new");
+    patches
+        .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(folder.content(), written);
+
+    // The lock on the other kind is another one, so somebody may be writing.
+    half("scripts.1-0.new");
+    patches
+        .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(folder.content().len(), written.len() + 1);
+}
+
 #[tokio::test]
 async fn the_last_look_is_known_after_a_restart() {
     let (key, folder) = (test_key(), Folder::new("look"));

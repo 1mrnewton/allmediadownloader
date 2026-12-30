@@ -118,6 +118,9 @@ Each file is written whole or not at all, and its name begins with the kind:
   from reading a note to writing it. So the app and the command-line tool can
   refresh at the same moment, and the higher number stays.
 
+A program that ends while it writes leaves a file that ends in `.new`. Nobody
+reads it, and the next one that writes deletes it.
+
 A damaged or exchanged `patches.signed` is ignored, and the next refresh
 replaces it. If `patches.seen.json` is lost, the number in the signed file still
 counts.
