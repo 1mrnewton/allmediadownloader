@@ -1,6 +1,6 @@
 use std::{
     fmt, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -11,7 +11,8 @@ use tracing::{debug, info, warn};
 
 use crate::{
     Error, Manifest, Package, System, Version,
-    folder::{Folder, Note, is_intact, remove},
+    folder::{Folder, Note, failed, is_intact, remove},
+    install::{image, tools::Real},
     link::may_fetch,
 };
 
@@ -152,12 +153,16 @@ impl Release {
 pub struct Ready {
     pub path: PathBuf,
     pub version: Version,
+    /// What the manifest says of the file, so that it can be checked again
+    /// when it is put in place.
+    pub(crate) package: Package,
 }
 
 /// Finds, downloads and checks new versions. Cheap to clone; clones are the
 /// same.
 ///
-/// It does nothing by itself, and puts nothing in place.
+/// It does nothing by itself. [`Install`](crate::Install) puts in place what
+/// [`Updates::ready`] gives out.
 #[derive(Clone)]
 pub struct Updates(pub(crate) Arc<Inner>);
 
@@ -258,15 +263,24 @@ impl Updates {
         work: impl FnOnce(&Inner) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let inner = self.0.clone();
-        match tokio::task::spawn_blocking(move || work(&inner)).await {
-            Ok(done) => done,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            // The runtime is shutting down.
-            Err(e) => Err(Error::Folder {
-                path: self.0.folder.path().to_owned(),
-                source: io::Error::other(e),
-            }),
-        }
+        blocking(self.0.folder.path(), move || work(&inner)).await
+    }
+}
+
+/// Runs `work` off the async threads. `path` is what an error is about if the
+/// runtime ends before the work begins.
+pub(crate) async fn blocking<T, E>(
+    path: &Path,
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<Error> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(failed(path)(io::Error::other(e)).into()),
     }
 }
 
@@ -415,6 +429,7 @@ impl Inner {
             Some(true) => Ok(Some(Ready {
                 path,
                 version: release.version().clone(),
+                package: release.package.clone(),
             })),
             // To delete it takes the lock, and another look: it may have been
             // replaced by a good one meanwhile.
@@ -434,6 +449,7 @@ impl Inner {
             Some(true) => Ok(Some(Ready {
                 path,
                 version: release.version().clone(),
+                package: release.package.clone(),
             })),
             Some(false) => {
                 warn!(path = %path.display(), "the update was changed on the disk and is not used");
@@ -448,6 +464,7 @@ impl Inner {
             return Ok(());
         }
         let _downloads = self.folder.hold_downloads()?.ok_or(Error::Busy)?;
+        image::tidy(&Real, self.folder.path())?;
         let _manifest = self.folder.hold_manifest()?;
         let keep = self.offered().map(|release| {
             let path = self.folder.download(release.version(), &release.package);

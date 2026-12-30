@@ -13,6 +13,7 @@
 mod download;
 mod error;
 mod folder;
+mod install;
 mod link;
 mod manifest;
 mod sha256;
@@ -21,6 +22,7 @@ mod updates;
 mod version;
 
 pub use error::Error;
+pub use install::{AppImage, Install, InstallError, Installed, Running, wait_for_old_version};
 pub use manifest::{BadManifest, Manifest, Package};
 pub use sha256::{BadSha256, Sha256};
 pub use system::{System, UnknownSystem};

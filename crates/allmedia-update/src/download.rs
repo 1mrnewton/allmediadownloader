@@ -98,6 +98,7 @@ impl Updates {
         Ok(Ready {
             path,
             version: release.version().clone(),
+            package: release.package.clone(),
         })
     }
 

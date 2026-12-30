@@ -1,0 +1,783 @@
+//! Installs with stand-ins for the programs of the system. The same with the
+//! real ones is in `tests/install_mac.rs`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    collections::BTreeMap,
+    env,
+    os::unix::fs::PermissionsExt,
+    process::Command,
+    sync::{Mutex, atomic::AtomicBool, atomic::Ordering},
+};
+
+use super::{tools::Said, *};
+use crate::{Package, Sha256, System};
+
+const ID: &str = "example.app";
+/// No shell may see this name.
+const APP: &str = "An \"app\" of $(touch gone) 'n `x`; & more.app";
+
+/// Where the process ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    After(Step),
+    /// While the app is copied out of the image.
+    InCopy,
+}
+
+/// An image is a folder whose content is copied to where it is attached, and
+/// the signature of an app is a file in it: `whole` or `broken`, and the team.
+#[derive(Debug, Default)]
+struct StandIn {
+    image: PathBuf,
+    /// The disk can't exchange two names.
+    old_disk: bool,
+    cut: Option<Cut>,
+    /// The copy is damaged on its way out of the image.
+    bad_copy: bool,
+    /// The first try to detach fails.
+    in_use: AtomicBool,
+    log: Mutex<Vec<Vec<OsString>>>,
+}
+
+impl StandIn {
+    fn said(code: i32, errors: &str) -> io::Result<Said> {
+        Ok(Said {
+            code: Some(code),
+            errors: errors.to_owned(),
+        })
+    }
+
+    fn note(&self, program: &Path, args: &[&OsStr]) {
+        let mut line = vec![program.as_os_str().to_owned()];
+        line.extend(args.iter().map(|&arg| arg.to_owned()));
+        self.log.lock().unwrap().push(line);
+    }
+
+    /// The calls of `program`, without its name.
+    fn calls(&self, program: &str) -> Vec<Vec<OsString>> {
+        let log = self.log.lock().unwrap();
+        let calls = log.iter().filter(|line| line[0] == program);
+        calls.map(|line| line[1..].to_vec()).collect()
+    }
+}
+
+impl Tools for StandIn {
+    fn run(&self, program: &Path, args: &[&OsStr]) -> io::Result<Said> {
+        self.note(program, args);
+        let word = args[0].to_str().unwrap_or_default();
+        let last = Path::new(args[args.len() - 1]);
+        match (program.to_str().unwrap(), word) {
+            (tools::HDIUTIL, "attach") => {
+                assert!(Path::new(args[1]).is_file());
+                for flag in ["-readonly", "-nobrowse"] {
+                    assert!(args.contains(&OsStr::new(flag)));
+                }
+                copy_all(&self.image, last, || {})?;
+                Self::said(0, "")
+            }
+            (tools::HDIUTIL, "detach") => {
+                if self.in_use.swap(false, Ordering::SeqCst) {
+                    return Self::said(16, "hdiutil: couldn't unmount - Resource busy");
+                }
+                let mount = Path::new(args[1]);
+                fs::remove_dir_all(mount)?;
+                fs::create_dir(mount)?;
+                Self::said(0, "")
+            }
+            (tools::DITTO, _) => {
+                copy_all(Path::new(args[0]), last, || {
+                    if self.cut == Some(Cut::InCopy) {
+                        end_here();
+                    }
+                })?;
+                if self.bad_copy {
+                    fs::write(last.join("Contents/signature"), "broken not set")?;
+                }
+                Self::said(0, "")
+            }
+            (tools::CODESIGN, "--display") => {
+                match fs::read_to_string(last.join("Contents/signature")) {
+                    Ok(text) => {
+                        let team = text.split_once(' ').unwrap().1;
+                        Self::said(0, &format!("Identifier=x\nTeamIdentifier={team}\nA=b"))
+                    }
+                    Err(_) => Self::said(1, "x: code object is not signed at all"),
+                }
+            }
+            (tools::CODESIGN, "--verify") => {
+                assert!(args[1..].starts_with(&["--deep", "--strict"].map(OsStr::new)));
+                let text = fs::read_to_string(last.join("Contents/signature"));
+                let text = text.unwrap_or_default();
+                let Some(("whole", team)) = text.split_once(' ') else {
+                    return Self::said(1, "x: a sealed resource is missing or invalid\nIn: y");
+                };
+                let rule = args[3].to_str().and_then(|arg| arg.strip_prefix("-R="));
+                match rule {
+                    Some(rule) if !rule.ends_with(&format!("[subject.OU] = \"{team}\"")) => {
+                        Self::said(3, "test-requirement: failed")
+                    }
+                    _ => Self::said(0, ""),
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn start(&self, program: &Path, args: &[&OsStr], _: Stdio) -> io::Result<()> {
+        self.note(program, args);
+        Ok(())
+    }
+
+    fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+        match self.old_disk {
+            true => Err(io::ErrorKind::Unsupported.into()),
+            false => place::exchange(one, other),
+        }
+    }
+
+    fn reached(&self, step: Step) {
+        if self.cut == Some(Cut::After(step)) {
+            end_here();
+        }
+    }
+}
+
+/// Ends the process with nothing tidied up. Not by `abort`, for which macOS
+/// writes a crash report into the user's folder.
+fn end_here() -> ! {
+    use rustix::process::{Signal, getpid, kill_process};
+
+    let _ = kill_process(getpid(), Signal::KILL);
+    unreachable!("the signal can't be refused")
+}
+
+fn copy_all(from: &Path, to: &Path, after_a_file: impl Fn() + Copy) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_all(&entry.path(), &to, after_a_file)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+            after_a_file();
+        }
+    }
+    Ok(())
+}
+
+/// Every file below a folder, with its content.
+fn content(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(content(&path).into_iter().map(|(name, bytes)| {
+                let name = Path::new(path.file_name().unwrap()).join(name);
+                (name, bytes)
+            }));
+        } else {
+            let name = path.file_name().unwrap().into();
+            found.insert(name, fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+/// The names in a folder, without those of locks.
+fn names(folder: &Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.filter(|name| !name.ends_with(".lock")).collect();
+    names.sort();
+    names
+}
+
+fn make_app(path: &Path, id: &str, version: &str, signature: Option<&str>) {
+    let contents = path.join("Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let plist = format!(
+        "<plist version=\"1.0\"><dict>
+        <key>CFBundleExecutable</key><string>run</string>
+        <key>CFBundleIdentifier</key><string>{id}</string>
+        <key>CFBundleShortVersionString</key><string>{version}</string>
+        </dict></plist>"
+    );
+    fs::write(contents.join("Info.plist"), plist).unwrap();
+    fs::write(contents.join("MacOS/run"), format!("program {version}")).unwrap();
+    if let Some(signature) = signature {
+        fs::write(contents.join("signature"), signature).unwrap();
+    }
+}
+
+fn file_as_ready(path: &Path, version: &str) -> Ready {
+    let (size, sha256) = Sha256::of_file(path).unwrap();
+    Ready {
+        path: path.to_owned(),
+        version: version.parse().unwrap(),
+        package: Package {
+            url: "https://files.example/app".parse().unwrap(),
+            size,
+            sha256,
+        },
+    }
+}
+
+/// A folder with an app in version 0.1.0, an image with 0.2.0 and the folder
+/// of the downloads. Gone after the test, except in the process that is cut
+/// off.
+struct Mac(PathBuf);
+
+impl Mac {
+    fn new(name: &str) -> Self {
+        let name = format!("allmedia-update-install-{name}-{}", std::process::id());
+        // Beside the program of this test, in the folder cargo builds in.
+        let folder = env::current_exe().unwrap().with_file_name(name);
+        let _ = fs::remove_dir_all(&folder);
+        for name in ["apps", "image", "updates"] {
+            fs::create_dir_all(folder.join(name)).unwrap();
+        }
+        let mac = Self(folder);
+        make_app(&mac.app(), ID, "0.1.0", Some("whole not set"));
+        make_app(&mac.theirs(), ID, "0.2.0", Some("whole not set"));
+        fs::write(mac.updates().join("update-0.2.0-x.dmg"), "an image").unwrap();
+        mac
+    }
+
+    fn app(&self) -> PathBuf {
+        self.0.join("apps").join(APP)
+    }
+
+    fn theirs(&self) -> PathBuf {
+        self.0.join("image/New name.app")
+    }
+
+    fn updates(&self) -> PathBuf {
+        self.0.join("updates")
+    }
+
+    fn tools(&self) -> StandIn {
+        StandIn {
+            image: self.0.join("image"),
+            ..StandIn::default()
+        }
+    }
+
+    fn ready(&self) -> Ready {
+        file_as_ready(&self.updates().join("update-0.2.0-x.dmg"), "0.2.0")
+    }
+
+    fn running(&self) -> Running {
+        Running {
+            version: "0.1.0".parse().unwrap(),
+            system: Some(System::MacosAarch64),
+            program: self.app().join("Contents/MacOS/run"),
+            appimage: None,
+            programs: None,
+        }
+    }
+
+    fn install(&self, tools: StandIn) -> (Result<Installed, InstallError>, Arc<StandIn>) {
+        let tools = Arc::new(tools);
+        let plan = Install::plan_with(&self.ready(), &self.running(), tools.clone());
+        (plan.and_then(Install::work), tools)
+    }
+
+    /// The old app is there as it was, and nothing else.
+    fn is_untouched(&self) {
+        assert_eq!(names(&self.0.join("apps")), [APP]);
+        assert_eq!(names(&self.updates()), ["update-0.2.0-x.dmg"]);
+        let program = fs::read(self.app().join("Contents/MacOS/run")).unwrap();
+        assert_eq!(program, b"program 0.1.0");
+    }
+}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn an_app_is_replaced_by_the_one_in_the_image() {
+    for old_disk in [false, true] {
+        let mac = Mac::new(&format!("whole-{old_disk}"));
+        let (old, new) = (content(&mac.app()), content(&mac.theirs()));
+        let tools = StandIn {
+            old_disk,
+            in_use: true.into(),
+            ..mac.tools()
+        };
+        let (installed, tools) = mac.install(tools);
+        let installed = installed.unwrap();
+        assert_eq!(content(&mac.app()), new);
+        // Somebody looked into the image, so it took some force.
+        let detach = tools.calls(tools::HDIUTIL).split_off(1);
+        let mount = mac.updates().canonicalize().unwrap().join("mount");
+        let mount = mount.into_os_string();
+        let detaches: [Vec<OsString>; 2] = [
+            vec!["detach".into(), mount.clone()],
+            vec!["detach".into(), mount, "-force".into()],
+        ];
+        assert_eq!(detach, detaches);
+        assert_eq!(names(&mac.updates()), ["update-0.2.0-x.dmg"]);
+
+        // The version before stays until the new one has started.
+        let aside = format!(".{APP}.update-old");
+        assert_eq!(names(&mac.0.join("apps")), [aside.as_str(), APP]);
+        assert_eq!(content(&mac.0.join("apps").join(aside)), old);
+        tidy(&*tools, &mac.updates(), Some(&mac.app())).unwrap();
+        assert_eq!(names(&mac.0.join("apps")), [APP]);
+
+        // The new one has its own name for the program; the path is ours.
+        installed.start_again(["--quiet", "$(x)"]).unwrap();
+        let program = mac.app().canonicalize().unwrap().join("Contents/MacOS/run");
+        let started = tools.calls(program.to_str().unwrap());
+        let wait = format!("--after-update={}", std::process::id());
+        assert_eq!(started, [[wait.as_str(), "--quiet", "$(x)"]]);
+    }
+}
+
+#[test]
+fn what_is_not_the_next_version_of_this_app_is_refused() {
+    type Change = fn(&Mac);
+    type Expected = fn(&InstallError) -> bool;
+    let cases: [(&str, Change, Expected); 9] = [
+        (
+            "other-id",
+            |mac| make_app(&mac.theirs(), "example.other", "0.2.0", None),
+            |e| matches!(e, InstallError::OtherApp(id) if id == "example.other"),
+        ),
+        (
+            "lower",
+            |mac| make_app(&mac.theirs(), ID, "0.0.9", None),
+            |e| matches!(e, InstallError::NotNewer { found, .. } if found.to_string() == "0.0.9"),
+        ),
+        (
+            "not-announced",
+            |mac| make_app(&mac.theirs(), ID, "0.3.0", None),
+            |e| matches!(e, InstallError::OtherVersion { found, .. } if found.to_string() == "0.3.0"),
+        ),
+        (
+            "broken",
+            |mac| make_app(&mac.theirs(), ID, "0.2.0", Some("broken not set")),
+            |e| matches!(e, InstallError::BrokenSeal(said) if said.ends_with("invalid; In: y")),
+        ),
+        (
+            "unsigned",
+            |mac| fs::remove_file(mac.theirs().join("Contents/signature")).unwrap(),
+            |e| matches!(e, InstallError::BrokenSeal(_)),
+        ),
+        (
+            "two",
+            |mac| make_app(&mac.0.join("image/Second.APP"), ID, "0.2.0", None),
+            |e| matches!(e, InstallError::SeveralApps),
+        ),
+        (
+            "none",
+            |mac| {
+                fs::remove_dir_all(mac.theirs()).unwrap();
+                let link = mac.0.join("image/Link.app");
+                std::os::unix::fs::symlink(mac.app(), link).unwrap();
+            },
+            |e| matches!(e, InstallError::NoApp),
+        ),
+        (
+            "no-list",
+            |mac| fs::write(mac.theirs().join("Contents/Info.plist"), "bplist00").unwrap(),
+            |e| matches!(e, InstallError::Unreadable(_)),
+        ),
+        (
+            "way-out",
+            |mac| {
+                let list = mac.theirs().join("Contents/Info.plist");
+                let text = fs::read_to_string(&list).unwrap();
+                fs::write(&list, text.replace(">run<", ">../../run<")).unwrap();
+            },
+            |e| matches!(e, InstallError::Unreadable(_)),
+        ),
+    ];
+    for (name, change, expected) in cases {
+        let mac = Mac::new(name);
+        change(&mac);
+        let (result, _) = mac.install(mac.tools());
+        let error = result.unwrap_err();
+        assert!(expected(&error), "{name}: {error:?}");
+        assert!(!error.to_string().is_empty());
+        mac.is_untouched();
+    }
+}
+
+#[test]
+fn a_copy_that_was_damaged_on_the_way_is_not_used() {
+    let mac = Mac::new("bad-copy");
+    let tools = StandIn {
+        bad_copy: true,
+        ..mac.tools()
+    };
+    let error = mac.install(tools).0.unwrap_err();
+    assert!(matches!(error, InstallError::BrokenSeal(_)), "{error:?}");
+    mac.is_untouched();
+}
+
+#[test]
+fn a_test_version_has_the_number_of_its_release() {
+    let mac = Mac::new("beta");
+    let mut ready = mac.ready();
+    ready.version = "0.2.0-beta.2".parse().unwrap();
+    let mut running = mac.running();
+    running.version = "0.2.0-beta.1".parse().unwrap();
+    let plan = Install::plan_with(&ready, &running, Arc::new(mac.tools()));
+    let _ = plan.unwrap().work().unwrap();
+    let about = About::read(&mac.app()).unwrap();
+    assert_eq!(about.version.to_string(), "0.2.0");
+}
+
+#[test]
+fn a_signed_app_is_only_replaced_by_its_own_makers() {
+    let signed = |name: &str, ours: &str, theirs: &str| {
+        let mac = Mac::new(name);
+        make_app(&mac.app(), ID, "0.1.0", Some(ours));
+        make_app(&mac.theirs(), ID, "0.2.0", Some(theirs));
+        let (result, tools) = mac.install(mac.tools());
+        (result, tools.calls(tools::CODESIGN))
+    };
+    let (result, calls) = signed("same-team", "whole TEAM123456", "whole TEAM123456");
+    let _ = result.unwrap();
+    let rule = r#"-R=anchor apple generic and certificate leaf[subject.OU] = "TEAM123456""#;
+    let verified = calls.iter().filter(|call| call[0] == "--verify");
+    let rules: Vec<_> = verified.map(|call| call[3].clone()).collect();
+    assert_eq!(rules, [rule, rule], "in the image, and in the copy");
+
+    for (name, theirs) in [
+        ("other-team", "whole TEAM999999"),
+        ("no-team", "whole not set"),
+    ] {
+        let error = signed(name, "whole TEAM123456", theirs).0.unwrap_err();
+        assert!(matches!(error, InstallError::OtherTeam), "{error:?}");
+    }
+    // The first version that is signed.
+    let _ = signed("first-team", "whole not set", "whole TEAM123456")
+        .0
+        .unwrap();
+    // A name that would end the text of the rule.
+    let error = signed("bad-team", "whole A\" or \"", "whole not set").0;
+    let error = error.unwrap_err();
+    assert!(matches!(error, InstallError::Tool { .. }), "{error:?}");
+}
+
+#[test]
+fn the_file_is_looked_at_again() {
+    let mac = Mac::new("changed");
+    let plan = || Install::plan_with(&mac.ready(), &mac.running(), Arc::new(mac.tools()));
+    let (changed, gone, busy) = (plan().unwrap(), plan().unwrap(), plan().unwrap());
+
+    let lock = Folder::new(mac.updates()).hold_downloads().unwrap();
+    let error = busy.work().unwrap_err();
+    assert!(
+        matches!(error, InstallError::Files(Error::Busy)),
+        "{error:?}"
+    );
+    drop(lock);
+
+    let file = mac.updates().join("update-0.2.0-x.dmg");
+    fs::write(&file, "an imagE").unwrap();
+    let error = changed.work().unwrap_err();
+    assert!(matches!(error, InstallError::Changed), "{error:?}");
+    fs::remove_file(&file).unwrap();
+    let error = gone.work().unwrap_err();
+    assert!(matches!(error, InstallError::Changed), "{error:?}");
+}
+
+#[test]
+fn a_plan_says_no_before_anything_is_done() {
+    let mac = Mac::new("plan");
+    let plan = |ready: &Ready, running: &Running| {
+        let tools = Arc::new(mac.tools());
+        let error = Install::plan_with(ready, running, tools.clone()).unwrap_err();
+        assert!(tools.log.lock().unwrap().is_empty());
+        error
+    };
+    // A place that can't be written to.
+    let apps = mac.0.join("apps");
+    let allow = |mode| fs::set_permissions(&apps, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o555);
+    let error = plan(&mac.ready(), &mac.running());
+    allow(0o755);
+    assert!(matches!(error, InstallError::NotWritable(_)), "{error:?}");
+
+    // The version runs already.
+    let mut running = mac.running();
+    running.version = "0.2.0".parse().unwrap();
+    let error = plan(&mac.ready(), &running);
+    assert!(matches!(error, InstallError::NotNewer { .. }), "{error:?}");
+
+    // The file is for another system.
+    let mut ready = mac.ready();
+    ready.path.set_extension("msi");
+    let error = plan(&ready, &mac.running());
+    assert!(
+        matches!(error, InstallError::WrongSystem(Some(_))),
+        "{error:?}"
+    );
+
+    // Not an installed app: a build from cargo, or a package.
+    let mut running = mac.running();
+    running.program = env::current_exe().unwrap();
+    let error = plan(&mac.ready(), &running);
+    assert!(matches!(error, InstallError::NotInstalled(_)), "{error:?}");
+    running.system = Some(System::LinuxX86_64);
+    let error = plan(&mac.ready(), &running);
+    assert!(matches!(error, InstallError::NotInstalled(_)), "{error:?}");
+    running.program = "/usr/lib/allmediadownloader/allmedia".into();
+    let error = plan(&mac.ready(), &running);
+    assert!(matches!(error, InstallError::PackageManager), "{error:?}");
+    mac.is_untouched();
+}
+
+#[test]
+fn an_app_that_can_not_be_swapped_is_put_back() {
+    let mac = Mac::new("back");
+    let tools = StandIn {
+        old_disk: true,
+        ..mac.tools()
+    };
+    // There is no new one, so the second rename fails.
+    let error = place::swap(&tools, &mac.app()).unwrap_err();
+    assert!(matches!(error, Error::Folder { .. }), "{error:?}");
+    mac.is_untouched();
+
+    // Between the two renames, all there is of the app is beside its place.
+    let aside = mac.0.join("apps").join(format!(".{APP}.update-old"));
+    fs::rename(mac.app(), &aside).unwrap();
+    tidy(&tools, &mac.updates(), Some(&mac.app())).unwrap();
+    assert!(aside.exists());
+}
+
+/// An AppImage in version 0.1.0, and the file of 0.2.0.
+struct Linux(Mac);
+
+impl Linux {
+    const NAME: &str = "All 'my' $(touch gone) \"media\".AppImage";
+
+    fn new(name: &str) -> Self {
+        let linux = Self(Mac::new(name));
+        fs::remove_dir_all(linux.0.app()).unwrap();
+        fs::write(linux.app(), "program 0.1.0").unwrap();
+        let mode = PermissionsExt::from_mode(0o755);
+        fs::set_permissions(linux.app(), mode).unwrap();
+        fs::remove_file(linux.0.updates().join("update-0.2.0-x.dmg")).unwrap();
+        fs::write(linux.file(), "program 0.2.0").unwrap();
+        let mode = PermissionsExt::from_mode(0o600);
+        fs::set_permissions(linux.file(), mode).unwrap();
+        linux
+    }
+
+    fn app(&self) -> PathBuf {
+        self.0.0.join("apps").join(Self::NAME)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.updates().join("update-0.2.0-x.AppImage")
+    }
+
+    /// As if the program ran from a mounted AppImage, `file`.
+    fn running(&self, file: &Path) -> Running {
+        Running {
+            version: "0.1.0".parse().unwrap(),
+            system: Some(System::LinuxX86_64),
+            program: "/tmp/.mount_All/usr/lib/allmedia".into(),
+            appimage: Some(AppImage {
+                file: file.to_owned(),
+                folder: "/tmp/.mount_All".into(),
+            }),
+            programs: None,
+        }
+    }
+
+    fn plan(&self, running: &Running, tools: StandIn) -> Result<Install, InstallError> {
+        let ready = file_as_ready(&self.file(), "0.2.0");
+        Install::plan_with(&ready, running, Arc::new(tools))
+    }
+}
+
+#[test]
+fn an_appimage_is_replaced_and_can_be_run() {
+    let linux = Linux::new("appimage");
+    let app = linux.app();
+    let plan = linux.plan(&linux.running(&app), StandIn::default());
+    let plan = plan.unwrap();
+    assert_eq!(plan.replaces(), Some(&*app));
+    let installed = plan.work().unwrap();
+    assert_eq!(fs::read(&app).unwrap(), b"program 0.2.0");
+    let mode = fs::metadata(&app).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(names(&linux.0.0.join("apps")), [Linux::NAME]);
+    assert_eq!(installed.program, Some(app));
+}
+
+#[test]
+fn an_appimage_that_is_not_ours_is_left_alone() {
+    let linux = Linux::new("not-ours");
+    let link = linux.0.0.join("apps/Link.AppImage");
+    std::os::unix::fs::symlink(linux.app(), &link).unwrap();
+    // A file that every Unix has, and that belongs to root.
+    let foreign = Path::new("/etc/hosts").canonicalize().unwrap();
+    let folder = linux.0.0.join("apps");
+    let relative = Path::new("All.AppImage");
+    let nothing = folder.join("nothing");
+    for file in [&*link, &foreign, &folder, relative, &nothing] {
+        let error = linux.plan(&linux.running(file), StandIn::default());
+        let error = error.unwrap_err();
+        assert!(
+            matches!(&error, InstallError::NotOurs(path) if path == file),
+            "{error:?}"
+        );
+    }
+
+    let allow = |mode| fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o555);
+    let error = linux.plan(&linux.running(&linux.app()), StandIn::default());
+    allow(0o755);
+    let error = error.unwrap_err();
+    assert!(matches!(error, InstallError::NotWritable(_)), "{error:?}");
+    assert_eq!(fs::read(linux.app()).unwrap(), b"program 0.1.0");
+}
+
+/// As far as it goes without Windows: the command line.
+#[test]
+fn on_windows_the_installer_is_started() {
+    let mac = Mac::new("windows");
+    let file = mac.updates().join("update 0.2.0 $(x).msi");
+    fs::write(&file, "an installer").unwrap();
+    let running = Running {
+        version: "0.1.0".parse().unwrap(),
+        system: Some(System::WindowsX86_64),
+        program: mac.0.join("apps/App/allmedia.exe"),
+        appimage: None,
+        programs: Some(mac.0.join("apps")),
+    };
+    let tools = Arc::new(StandIn::default());
+    let ready = file_as_ready(&file, "0.2.0");
+    let plan = Install::plan_with(&ready, &running, tools.clone()).unwrap();
+    assert_eq!(plan.replaces(), None);
+    let installed = plan.work().unwrap();
+    installed.start_again([""; 0]).unwrap();
+
+    let log = tools.log.lock().unwrap().clone();
+    let program = Path::new(r"C:\Windows")
+        .join("System32")
+        .join("msiexec.exe");
+    let expected = [program.into_os_string(), "/i".into(), file.into_os_string()];
+    assert_eq!(log, [expected]);
+}
+
+const CUT_FOLDER: &str = "ALLMEDIA_UPDATE_TEST_CUT_FOLDER";
+const CUT_AT: &str = "ALLMEDIA_UPDATE_TEST_CUT_AT";
+
+const CUTS: [Cut; 8] = [
+    Cut::After(Step::Attached),
+    Cut::After(Step::Checked),
+    Cut::InCopy,
+    Cut::After(Step::Copied),
+    Cut::After(Step::Detached),
+    Cut::After(Step::CopyChecked),
+    Cut::After(Step::Swapped),
+    Cut::After(Step::PutAside),
+];
+
+/// Not a test of its own: the process that is cut off, for the next one.
+#[test]
+fn install_until_cut_off() {
+    let (Some(folder), Ok(at)) = (env::var_os(CUT_FOLDER), env::var(CUT_AT)) else {
+        return;
+    };
+    let (kind, at) = at.split_once(' ').unwrap();
+    // Not dropped, whatever happens: the folder is the other process's.
+    let mac = std::mem::ManuallyDrop::new(Mac(folder.into()));
+    let tools = StandIn {
+        cut: Some(CUTS[at.parse::<usize>().unwrap()]),
+        old_disk: kind == "old-disk",
+        ..mac.tools()
+    };
+    if kind == "appimage" {
+        let linux = std::mem::ManuallyDrop::new(Linux(Mac(mac.0.clone())));
+        let plan = linux.plan(&linux.running(&linux.app()), tools);
+        let _ = plan.unwrap().work();
+    } else {
+        let _ = mac.install(tools);
+    }
+    println!("not cut off");
+}
+
+/// Ends another process at a point of its install, as a crash would.
+fn cut_off(folder: &Path, kind: &str, at: usize) {
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "install::tests::install_until_cut_off"])
+        .arg("--nocapture")
+        .env(CUT_FOLDER, folder)
+        .env(CUT_AT, format!("{kind} {at}"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
+    assert_eq!(signal, Some(9), "{kind} {:?}: {said}", CUTS[at]);
+    assert!(!said.contains("not cut off"), "{kind} {:?}", CUTS[at]);
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_a_whole_app() {
+    for kind in ["new-disk", "old-disk"] {
+        for (at, cut) in CUTS.into_iter().enumerate() {
+            let mac = Mac::new(&format!("cut-{kind}-{at}"));
+            let (old, new) = (content(&mac.app()), content(&mac.theirs()));
+            cut_off(&mac.0, kind, at);
+            let swapped = matches!(cut, Cut::After(Step::Swapped | Step::PutAside));
+            let expected = if swapped { &new } else { &old };
+            assert!(content(&mac.app()) == *expected, "{kind} {cut:?}");
+
+            // The next start.
+            let tools = mac.tools();
+            tidy(&tools, &mac.updates(), Some(&mac.app())).unwrap();
+            assert_eq!(names(&mac.0.join("apps")), [APP], "{kind} {cut:?}");
+            let left = names(&mac.updates());
+            assert_eq!(left, ["update-0.2.0-x.dmg"], "{kind} {cut:?}");
+            assert!(content(&mac.app()) == *expected, "{kind} {cut:?}");
+        }
+    }
+}
+
+/// Without a start in between, too: the user asks again.
+#[test]
+fn an_install_goes_through_after_one_that_was_cut_off() {
+    for (at, cut) in CUTS.into_iter().enumerate() {
+        let mac = Mac::new(&format!("again-{at}"));
+        let new = content(&mac.theirs());
+        cut_off(&mac.0, "new-disk", at);
+        let (installed, _) = mac.install(mac.tools());
+        let _ = installed.unwrap_or_else(|e| panic!("{cut:?}: {e}"));
+        assert!(content(&mac.app()) == new, "{cut:?}");
+    }
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_a_whole_appimage() {
+    for (at, cut) in CUTS.into_iter().enumerate() {
+        let Cut::After(step @ (Step::Copied | Step::CopyChecked | Step::Swapped)) = cut else {
+            continue;
+        };
+        let linux = Linux::new(&format!("cut-appimage-{at}"));
+        cut_off(&linux.0.0, "appimage", at);
+        let version = if step == Step::Swapped { "0.2" } else { "0.1" };
+        let expected = format!("program {version}.0");
+        assert_eq!(fs::read_to_string(linux.app()).unwrap(), expected);
+        tidy(&StandIn::default(), &linux.0.updates(), Some(&linux.app())).unwrap();
+        assert_eq!(names(&linux.0.0.join("apps")), [Linux::NAME], "{cut:?}");
+        assert_eq!(fs::read_to_string(linux.app()).unwrap(), expected);
+    }
+}
