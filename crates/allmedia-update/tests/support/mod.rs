@@ -44,8 +44,13 @@ pub struct Site {
 impl Site {
     /// With a file of `len` bytes, published as version 0.2.0 and number 1.
     pub async fn new(name: &str, len: usize) -> Self {
+        Self::with(name, body(len)).await
+    }
+
+    /// The same with this file.
+    pub async fn with(name: &str, file: Vec<u8>) -> Self {
         let server = serve(ServerConfig::new(1)).await;
-        let file = server.add_body(FILE, body(len), "\"f\"");
+        let file = server.add_body(FILE, file, "\"f\"");
         let site = Self {
             server,
             key: test_key(),
