@@ -22,7 +22,7 @@ use allmedia_media_parity::{
     compare::{About, Allowed, Samples, Side, compare},
     jobs::{self, Job, Known, Wrong},
     probe::{Ffprobe, Kind},
-    sources::Sources,
+    sources::{Made, Sources},
     suite::{self, Cell, Compared, Row},
 };
 
@@ -302,7 +302,7 @@ fn a_file_that_begins_with_nothing_is_found() {
 
 #[test]
 fn a_picture_that_is_turned_is_found() {
-    found(Damage::Turned, "the picture: rotation ");
+    found(Damage::Turned, "the picture: displaymatrix ");
 
     // And one that is turned no more. The two fixtures differ in that alone.
     let Some((_, probe)) = tools() else {
@@ -316,8 +316,34 @@ fn a_picture_that_is_turned_is_found() {
     let found = compare(sides.0, sides.1, Samples::Same).expect("compared");
     assert_eq!(
         found.to_string(),
-        "the picture: rotation none in it, 90 in the other"
+        "the picture: displaymatrix none in it, 0 -65536 0 65536 0 0 0 0 1073741824 in the other"
     );
+}
+
+/// A picture that is mirrored and turned stands at the same angle as one that
+/// is turned alone.
+#[test]
+fn a_picture_that_is_mirrored_is_not_taken_for_a_turned_one() {
+    let Some((program, probe)) = tools() else {
+        return;
+    };
+    let folder = Folder::new("mirrored");
+    let sources = Sources::prepare(folder.0.join("sources"), Some(&program)).expect("prepared");
+    let needs = [Made::Mirrored, Made::Transposed];
+    if let Some(reason) = sources.missing(&needs) {
+        println!("not done: {reason}");
+        return;
+    }
+    let names = ["av.mp4", "rotated.mp4", "mirrored.mp4", "transposed.mp4"];
+    let all = names.map(|name| probe.read(&sources.file(name)).expect("read"));
+    for (n, one) in all.iter().enumerate() {
+        for (m, other) in all.iter().enumerate() {
+            let (one, other) = (Side::new("one", one), Side::new("other", other));
+            let found = compare(one, other, Samples::Same).expect("compared");
+            let differs = found.differences.iter().any(|d| d.about == About::Looks);
+            assert_eq!(differs, n != m, "{} and {}: {found}", names[n], names[m]);
+        }
+    }
 }
 
 /// Only ffmpeg puts subtitles into a file, so these are held against the
@@ -499,6 +525,10 @@ fn settings_repeated_in_the_samples_may_be_there_or_not() {
     };
     let folder = Folder::new("settings");
     let sources = Sources::prepare(folder.0.join("sources"), Some(&program)).expect("prepared");
+    if let Some(reason) = sources.missing(&[Made::Ts]) {
+        println!("not done: {reason}");
+        return;
+    }
     let (with, without) = (folder.0.join("with.mp4"), folder.0.join("without.mp4"));
     let piece = sources.file("piece0.ts");
     ffmpeg(&program, &["-i", "IN", "-c", "copy"], &piece, &with);
