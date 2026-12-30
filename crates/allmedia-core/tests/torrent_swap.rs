@@ -217,6 +217,52 @@ async fn one_that_has_got_it_gives_it_on_when_the_first_is_gone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_that_have_a_part_each_give_each_other_the_rest() {
+    let dir = temp_dir("swap-parts");
+    let tracker = Swarm::new().await;
+    let names = [("a", 150_001), ("b", 90_003), ("c", 222_222)];
+    let torrent = Torrent::new("Parts", &names, &[&tracker.link]);
+    let first = tracker.seeder(&dir, &torrent).await;
+    let start = async |name: &str, chosen: &[usize]| {
+        let config = torrent_config(&dir.join(name));
+        let folder = config.download_dir.clone();
+        let core = Core::spawn(config).await.unwrap();
+        let id = asked(&core, AddRequest::torrent(torrent.bytes())).await;
+        core.choose(id, files(chosen)).await.unwrap();
+        completed(&core, id).await;
+        assert_eq!(torrent.found_in_part(&folder), chosen);
+        (folder, core, id)
+    };
+    let (left_folder, left, on_left) = start("left", &[0, 1]).await;
+    let (right_folder, right, on_right) = start("right", &[1, 2]).await;
+    first.core.shutdown().await.unwrap();
+    let left_before = sent_by(&left, on_left).await;
+    let right_before = sent_by(&right, on_right).await;
+
+    // Each wants what only the other has now.
+    let want = |file| vec![(file, FilePriority::Normal)];
+    left.set_files(on_left, want(2)).await.unwrap();
+    right.set_files(on_right, want(0)).await.unwrap();
+    completed(&left, on_left).await;
+    completed(&right, on_right).await;
+    for folder in [&left_folder, &right_folder] {
+        assert_eq!(torrent.found_in(folder), [0, 1, 2]);
+    }
+
+    // The pieces at the ends came with the file in the middle. Nothing has
+    // gone over that was there.
+    let piece = PIECE as u64;
+    let to_right = 150_001 / piece * piece;
+    let to_left = torrent.length() - 240_004_u64.div_ceil(piece) * piece;
+    let sent = sent_by(&left, on_left).await - left_before;
+    assert_eq!(sent, to_right);
+    let sent = sent_by(&right, on_right).await - right_before;
+    assert_eq!(sent, to_left);
+    left.shutdown().await.unwrap();
+    right.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_was_left_out_reaches_the_next_one_when_it_is_taken_later() {
     let dir = temp_dir("swap-later");
     let tracker = Swarm::new().await;
