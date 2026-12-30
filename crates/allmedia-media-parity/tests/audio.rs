@@ -241,7 +241,8 @@ fn an_m4a_of_apples_encoder_is_as_long_as_what_went_into_it() {
     }
 }
 
-/// A copy of such a file plays the same, by ffmpeg and by Apple's own reader.
+/// A copy of such a file plays the same, by ffmpeg and by Apple's own reader, and
+/// so does a copy of the copy. The same goes for one that ffmpeg made.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_copied_m4a_of_apples_encoder_plays_as_long() {
@@ -263,15 +264,31 @@ fn a_copied_m4a_of_apples_encoder_plays_as_long() {
         .output()
         .expect("run afconvert");
     assert!(done.status.success(), "{done:?}");
-    let out = bench.path("out.m4a");
-    let op = MediaOp::Remux {
-        input: Input::new(&file, aac(Container::M4a)),
-        out: Output::new(&out, Container::M4a),
-    };
-    block_on(CutlassBackend::new().run(op, &NoProgress, CancelToken::new())).expect("copied");
-    println!("{}", told(&file));
-    assert_eq!(told(&out), told(&file));
-    assert_eq!(bench.decode(&out).len(), bench.decode(&file).len());
+    let edited = bench.sound(&[TONES, OTHER], 44_100, "-c:a aac", "edited.m4a");
+    for (file, from) in [(file, "note"), (edited, "edit")] {
+        println!("{from}: {}", told(&file));
+        let mut last = file.clone();
+        for (number, container) in [
+            Container::M4a,
+            Container::Mp4,
+            Container::Mp4,
+            Container::M4a,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = bench.path(&format!("{from}-{number}.{}", container.extension()));
+            let op = MediaOp::Remux {
+                input: Input::new(&last, aac(Container::M4a)),
+                out: Output::new(&out, container),
+            };
+            let backend = CutlassBackend::new();
+            block_on(backend.run(op, &NoProgress, CancelToken::new())).expect("copied");
+            assert_eq!(told(&out), told(&file), "{from}, copy {number}");
+            assert_eq!(bench.decode(&out).len(), bench.decode(&file).len());
+            last = out;
+        }
+    }
 }
 
 /// What a run by the router comes to, and if the input is not fit for the

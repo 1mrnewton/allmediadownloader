@@ -128,8 +128,9 @@ the decoder. A file on which it gives a warning fails.
   noise, and 5 dB with noise alone; and nowhere is it more than 3 dB worse than
   what ffmpeg's encoder does with the same. Seen with ffmpeg 8.1.1: 33 to 39 dB
   (ffmpeg 29 to 34), and 6 to 12 dB with noise (ffmpeg 4 to 12).
-- **A copied M4A of Apple's encoder** has as many samples to play as before, by
-  ffmpeg and by `afinfo`. On a Mac only.
+- **A copied M4A** of Apple's encoder or of ffmpeg's has as many samples to play
+  as before, by ffmpeg and by `afinfo`, and so does a copy of the copy, M4A or
+  MP4. On a Mac only.
 - **What Cutlass refuses on looking at the file** (5.1 for MP3, AAC Main,
   HE-AAC) leaves no file and is then done by ffmpeg. HE-AAC is made with Apple's
   encoder and left out where there is none.

@@ -410,17 +410,20 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             Vec::new(),
         )
     })?;
-    let is_alone = shapes.len() == 1;
+    // In an MP4 Apple's reader does not take from it where the sound ends.
+    let is_noted = shapes.len() == 1 && job.out.container == Container::M4a;
     let mut additions = Vec::new();
     for (track, cuts) in tracks(&readings).zip(edits) {
-        if let Some(note) = track.whole().filter(|_| is_alone) {
+        if let Some(note) = track.whole().filter(|_| is_noted) {
             additions.push(Addition::Movie(gapless::note(note)));
             continue;
         }
         if cuts.is_empty() {
             continue;
         }
-        if track.gapless.is_some() {
+        // All sound here is AAC, whose first samples are no part of it.
+        let is_sound = track.wrote.kind() == StreamKind::Audio;
+        if is_sound && cuts.iter().any(|cut| cut.media_time > Some(0)) {
             let samples = u32::try_from(track.samples).unwrap_or(u32::MAX);
             additions.push(Addition::Table(track.to, gapless::roll(samples)));
         }

@@ -163,12 +163,15 @@ distance.
 **What is played of the sound.** An AAC encoder starts with about 2000 samples
 that are not part of it and fills up its last frame. Most files say in an edit
 what is played. Apple's encoder says it in a note among the tags (`iTunSMPB`)
-and writes no edit. In a copy with that sound alone the note is written again as
+and writes no edit. In an M4A with that sound alone the note is written again as
 it was, still with no edit, so every player does with it what it did with the
-input. Next to a picture it becomes an edit, and the samples are marked as
-needing the one before them (a group of the kind `roll`), without which Apple's
-decoder leaves out 2112 samples more (`src/gapless.rs`). In Matroska it is
-`CodecDelay` and `DiscardPadding`.
+input. In an MP4 it becomes an edit, because Apple's reader does not take from a
+note there where the sound ends. Wherever an edit leaves out the start of the
+sound, also one of the input, the samples are marked as needing the one before
+them (a group of the kind `roll`). Without that Apple's reader leaves out 2112
+samples whatever the edit says, and plays the filling (`src/gapless.rs`; seen
+with `afinfo` and `afconvert`). In Matroska it is `CodecDelay` and
+`DiscardPadding`.
 
 **Picture and sound that were shown together in an input are shown together
 in the output**, within one frame or one packet of sound, however many

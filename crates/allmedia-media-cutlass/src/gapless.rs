@@ -7,17 +7,19 @@
 //! name `iTunSMPB`. Cutlass reads it, for the only sound of a file, and writes
 //! an edit in its place.
 //!
-//! **Sound on its own gets the same note again**, and no edit. Then every
-//! player does with the copy what it does with the original. With an edit
-//! ffmpeg does so as well, but Apple's `AudioFile` does not take from it where
-//! the sound ends, and plays the filling.
+//! **Sound on its own in an M4A gets the same note again**, and no edit. Then
+//! every player does with the copy what it does with the original.
 //!
-//! **Beside a picture it is an edit.** Players that know the note go by it to
-//! leave out samples, and not all of them then move the rest up to where the
-//! picture starts. An edit alone is not enough for Apple's decoder: it leaves
-//! out 2112 samples by itself, of what the edit has left. It does not where the
-//! track says of its samples that each needs the one before it to be decoded,
-//! in a group of the kind `roll`.
+//! **In an MP4 it is an edit**, alone or beside a picture. Apple's reader takes
+//! from a note in an MP4 where the sound starts and not where it ends, and plays
+//! the filling. And players that know the note go by it to leave out samples,
+//! and not all of them then move the rest up to where a picture starts.
+//!
+//! **An edit alone is not enough** for Apple's reader, wherever it comes from: it
+//! leaves out 2112 samples by itself, whatever the edit says, and plays the
+//! filling. It goes by the edit where the track says of its samples that each
+//! needs the one before it to be decoded, in a group of the kind `roll`. So sound
+//! whose edit leaves out its start always has one ([`roll`]).
 
 use cutlass_isobmff::Gapless;
 

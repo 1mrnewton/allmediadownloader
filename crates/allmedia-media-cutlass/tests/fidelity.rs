@@ -453,19 +453,19 @@ fn sound_with_a_note_is_played_as_it_was() {
     };
     assert_eq!((note(&input), origin.edits.len()), (Some(wanted), 0));
 
-    // On its own it has the same note again, and a copy of the copy too.
+    // On its own in an M4A it has the same note again, and a copy of the copy too.
     let mut from = input.clone();
-    for (name, container) in [
-        ("first.m4a", Container::M4a),
-        ("second.m4a", Container::M4a),
-        ("third.mp4", MP4),
-    ] {
+    let copy = |from: &Path, name: &str, container| {
         let out = dir.join(name);
         support::run(MediaOp::Remux {
-            input: Input::new(&from, vec![aac(Container::M4a)]),
+            input: Input::new(from, vec![aac(Container::M4a)]),
             out: Output::new(&out, container),
         })
         .unwrap_or_else(|error| panic!("{name}: {error}"));
+        out
+    };
+    for name in ["first.m4a", "second.m4a"] {
+        let out = copy(&from, name, Container::M4a);
         assert_eq!(note(&out), Some(wanted), "{name}");
         let got = read(&out).expect("read back");
         assert_eq!(got.audio().edits, [], "{name}");
@@ -473,8 +473,35 @@ fn sound_with_a_note_is_played_as_it_was() {
         from = out;
     }
 
-    // Beside a picture it is an edit, and the track says that its samples need
-    // those before them.
+    // In an MP4 it is an edit, and the track says that its samples need those
+    // before them. A copy of that has both as well, whatever it is.
+    let is_an_edit = |out: &Path| {
+        assert_eq!(note(out), None, "{}", out.display());
+        let got = read(out).expect("read back");
+        let sound = got.audio();
+        assert_eq!(sound.samples, origin.samples, "{}", out.display());
+        let ticks = u64::from(got.movie_timescale / sound.timescale);
+        let edit = Edit {
+            segment_duration: 32_000 * ticks,
+            media_time: Some(2112),
+            media_rate: 1 << 16,
+        };
+        assert_eq!(sound.edits, [edit], "{}", out.display());
+        let bytes = fs::read(out).expect("read");
+        let groups = inside(&bytes, b"sbgp").expect("groups");
+        let count = u32::try_from(origin.samples.len()).expect("few");
+        let run = [&b"\0\0\0\0roll\0\0\0\x01"[..], &count.to_be_bytes()];
+        assert!(
+            bytes[groups..].starts_with(&run.concat()),
+            "{}",
+            out.display()
+        );
+    };
+    let alone = copy(&input, "alone.mp4", MP4);
+    is_an_edit(&alone);
+    is_an_edit(&copy(&alone, "again.mp4", MP4));
+    is_an_edit(&copy(&alone, "again.m4a", Container::M4a));
+
     let out = dir.join("both.mp4");
     support::run(MediaOp::Merge {
         video: Input::new(fixture("h264.mp4"), vec![h264(MP4)]),
@@ -483,22 +510,7 @@ fn sound_with_a_note_is_played_as_it_was() {
         out: Output::new(&out, MP4),
     })
     .expect("merged");
-    assert_eq!(note(&out), None);
-    let got = read(&out).expect("read back");
-    let sound = got.audio();
-    assert_eq!(sound.samples, origin.samples);
-    let ticks = u64::from(got.movie_timescale / sound.timescale);
-    let edit = Edit {
-        segment_duration: 32_000 * ticks,
-        media_time: Some(2112),
-        media_rate: 1 << 16,
-    };
-    assert_eq!(sound.edits, [edit]);
-    let bytes = fs::read(&out).expect("read");
-    let groups = inside(&bytes, b"sbgp").expect("groups");
-    let count = u32::try_from(origin.samples.len()).expect("few");
-    let run = [&b"\0\0\0\0roll\0\0\0\x01"[..], &count.to_be_bytes()];
-    assert!(bytes[groups..].starts_with(&run.concat()));
+    is_an_edit(&out);
 
     // Matroska has its own words for it.
     let out = dir.join("out.mkv");
