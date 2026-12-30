@@ -426,3 +426,48 @@ fn pictures_at_any_times_stay_with_sound_in_long_packets() {
         Some(format!("{name}: {}", wrong(&name, &clips)?))
     });
 }
+
+/// Takes the sound out of a clip for these stretches of time, in seconds by its
+/// clock.
+fn without(whole: Pieces, packed: usize, holes: &[(f64, f64)]) -> Clip {
+    let ticks = |seconds: f64| (seconds * ts::SECOND as f64) as i64;
+    let is_there = |time: i64| {
+        let is_in = |(from, to): &(f64, f64)| (ticks(*from)..ticks(*to)).contains(&time);
+        !holes.iter().any(is_in)
+    };
+    let mut left = whole.clone();
+    left.pack_sound(packed, is_there);
+    let missing = whole.sounds() - left.sounds();
+    Clip {
+        whole,
+        left,
+        missing,
+    }
+}
+
+#[test]
+fn long_packets_of_sound_stay_on_their_side_of_a_long_hole() {
+    let cases: Vec<u64> = (0..1600).collect();
+    none_wrong(&cases, |number| {
+        let mut random = Random(0xB5A5_1234_9E37 ^ (number + 1) << 21);
+        let fixture = FIXTURES[*number as usize % 3];
+        let length = 36.0 + random.seconds(78.0);
+        let rate = random.one_of(&[1.0, 0.1, 0.1, 0.1]);
+        let clock = 1.4 + random.seconds(4000.0);
+        let is_early = random.next(2) == 0;
+        let whole = paced(fixture, rate, length, f64::MAX, clock, is_early);
+        let mut at = clock + random.seconds(length / 2.0);
+        let holes = (0..1 + random.next(3)).map(|_| {
+            let hole = (at, at + random.one_of(&[1.0, 10.0]) + random.seconds(30.0));
+            at = hole.1 + random.seconds(20.0);
+            hole
+        });
+        let holes: Vec<(f64, f64)> = holes.collect();
+        let clip = without(whole, 8 + random.next(1800) as usize, &holes);
+        if clip.left.sounds() == 0 {
+            return None;
+        }
+        let name = format!("long-packets-{number}");
+        Some(format!("{name}: {}", wrong(&name, &[clip])?))
+    });
+}

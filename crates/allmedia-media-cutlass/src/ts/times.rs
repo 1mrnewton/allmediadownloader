@@ -1366,6 +1366,13 @@ impl Times {
         let is_led = leads(around.time);
         // Nor is a picture that is where the sound is taken away from that.
         let is_beside = self.which == Which::Picture && !is_told && is_with_other(around.time);
+        // In a long piece almost any bit that is worth much leads to somewhere
+        // among the times of the other stream. That explains nothing when this
+        // time is no worse: between its neighbours, and not far from those.
+        let is_out = !bounds.has(around.time)
+            || !line.covers(other, around.sign.file, |other| {
+                other.has(around.time, MINUTE)
+            });
         let flipped = (0..33).filter_map(|bit| {
             let worth = 1_i64 << bit;
             let time = around.time ^ (1 << bit);
@@ -1374,7 +1381,7 @@ impl Times {
             // place by chance.
             let is_due = is_told
                 || off <= (worth / SHARE).max(SAME)
-                || (worth > NEAR && is_with_other(time));
+                || (worth > NEAR && is_out && is_with_other(time));
             let is_apart = (is_led && !leads(time)) || (is_beside && !is_with_other(time));
             (bounds.has(time) && is_due && !is_apart).then_some((off, time))
         });
