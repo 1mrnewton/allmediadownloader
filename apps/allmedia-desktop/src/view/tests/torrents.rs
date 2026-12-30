@@ -23,7 +23,7 @@ const PIECE: usize = 32 * KIB;
 const OVER_THE_LIST: Point<Pixels> = point(px(660.), px(360.));
 
 /// A torrent and what is in it.
-struct Torrent {
+pub(super) struct Torrent {
     metainfo: Metainfo,
     /// Below the folder it is saved to.
     files: Vec<(PathBuf, Vec<u8>)>,
@@ -64,7 +64,7 @@ impl Torrent {
     }
 
     /// Three files, none of which begins or ends where a piece does.
-    fn three(name: &str) -> Self {
+    pub(super) fn three(name: &str) -> Self {
         let files = [
             ("a.bin", 300 * KIB + 1),
             ("b.bin", 200 * KIB + 7),
@@ -73,7 +73,7 @@ impl Torrent {
         Self::new(name, &files)
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         self.metainfo.to_bytes()
     }
 
@@ -232,7 +232,7 @@ impl Screen<'_> {
         self.drag(FileDropEvent::Submit { position });
     }
 
-    fn drop_files(&mut self, files: &[PathBuf]) {
+    pub(super) fn drop_files(&mut self, files: &[PathBuf]) {
         self.drag_files(files);
         self.let_go();
     }
@@ -258,7 +258,7 @@ impl Screen<'_> {
     }
 
     /// The torrent sheet, which somebody has had the time to see.
-    fn until_files(&mut self) -> Entity<TorrentSheet> {
+    pub(super) fn until_files(&mut self) -> Entity<TorrentSheet> {
         self.until("the sheet", |view| view.choosing.torrent_sheet().is_some());
         let sheet = self.read(|view| view.choosing.torrent_sheet().unwrap());
         self.has_seen(&sheet);
@@ -344,7 +344,7 @@ fn a_magnet_link_asks_for_its_files_and_the_ticked_ones_arrive(cx: &mut TestAppC
 }
 
 /// Writes this into the test's folder.
-fn write(screen: &Screen, name: &str, bytes: &[u8]) -> PathBuf {
+pub(super) fn write(screen: &Screen, name: &str, bytes: &[u8]) -> PathBuf {
     let path = screen.folders.0.data.join(name);
     fs::write(&path, bytes).unwrap();
     path
@@ -880,7 +880,7 @@ fn a_magnet_link_that_names_no_torrent_is_refused_in_the_link_field(cx: &mut Tes
 
 /// The app goes on when the window of this screen is closed, and nothing here
 /// ends it.
-fn goes_on(screen: &mut Screen) {
+pub(super) fn goes_on(screen: &mut Screen) {
     screen.app(|cx| cx.set_global(ThemeChoice::Dark));
     screen.keep(|_| panic!("the app has something to do"));
 }

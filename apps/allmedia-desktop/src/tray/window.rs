@@ -82,7 +82,7 @@ pub(crate) fn close_soon(cx: &mut App) {
     .detach();
 }
 
-fn close(cx: &mut App) {
+pub(crate) fn close(cx: &mut App) {
     let Some(keeper) = cx.try_global::<Keeper>() else {
         return;
     };

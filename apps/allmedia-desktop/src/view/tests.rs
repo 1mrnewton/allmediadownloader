@@ -15,6 +15,7 @@ use tokio::runtime::Runtime;
 
 use super::{model::Area, *};
 mod choosing;
+mod closed;
 mod copied;
 mod crashed;
 mod details;

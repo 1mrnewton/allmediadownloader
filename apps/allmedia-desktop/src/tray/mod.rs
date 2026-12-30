@@ -21,6 +21,8 @@ use allmedia_tray::{Events, LimitChoice, Panel, Tray, TrayEvent, TrayState};
 use gpui::{App, BorrowAppContext, Entity, Global, Subscription, Task, Window, WindowHandle};
 use tracing::info;
 
+#[cfg(test)]
+pub(crate) use self::window::close;
 use self::{notice::Notice, window::Place};
 pub(crate) use self::{
     state::{Download, has_work, state},
