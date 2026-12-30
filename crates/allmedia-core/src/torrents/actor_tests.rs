@@ -79,9 +79,13 @@ const GENERATION: u64 = 1000;
 
 impl Stage {
     async fn new(name: &str) -> Self {
+        Self::with(name, Registry::new()).await
+    }
+
+    async fn with(name: &str, extractors: Registry) -> Self {
         let dir = TestDir::new(name);
         let mut config = config(&dir);
-        config.extractors = Registry::new();
+        config.extractors = extractors;
         let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
         let (sender, events) = broadcast::channel(1024);
         let mut actor = Actor::load(config.clone(), sender).await.unwrap();
@@ -184,6 +188,38 @@ impl Stage {
             ..Last::default()
         };
         self.tell(Step::Ended(end, last)).await;
+    }
+
+    /// Hears that the files of a torrent that was removed have gone.
+    async fn gone(&mut self) {
+        let gone = async {
+            loop {
+                let news = self.actor.irx.recv().await.unwrap();
+                let is_it = matches!(news, Internal::Torrent(Event::Gone(_)));
+                self.actor.internal(news).await;
+                if is_it {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(LONG, gone).await.unwrap();
+    }
+
+    /// The torrent is complete and does not run, and somebody has changed one
+    /// of its files.
+    async fn at_rest(&mut self) -> PathBuf {
+        self.actor.pause(self.id).await.unwrap();
+        self.complete().await;
+        self.end(End::Stopped).await;
+        assert!(!self.actor.has_live_torrents());
+        let dest = self.config.download_dir.join("Test");
+        let changed = dest.join("a");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(&changed, b"mine").unwrap();
+        self.actor.jobs.get_mut(&self.id).unwrap().rec.dest = Some(dest);
+        let torrent = self.actor.torrent_mut(self.id).unwrap();
+        torrent.origins.set(0, Origin::Whole);
+        changed
     }
 
     fn entry(&self) -> &Entry {
@@ -297,40 +333,36 @@ async fn a_torrent_is_removed_once() {
     assert_eq!(removed, 1);
 }
 
-/// The look at the files can take longer than the actor waits, and so it can't
-/// be the one to say which file stays.
+/// The look at the files can take long, and the actor does not wait for it. So
+/// it can't be the one to say which file stays.
 #[tokio::test]
 async fn who_removes_a_torrent_that_does_not_run_hears_from_the_one_who_looks() {
     let mut stage = Stage::new("removed-at-rest").await;
     let id = stage.id;
     let (reply, _hears) = oneshot::channel();
     // It runs, and is only told to stop.
-    let reply = stage.actor.answer_when_gone(id, true, reply).unwrap();
-    stage.actor.pause(id).await.unwrap();
-    stage.complete().await;
-    stage.end(End::Stopped).await;
-    assert!(!stage.actor.has_live_torrents());
-    // Nothing is deleted, so nothing is left either.
-    let reply = stage.actor.answer_when_gone(id, false, reply);
-    assert!(reply.is_some());
-
-    let dest = stage.config.download_dir.join("Test");
-    let changed = dest.join("a");
-    std::fs::create_dir_all(&dest).unwrap();
-    std::fs::write(&changed, b"mine").unwrap();
-    stage.actor.jobs.get_mut(&id).unwrap().rec.dest = Some(dest);
-    let torrent = stage.actor.torrent_mut(id).unwrap();
-    torrent.origins.set(0, Origin::Whole);
-    let (reply, answer) = oneshot::channel();
+    assert!(stage.actor.answer_when_gone(id, true, reply).is_some());
+    let changed = stage.at_rest().await;
+    let (reply, mut answer) = oneshot::channel();
     assert!(stage.actor.answer_when_gone(id, true, reply).is_none());
+    let removals = stage.actor.torrents.hub.kept.removals.clone();
+    let held = removals.clone().lock_owned().await;
     stage.actor.remove(id, true).await.unwrap();
+    // Gone for everybody but the actor.
+    assert!(answer.try_recv().is_err());
+    assert!(stage.actor.views().is_empty());
+    assert!(stage.actor.has_live_torrents());
+    // There is nobody to answer for one that is on its way.
+    let (reply, _hears) = oneshot::channel();
+    assert!(stage.actor.answer_when_gone(id, true, reply).is_some());
+    drop(held);
     let left = answer.await.unwrap().unwrap().left;
     assert_eq!(left, Some(changed.clone()));
     assert!(changed.exists());
-
-    // There is nobody to answer for one that has gone.
-    let (reply, _hears) = oneshot::channel();
-    assert!(stage.actor.answer_when_gone(id, true, reply).is_some());
+    stage.gone().await;
+    assert!(!stage.actor.jobs.contains_key(&id));
+    assert!(!stage.actor.has_live_torrents());
+    assert_eq!(*removals.lock().await, 1);
 }
 
 #[tokio::test]
@@ -344,10 +376,136 @@ async fn one_that_is_added_again_waits_until_the_first_has_gone() {
     let is_running = |stage: &Stage| stage.actor.jobs[&second].run.is_some();
     assert!(!is_running(&stage));
     assert_eq!(stage.actor.jobs[&second].rec.state, JobState::Queued);
+    // It has closed its files, and now they are looked at.
     stage.end(End::Stopped).await;
+    stage.actor.schedule().await;
+    assert!(!is_running(&stage));
+    stage.gone().await;
     assert!(!stage.actor.jobs.contains_key(&first));
     assert!(is_running(&stage));
     stage.actor.stop_torrents();
+}
+
+/// The state of a job, once it is told.
+async fn until(events: &mut broadcast::Receiver<CoreEvent>, id: JobId, state: JobState) {
+    let told = async {
+        loop {
+            match events.recv().await {
+                Ok(CoreEvent::Changed(job)) if job.id == id => {
+                    assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+                    if job.state == state {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => panic!("it has ended"),
+                _ => {}
+            }
+        }
+    };
+    let told = tokio::time::timeout(LONG, told).await;
+    told.unwrap_or_else(|_| panic!("it is not {state:?}"));
+}
+
+/// Asks a core for something, and waits for the answer.
+async fn ask<T>(
+    commands: &mpsc::UnboundedSender<Command>,
+    command: impl FnOnce(oneshot::Sender<T>) -> Command,
+) -> T {
+    let (reply, answer) = oneshot::channel();
+    assert!(commands.send(command(reply)).is_ok());
+    let answer = tokio::time::timeout(LONG, answer).await;
+    answer.expect("an answer").expect("the core is there")
+}
+
+#[tokio::test]
+async fn nobody_waits_while_the_files_of_a_torrent_are_removed() {
+    let extractors = CoreConfig::new(PathBuf::new()).extractors;
+    let mut stage = Stage::with("removed-beside", extractors).await;
+    let changed = stage.at_rest().await;
+    let Stage {
+        actor,
+        mut events,
+        id,
+        dir: _dir,
+        ..
+    } = stage;
+    let removals = actor.torrents.hub.kept.removals.clone();
+    let held = removals.clone().lock_owned().await;
+    let (commands, received) = mpsc::unbounded_channel();
+    let running = tokio::spawn(actor.run(received));
+    let (reply, mut removed) = oneshot::channel();
+    let remove = Command::Remove {
+        id,
+        delete_files: true,
+        reply,
+    };
+    assert!(commands.send(remove).is_ok());
+
+    // A download starts and ends, and one that has nobody to get it from is
+    // paused.
+    let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(70_000)).await;
+    let request = AddRequest::new(server.url().to_string());
+    let file = ask(&commands, |r| Command::Add(Box::new(request.into()), r)).await;
+    until(&mut events, file.unwrap(), JobState::Completed).await;
+    let other = TorrentFile::Bytes(torrent(&[("c", 50_000)]).to_bytes().into());
+    let request = AddRequest::torrent(other);
+    let other = ask(&commands, |r| Command::Add(Box::new(request.into()), r)).await;
+    let other = other.unwrap();
+    until(&mut events, other, JobState::Downloading).await;
+    let paused = ask(&commands, |r| Command::Pause(other, r)).await;
+    paused.unwrap();
+    until(&mut events, other, JobState::Paused).await;
+
+    assert!(removed.try_recv().is_err(), "it was held up");
+    assert_eq!(*held, 0);
+    drop(held);
+    let left = removed.await.unwrap().unwrap().left;
+    assert_eq!(left, Some(changed));
+    ask(&commands, Command::Shutdown).await.unwrap();
+    running.await.unwrap();
+}
+
+/// It ends when the files have gone. If that takes too long it gives up, and
+/// the job does not come back all the same.
+#[tokio::test]
+async fn a_shutdown_waits_for_the_files_of_a_torrent_that_was_removed() {
+    for gives_up in [false, true] {
+        let mut stage = Stage::new("removed-last").await;
+        let changed = stage.at_rest().await;
+        let kept = stage.actor.torrents.hub.kept.clone();
+        let held = kept.removals.clone().lock_owned().await;
+        stage.actor.grace = match gives_up {
+            true => Duration::ZERO,
+            false => LONG,
+        };
+        stage.actor.remove(stage.id, true).await.unwrap();
+        let Stage {
+            actor,
+            config,
+            id,
+            dir: _dir,
+            ..
+        } = stage;
+        let (commands, received) = mpsc::unbounded_channel();
+        let mut running = tokio::spawn(actor.run(received));
+        let (reply, ended) = oneshot::channel();
+        assert!(commands.send(Command::Shutdown(reply)).is_ok());
+        if gives_up {
+            ended.await.unwrap().unwrap();
+            running.await.unwrap();
+            assert_eq!(*held, 0);
+        } else {
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut running).await;
+            assert!(early.is_err(), "it has ended before the files have gone");
+            drop(held);
+            ended.await.unwrap().unwrap();
+            running.await.unwrap();
+            assert_eq!(*kept.removals.lock().await, 1);
+        }
+        assert!(changed.exists());
+        assert!(Stage::load(&config).await.jobs.is_empty());
+        assert!(kept.metainfo(id).await.is_none());
+    }
 }
 
 #[tokio::test]

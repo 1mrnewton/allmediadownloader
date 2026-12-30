@@ -72,6 +72,8 @@ pub(crate) struct Looked {
 pub(crate) enum Event {
     /// Somebody has looked at the disk for a choice of files.
     Looked(JobId, FileChoice, Result<Looked, Failure>),
+    /// The files of a torrent that was removed have gone, or stay.
+    Gone(JobId),
     /// This port was chosen, and is to be kept.
     Port(u16),
     Run {

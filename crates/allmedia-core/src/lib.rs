@@ -1120,11 +1120,11 @@ impl CoreHandle {
     /// is set.
     ///
     /// A download that runs stops first, and what it has written goes after
-    /// this has returned. For a torrent that is complete or does not run, and
-    /// whose files are to be deleted, this waits until they are: before that
-    /// nobody knows which one stays. That can take a few seconds, or longer if
-    /// a large file has changed and has to be read. The job leaves the list at
-    /// once all the same.
+    /// this has returned. For a torrent that does not run, or is complete and
+    /// its files are to be deleted, this waits until they are dealt with:
+    /// before that nobody knows which one stays. That can take a few seconds,
+    /// or longer if a large file has changed and has to be read. The job leaves
+    /// the list at once all the same, and nothing else waits for it.
     pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<Removed, CoreError> {
         self.ask(|reply| Command::Remove {
             id,

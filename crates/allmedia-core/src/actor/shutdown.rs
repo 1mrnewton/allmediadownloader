@@ -90,7 +90,7 @@ impl Actor {
     /// asked of them holds all the same: a paused one must not start by
     /// itself next time, and a removed one must not come back.
     pub(super) async fn settle_unstopped(&mut self) {
-        self.settle_torrents().await;
+        self.settle_torrents();
         for id in self.order.clone() {
             let Some(entry) = self.jobs.get(&id) else {
                 continue;

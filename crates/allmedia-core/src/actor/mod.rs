@@ -150,7 +150,8 @@ struct Entry {
     /// told so: `release` waits for that, with this for its `is_ours`.
     to_release: Option<bool>,
     /// The user removed this job while it was downloading; the removal
-    /// completes once the download has stopped. `true` = delete files too.
+    /// completes once the download has stopped. That of a torrent completes
+    /// once its files are dealt with. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
     /// The queue position in the last view of this job the UIs were given.

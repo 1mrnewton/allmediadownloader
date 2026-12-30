@@ -58,6 +58,10 @@ pub(crate) struct Kept {
     /// holds the lock holds the next flush up.
     #[cfg(test)]
     pub(crate) file_flushes: Arc<tokio::sync::Mutex<usize>>,
+    /// How often the files of a torrent were removed. Whoever holds this holds
+    /// up the next removal.
+    #[cfg(test)]
+    pub(crate) removals: Arc<tokio::sync::Mutex<usize>>,
 }
 
 #[derive(Debug)]
@@ -79,6 +83,8 @@ impl Kept {
             flushes: Arc::default(),
             #[cfg(test)]
             file_flushes: Arc::default(),
+            #[cfg(test)]
+            removals: Arc::default(),
         }
     }
 
