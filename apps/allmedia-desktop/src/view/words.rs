@@ -148,7 +148,7 @@ pub(super) fn stay_in_folder(count: usize) -> String {
 
 /// The banner over the list while the folder can't be written to.
 pub(super) fn folder_blocked(folder: &str) -> String {
-    format!("Can’t write to {folder}.")
+    format!("Can’t write to {}.", format::middle(folder))
 }
 
 /// The name of the download of `link` as it may be shown. The core names a

@@ -7,13 +7,15 @@
 
 use allmedia_core::{DiskProblem, FailureFacts, FailureKind, Url};
 
+use crate::ui::short_path;
+
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
 
 /// A message fits a failed row at the window's default size.
 const LONGEST: usize = 100;
-/// The most of a host or a folder that leaves room for the sentence.
-const NAME_MAX: usize = 28;
+/// The most of a host that leaves room for the sentence.
+const HOST_MAX: usize = 28;
 
 /// The folder that the file of a failed download was to go to.
 #[derive(Clone, Copy)]
@@ -85,13 +87,15 @@ pub(super) fn sentence(
                 format!("Not enough space on the disk. Free up {space}, then retry.")
             }
             // The settings would change nothing for this one.
-            _ if place.is_kept => format!(
-                "The download stays in {}. Make the folder writable, or add the link again.",
-                short(place.folder)
+            _ if place.is_kept => about_folder(
+                "The download stays in ",
+                place.folder,
+                ". Make the folder writable, or add the link again.",
             ),
-            _ => format!(
-                "Can’t write to {}. Choose another folder in Settings.",
-                short(place.folder)
+            _ => about_folder(
+                "Can’t write to ",
+                place.folder,
+                ". Choose another folder in Settings.",
             ),
         },
         Some(K::Internal) if facts.page_not_understood => {
@@ -185,17 +189,25 @@ fn at_least(bytes: u64) -> String {
     format!("{} MB", bytes.div_ceil(MB))
 }
 
-/// A host or a folder, with its middle left out when it is long. The end of
-/// a host is the part that says whose it is.
-fn short(name: &str) -> String {
-    let count = name.chars().count();
-    if count <= NAME_MAX {
-        return name.to_owned();
+/// A sentence with a folder in it, which is shortened as everywhere in the
+/// window (§3.5).
+fn about_folder(before: &str, folder: &str, after: &str) -> String {
+    let room = LONGEST - before.chars().count() - after.chars().count();
+    let folder = short_path(folder, |text| text.chars().count() <= room);
+    format!("{before}{folder}{after}")
+}
+
+/// A host, with its middle left out when it is long. Its end is the part that
+/// says whose it is.
+fn short(host: &str) -> String {
+    let count = host.chars().count();
+    if count <= HOST_MAX {
+        return host.to_owned();
     }
-    let head = NAME_MAX / 3;
-    let tail = NAME_MAX - head - 1;
-    let start: String = name.chars().take(head).collect();
-    let end: String = name.chars().skip(count - tail).collect();
+    let head = HOST_MAX / 3;
+    let tail = HOST_MAX - head - 1;
+    let start: String = host.chars().take(head).collect();
+    let end: String = host.chars().skip(count - tail).collect();
     format!("{start}…{end}")
 }
 
@@ -484,6 +496,37 @@ mod tests {
         assert_eq!(
             sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
             "The download stays in ~/Downloads. Make the folder writable, or add the link again."
+        );
+    }
+
+    #[test]
+    fn a_folder_is_shortened_as_everywhere() {
+        let facts = disk(DiskProblem::NoPermission);
+        let said = |folder, is_kept| {
+            let place = Place { folder, is_kept };
+            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place)
+        };
+        let long = "a name of a folder that goes on and on";
+        let [in_long, is_long] = [
+            format!("/Volumes/a/{long}/Saved"),
+            format!("/Volumes/a/b/{long}"),
+        ];
+        for (folder, short) in [
+            ("~/Downloads", "~/Downloads"),
+            ("~/dev/app/target/qa9/dl2", "~/…/qa9/dl2"),
+            (r"C:\Users\ama\Videos\Saved", r"C:\…\Videos\Saved"),
+            // Too long even so.
+            (&in_long, "…/Saved"),
+            (&is_long, "a name of a folder that goe…"),
+        ] {
+            let text = said(folder, true);
+            let rest = "Make the folder writable, or add the link again.";
+            assert_eq!(text, format!("The download stays in {short}. {rest}"));
+        }
+        // There is more room in the shorter sentence.
+        assert_eq!(
+            said("/Volumes/Films of 2026/Festivals in Accra/Saved", false),
+            "Can’t write to /Volumes/…/Festivals in Accra/Saved. Choose another folder in Settings."
         );
     }
 
