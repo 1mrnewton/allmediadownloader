@@ -803,7 +803,9 @@ impl Report<'_> {
             pieces_done: self.done,
             pieces_total: self.total,
             bytes,
-            kept: self.kept + listed,
+            // A piece that starts over gives its bytes back a moment before
+            // its line is taken off the list.
+            kept: (self.kept + listed).min(bytes),
             total: estimate.total.map(|total| total.max(bytes)),
             estimated: estimate.estimated,
             active: job.active.load(Ordering::SeqCst),
@@ -823,4 +825,53 @@ async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
         .read_to_end(&mut head)
         .await?;
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use allmedia_net::NetConfig;
+    use url::Url;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_is_kept_is_never_more_than_what_there_is() {
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let link = Url::parse("https://media.example/index.m3u8").expect("a url");
+        let sender = Sender::new(&net, &StreamRequest::new(link)).expect("a valid request");
+        let begun = Partial {
+            bytes: 900,
+            total: 1000,
+            ..Partial::none(7)
+        };
+        let start = Start {
+            pieces: Vec::new(),
+            todo: Vec::new(),
+            complete: 100,
+            parts: HashMap::from([(1, begun)]),
+            sizes: Sizes::new([], None),
+            last_may_be_missing: false,
+        };
+        let job = Job::new(sender, PathBuf::new(), &FetchOptions::default(), start);
+        let seen: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+        let function = ProgressFn::new({
+            let seen = Arc::clone(&seen);
+            move |now| seen.lock().expect("lock").push((now.bytes, now.kept))
+        });
+        let mut report = Report {
+            function: Some(&function),
+            total: 2,
+            done: 1,
+            kept: 100,
+            is_over: false,
+            last: None,
+        };
+        report.send(&job);
+        // It starts over, and its line is still on the list.
+        job.bytes.fetch_sub(900, Ordering::SeqCst);
+        report.send(&job);
+        assert_eq!(*seen.lock().expect("lock"), [(1000, 1000), (100, 100)]);
+    }
 }
