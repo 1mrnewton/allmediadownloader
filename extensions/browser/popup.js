@@ -30,13 +30,29 @@ export async function open(document, api) {
 
   /** Rows whose video is being handed over. */
   const busy = new Set();
+  /** Why the app did not take the video of a row, for as long as that is shown. */
+  const notes = new Map();
+
+  function note(id, { text, time }) {
+    const said = { text };
+    notes.set(id, said);
+    window.setTimeout(() => {
+      // The next click may have brought another one.
+      if (notes.get(id) !== said) return;
+      notes.delete(id);
+      fill();
+    }, time);
+  }
 
   function row({ id, title, facts: known, protected: locked }) {
     const item = make("li");
     const text = make("div", "text");
     const name = make("div", "title", title);
     name.title = title;
-    text.append(name, make("div", "facts", facts(known)));
+    const why = notes.get(id);
+    const line = make("div", why ? "why" : "facts", why ? why.text : facts(known));
+    if (why) line.setAttribute("role", "alert");
+    text.append(name, line);
     if (locked) {
       item.append(text, make("span", "tag", "DRM-protected"));
       return item;
@@ -47,11 +63,14 @@ export async function open(document, api) {
     button.disabled = busy.has(id);
     button.addEventListener("click", async () => {
       busy.add(id);
+      notes.delete(id);
       button.disabled = true;
       const result = await ask({ type: "download", id });
       busy.delete(id);
       button.disabled = false;
-      say(outcome(result));
+      // With several rows only the row itself says which one it is about.
+      if (result?.state === "not_added") note(id, outcome(result));
+      else say(outcome(result));
       await fill();
     });
     item.append(text, button);
@@ -80,7 +99,7 @@ export async function open(document, api) {
   async function fill() {
     const view = await ask({ type: "view" });
     if (!view) return;
-    const now = JSON.stringify([view, [...busy]]);
+    const now = JSON.stringify([view, [...busy], [...notes]]);
     // Only what is new is drawn, so that the focus stays where it is.
     if (now === shown) return;
     shown = now;

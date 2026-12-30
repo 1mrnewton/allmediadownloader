@@ -12,19 +12,23 @@ Not published.
 Each message is a length of 32 bits in the machine's byte order, then that
 many bytes of JSON in UTF-8.
 
-From the extension; of a link only `url` is required:
+From the extension; of a link only `url` is required, and `from` is optional in
+all three:
 
 ```text
-{"v":1,"id":7,"type":"ping"}
-{"v":1,"id":8,"type":"show"}
-{"v":1,"id":9,"type":"add","links":[{"url":"https://…","page_url":"https://…",
- "page_title":"…","file_name":"…","headers":[{"name":"Referer","value":"…"}]}]}
+{"v":1,"id":7,"type":"ping","from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":8,"type":"show","from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":9,"type":"add","links":[{"url":"https://…","kind":"caught",
+ "page_url":"https://…","page_title":"…","file_name":"…",
+ "headers":[{"name":"Referer","value":"…"}]}],
+ "from":{"browser":"edge","version":"0.1.0"}}
 ```
 
 To the extension:
 
 ```text
 {"id":9,"ok":true}
+{"id":9,"ok":true,"left_out":[{"number":2,"message":"Magnet links can’t be downloaded yet."}]}
 {"id":7,"ok":true,"running":true,"version":"0.1.0"}
 {"id":9,"ok":false,"error":"refused","message":"The disk is full."}
 ```
@@ -35,7 +39,7 @@ To the extension:
 |---|---|---|
 | `not_running` | The app does not run and could not be started, was not ready after 15 seconds, hangs, or can't be reached | No |
 | `refused` | The app said no; `message` has its reason | Yes, and did not take it |
-| `bad_request` | Not a message of this contract, another `v`, or a link that breaks a limit of `allmedia-ipc` | No |
+| `bad_request` | Not a message of this contract, another `v`, or not one link within the limits of `allmedia-ipc` | No |
 | `version` | The running app is of a build that this one can't talk to | No |
 | `unknown_outcome` | The request was sent and no answer came | Nobody knows. It is never sent again |
 
@@ -56,15 +60,29 @@ To the extension:
   are dropped without a word, and so is one of these that has no text for its
   `value`: the browser gives a header a `binaryValue` instead if it is not
   UTF-8. A list of headers can go in as the browser gives it.
+- `kind` says how the extension came by a link: `caught`, `chosen` or
+  `download`. The extension's README has what each means. Any other word, and
+  anything that is no word, counts as no kind: then the app goes by what else
+  it knows of the link, as it did before there were kinds.
+- `from` says which browser the extension runs in (`chrome`, `edge`, `firefox`
+  or `other`) and the extension's own version: digits and dots, at most 32 of
+  them. The app keeps it with the time. One that is anything else is dropped
+  whole, and never costs the message. It goes on with a ping as well, if the
+  app runs.
+- `left_out` has the links that the app did not take while it took the others,
+  each by its place in the message, the first being 1, and why. Sending the
+  message again would add the others twice. An app that takes none of the links
+  refuses the message instead.
 - `page_title` and `file_name` only help, and never cost the link. In both,
   half of a surrogate pair (`"\ud83d"`, which JavaScript has where a script cut
   an emoji in two) becomes U+FFFD, and so does a NUL in a title and any control
   character in a name. One that is no text at all is dropped. A page title of
   more than 2 KiB is cut, and so is a file name of more than 1 KiB, which keeps
   its ending (`.zip`, `.tar.gz`).
-- `url` and `page_url` have to be right. A half pair, a control character or
-  more than 16 KiB in one of them is a `bad_request`. So is a header that goes
-  on and has a line break, a NUL or more than 32 KiB in its value.
+- `url` and `page_url` have to be right. A half pair in one of them is a
+  `bad_request`. A control character or more than 16 KiB in one leaves the link
+  out, and so does a header that goes on and has a line break, a NUL or more
+  than 32 KiB in its value. If no link is left, that is a `bad_request` too.
 
 Stdout has nothing but these messages. Errors go to stderr, one line each,
 without a link, title or header in them. The program ends with code 0 when

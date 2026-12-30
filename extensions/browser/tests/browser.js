@@ -8,6 +8,15 @@ import { start } from "../lib/extension.js";
 const ID = "abcdefghijklmnopabcdefghijklmnop";
 const OWN = `chrome-extension://${ID}/`;
 
+const brands = (...names) => ({ userAgentData: { brands: names.map((brand) => ({ brand, version: "120" })) } });
+
+/** What browsers say about themselves. Of Firefox only the user agent does. */
+export const NAVIGATORS = {
+  chrome: brands("Not_A Brand", "Chromium", "Google Chrome"),
+  edge: brands("Not_A Brand", "Chromium", "Microsoft Edge"),
+  firefox: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0" },
+};
+
 class Signal {
   listeners = [];
   addListener(listener) {
@@ -53,22 +62,26 @@ export class Browser {
   incognitoAllowed = false;
   /** Whether the browser is one that knows "extraHeaders". */
   chrome = true;
+  navigator = NAVIGATORS.chrome;
   #requests = 0;
   #clock = Date.now();
 
   /** The app: gets a message, returns the answer, or a string: how the host ended. */
   app = (message) => ({ id: message.id, ok: true, ...(message.type === "ping" ? { running: true, version: "0.1.0" } : {}) });
 
-  constructor({ takeOver } = {}) {
+  constructor({ takeOver, navigator } = {}) {
     if (takeOver) this.local.data.set("settings", JSON.stringify({ takeOver: true }));
+    if (navigator) this.navigator = navigator;
     this.start();
     this.api.runtime.onInstalled.fire({ reason: "install" });
+    /** What was sent because it is new here. Kept apart: tests look at what follows. */
+    this.greeting = this.sent.splice(0);
   }
 
   /** Starts the background script; everything it had in memory is gone. */
   start() {
     this.api = this.#makeApi();
-    start(this.api);
+    start(this.api, this.navigator);
   }
 
   #makeApi() {
@@ -77,7 +90,8 @@ export class Browser {
     return {
       runtime: {
         id: ID,
-        ...signals("onMessage", "onInstalled"),
+        ...signals("onMessage", "onInstalled", "onStartup"),
+        getManifest: () => ({ manifest_version: 3, version: "0.1.0" }),
         getURL: (path) => OWN + path,
         lastError: undefined,
         connectNative(name) {
@@ -263,6 +277,15 @@ export class Browser {
     await this.settle();
   }
 }
+
+/** An app that takes all links but those that `refuses` has a reason against. */
+export const without =
+  (refuses) =>
+  ({ id, type, links }) => {
+    if (type !== "add") return { id, ok: true, running: true };
+    const left_out = links.flatMap(({ url }, index) => (refuses(url) ? [{ number: index + 1, message: refuses(url) }] : []));
+    return { id, ok: true, ...(left_out.length && { left_out }) };
+  };
 
 /** The ways in which a hand-over fails, by the error of the contract. */
 export const FAILURES = {
