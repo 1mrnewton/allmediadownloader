@@ -50,8 +50,8 @@ pub enum InstallError {
     /// The old app was moved aside, and then neither the new one could be put
     /// in its place nor the old one back. There is no app at `app` now; both
     /// are whole at `old` and `new`, under hidden names, and nothing deletes
-    /// them. The user has to rename one of them by hand, so show this. Only on
-    /// a disk that can't exchange two names.
+    /// them as long as that is so. The user has to rename one of them by hand,
+    /// so show this. Only on a disk that can't exchange two names.
     NotPutBack {
         app: PathBuf,
         old: PathBuf,
