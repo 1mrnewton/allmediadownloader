@@ -85,7 +85,7 @@ struct Desk<'a> {
     settings: Settings,
     core: CoreHandle,
     cx: &'a mut TestAppContext,
-    _folders: Folders,
+    folders: Folders,
 }
 
 impl<'a> Desk<'a> {
@@ -107,7 +107,7 @@ impl<'a> Desk<'a> {
             settings: Settings::default(),
             core,
             cx,
-            _folders: folders,
+            folders,
         }
     }
 
@@ -635,15 +635,26 @@ fn role(cx: &mut TestAppContext) {
     for has_counter in [true, false] {
         let mut desk = Desk::new("clip-log", has_counter, cx);
         desk.set(true);
-        for text in SECRETS {
-            desk.copy(text);
-        }
+        let offers = SECRETS.iter().filter(|text| desk.copy(text).is_some());
+        assert!(offers.count() > 1);
         desk.copy(SECRETS[1]);
         desk.update(Watcher::dismiss);
         desk.update(|watcher, cx| watcher.copied_here(SECRETS[1], cx));
         desk.update(|watcher, cx| watcher.pasted_here(SECRETS[1], cx));
         desk.set(false);
         wait_for(desk.core.shutdown(), PATIENCE).unwrap().unwrap();
+        // Not in the list or the settings either.
+        let files = fs::read_dir(&desk.folders.0.data).unwrap();
+        let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+        assert!(files.iter().any(|file| file.ends_with("downloads.sqlite3")));
+        for file in files.iter().filter(|file| file.is_file()) {
+            let held = fs::read(file).unwrap();
+            let word = b"zebrafish";
+            assert!(
+                !held.windows(word.len()).any(|part| part == word),
+                "{file:?}"
+            );
+        }
     }
     tracing::info!("the test is done");
 }
