@@ -778,3 +778,70 @@ async fn measure_a_server_that_hangs_up() {
         }
     }
 }
+
+/// With the waits the apps use: the test takes as long as the server counts.
+#[tokio::test]
+async fn a_server_that_still_counts_the_connection_before_a_pause_is_asked_again() {
+    let dir = TempDir::new("lingers");
+    for connections in [1, 8] {
+        let manners = Manners {
+            cap: 1,
+            held_at: 512 * KIB,
+            ..Manners::default()
+        };
+        let server = Odd::serve(4 * MIB, manners).await;
+        let dest = dir.path(&format!("out-{connections}.bin"));
+        let mut request = request(server.url("/file.bin"), &dest);
+        request.options.connections = connections;
+        request.options.retry_delay = DownloadOptions::default().retry_delay;
+        let handle = engine().start(request.clone());
+        until("some progress", || handle.progress().downloaded > 0).await;
+        // From here on: also the one that the pause closes.
+        server.change(|m| m.linger = Duration::from_secs(2));
+        let (paused, _) = pause(handle).await;
+        let Outcome::Paused(Some(state)) = paused.unwrap() else {
+            panic!("expected a pause that can be resumed");
+        };
+
+        // At once, while the old connection still counts. Then the probe is
+        // over, and counts as well.
+        let before = server.log().len();
+        server.change(|m| m.held_at = usize::MAX);
+        request.resume = Some(state);
+        let ended = engine().start(request).wait().await;
+        assert_complete(ended, &dest, &server.content());
+        let log = server.log();
+        assert_eq!(log[before].status, 403, "it was too early to ask");
+    }
+}
+
+/// How long it takes to say that a link is dead: four requests in three and a
+/// half seconds.
+#[tokio::test]
+async fn a_link_that_is_dead_on_a_resume_is_given_up_after_four_requests() {
+    let server = Odd::serve(4 * MIB, Manners::default()).await;
+    let dir = TempDir::new("dead-on-resume");
+    let dest = dir.path("out.bin");
+    server.change(|m| m.held_at = 64 * KIB);
+    let mut request = request(server.url("/file.bin"), &dest);
+    let handle = engine().start(request.clone());
+    until("some progress", || handle.progress().downloaded > 0).await;
+    let (paused, _) = pause(handle).await;
+    let Outcome::Paused(Some(state)) = paused.unwrap() else {
+        panic!("expected a pause that can be resumed");
+    };
+
+    server.change(|m| m.alive = "/another.bin");
+    let before = server.log().len();
+    request.resume = Some(state);
+    let error = engine().start(request).wait().await.unwrap_err();
+    assert!(
+        matches!(&error, EngineError::Net(e) if e.status().is_some_and(|s| s == 403)),
+        "{error:?}"
+    );
+    let asked = &server.log()[before..];
+    assert_eq!(asked.len(), 4);
+    let took = asked[3].at - asked[0].at;
+    assert!(took >= Duration::from_millis(3500), "{took:?}");
+    assert!(dir.path("out.bin.part").exists(), "it is kept");
+}

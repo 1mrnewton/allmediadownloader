@@ -136,7 +136,7 @@ struct State {
     /// Requests for a part of the file.
     parts: AtomicUsize,
     /// Connections that count for the cap.
-    counted: Arc<AtomicUsize>,
+    counted: AtomicUsize,
 }
 
 /// The file of so many bytes. Every version differs at every offset.
@@ -159,7 +159,7 @@ impl Odd {
             replies: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
             parts: AtomicUsize::new(0),
-            counted: Arc::default(),
+            counted: AtomicUsize::new(0),
         });
         let serving = state.clone();
         tokio::spawn(async move {
@@ -207,18 +207,23 @@ impl Odd {
 }
 
 /// A connection that counts for the cap, until some time after it ended.
-struct Counted(Arc<AtomicUsize>, Duration);
+struct Counted {
+    state: Arc<State>,
+    /// One that is turned away is not counted on.
+    was_let_in: bool,
+}
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        let (counted, linger) = (self.0.clone(), self.1);
-        if linger.is_zero() {
-            counted.fetch_sub(1, Ordering::SeqCst);
+        let state = self.state.clone();
+        let linger = state.manners.borrow().linger;
+        if linger.is_zero() || !self.was_let_in {
+            state.counted.fetch_sub(1, Ordering::SeqCst);
             return;
         }
         tokio::spawn(async move {
             tokio::time::sleep(linger).await;
-            counted.fetch_sub(1, Ordering::SeqCst);
+            state.counted.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -241,7 +246,7 @@ impl Drop for Transfer<'_> {
     }
 }
 
-async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
+async fn handle(mut socket: TcpStream, state: &Arc<State>) -> std::io::Result<()> {
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         if socket.read_buf(&mut request).await? == 0 {
@@ -262,9 +267,10 @@ async fn handle(mut socket: TcpStream, state: &State) -> std::io::Result<()> {
 
     let before = state.counted.fetch_add(1, Ordering::SeqCst);
     let over = manners.cap > 0 && before >= manners.cap;
-    // One that is turned away is not counted on.
-    let linger = if over { Duration::ZERO } else { manners.linger };
-    let _counted = Counted(state.counted.clone(), linger);
+    let _counted = Counted {
+        state: state.clone(),
+        was_let_in: !over,
+    };
 
     let number = state.replies.fetch_add(1, Ordering::SeqCst);
     let etag = match manners.etag {

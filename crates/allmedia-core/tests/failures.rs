@@ -5,6 +5,8 @@
 
 mod support;
 
+use std::sync::atomic::Ordering;
+
 use allmedia_core::{AddRequest, Core, CoreError, CoreHandle, FailureKind, JobId, JobState};
 use allmedia_extract::{
     ExtractError, Extraction,
@@ -272,6 +274,47 @@ async fn a_link_that_works_only_once() {
         }
         other => panic!("{other:?}"),
     }
+    core.shutdown().await.unwrap();
+}
+
+/// The look at the link is the first to ask after a pause, and a server that
+/// allows one connection turns it away while it counts the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_still_counts_the_connection_before_a_pause() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    let gate = server.hold("/file.bin", 300 * KIB as u64);
+    let dir = temp_dir("fail-lingers");
+    let mut cfg = config(&dir);
+    cfg.connections = Some(1);
+    let core = Core::spawn(cfg).await.unwrap();
+    let link = server.url();
+    let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+    server.state.cap_status.store(403, Ordering::SeqCst);
+    server.state.cap_linger_ms.store(2000, Ordering::SeqCst);
+    server.state.max_conns.store(1, Ordering::SeqCst);
+
+    core.pause(id).await.unwrap();
+    wait_for(&core, id, "the pause", |j| j.state == JobState::Paused).await;
+    gate.open();
+    core.resume(id).await.unwrap();
+    wait_for(&core, id, "the file", |j| {
+        assert!(!matches!(j.state, JobState::Failed { .. }), "{:?}", j.state);
+        j.state == JobState::Completed
+    })
+    .await;
+    assert!(server.state.rejected.load(Ordering::SeqCst) > 0);
+    let dest = job(&core, id).await.dest.unwrap();
+    assert!(std::fs::read(dest).unwrap() == *server.body);
+
+    // One that is dead costs four requests, and says what the server said.
+    server.state.max_conns.store(0, Ordering::SeqCst);
+    let before = requests(&server);
+    let dead = server.url_for("/dead.bin");
+    let id = core.add(AddRequest::new(dead.as_str())).await.unwrap();
+    let reason = expect_failure(&core, id, FailureKind::Server).await;
+    assert!(reason.contains("403"), "{reason}");
+    assert_eq!(requests(&server) - before, 4);
     core.shutdown().await.unwrap();
 }
 
