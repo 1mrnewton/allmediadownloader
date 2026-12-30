@@ -212,6 +212,7 @@ pub(crate) fn open<'a>(
                     rate: edit.media_rate,
                 })
                 .collect(),
+            gapless: stream.gapless,
             look,
             wrote,
         });

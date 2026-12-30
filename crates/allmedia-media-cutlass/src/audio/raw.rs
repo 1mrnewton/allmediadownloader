@@ -85,6 +85,7 @@ pub(crate) fn open<'a>(
         tracks: vec![Found {
             params,
             edits: Vec::new(),
+            gapless: None,
             look: None,
             wrote,
         }],

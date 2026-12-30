@@ -5,9 +5,10 @@
 //! An MP3 file is as long as its frames, and has a note for players about what
 //! to leave out at its ends. Three things go into making that right:
 //!
-//! - An MP4 says which part of its sound is played, in an edit list. What an
-//!   encoder put in front to get going is not, and is left out before the
-//!   sound is encoded ([`Window`]).
+//! - An MP4 says which part of its sound is played, in an edit list or, from
+//!   Apple's encoder, in a note (`iTunSMPB`). What an encoder put in front to
+//!   get going is not, and is left out before the sound is encoded
+//!   ([`Window`]).
 //! - A stretch with nothing in it, where a piece of the stream went missing,
 //!   is filled with silence, up to [`LONGEST_HOLE`]. What comes after it
 //!   keeps its time.
@@ -30,6 +31,7 @@ use allmedia_media::MediaError;
 use cutlass_aac::{AacDecoder, AudioConfig};
 use cutlass_decode::{ChannelLayout, CodecError, Pcm};
 use cutlass_encode::{AudioInput, Encoder as _, SideData};
+use cutlass_isobmff::Gapless;
 use cutlass_mp3::{
     ENCODER_DELAY, Mp3Encoder, Mp3EncoderConfig, Mp3Rate,
     header::{FrameHeader, Version, bitrates, classify_rate},
@@ -83,8 +85,7 @@ pub(super) fn look(sound: &Sound<'_>, first: &[Frame]) -> Result<AudioConfig, Me
             settings.sample_rate
         )));
     }
-    let (cuts, _) = sound.cuts();
-    if Window::of(cuts).is_none() {
+    if Window::of(sound).is_none() {
         return Err(sound.unfit(
             "it plays its sound in several cuts or at a changed speed, which is not converted yet",
         ));
@@ -122,19 +123,37 @@ fn nearest(version: Version, asked: u32) -> u32 {
         .unwrap_or(asked)
 }
 
-/// What of a track is played, as its edit list has it.
+/// What of a track is played, as the file has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Window {
     /// The time in the track that is played first.
     start: Option<i64>,
-    /// For how long, in the ticks of the movie. `None` is to the end.
-    lasts: Option<u64>,
+    /// For how long, and in how many ticks a second that is. `None` is to the
+    /// end.
+    lasts: Option<(u64, u32)>,
 }
 
 impl Window {
-    /// `None` when it is more than one stretch, or not at its own speed. That
-    /// a track begins late does not matter when there is nothing else.
-    fn of(cuts: &[Cut]) -> Option<Self> {
+    fn of(sound: &Sound<'_>) -> Option<Self> {
+        let (cuts, movie) = sound.cuts();
+        match sound.gapless() {
+            Some(note) => Some(Self::noted(note, sound.timescale())),
+            None => Self::cut(cuts, movie),
+        }
+    }
+
+    /// By a note, which counts in the ticks of the track.
+    fn noted(note: Gapless, timescale: u32) -> Self {
+        Self {
+            start: i64::try_from(note.priming).ok(),
+            lasts: Some((note.valid, timescale)),
+        }
+    }
+
+    /// By an edit list, whose lengths are in the ticks of the movie. `None`
+    /// when it is more than one stretch, or not at its own speed. That a track
+    /// begins late does not matter when there is nothing else.
+    fn cut(cuts: &[Cut], movie: u32) -> Option<Self> {
         let mut played = cuts.iter().skip_while(|cut| cut.media_time.is_none());
         let first = played.next();
         if played.next().is_some() || first.is_some_and(|cut| cut.rate != NORMAL_RATE) {
@@ -142,7 +161,9 @@ impl Window {
         }
         Some(Self {
             start: first.and_then(|cut| cut.media_time),
-            lasts: first.map(|cut| cut.duration).filter(|lasts| *lasts > 0),
+            lasts: first
+                .filter(|cut| cut.duration > 0)
+                .map(|cut| (cut.duration, movie)),
         })
     }
 }
@@ -212,8 +233,7 @@ impl Converter {
             .and_then(|_| file.set_trim(ENCODER_DELAY, 0))
             .map_err(|error| output(error.to_string()))?;
 
-        let (cuts, movie) = sound.cuts();
-        let window = Window::of(cuts).unwrap_or(Window {
+        let window = Window::of(sound).unwrap_or(Window {
             start: None,
             lasts: None,
         });
@@ -226,8 +246,8 @@ impl Converter {
             )
         });
         let start = u64::try_from(before).unwrap_or(0);
-        let end = window.lasts.map_or(u64::MAX, |lasts| {
-            let lasts = samples(i128::from(lasts), movie, rate);
+        let end = window.lasts.map_or(u64::MAX, |(lasts, clock)| {
+            let lasts = samples(i128::from(lasts), clock, rate);
             start.saturating_add(u64::try_from(lasts).unwrap_or(u64::MAX))
         });
         Ok(Self {
@@ -428,16 +448,27 @@ mod tests {
             rate,
         };
         let window = |start, lasts| Some(Window { start, lasts });
-        assert_eq!(Window::of(&[]), window(None, None));
+        assert_eq!(Window::cut(&[], 600), window(None, None));
         let played = cut(Some(1024), 500, NORMAL_RATE);
-        assert_eq!(Window::of(&[played]), window(Some(1024), Some(500)));
+        assert_eq!(
+            Window::cut(&[played], 600),
+            window(Some(1024), Some((500, 600)))
+        );
         // A length of zero is to the end, and what is empty before it is not
         // sound.
         let open = cut(Some(0), 0, NORMAL_RATE);
         let empty = cut(None, 90, NORMAL_RATE);
-        assert_eq!(Window::of(&[empty, open]), window(Some(0), None));
-        assert_eq!(Window::of(&[played, open]), None);
-        assert_eq!(Window::of(&[cut(Some(0), 9, NORMAL_RATE * 2)]), None);
+        assert_eq!(Window::cut(&[empty, open], 600), window(Some(0), None));
+        assert_eq!(Window::cut(&[played, open], 600), None);
+        assert_eq!(Window::cut(&[cut(Some(0), 9, NORMAL_RATE * 2)], 600), None);
+
+        let note = Gapless {
+            priming: 2112,
+            remainder: 704,
+            valid: 672_000,
+        };
+        let noted = window(Some(2112), Some((672_000, 48_000)));
+        assert_eq!(Some(Window::noted(note, 48_000)), noted);
     }
 
     #[test]

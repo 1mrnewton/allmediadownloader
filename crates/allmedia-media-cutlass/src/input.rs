@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
-use cutlass_isobmff::{Packet, StreamParams};
+use cutlass_isobmff::{Gapless, Packet, StreamParams};
 
 use crate::{
     audio::raw,
@@ -48,6 +48,9 @@ pub(crate) struct Found {
     /// Everything the input says about it. The number is the input's own.
     pub(crate) params: StreamParams,
     pub(crate) edits: Vec<Cut>,
+    /// What an encoder put before and after the sound, where a note of
+    /// Apple's says so in place of an edit.
+    pub(crate) gapless: Option<Gapless>,
     /// How its picture is shown, if that is not as it is stored.
     pub(crate) look: Option<Look>,
     /// What the output is told about the track.

@@ -217,6 +217,23 @@ fn an_mp4_becomes_mp3_of_the_same_length_and_sound() {
 }
 
 #[test]
+fn what_a_note_of_apples_says_is_not_played_is_left_out() {
+    let dir = scratch("audio-note");
+    let file = dir.join("in.m4a");
+    for (rate, channels) in [(44_100, 2), (48_000, 1)] {
+        let samples = rate as usize * 2 + 333;
+        let sound = Aac::of(rate, channels, &tones(rate, channels, samples));
+        sound.m4a_with_note(&file);
+        let op = extract(file.clone(), vec![aac(Container::M4a)], Container::Mp3);
+        let heard = Mp3::read(&run(op).expect("converted").path);
+        assert_eq!(heard.samples(), samples, "{rate} Hz, {channels} channels");
+        // It would not be if it came a few samples early or late.
+        let below = below(&sound.decoded(), &heard.sound);
+        assert!(below > QUIET, "{rate} Hz, {channels} channels: {below:.1}");
+    }
+}
+
+#[test]
 fn a_bitrate_is_the_nearest_that_mp3_has() {
     let dir = scratch("audio-kbps");
     for (rate, asked, wanted) in [

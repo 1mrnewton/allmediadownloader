@@ -208,6 +208,43 @@ impl Aac {
         fs::write(to, bytes).expect("write");
     }
 
+    /// As an M4A that says what of it is played in a note, and has no edits:
+    /// the way of Apple's encoder.
+    pub(crate) fn m4a_with_note(&self, to: &Path) {
+        self.m4a(self.settings(2), false, to);
+        let after = self.frames.len() * FRAME - self.delay - self.samples;
+        let note = format!(
+            " 00000000 {:08X} {after:08X} {:016X} 00000000 00000000",
+            self.delay, self.samples
+        );
+        let boxed = |kind: &[u8; 4], parts: &[&[u8]]| {
+            let inside = parts.concat();
+            let size = u32::try_from(inside.len() + 8).expect("small");
+            [&size.to_be_bytes()[..], kind, &inside].concat()
+        };
+        let item = [
+            boxed(b"mean", &[&[0; 4], b"com.apple.iTunes"]),
+            boxed(b"name", &[&[0; 4], b"iTunSMPB"]),
+            boxed(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], note.as_bytes()]),
+        ]
+        .concat();
+        let list = boxed(b"ilst", &[&boxed(b"----", &[&item])]);
+        let handler = boxed(b"hdlr", &[&[0; 8], b"mdirappl", &[0; 9]]);
+        let user = boxed(b"udta", &[&boxed(b"meta", &[&[0; 4], &handler, &list])]);
+
+        // The description is the last box of the file, so nothing moves when
+        // it grows.
+        let mut bytes = fs::read(to).expect("read");
+        let kind = bytes.windows(4).rposition(|at| at == b"moov");
+        let start = kind.expect("a description") - 4;
+        let size = u32::try_from(bytes.len() - start).expect("small");
+        assert_eq!(bytes[start..start + 4], size.to_be_bytes(), "the last box");
+        let size = size + u32::try_from(user.len()).expect("small");
+        bytes[start..start + 4].copy_from_slice(&size.to_be_bytes());
+        bytes.extend(user);
+        fs::write(to, bytes).expect("write");
+    }
+
     /// As a transport stream with nothing else in it.
     pub(crate) fn ts(&self) -> Vec<u8> {
         self.ts_with_hole(0, 0.0)

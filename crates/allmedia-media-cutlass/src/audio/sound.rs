@@ -5,6 +5,7 @@ use std::path::Path;
 use allmedia_media::{Container, MediaError, StreamDesc};
 use cutlass_aac::AudioConfig;
 use cutlass_decode::{CodecError, CodecId, CodecParams};
+use cutlass_isobmff::Gapless;
 
 use crate::{
     files::Watch,
@@ -91,6 +92,12 @@ impl<'a> Sound<'a> {
     /// second of how long.
     pub(super) fn cuts(&self) -> (&[Cut], u32) {
         (&self.found.edits, self.movie_timescale)
+    }
+
+    /// What an encoder put before and after the sound, in ticks of the track,
+    /// if a note says so. There is none where there are cuts.
+    pub(super) fn gapless(&self) -> Option<Gapless> {
+        self.found.gapless
     }
 
     /// The error for sound that is in order and that nothing here takes.

@@ -426,7 +426,9 @@ is copied whatever bitrate was asked for, with its tags, once every frame of it
 was walked through; one that is cut short is refused.
 
 **How long it is.** An MP3 made here lasts as long as the input is played, to
-the sample: an MP4's edit list is applied before encoding. The encoder puts 528
+the sample: an MP4's edit list is applied before encoding, and where there is
+none, the note Apple's encoder writes in its place (`iTunSMPB`), as long as it
+fits the length of the track. The encoder puts 528
 samples in front and fills up its last frame, and the header of the file says so
 in the two forms there are, Apple's and LAME's. ffmpeg reads the second only
 under the name of LAME, so the name in it is `LAME-Cutl` and not the `Cutlass`
