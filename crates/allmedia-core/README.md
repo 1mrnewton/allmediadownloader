@@ -82,6 +82,34 @@ made secure looks to a download like one that is not there, so two of them can
 look like no network too. That ends with the first look, which tries a bare
 connection when the time for connecting has run out.
 
+## Cookies the user hands over
+
+For posts that only a signed-in user can see. They come from a `cookies.txt` or
+from the browser extension, one site at a time: `CoreHandle::read_cookies_file`
+tells which sites are in a file, `import_cookies` keeps those of one of them,
+`cookie_sites` lists what is there and `remove_cookies` forgets a site. The core
+opens no browser's own store. What a cookie is, and which link it is for, is in
+[`allmedia-cookies`](../allmedia-cookies).
+
+- **They stay with their site.** For every request of a look or a download the
+  jar is asked for exactly that link, and again after each redirect. The small
+  pictures and the look for the network get none.
+- **A `Cookie` header that came with a link** counts alone at that link's own
+  server. One that an extractor sends is joined with the saved ones, and wins
+  where both have a cookie of the same name.
+- **A change counts for what begins afterwards.** A download that failed with
+  `FailureKind::SignInNeeded` can be resumed after an import. If it fails for
+  that again, `FailureFacts::cookies_sent` says that a saved login was tried.
+- **One file**, `cookies.json` beside the database, which only the user can
+  read. It is not encrypted. It is written whole or not at all. A damaged one,
+  or one from a newer version, becomes `cookies.json.aside` with a line in the
+  log, and goes with the next change: nobody can tell whose cookies are in it.
+  Without a database, or with `CoreConfig::cookies` off, there is no file.
+- **Values are in no answer, no error, no `Debug` text and no log.**
+
+What it can't do: a cookie that a server sets on the way is not kept, so a login
+that the site renews with every visit ends when the browser's copy moves on.
+
 ## Settings that are kept but do nothing yet
 
 The core holds all of the user's settings (`allmedia-settings`), saves them and
