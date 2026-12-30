@@ -268,7 +268,7 @@ impl<P: Counted> File<P> {
         loop {
             if let Some(last) = &mut last {
                 ask = self.rest(last, ask, &mut asked, pace).await;
-                if let Some(look) = self.look_of_another(last).await {
+                if let Some(look) = self.look_of_another(last, pace).await {
                     self.take_from_cache(shared, fixes).await;
                     *last = self.has_looked(look, pace);
                     continue;
@@ -319,14 +319,19 @@ impl<P: Counted> File<P> {
         })
     }
 
-    /// Whatever the look was, it is the last one from now on.
-    fn has_looked(&self, look: Look, pace: &Pace) -> Last {
+    /// For whoever wants to show it. One that is not over is not told.
+    fn tell(&self, look: Look) {
         if look.is_over {
             *lock(&self.last_look) = Some(LastLook {
                 at: look.at,
                 failed: look.failures > 0,
             });
         }
+    }
+
+    /// Whatever the look was, it is the last one from now on.
+    fn has_looked(&self, look: Look, pace: &Pace) -> Last {
+        self.tell(look);
         let pause = pause(look.failures, look.leave_alone, pace.every, luck());
         debug!(kind = %P::KIND, ?look, ?pause, "the next look for a newer signed file");
         Last { look, pause }
@@ -342,8 +347,17 @@ impl<P: Counted> File<P> {
         pace: &Pace,
     ) -> Option<Ask> {
         loop {
-            let since = (pace.now)().duration_since(last.look.at);
-            let since = since.unwrap_or_default();
+            let now = (pace.now)();
+            if last.look.at > now {
+                // The clock was set back since. How long ago the look was,
+                // nobody can tell any more, so all of the pause counts from
+                // now. For the others too: each call of the command line would
+                // begin anew otherwise.
+                last.look.at = now;
+                last.look = self.keep(last.look).await;
+                self.tell(last.look);
+            }
+            let since = now.duration_since(last.look.at).unwrap_or_default();
             let left = last.pause.saturating_sub(since);
             if left.is_zero() || (ask.is_some() && since >= last.may_be_sooner(pace)) {
                 return ask;
@@ -356,10 +370,12 @@ impl<P: Counted> File<P> {
         }
     }
 
-    /// If there was one after `last`.
-    async fn look_of_another(&self, last: &Last) -> Option<Look> {
+    /// If there was one after `last`. One that seems to be still to come is
+    /// from before the clock was set back, and there is nothing to wait for.
+    async fn look_of_another(&self, last: &Last, pace: &Pace) -> Option<Look> {
         let look = self.fetcher.last_look().await?;
-        (look.at > last.look.at).then_some(look)
+        let after_last = look.at > last.look.at && look.at <= (pace.now)();
+        after_last.then_some(look)
     }
 
     /// Takes into use what another program has brought.
@@ -560,6 +576,10 @@ mod tests {
 
         fn goes_on(&self, time: Duration) {
             lock(&self.0).0 += time;
+        }
+
+        fn is_set_back(&self, time: Duration) {
+            lock(&self.0).0 -= time;
         }
 
         /// Waits until the app has read it a few times more. If it was time
@@ -782,6 +802,54 @@ mod tests {
         place.wall.is_read().await;
         assert_eq!(looks(), 2);
         drop(app);
+    }
+
+    /// It was ahead at the start, as on a computer with two systems, and is
+    /// put right. Once by hours, once by a year.
+    #[tokio::test]
+    async fn a_clock_that_is_set_back_costs_no_more_than_one_pause() {
+        for back in [8 * HOUR, 365 * 24 * HOUR] {
+            let (server, source) = nothing_there().await;
+            let looks = || server.requests_to(FILE).len();
+            let mut place = Place::new("back");
+            place.again_after = 5 * MINUTE;
+            let app = place.start(source.clone());
+            app.has_looked().await;
+
+            // For a page as for the next look.
+            place.wall.is_set_back(back);
+            is_not_understood(&app.sites).await;
+            assert_eq!(looks(), 1, "too soon, for all anybody knows");
+            place.wall.goes_on(5 * MINUTE);
+            is_not_understood(&app.sites).await;
+            assert_eq!(looks(), 2);
+
+            place.wall.is_set_back(back);
+            place.wall.is_read().await;
+            let looked_at = app.sites.status().looked_at;
+            assert_eq!(looked_at, Some(crate::live::unix_ms(place.wall.now())));
+            place.wall.goes_on(6 * HOUR - MINUTE);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 2);
+            place.wall.goes_on(HOUR + MINUTE);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 3);
+            drop(app);
+
+            // While no app runs. Each start is a short one, as those of the
+            // command line are.
+            place.wall.is_set_back(back);
+            for hours in [0, 3, 2] {
+                place.wall.goes_on(hours * HOUR);
+                let _app = place.start(source.clone());
+                place.wall.is_read().await;
+                assert_eq!(looks(), 3);
+            }
+            place.wall.goes_on(2 * HOUR);
+            let _app = place.start(source);
+            place.wall.is_read().await;
+            assert_eq!(looks(), 4);
+        }
     }
 
     /// Of a command that has done its work before the server answers.
