@@ -838,7 +838,7 @@ async fn what_is_not_known_of_a_format_is_not_promised() {
 async fn ffmpeg_is_not_advised_where_it_would_not_help() {
     const DOLBY: &str = "ec-3";
     let (server, link) = dash_page().await;
-    let sandbox = Sandbox::new("no-use-of-ffmpeg");
+    let sandbox = Sandbox::new("no-use-of-it");
     let refused = |format| {
         let args = ["get", &link, "-f", format];
         let why = "error: this kind of stream can't be saved as a file yet\n";
@@ -856,6 +856,17 @@ async fn ffmpeg_is_not_advised_where_it_would_not_help() {
         odd.into_iter().fold(manifest.to_owned(), say)
     });
     refused("ba");
+
+    // A stream that doesn't say it, so that it shows in the pieces.
+    let sound = "../../crates/allmedia-media-cutlass/tests/fixtures/ts/eac3-alone.ts";
+    let sound = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(sound)).unwrap();
+    server.add_body("/v/1.ts", sound, "\"piece\"");
+    let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n1.ts\n\
+        #EXT-X-ENDLIST\n";
+    server.add_body("/v/sound.m3u8", list.into(), "\"list\"");
+    let link = server.url_for("/v/sound.m3u8");
+    let ran = without_ffmpeg(&sandbox, &["get", link.as_str()]).fails_with("E-AC-3");
+    assert!(!ran.err.contains("ffmpeg"), "{}", ran.err);
 }
 
 /// The same command does work when ffmpeg is there.

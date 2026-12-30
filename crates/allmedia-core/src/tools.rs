@@ -144,6 +144,7 @@ impl Inner {
             |router| Assembler::new(self.engine.clone(), self.net.clone(), Arc::new(router));
         Kit {
             with_ffmpeg: lacks_ffmpeg.then(|| assembler(with_ffmpeg(&router))),
+            ffmpeg_alone: lacks_ffmpeg.then(|| assembler(ffmpeg_alone())),
             assembler: assembler(router),
             net: self.net.clone(),
             lacks_ffmpeg,
@@ -192,6 +193,9 @@ pub(crate) struct Kit {
     pub(crate) lacks_ffmpeg: bool,
     /// Knows what more that is, where there is none. Nothing is made with it.
     with_ffmpeg: Option<Assembler>,
+    /// The same without the others: they have had their turn when a download
+    /// can't be made a file.
+    ffmpeg_alone: Option<Assembler>,
     /// What is told of it. An app that gave its own backends knows more.
     pub(crate) ffmpeg: Ffmpeg,
 }
@@ -286,14 +290,22 @@ impl Kit {
         }
     }
 
-    /// The failure of a download whose parts turn out to be something that no
-    /// backend can put together: `merging` a picture and its sound, or making
-    /// a file of one stream.
-    pub(crate) fn cannot(&self, merging: bool) -> Failure {
-        match self.lacks_ffmpeg {
-            true => needs_ffmpeg(merging),
-            false => unsupported(merging),
-        }
+    /// The failure of a download that no backend here could make a file of,
+    /// because part `part` turned out to be what `holds` says. `None` if
+    /// ffmpeg is there, or could do no more with it.
+    pub(crate) fn why_unfit(
+        &self,
+        assembly: &Assembly,
+        part: Option<usize>,
+        holds: &[StreamDesc],
+    ) -> Option<Failure> {
+        let ffmpeg = self.ffmpeg_alone.as_ref()?;
+        let could = match part {
+            Some(part) if !holds.is_empty() => ffmpeg.could_use(assembly, part, holds),
+            // Nobody looked that far.
+            _ => true,
+        };
+        could.then(|| needs_ffmpeg(assembly.parts.len() > 1))
     }
 }
 
@@ -393,6 +405,11 @@ fn with_ffmpeg(router: &MediaRouter) -> MediaRouter {
     MediaRouter::new(there.chain([Arc::new(WouldBe) as _]).collect())
 }
 
+/// An ffmpeg and nothing else, to ask the same.
+fn ffmpeg_alone() -> MediaRouter {
+    MediaRouter::new(vec![Arc::new(WouldBe)])
+}
+
 /// Stands in for an ffmpeg that is not there while it is only talked about.
 struct WouldBe;
 
@@ -474,6 +491,7 @@ impl Kit {
             |router| Assembler::new(Engine::new(net.clone()), net.clone(), Arc::new(router));
         Self {
             with_ffmpeg: (!ffmpeg).then(|| assembler(with_ffmpeg(&router))),
+            ffmpeg_alone: (!ffmpeg).then(|| assembler(ffmpeg_alone())),
             assembler: assembler(router),
             net: net.clone(),
             lacks_ffmpeg: !ffmpeg,
@@ -568,7 +586,52 @@ mod tests {
         assert_eq!(pair(&vp9, &aac).ok(), Some(Container::Mkv));
         let flac = StreamDesc::audio(AudioCodec::Flac);
         assert!(pair(&h264, &flac).is_err());
-        assert_eq!(without.cannot(true).kind, FailureKind::NeedsFfmpeg);
-        assert_eq!(with.cannot(true).kind, FailureKind::Unsupported);
+        let parts = [&h264, &flac].map(|stream| part(std::slice::from_ref(stream)));
+        assert_eq!(without.why_not(&parts).kind, FailureKind::NeedsFfmpeg);
+        assert_eq!(with.why_not(&parts).kind, FailureKind::Unsupported);
+    }
+
+    /// Where the site doesn't say what is in a stream, its pieces do. Then
+    /// nobody is sent to get ffmpeg for what it can't use either.
+    #[test]
+    fn what_shows_in_the_pieces_is_for_ffmpeg_only_if_that_can_use_it() {
+        let sound = |codec: Option<AudioCodec>| StreamDesc::audio(codec);
+        let picture = |codec: Option<VideoCodec>| StreamDesc::video(codec);
+        let (h264, aac) = (Some(VideoCodec::H264), Some(AudioCodec::Aac));
+        let shape = PartShape {
+            is_stream: true,
+            streams: [picture(h264), sound(aac)]
+                .map(|stream| stream.in_container(Container::Ts))
+                .to_vec(),
+            is_guess: true,
+        };
+        let mut assembly = Assembly::new(
+            vec![shape.nowhere()],
+            finish(1, Container::Mp4),
+            "out",
+            "work",
+        );
+        assembly.options.guessed = true;
+        assembly.options.other_containers = containers_instead(&[shape]);
+        let (without, with) = (Kit::of_test(false), Kit::of_test(true));
+        for (holds, could) in [
+            // It takes sound without a name along with its picture.
+            (vec![picture(h264), sound(None)], true),
+            (vec![picture(h264), sound(Some(AudioCodec::Mp3))], true),
+            (vec![sound(Some(AudioCodec::Mp3))], true),
+            (vec![picture(Some(VideoCodec::Hevc)), sound(aac)], true),
+            (vec![sound(None)], false),
+            (vec![picture(None), sound(aac)], false),
+            (vec![picture(h264), sound(Some(AudioCodec::Opus))], false),
+            // Nobody looked that far.
+            (vec![], true),
+        ] {
+            let holds = holds.into_iter().map(|s| s.in_container(Container::Ts));
+            let holds: Vec<StreamDesc> = holds.collect();
+            let why = without.why_unfit(&assembly, Some(0), &holds);
+            let kind = could.then_some(FailureKind::NeedsFfmpeg);
+            assert_eq!(why.map(|why| why.kind), kind, "{holds:?}");
+            assert_eq!(with.why_unfit(&assembly, Some(0), &holds), None);
+        }
     }
 }

@@ -94,6 +94,7 @@ ff $WIDE -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p $AAC $PLAIN ts/w
 # Sound a transport stream can have and this crate does not copy.
 ff $PICTURE $TONE -t 0.2 $H264 -c:a libmp3lame -b:a 32k -ac 1 $PLAIN ts/mp3.ts
 ff $PICTURE $TONE -t 0.2 $H264 -c:a ac3 -b:a 64k -ac 1 $PLAIN ts/ac3.ts
+ff $TONE -t 0.2 -c:a eac3 -b:a 64k -ac 1 $PLAIN ts/eac3-alone.ts
 
 # The files below are made from the ones above with nothing re-encoded.
 

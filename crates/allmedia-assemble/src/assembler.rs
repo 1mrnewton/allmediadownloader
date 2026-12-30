@@ -80,6 +80,17 @@ impl Assembler {
         plan::beforehand(&self.router, assembly).map(drop)
     }
 
+    /// Whether the media backends could still put the parts together if part
+    /// `part` held `holds`, whatever it says itself.
+    ///
+    /// For an assembly that has failed because another backend found that in
+    /// the part ([`MediaError::InputUnfit`]): it tells whether these ones
+    /// would have been of use. They haven't looked at the part, so it can be
+    /// that they would not take it either. No file is touched for the answer.
+    pub fn could_use(&self, assembly: &Assembly, part: usize, holds: &[StreamDesc]) -> bool {
+        plan::has_way_for(&self.router, assembly, part, holds)
+    }
+
     /// Starts the assembly in the background. Needs a tokio runtime.
     ///
     /// `resume` is the record of an earlier run of this assembly, made in
@@ -613,7 +624,7 @@ async fn put_together(
     out: &Path,
     done: f32,
 ) -> Result<Container, AssembleError> {
-    let guessed = assembly.options.guessed && parts.len() == 1;
+    let guessed = plan::is_guessed(assembly);
     let failed = |parts: &[Ready], cause: Box<MediaError>| {
         let index = about(parts, &cause);
         AssembleError::Finish {
@@ -622,10 +633,7 @@ async fn put_together(
         }
     };
     let container = assembly.finish.container();
-    let others = assembly.options.other_containers.iter().copied();
-    let all: Vec<Container> = std::iter::once(container)
-        .chain(others.filter(|other| *other != container))
-        .collect();
+    let all = plan::containers(assembly);
     // As long as the parts are what they were to be, so is the result.
     let mut containers = &all[..1];
 
