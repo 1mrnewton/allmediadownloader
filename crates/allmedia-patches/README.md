@@ -22,7 +22,8 @@ match patches.refresh().await? {         // whenever the caller likes
 
 There is no default source and no built-in key. Without either, `refresh` makes
 no request and returns `Off`, and without a key `load_cached` finds nothing.
-There is no task or timer in here either: the caller decides when to refresh.
+There is no task or timer in here either: the caller decides [when to
+refresh](#when-to-refresh).
 
 `Patches` is `Fetcher<Payload>`. The fetcher works for every kind of signed file
 whose payload implements `Content`: which kind it is, how it is read and for
@@ -111,8 +112,10 @@ Each file is written whole or not at all, and its name begins with the kind:
 - `patches.seen.json`: the highest serial number seen with each key, and the ETag of
   the cached file. The next request sends it, so an unchanged file is not sent
   again.
-- `patches.lock`: empty. Whoever changes the other two holds a lock on it, from
-  reading the note to writing it. So the app and the command-line tool can
+- `patches.looked.json`: when the source was last asked, whether that failed, and
+  for how long the server wants to be left alone. See below.
+- `patches.lock`: empty. Whoever changes one of the others holds a lock on it,
+  from reading a note to writing it. So the app and the command-line tool can
   refresh at the same moment, and the higher number stays.
 
 A damaged or exchanged `patches.signed` is ignored, and the next refresh
@@ -121,3 +124,15 @@ counts.
 
 The numbers are kept by key. When a key is taken out of the app, its numbers no
 longer count, so a stolen key can't block the files of the one that replaces it.
+
+## When to refresh
+
+That is the caller's business, but every program with the folder has to know
+what the others were told, and a command that runs for a second has to know what
+the one before it was told. `Fetcher::keep_look` keeps a `Look`: its time, how
+many have failed in a row, and the server's `Retry-After`. `Fetcher::last_look`
+reads it. `refresh` does neither.
+
+A note counts for the source it is about and for no other. If two programs ask
+at the same moment and only one is told to leave the server alone, that is kept,
+whoever writes last.

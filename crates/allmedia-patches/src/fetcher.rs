@@ -126,9 +126,9 @@ pub struct Fetcher<P>(Arc<Inner<P>>);
 /// Newer values for the constants of the site extractors.
 pub type Patches = Fetcher<Payload>;
 
-struct Inner<P> {
-    config: Config,
-    cache: Cache,
+pub(crate) struct Inner<P> {
+    pub(crate) config: Config,
+    pub(crate) cache: Cache,
     current: Mutex<Option<Arc<Published<P>>>>,
     /// The highest serial number this process has seen, should the note on
     /// the disk get lost.
@@ -266,7 +266,7 @@ impl<P: Content> Fetcher<P> {
 
     /// Runs `work`, which reads and writes files, where that holds up nothing
     /// else.
-    async fn on_disk<T: Send + 'static>(
+    pub(crate) async fn on_disk<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Inner<P>) -> T + Send + 'static,
     ) -> Result<T, Error> {

@@ -1,5 +1,5 @@
 //! The files in the cache folder: the signed file as it came, a note of the
-//! serial numbers seen, and the lock on both.
+//! serial numbers seen, one on the last look, and the lock on all of them.
 
 use std::{
     collections::BTreeMap,
@@ -11,10 +11,10 @@ use std::{
 };
 
 use allmedia_signed::{KeyId, Kind, MAX_LEN, PublicKey};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::warn;
 
-use crate::Error;
+use crate::{Error, look::Noted};
 
 /// Longer than any note written here.
 const MAX_NOTE: usize = 64 * 1024;
@@ -94,6 +94,10 @@ impl Cache {
         self.file("seen.json")
     }
 
+    fn look(&self) -> PathBuf {
+        self.file("looked.json")
+    }
+
     /// Waits for the right to change the files, and makes the folder if there
     /// is none. Nobody has it for longer than it takes to write them.
     ///
@@ -130,18 +134,13 @@ impl Cache {
     /// An empty one if there is none, or none that can be read. The signed
     /// file has a serial number of its own, so little is lost with the note.
     pub(crate) fn read_note(&self) -> Note {
-        let path = self.note();
-        match read(&path, MAX_NOTE) {
-            Ok(None) => Note::default(),
-            Ok(Some(json)) => serde_json::from_slice(&json).unwrap_or_else(|e| {
-                warn!(path = %path.display(), error = %e, "the note on signed files is damaged");
-                Note::default()
-            }),
-            Err(e) => {
-                warn!(error = %e, "the note on signed files can't be read");
-                Note::default()
-            }
-        }
+        read_json(&self.note()).unwrap_or_default()
+    }
+
+    /// The last look at the source. `None` if there is no note on it, or none
+    /// that can be read.
+    pub(crate) fn read_look(&self) -> Option<Noted> {
+        read_json(&self.look())
     }
 
     pub(crate) fn write_signed(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -149,9 +148,16 @@ impl Cache {
     }
 
     pub(crate) fn write_note(&self, note: &Note) -> Result<(), Error> {
-        let path = self.note();
-        let json = serde_json::to_vec(note).map_err(|e| failed(&path)(e.into()))?;
-        Self::write(&path, &json)
+        Self::write_json(&self.note(), note)
+    }
+
+    pub(crate) fn write_look(&self, look: &Noted) -> Result<(), Error> {
+        Self::write_json(&self.look(), look)
+    }
+
+    fn write_json(path: &Path, what: &impl Serialize) -> Result<(), Error> {
+        let json = serde_json::to_vec(what).map_err(|e| failed(path)(e.into()))?;
+        Self::write(path, &json)
     }
 
     /// Puts a file in place whole or not at all. The caller holds the lock.
@@ -171,6 +177,25 @@ impl Cache {
             let _ = fs::remove_file(&new);
             failed(path)(e)
         })
+    }
+}
+
+/// A note. `None` if there is none, or none that can be read: then the log says
+/// why.
+fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let json = match read(path, MAX_NOTE) {
+        Ok(json) => json?,
+        Err(e) => {
+            warn!(error = %e, "a note on signed files can't be read");
+            return None;
+        }
+    };
+    match serde_json::from_slice(&json) {
+        Ok(note) => Some(note),
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "a note on signed files is damaged");
+            None
+        }
     }
 }
 
