@@ -34,6 +34,13 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   file while you choose a name, and exactly one of any number of callers, also
   in other processes, gets the path. It stays reserved through pauses, failures
   and restarts.
+- **One writer for one partial file**: a download holds a lock on its partial
+  file while it writes. A second one for the same path, in the same program or
+  another, changes nothing in it and ends with `EngineError::PartialInUse`, so
+  that you can choose another name. The lock ends with the process, and is given
+  back before the last sync of a pause. A file system without locks doesn't stop
+  a download. Not on Windows: a lock keeps everybody from reading the file
+  there, so only `reserve` keeps downloads apart.
 - **A partial file that goes away is noticed early**: every two seconds or so
   (`DownloadOptions::sync_every`) a download looks whether its file is still
   there. If it was deleted, or another file has its place, the download ends

@@ -60,7 +60,9 @@ pub struct DownloadOptions {
     /// from [`reserve`](crate::reserve), and written over. Unless there is a
     /// [`DownloadRequest::resume`] and it says that the file is another one:
     /// that one stays as it is, and the download starts over in a new one
-    /// beside it, which its next [`ResumeState`] names.
+    /// beside it, which its next [`ResumeState`] names. A file that another
+    /// download is writing to at the moment is left alone too, and this one
+    /// ends with [`EngineError::PartialInUse`].
     pub part_path: Option<PathBuf>,
     /// What happens when something is at [`DownloadRequest::dest`] by the
     /// time the download is complete. Off (the default): it stays as it is,
@@ -908,24 +910,34 @@ async fn run(
         "download starting"
     );
 
-    let partial = Partial::find(&request, &info).await?;
+    let mut partial = Partial::find(&request, &info).await?;
     let path = partial.path.clone();
     let is_beside = partial.beside().is_some();
+    let mut held = partial.file.take();
     let ended = if info.segmentable() {
-        run_segmented(&engine, &request, req, &info, partial, &shared).await
+        run_segmented(&engine, &request, req, &info, partial, &shared, &mut held).await
     } else {
-        run_single(&engine, &request, req, &info, &path, &shared).await
+        run_single(&engine, &request, req, &info, &path, &shared, &mut held).await
     };
     // Nobody but this download knows a path beside the one it was given, so
     // nobody else could delete the file.
     if shared.is_cancelled() && !matches!(ended, Ok(Outcome::Completed { .. })) {
+        // It is not unlocked: a write can still be under way, and the lock
+        // goes when that is done.
         if is_beside {
-            let delete = tokio::task::spawn_blocking(move || std::fs::remove_file(path));
+            let delete = tokio::task::spawn_blocking(move || match held {
+                Some(file) => file.discard(false),
+                // It was not opened yet.
+                None => drop(std::fs::remove_file(path)),
+            });
             let _ = tokio::time::timeout(CLEAN_UP, delete).await;
         }
         return Ok(Outcome::Paused(None));
     }
-    if is_beside {
+    if let Some(file) = held {
+        file.unlock().await;
+    }
+    if is_beside && !matches!(ended, Err(EngineError::PartialInUse(_))) {
         // It is empty if there is nothing to go on with.
         remove_if_empty(&path);
     }
@@ -940,11 +952,15 @@ struct Partial {
     /// The state that `path` has the bytes of, if the download goes on with
     /// them.
     resumed: Option<ResumeState>,
+    /// The file at `path`, locked, if it was opened to look at those bytes.
+    /// So nobody has changed them since.
+    file: Option<PartFile>,
 }
 
 impl Partial {
     /// Looks whether the partial file is what the request's state says. If
-    /// it is another file, there is a new one beside it from here on.
+    /// it is another file, there is a new one beside it from here on. If
+    /// another download is writing to it, that is an error.
     async fn find(request: &DownloadRequest, info: &ProbeInfo) -> Result<Self, EngineError> {
         let asked = request.part_path();
         let Some(state) = request.resume.clone() else {
@@ -952,12 +968,19 @@ impl Partial {
                 path: asked.clone(),
                 asked,
                 resumed: None,
+                file: None,
             });
         };
         let info = info.clone();
         let look = move || {
             let mut path = state.part_path(&asked);
-            let found = state.known_by().look(&path, state.total)?;
+            let mut file = PartFile::open_existing(&path)?;
+            let known_by = state.known_by();
+            let found = match &file {
+                Some(file) => known_by.look_into(file.contents(), state.total)?,
+                // It isn't there, or can only be read.
+                None => known_by.look(&path, state.total)?,
+            };
             let resumed = match found {
                 Found::Own if state.matches(&info) => Some(state),
                 Found::Own => {
@@ -979,17 +1002,20 @@ impl Partial {
                         "partial file is another one or was changed; leaving it alone and starting over"
                     );
                     path = new;
+                    // Of no concern to this download.
+                    file = None;
                     None
                 }
             };
-            Ok::<_, io::Error>(Self {
+            Ok::<_, EngineError>(Self {
                 asked,
                 path,
                 resumed,
+                file,
             })
         };
         let found = tokio::task::spawn_blocking(look).await;
-        Ok(found.map_err(io::Error::other)??)
+        found.map_err(io::Error::other)?
     }
 
     /// See [`ResumeState::partial`].
@@ -1003,6 +1029,18 @@ impl Partial {
 // ---------------------------------------------------------------------------
 // Segmented (multi-connection) downloads
 // ---------------------------------------------------------------------------
+
+/// Opens and locks the partial file at `path`, with nothing in it.
+async fn empty_part_file(path: &Path) -> Result<PartFile, EngineError> {
+    let path = path.to_owned();
+    let open = move || {
+        let file = PartFile::open(&path)?;
+        file.clear()?;
+        Ok(file)
+    };
+    let opened = tokio::task::spawn_blocking(open).await;
+    opened.map_err(io::Error::other)?
+}
 
 /// State shared by the connections of one segmented download.
 struct Ctx {
@@ -1116,6 +1154,8 @@ async fn run_segmented(
     info: &ProbeInfo,
     partial: Partial,
     shared: &Arc<Shared>,
+    // The partial file, for as long as it has to be locked.
+    held: &mut Option<PartFile>,
 ) -> Result<Outcome, EngineError> {
     let total = info.total.expect("segmentable implies a known size");
     let opts = &request.options;
@@ -1131,7 +1171,21 @@ async fn run_segmented(
     // One that is there already was reserved for this download, or is its
     // own from an earlier run.
     let reserved = std::fs::symlink_metadata(part_path).is_ok();
-    let file = PartFile::open(part_path, resumed.is_none())?;
+    let file = match held.take() {
+        Some(file) => {
+            if resumed.is_none() {
+                file.clear()?;
+            }
+            file
+        }
+        None if resumed.is_none() => empty_part_file(part_path).await?,
+        None => {
+            // It couldn't be opened a moment ago. The error says why.
+            let path = part_path.clone();
+            let opened = tokio::task::spawn_blocking(move || PartFile::open(&path)).await;
+            opened.map_err(io::Error::other)??
+        }
+    };
     if let Err(e) = file.set_len(total) {
         // A disk without sparse files can turn out to be full here.
         let e = room::write_error(e, part_path, missing);
@@ -1140,6 +1194,7 @@ async fn run_segmented(
         }
         return Err(e);
     }
+    *held = Some(file.clone());
 
     shared
         .downloaded
@@ -1220,10 +1275,13 @@ async fn run_segmented(
     }
     if !matches!(fetched, Ok(true)) {
         shared.abort();
+        // Nobody writes any more. A process that quits now, or a next run,
+        // doesn't have to wait for the last sync.
+        file.unlock().await;
         if let Err(EngineError::Io(_) | EngineError::DiskFull { .. }) = fetched {
             shared.synced.distrust();
         }
-        // Nobody writes any more, so this one has everything. If it fails,
+        // This one has everything. If it fails,
         // the state says less. A file that is not there any more needs none.
         if !broken.as_ref().is_some_and(PartFileGone::is_in) {
             tokio::select! {
@@ -1248,6 +1306,7 @@ async fn run_segmented(
         synced = sync(shared, &file) => synced.map_err(disk_failed)?,
         () = shared.cancelled() => return Ok(Outcome::Paused(None)),
     }
+    *held = None;
     let path = finish(request, file, info.packed).await?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
@@ -2257,6 +2316,10 @@ async fn run_single(
     info: &ProbeInfo,
     part_path: &Path,
     shared: &Arc<Shared>,
+    // The partial file, for as long as it has to be locked. The same one for
+    // every attempt. What the last one has written is of no use to the next,
+    // which starts from zero.
+    held: &mut Option<PartFile>,
 ) -> Result<Outcome, EngineError> {
     let opts = &request.options;
     // A partial file that is there before the first attempt was reserved
@@ -2272,9 +2335,6 @@ async fn run_single(
     // Refusals in a row, which are no failures yet: the server may still be
     // counting the connection of the probe, or the one that broke.
     let mut refusals = 0;
-    // The partial file of the last attempt. What is in it is of no use to
-    // the next one, which starts from zero.
-    let mut written = None;
     loop {
         let attempt = Attempt {
             engine,
@@ -2285,14 +2345,14 @@ async fn run_single(
             part_path,
             seat: &seat,
             global: &global,
-            written: &mut written,
+            held,
         };
         let error = match single_attempt(attempt).await {
             Ok(outcome) => {
                 // Wherever the pause met the attempt, also before it had an
                 // answer: what an earlier one left can't be resumed.
                 if matches!(outcome, Outcome::Paused(_)) {
-                    discard(shared, written, reserved);
+                    discard(shared, held.take(), reserved);
                 }
                 return Ok(outcome);
             }
@@ -2309,7 +2369,7 @@ async fn run_single(
             refusals += 1;
             debug!(refusals, "refused with nobody else at work");
             if wait_or_stop(shared, retry_wait(opts.retry_delay, refusals)).await {
-                discard(shared, written, reserved);
+                discard(shared, held.take(), reserved);
                 return Ok(Outcome::Paused(None));
             }
             continue;
@@ -2317,7 +2377,7 @@ async fn run_single(
         refusals = 0;
         if matches!(error, EngineError::DiskFull { .. }) {
             // It can't be resumed, and the disk needs the room.
-            discard(shared, written, reserved);
+            discard(shared, held.take(), reserved);
             return Err(error);
         }
         if !error.is_transient() || failures >= opts.max_retries {
@@ -2328,7 +2388,7 @@ async fn run_single(
         warn!(%error, failures, "download failed, restarting from zero");
         shared.downloaded.store(0, Ordering::Relaxed);
         if wait_or_stop(shared, retry_wait(opts.retry_delay, failures)).await {
-            discard(shared, written, reserved);
+            discard(shared, held.take(), reserved);
             return Ok(Outcome::Paused(None));
         }
     }
@@ -2355,7 +2415,7 @@ struct Attempt<'a> {
     global: &'a RateShare,
     /// Gets the partial file as soon as it is open. The caller discards it
     /// when the attempt ends with a pause.
-    written: &'a mut Option<PartFile>,
+    held: &'a mut Option<PartFile>,
 }
 
 async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
@@ -2368,7 +2428,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         part_path,
         seat,
         global,
-        written,
+        held,
     } = attempt;
     let net = &engine.net;
     let mut signal = shared.signal.subscribe();
@@ -2410,8 +2470,20 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     if expected != UNKNOWN {
         room::check(part_path.to_owned(), expected, expected).await?;
     }
-    let file = PartFile::open(part_path, true)?;
-    *written = Some(file.clone());
+    let file = match held.as_ref() {
+        // Not opened anew: another file can be there by now.
+        Some(file) => {
+            let is_there = file.blocking(|file| {
+                let is_there = !matches!(file.is_in_place(false), Ok(false));
+                file.clear().map(|()| is_there)
+            });
+            if !is_there.await? {
+                return Err(PartFileGone::error(part_path).into());
+            }
+            file.clone()
+        }
+        None => held.insert(empty_part_file(part_path).await?).clone(),
+    };
     let write = async |offset: u64, data: Vec<u8>| {
         let end = offset + data.len() as u64;
         let missing = match expected {
@@ -2491,6 +2563,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         }
         () = shared.cancelled() => return Ok(Outcome::Paused(None)),
     }
+    *held = None;
     let path = finish(request, file, packed).await?;
     info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
@@ -2976,6 +3049,11 @@ mod tests {
         meanwhile(&dir.join("out.bin.part"));
         until(&|| control.awaits_disk() || handle.is_finished()).await;
         let could_leave = control.awaits_disk().then(&claimed);
+        if could_leave.is_some() {
+            // It writes no more, so the next run can begin.
+            let next = PartFile::open_existing(&dir.join("out.bin.part"));
+            assert!(next.expect("not in use").is_some());
+        }
         if let Some(goes) = goes {
             assert!(!handle.is_finished());
             tell.send(goes).unwrap();
@@ -2993,6 +3071,43 @@ mod tests {
             state.downloaded(),
             control.progress().downloaded,
         )
+    }
+
+    /// Where files can't be locked, a download goes on without that.
+    #[tokio::test]
+    async fn a_file_system_without_locks_is_good_enough() {
+        for ranges in [true, false] {
+            let name = format!(
+                "allmedia-engine-without-locks-{ranges}-{}",
+                std::process::id()
+            );
+            let dir = std::env::temp_dir().join(name);
+            let config = ServerConfig {
+                ranges,
+                ..ServerConfig::new(1 << 20)
+            };
+            let server = allmedia_testkit::serve(config).await;
+            let gate = server.hold("/file.bin", 100 << 10);
+            let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
+            let start = |resume| {
+                let source = Arc::new(UrlSource::new(server.url()));
+                let mut request = DownloadRequest::new(source, dir.join("out.bin"));
+                request.resume = resume;
+                Engine::new(net.clone()).start(request)
+            };
+            let handle = start(None);
+            gate.holds(1).await;
+            handle.pause();
+            let Outcome::Paused(state) = handle.wait().await.unwrap() else {
+                panic!("not paused");
+            };
+            assert_eq!(state.is_some(), ranges);
+            gate.open();
+            let ended = start(state).wait().await.unwrap();
+            assert!(matches!(ended, Outcome::Completed { .. }), "{ended:?}");
+            assert!(std::fs::read(dir.join("out.bin")).unwrap() == *server.body);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// How many files of this process are the one at `path`.

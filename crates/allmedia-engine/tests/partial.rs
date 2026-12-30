@@ -13,7 +13,7 @@ use std::{
 };
 
 use allmedia_engine::{
-    DownloadHandle, DownloadRequest, Engine, Outcome, ResumeState, UrlSource, reserve,
+    DownloadHandle, DownloadRequest, Engine, EngineError, Outcome, ResumeState, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, Url};
 use allmedia_testkit::{ServerConfig, serve};
@@ -243,6 +243,73 @@ async fn a_download_that_is_cancelled_leaves_the_file_it_was_given_and_no_other(
         let handle = engine().start(r);
         handle.cancel();
         assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+    }
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_partial_file_that_is_written_to_is_left_to_its_download() {
+    for ranges in [true, false] {
+        let server = serve(ServerConfig {
+            ranges,
+            ..ServerConfig::new(MIB)
+        })
+        .await;
+        let gate = server.hold("/file.bin", 100 * KIB as u64);
+        let dir = TempDir::new();
+        let part = dir.path("out.bin.part");
+        let first = engine().start(request(server.url(), &dir.path("out.bin")));
+        until(|| first.progress().downloaded > 0).await;
+
+        // With a state or without, this one has no business there.
+        let state = ResumeState {
+            total: MIB as u64,
+            ..ResumeState::default()
+        };
+        for resume in [None, Some(state)] {
+            let mut r = request(server.url(), &dir.path("out.bin"));
+            r.resume = resume;
+            let error = engine().start(r).wait().await.unwrap_err();
+            assert!(
+                matches!(&error, EngineError::PartialInUse(path) if *path == part),
+                "{error:?}"
+            );
+            assert_eq!(dir.names(), ["out.bin.part"]);
+        }
+
+        gate.open();
+        let path = saved_as(first).await;
+        assert!(std::fs::read(&path).unwrap() == *server.body);
+        // Free again.
+        let next = engine().start(request(server.url(), &dir.path("out.bin")));
+        assert_eq!(saved_as(next).await, dir.path("out (1).bin"));
+        assert_eq!(dir.names(), ["out (1).bin", "out.bin"]);
+    }
+}
+
+/// Whatever the order: each is right, or was told that the file is in use.
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_that_begin_at_one_partial_path_at_once_never_mix() {
+    let server = serve(ServerConfig::new(300 * KIB)).await;
+    for round in 0..20 {
+        let dir = TempDir::new();
+        let handles: Vec<_> = (0..4)
+            .map(|_| engine().start(request(server.url(), &dir.path("out.bin"))))
+            .collect();
+        let mut saved = 0;
+        for handle in handles {
+            match handle.wait().await {
+                Ok(Outcome::Completed { path, .. }) => {
+                    assert!(std::fs::read(path).unwrap() == *server.body, "{round}");
+                    saved += 1;
+                }
+                Err(EngineError::PartialInUse(_)) => {}
+                other => panic!("{round}: {other:?}"),
+            }
+        }
+        assert!(saved > 0, "{round}: nobody got the file");
+        assert_eq!(dir.names().len(), saved, "{round}: {:?}", dir.names());
     }
 }
 

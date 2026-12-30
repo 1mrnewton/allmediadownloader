@@ -32,7 +32,8 @@
 //! - **Files stay whole**: a finished download never replaces what is at its
 //!   place by then, but takes the next free name
 //!   ([`DownloadOptions::replace`]). [`reserve`] keeps two downloads,
-//!   also of two processes, from writing into one partial file.
+//!   also of two processes, from choosing one partial file, and a lock keeps
+//!   them from writing into it ([`EngineError::PartialInUse`]).
 //! - **Room on the disk** is checked as soon as the size is known, before
 //!   anything is written ([`EngineError::DiskFull`]). A resumed download
 //!   needs room only for what is missing. [`free_space`] tells how much

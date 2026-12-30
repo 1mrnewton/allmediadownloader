@@ -55,6 +55,15 @@ pub enum EngineError {
     /// the complete file down, for this reason. It is still under its partial
     /// name, and nothing at the destination was touched.
     Rejected(String),
+    /// Another download is writing to the partial file at this path, in this
+    /// process or in another one. Nothing in the file was changed and nothing
+    /// was downloaded. Start again with another
+    /// [`part_path`](crate::DownloadOptions::part_path), or when the other
+    /// one is done.
+    ///
+    /// Not on Windows, and not on a file system without locks. There only
+    /// [`reserve`](crate::reserve) keeps two downloads apart.
+    PartialInUse(PathBuf),
 }
 
 impl EngineError {
@@ -132,7 +141,8 @@ impl EngineError {
             | Self::NoContent(_)
             | Self::LinkExpired
             | Self::FileChanged(_)
-            | Self::Rejected(_) => false,
+            | Self::Rejected(_)
+            | Self::PartialInUse(_) => false,
         }
     }
 }
@@ -194,6 +204,11 @@ impl fmt::Display for EngineError {
                 )
             }
             Self::Rejected(why) => write!(f, "the file can't be kept: {why}"),
+            Self::PartialInUse(path) => write!(
+                f,
+                "another download is writing to the partial file {}",
+                path.display()
+            ),
         }
     }
 }
