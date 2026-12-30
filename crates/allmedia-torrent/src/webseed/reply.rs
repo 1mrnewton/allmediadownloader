@@ -102,7 +102,7 @@ pub enum Fault {
     Cut,
     /// Nothing came for a long time.
     Silent,
-    /// It sends next to nothing while others wait for its place.
+    /// It sends next to nothing while somebody else has nothing to do.
     Slow,
     /// There is no connection to it.
     Unreachable,

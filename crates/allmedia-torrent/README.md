@@ -171,17 +171,34 @@ Other kinds of address are passed over.
   in about eight seconds, 16 MiB at most, and always one piece at least. If
   others can give something too, it is no more than half of what is missing.
   No piece is asked from a peer and a web seed at once, except at the very end,
-  when nothing else is left. Pieces that a slow web seed holds up are given to
-  peers.
+  when nothing else is left.
 - **How many requests.** One at a time for each web seed, and four for a
   torrent. Of the web seeds that a torrent names, 32 are used.
-- **Everybody gets a turn.** Whoever was asked longest ago is next. While
-  another web seed waits for one of the four places, one that sends less than
-  64 KiB in a minute makes room. Only the time in which we wait for the server
+- **Everybody gets a turn.** Whoever was asked longest ago is next, but those
+  that were sent away for being slow come after the others.
+- **Slow ones make room.** One that sends less than 64 KiB in a minute goes as
+  soon as somebody else has nothing to do: another web seed, because the four
+  places are taken or because the slow ones hold all that is left, or a
+  connected peer that has the piece and serves us. What the slow one held is
+  given to them, to peers first. Only the time in which we wait for the server
   counts, not that for the speed limit, for the disk or for a free connection to
-  its host. A minute can turn out half as long again if the server says nothing
-  at its end. So a request for 1 MiB holds its place for 24 minutes at most
-  while others wait, and a longer one for so much longer.
+  its host. A minute can turn out nearly twice as long if the server says
+  nothing at its end. So:
+  - `n` web seeds that send next to nothing keep a good one, or a peer, waiting
+    for `n` times two minutes at most, however few pieces are left.
+  - One that sends 64 KiB a minute and more is not slow. It keeps a request for
+    1 MiB for 32 minutes at most, and a longer one, or a longer piece, for so
+    much longer.
+  - One that was sent away three times in a row gets twice as long each further
+    time, or one on a very slow line would never get a piece done. A good web
+    seed does not have to wait for that, but peers do, since one that never
+    sends can come back as somebody else, and so do web seeds that fail as
+    often.
+- **Busy hosts.** The app opens a limited number of connections to each host,
+  16 by default, for all it does. A web seed that has to wait for one of them
+  gives its place and its pieces back as soon as somebody else has nothing to
+  do. That is no fault of its own, so it does not rest. Meanwhile no other web
+  seed at that host is asked.
 - **Files that are not wanted** are not asked for. Only where a wanted file
   shares a piece with its neighbour, those bytes of the neighbour are needed to
   check the piece, and no others.
@@ -190,11 +207,14 @@ Other kinds of address are passed over.
 - **Private addresses.** Anybody can write a torrent, and it must not make the
   app ask things of the router or of a server at home. So a web seed on this
   machine or in a private network is refused, by its link, by the address its
-  name leads to, and after every redirect. It is allowed at the host of one of
-  the torrent's own trackers, as both links write it, and nowhere else. The
-  torrent decides that itself, for it names its trackers. But a tracker is asked
-  anyway, so this leads to no device that the torrent could not reach without
-  it. `WebSeedSettings::allow_local` allows it always, for tests.
+  name leads to, and after every redirect. It is allowed only at the host of a
+  local tracker of the same torrent: both links have to name the host in the same
+  way, and that has to be a private address, such as `192.168.1.5`, or a local
+  name, such as `nas.local`. A tracker at an ordinary name does not count, also
+  if that name leads to a private address: then its web seed there is refused.
+  The torrent decides this itself, for it names its trackers. But a tracker is
+  asked anyway, so this leads to no device that the torrent could not reach
+  without it. `WebSeedSettings::allow_local` allows it always, for tests.
 - **Logins** in an address are sent as a header, to that server only and not
   to one it leads to. `web_seeds` shows addresses without login and query.
 - **Switching them off.** `SessionConfig::web_seeds = None`.
@@ -214,7 +234,8 @@ both cases others get what it was asked for.
 | It leads elsewhere more than five times, or to something that is not HTTP | Dropped |
 | It is at a private address | Dropped without a request. If only its name leads there, it rests |
 | 429, 503, any other 5xx, 408 or 425 | It rests, and for as long as `Retry-After` says if that is longer, up to an hour |
-| It sends less than 64 KiB in a minute while another web seed waits for its place | It rests. What has come is kept |
+| It sends less than 64 KiB in a minute while somebody else has nothing to do | It rests. Its complete pieces are kept, and what there is of the next one is asked for anew |
+| There is no free connection to its host while somebody else has nothing to do | Others are asked in its place. It does not rest |
 | It cannot be reached, says nothing for 30 seconds (`NetConfig::read_timeout`, or `Timing::request` if that is less), or breaks off | It rests. What has come is kept |
 
 ### How it is built

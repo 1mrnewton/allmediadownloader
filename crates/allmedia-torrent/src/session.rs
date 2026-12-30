@@ -115,8 +115,9 @@
 //! or the feature `webseed` is missing. What they send is checked like
 //! everything else. A server that sends bad pieces, or does not have the files
 //! as they should be, is not asked again. One on this machine or in a private
-//! network is asked only if a tracker of the torrent is at the same host. The
-//! README has the rules.
+//! network is asked only if the torrent has a tracker at the same host, and both
+//! links write that host as the same private address or local name. The README
+//! has the rules.
 //!
 //! # Not here yet
 //!

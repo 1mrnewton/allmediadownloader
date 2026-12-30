@@ -109,7 +109,9 @@ pub struct DhtSettings {
 pub struct WebSeedSettings {
     /// Also those on this machine and in private networks, whoever made the
     /// torrent. Only tests on one machine want that. Without it one is used
-    /// only if a tracker of the torrent is at the same host.
+    /// only at the host of a local tracker of the torrent: the links of both
+    /// name the same private address, or the same local name. A tracker whose
+    /// ordinary name leads to a private address does not count.
     pub allow_local: bool,
 }
 
@@ -128,7 +130,8 @@ pub struct Timing {
     /// already after the
     /// [`read_timeout`](allmedia_net::NetConfig::read_timeout) of the
     /// client. That is shorter by default, 30 seconds. One that sends less
-    /// than 64 KiB in this time makes room if others wait for its place.
+    /// than 64 KiB in this time makes room if another web seed or a peer has
+    /// nothing to do.
     pub request: Duration,
     /// A connection on which nothing arrives for so long is closed. Peers
     /// that have nothing to say send a keep-alive every two minutes. 3
