@@ -10,14 +10,14 @@ A native download manager for Windows, macOS and Linux, written in Rust:
 
 From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineHub).
 
-> Status: early development. M2 is done: a desktop window with a download queue
-> that survives restarts, on top of the multi-connection accelerator. M3 is in
-> progress: links from TikTok, X, Reddit, Pinterest, Instagram and Bluesky are
-> read, and shared files on Google Drive, Dropbox, OneDrive, MediaFire and
-> GitHub or GitLab releases download in the app. A playlist becomes one download
-> per entry, and the app asks which quality to take. HLS and DASH streams, and
-> video and sound that a site serves apart, download as one file (M4). The
-> window has its look in a dark and a light theme. See [ROADMAP.md](ROADMAP.md).
+> Status: early development, no release yet. What works on `dev`: a desktop
+> window with a download queue that survives restarts, on top of the
+> multi-connection accelerator; links from TikTok, X, Reddit, Pinterest,
+> Instagram and Bluesky; shared files on Google Drive, Dropbox, OneDrive,
+> MediaFire and GitHub or GitLab releases; playlists, a choice of quality, and
+> HLS and DASH streams as one file. Settings, a schedule and folders by kind of
+> file have their window. Torrents and the browser extension are built and being
+> joined to the window. Tried on macOS only. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
