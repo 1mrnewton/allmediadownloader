@@ -1,5 +1,6 @@
-//! How numbers are written: sizes, speeds, percentages, times and counts.
-//! One place, so the same value reads the same everywhere in the window.
+//! How numbers are written: sizes, speeds, percentages, times and counts, and
+//! what is left out of a text that is too long or hides something. One place,
+//! so the same value reads the same everywhere in the window.
 //!
 //! A value and its unit are separated by one ordinary space. The cells that
 //! show them do not wrap, so the two never part.
@@ -252,6 +253,30 @@ pub(crate) fn chosen_format(label: &str) -> String {
     }
 }
 
+/// Marks, embeddings, overrides and isolates of the text's direction, and the
+/// characters that take no room and show nothing. A text of a stranger does not
+/// have them where it is shown: a name loses them, and a report has their
+/// numbers. The joiners and the variation selectors are not among them: emoji
+/// and several scripts are written with those.
+///
+/// The notifications leave out the same ones: a test here and one in
+/// `crates/allmedia-notify/src/text.rs` hold the list.
+pub(crate) fn is_hidden(c: char) -> bool {
+    matches!(
+        c,
+        // Direction.
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            // Places to break a word or not to, and signs that are not written.
+            | '\u{00AD}' | '\u{034F}' | '\u{180E}' | '\u{200B}' | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+            // Old switches for the shape of digits and letters, and notes
+            // between the lines.
+            | '\u{206A}'..='\u{206F}' | '\u{FFF9}'..='\u{FFFB}'
+            // Tags: a second alphabet that nobody sees.
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 /// What stands for the parts left out of a link or a path.
 const LEFT_OUT: &str = "…";
 
@@ -351,7 +376,34 @@ pub(crate) fn graph_ceiling(largest: u64, floor: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+
     use super::*;
+
+    /// The same list is in the tests of `crates/allmedia-notify/src/text.rs`. A
+    /// character that goes in or out of one goes in or out of the other.
+    const HIDDEN: [RangeInclusive<char>; 12] = [
+        '\u{AD}'..='\u{AD}',
+        '\u{34F}'..='\u{34F}',
+        '\u{61C}'..='\u{61C}',
+        '\u{180E}'..='\u{180E}',
+        '\u{200B}'..='\u{200B}',
+        '\u{200E}'..='\u{200F}',
+        '\u{202A}'..='\u{202E}',
+        '\u{2060}'..='\u{2064}',
+        '\u{2066}'..='\u{206F}',
+        '\u{FEFF}'..='\u{FEFF}',
+        '\u{FFF9}'..='\u{FFFB}',
+        '\u{E0000}'..='\u{E007F}',
+    ];
+
+    #[test]
+    fn no_other_characters_are_hidden_than_in_a_notification() {
+        for c in '\0'..=char::MAX {
+            let listed = HIDDEN.iter().any(|range| range.contains(&c));
+            assert_eq!(is_hidden(c), listed, "U+{:04X}", u32::from(c));
+        }
+    }
 
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;

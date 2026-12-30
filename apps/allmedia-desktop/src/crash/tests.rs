@@ -4,6 +4,7 @@
 
 use std::{cell::RefCell, fs, path::Path, rc::Rc, time::Duration};
 
+use allmedia_core::Url;
 use gpui::{
     ClipboardItem, Context, DismissEvent, FocusHandle, KeyDownEvent, Keystroke, Modifiers,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Render, TestAppContext,
@@ -426,6 +427,44 @@ fn copy_report_copies_all_of_it(cx: &mut TestAppContext) {
     assert_eq!(*open.copied.borrow(), 1);
     // It is no answer.
     assert!(open.is_open());
+}
+
+#[gpui::test]
+fn what_nobody_can_see_is_there_by_its_number(cx: &mut TestAppContext) {
+    let hidden: Vec<char> = [
+        '\u{ad}'..='\u{ad}',
+        '\u{34f}'..='\u{34f}',
+        '\u{180e}'..='\u{180e}',
+        '\u{2060}'..='\u{206f}',
+        '\u{fff9}'..='\u{fffb}',
+        '\u{e0000}'..='\u{e0001}',
+        '\u{e0041}'..='\u{e0041}',
+        '\u{e007f}'..='\u{e007f}',
+        // Those it knew before.
+        '\u{200b}'..='\u{200b}',
+        '\u{202e}'..='\u{202e}',
+        '\u{feff}'..='\u{feff}',
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let message: String = hidden.iter().map(|c| format!("[{c}]")).collect();
+    let numbers: String = hidden
+        .iter()
+        .map(|c| format!("[{}]", c.escape_unicode()))
+        .collect();
+    let mut open = open("crash-hidden", &message, cx);
+    let text = open.text();
+    assert!(text.contains(&format!("Message: {numbers}\n")), "{text}");
+
+    open.keys("enter");
+    let links = open.links();
+    let link = Url::parse(&links[0]).unwrap();
+    let (_, body) = link.query_pairs().find(|(name, _)| name == "body").unwrap();
+    assert!(body.contains(&numbers), "{body}");
+    // Neither in it nor in the title.
+    let mut filled = link.query_pairs();
+    assert!(!filled.any(|(_, value)| value.contains(hidden.as_slice())));
 }
 
 #[gpui::test]

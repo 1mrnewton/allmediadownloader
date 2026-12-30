@@ -16,7 +16,7 @@ const TAIL: usize = 16;
 /// show comes out empty.
 ///
 /// The sets of characters below are those the desktop app cleans the names in a
-/// torrent with (`apps/allmedia-desktop/src/torrents/names.rs`).
+/// torrent with (`apps/allmedia-desktop/src/format.rs` and `torrents/names.rs`).
 pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut blank = false;
@@ -40,8 +40,8 @@ pub(crate) fn clean(text: &str) -> String {
     out
 }
 
-/// A test here and one in `apps/allmedia-desktop/src/torrents/names.rs` hold the
-/// list, so that both leave out the same ones.
+/// A test here and one in `apps/allmedia-desktop/src/format.rs` hold the list, so
+/// that both leave out the same ones.
 fn is_hidden(c: char) -> bool {
     matches!(
         c,
@@ -154,9 +154,8 @@ mod tests {
 
     use super::*;
 
-    /// The same list is in the tests of
-    /// `apps/allmedia-desktop/src/torrents/names.rs`. A character that goes in
-    /// or out of one goes in or out of the other.
+    /// The same list is in the tests of `apps/allmedia-desktop/src/format.rs`. A
+    /// character that goes in or out of one goes in or out of the other.
     const HIDDEN: [RangeInclusive<char>; 12] = [
         '\u{AD}'..='\u{AD}',
         '\u{34F}'..='\u{34F}',
