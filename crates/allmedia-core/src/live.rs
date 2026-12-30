@@ -74,8 +74,9 @@ pub struct LiveSources {
 struct BuiltIn {
     /// Public halves, as `allmedia-sign public` prints them.
     keys: &'static [&'static str],
-    patches: &'static str,
-    scripts: &'static str,
+    /// `None` for a file that is never published.
+    patches: Option<&'static str>,
+    scripts: Option<&'static str>,
 }
 
 /// **The one place for the key and the addresses of the published files.**
@@ -86,13 +87,13 @@ struct BuiltIn {
 /// ```text
 /// Some(BuiltIn {
 ///     keys: &["<the 64 digits of the public half of allmedia-patches.key>"],
-///     patches: "https://<address>/patches.signed",
-///     scripts: "https://<address>/scripts.signed",
+///     patches: Some("https://<address>/patches.signed"),
+///     scripts: Some("https://<address>/scripts.signed"),
 /// })
 /// ```
 ///
-/// and each app hands it on, with its data folder, so that they share a cache:
-/// `config.live_fixes = LiveFixes::built_in(&data_folder)`.
+/// Nothing else is to be done. The apps have it switched on already, and an
+/// address where there is no file yet does no harm.
 const BUILT_IN: Option<BuiltIn> = None;
 
 impl LiveFixes {
@@ -117,9 +118,10 @@ impl LiveFixes {
     /// `None` if one of the texts can't be read. A test sees to that.
     fn of(built_in: &BuiltIn, data: &Path) -> Option<Self> {
         let keys = built_in.keys.iter().map(|key| key.parse().ok());
+        let source = |link: Option<&str>| link.map(str::parse).transpose().ok();
         let sources = LiveSources {
-            patches: Some(built_in.patches.parse().ok()?),
-            scripts: Some(built_in.scripts.parse().ok()?),
+            patches: source(built_in.patches)?,
+            scripts: source(built_in.scripts)?,
         };
         let folder = data.join("live-fixes");
         Some(Self::new(keys.collect::<Option<_>>()?, sources, folder))
@@ -386,26 +388,51 @@ mod tests {
         assert_eq!(changed, 2);
     }
 
-    #[test]
-    fn what_is_built_in_can_be_read() {
-        let data = Path::new("/data");
-        assert_eq!(LiveFixes::built_in(data).is_some(), BUILT_IN.is_some());
+    /// The public key of the first test in RFC 8032: nobody's.
+    const EXAMPLE: BuiltIn = BuiltIn {
+        keys: &["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"],
+        patches: Some("https://files.example/patches.signed"),
+        scripts: Some("https://files.example/scripts.signed"),
+    };
 
-        // The public key of the first test in RFC 8032: nobody's.
-        let example = BuiltIn {
-            keys: &["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"],
-            patches: "https://files.example/patches.signed",
-            scripts: "https://files.example/scripts.signed",
+    /// Fails for a slip in the texts, with which the apps would quietly fetch
+    /// nothing.
+    #[test]
+    fn what_is_built_in_can_be_used() {
+        let Some(built_in) = &BUILT_IN else {
+            return;
         };
-        let live = LiveFixes::of(&example, data).unwrap();
+        let live = LiveFixes::of(built_in, Path::new("/data")).expect("every text can be read");
+        assert!(!live.keys.is_empty(), "nothing is fetched without a key");
+        let sources = [live.sources.patches, live.sources.scripts];
+        let sources: Vec<Url> = sources.into_iter().flatten().collect();
+        assert!(!sources.is_empty(), "there is nowhere to look");
+        assert!(sources.iter().all(|source| source.scheme() == "https"));
+        let example: PublicKey = EXAMPLE.keys[0].parse().unwrap();
+        assert!(!live.keys.contains(&example), "its secret half is public");
+    }
+
+    #[test]
+    fn a_built_in_key_and_its_addresses_arrive() {
+        let data = Path::new("/data");
+        let live = LiveFixes::of(&EXAMPLE, data).unwrap();
         assert_eq!(live.keys.len(), 1);
-        assert_eq!(live.keys[0].to_string(), example.keys[0]);
-        assert_eq!(live.sources.patches.unwrap().as_str(), example.patches);
-        assert_eq!(live.sources.scripts.unwrap().as_str(), example.scripts);
+        assert_eq!(live.keys[0].to_string(), EXAMPLE.keys[0]);
+        let link = |source: &Option<Url>| source.as_ref().map(Url::to_string);
+        assert_eq!(link(&live.sources.patches).as_deref(), EXAMPLE.patches);
+        assert_eq!(link(&live.sources.scripts).as_deref(), EXAMPLE.scripts);
         assert_eq!(live.folder, data.join("live-fixes"));
+
+        // Only one kind of file is published.
+        let scripts = None;
+        let live = LiveFixes::of(&BuiltIn { scripts, ..EXAMPLE }, data).unwrap();
+        assert!(live.sources.patches.is_some() && live.sources.scripts.is_none());
+
         for keys in [&["d75a"], &["not hexadecimal"]] {
-            assert!(LiveFixes::of(&BuiltIn { keys, ..example }, data).is_none());
+            assert!(LiveFixes::of(&BuiltIn { keys, ..EXAMPLE }, data).is_none());
         }
+        let patches = Some("no address");
+        assert!(LiveFixes::of(&BuiltIn { patches, ..EXAMPLE }, data).is_none());
     }
 
     #[test]
