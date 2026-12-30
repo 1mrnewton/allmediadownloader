@@ -20,6 +20,11 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # What allmedia-ipc runs on.
 tokio.workspace = true
 
+# On Windows browsers look for the manifest in the registry. In the lock file
+# already, by way of gpui.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.5"
+
 # Puts the icon and the version into the program for Windows: build.rs. In the
 # lock file already, by way of gpui.
 [target.'cfg(windows)'.build-dependencies]
