@@ -509,6 +509,28 @@ async fn a_disk_without_room_says_how_much_is_missing() {
     s.core.shutdown().await.unwrap();
 }
 
+/// A disk can get full in the middle, when nobody has counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_still_to_be_written_counts_what_the_parts_become() {
+    for (path, times) in [("/file.bin", 1), ("/watch/1", 2)] {
+        let mut s = Setup::new("lost-to-write").await;
+        let id = s.half_way(path).await;
+        s.pauses(id).await;
+        for _ in 0..2 {
+            let paused = job(&s.core, id).await;
+            let all = times * paused.total.unwrap();
+            let to_write = paused.details.to_write;
+            assert_eq!(to_write, Some(all - paused.downloaded), "{path}");
+            assert!(!paused.details.total_is_estimate, "{path}");
+            s.restart().await;
+        }
+        let_through(&s.server);
+        s.completes(id).await;
+        assert_eq!(job(&s.core, id).await.details.to_write, None);
+        s.core.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_for_another_reason_tells_what_is_really_there() {
     for (path, left) in [("/file.bin", "file.bin.amdpart"), ("/watch/1", ".amd-")] {

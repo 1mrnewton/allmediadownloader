@@ -729,6 +729,11 @@ pub struct JobDetails {
     /// until all of it is there. As the last try has found it, so `false` for
     /// a job that has not begun.
     pub total_is_estimate: bool,
+    /// The bytes that are still to be written before the file is there, as of
+    /// what was last saved. For a download that is put together from parts it
+    /// is what is missing of them and all that is made of them, for they stay
+    /// until the end. `None`: not known, or nothing.
+    pub to_write: Option<u64>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,

@@ -458,13 +458,14 @@ fn still_to_store(entry: &Entry, taken: u64) -> u64 {
 }
 
 /// How much must be free for another try of a job whose disk was full. The
-/// download knows best; without its word it is what is missing of the file.
+/// download knows best; without its word it is what is still to be written, or
+/// at least what is missing of the file.
 fn room_it_needs(entry: &Entry) -> Option<u64> {
     if let Some(DiskProblem::Full { room: Some(room) }) = entry.meta.facts.disk {
         return Some(room.needed);
     }
-    let missing = entry.rec.total?.saturating_sub(entry.rec.downloaded);
-    Some(missing.saturating_add(SPARE))
+    let missing = || Some(entry.rec.total?.saturating_sub(entry.rec.downloaded));
+    Some(entry.to_write.or_else(missing)?.saturating_add(SPARE))
 }
 
 /// What to fetch for a job that has a picture and doesn't have it here.
@@ -560,6 +561,24 @@ mod tests {
         actor.look_around().await;
         assert!(!actor.row_facts.network.is_down());
         assert_eq!(told_of_the_end(&mut heard), 0);
+    }
+
+    #[tokio::test]
+    async fn a_try_after_a_full_disk_needs_room_for_what_the_parts_become() {
+        let (mut actor, [id], _heard) = running().await;
+        let entry = actor.jobs.get_mut(&id).unwrap();
+        entry.meta.facts.disk = Some(DiskProblem::Full { room: None });
+        assert_eq!(room_it_needs(entry), None);
+        (entry.rec.total, entry.rec.downloaded) = (Some(100), 40);
+        assert_eq!(room_it_needs(entry), Some(60 + SPARE));
+        let half = r#"{"file":{"total":90,"etag":null,"last_modified":null,
+            "segments":[{"start":0,"end":89,"downloaded":30}]}}"#;
+        entry.rec.resume = Some(format!(
+            r#"{{"assembly":{{"version":1,"parts":[{{"shape":"file","saved":{half}}},
+                {{"shape":"file","saved":{{"complete":{{"bytes":10}}}}}}]}}}}"#
+        ));
+        entry.read_saved();
+        assert_eq!(room_it_needs(entry), Some(60 + 100 + SPARE));
     }
 
     /// Knows the pages of one host, and nobody asks it for more.

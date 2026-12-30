@@ -136,8 +136,10 @@ struct Entry {
     /// What `rec.resume` says is on disk. The list of jobs is told often, and
     /// the text is not read again for it.
     ranges: Option<Arc<[JobRange]>>,
-    /// See [`JobDetails::total_is_estimate`]: from there too.
+    /// See [`JobDetails::total_is_estimate`] and [`JobDetails::to_write`]:
+    /// from there too.
     is_estimated: bool,
+    to_write: Option<u64>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
     /// How its torrent was doing a moment ago, if it runs.
@@ -179,6 +181,7 @@ impl Entry {
             meta,
             ranges: None,
             is_estimated: false,
+            to_write: None,
             offer: Offer::default(),
             torrent: None,
             run: None,
@@ -205,6 +208,7 @@ impl Entry {
         let saved = saved.as_ref();
         share(&mut self.ranges, saved.and_then(Saved::ranges));
         self.is_estimated = saved.is_some_and(Saved::is_estimated);
+        self.to_write = saved.and_then(Saved::to_write);
     }
 
     /// See [`JobDetails::ranges`]. What was saved can be away with its disk,
@@ -1114,6 +1118,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             out_of_reach: entry.out_of_reach(),
             ranges: entry.ranges(),
             total_is_estimate: entry.is_estimated,
+            to_write: entry.to_write.filter(|_| rec.state != JobState::Completed),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             folder: Some(entry.folder().to_owned()),

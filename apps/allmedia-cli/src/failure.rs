@@ -320,22 +320,14 @@ fn disk(job: &JobView, reason: &str, folder: &Path) -> String {
 }
 
 /// How much room the rest of `job` needs in `folder` and has there, for a
-/// disk that got full in the middle of a download: then nobody has counted.
-/// `None`: its size is not known.
+/// disk that got full in the middle of a download: then nobody has looked.
+/// `None`: nobody can tell.
 fn room_for(job: &JobView, folder: &Path) -> Option<DiskFull> {
     /// As much as the core leaves free.
     const SPARE: u64 = 8 << 20;
 
-    let whole = match Size::of(job) {
-        Size::Unknown => return None,
-        Size::Exact(size) => size,
-        // A stream is there twice at the end: its pieces, and the file that
-        // is made of them.
-        Size::About(size) => size.saturating_mul(2),
-    };
-    let rest = whole.saturating_sub(saved(job));
     Some(DiskFull {
-        needed: rest.saturating_add(SPARE),
+        needed: job.details.to_write?.saturating_add(SPARE),
         free: free_space(folder).ok()?,
     })
 }
@@ -564,20 +556,19 @@ mod tests {
 
         // The write failed, and nobody had counted.
         job.details.facts.disk = Some(DiskProblem::Full { room: None });
-        job.total = None;
         assert_eq!(
             disk(&job, reason, folder),
             "the disk with /no/such/folder is full; free up some space and try again"
         );
         // More than any disk has. The nearest folder there is counts.
-        job.total = Some((4 << 50) - 8 * MB + KIB);
+        job.details.to_write = Some((4 << 50) - 8 * MB);
         let words = disk(&job, reason, folder);
         let start = "not enough space on the disk with /no/such/folder: 4096 TB needed, ";
         assert!(words.starts_with(start), "{words}");
-        // A stream needs it twice.
+        // Nobody knows the size of a stream before it is there.
         job.details.total_is_estimate = true;
         let words = disk(&job, reason, folder);
-        assert!(words.contains(": about 8192 TB needed, "), "{words}");
-        assert!(words.contains("; free up about 8"), "{words}");
+        assert!(words.contains(": about 4096 TB needed, "), "{words}");
+        assert!(words.contains("; free up about "), "{words}");
     }
 }

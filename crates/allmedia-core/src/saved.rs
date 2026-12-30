@@ -333,6 +333,15 @@ impl Saved {
         }
     }
 
+    /// The bytes that are still to be written, with all that is made of the
+    /// parts. `None`: not known.
+    pub(crate) fn to_write(&self) -> Option<u64> {
+        match self {
+            Self::File(state) => Some(state.total.saturating_sub(state.downloaded())),
+            Self::Parts(record) => record.to_write(),
+        }
+    }
+
     /// The size of the whole download, if this says so for certain.
     pub(crate) fn total(&self) -> Option<u64> {
         match self {
@@ -356,7 +365,7 @@ mod tests {
         let saved = Saved::read(file).unwrap();
         assert!(matches!(saved, Saved::File(_)), "{saved:?}");
         assert_eq!((saved.downloaded(), saved.total()), (40, Some(100)));
-        assert!(!saved.is_estimated());
+        assert_eq!((saved.to_write(), saved.is_estimated()), (Some(60), false));
         assert_eq!(Saved::read(&saved.to_json().unwrap()).unwrap(), saved);
 
         let parts = r#"{"assembly":{"version":1,"parts":[
