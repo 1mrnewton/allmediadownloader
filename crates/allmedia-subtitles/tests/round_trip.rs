@@ -1,0 +1,125 @@
+//! What is written is read back to the same track.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use allmedia_subtitles::{Cue, Span, Style, Text, Track, read_srt, read_webvtt};
+use support::{Random, random_track};
+
+#[test]
+fn a_thousand_tracks_in_webvtt() {
+    let mut random = Random(0x5eed_0001);
+    let mut cues = 0;
+    for number in 0..1000 {
+        let track = random_track(&mut random, true);
+        let written = track.to_webvtt();
+        let read = read_webvtt(&written).unwrap();
+        assert_eq!(read.track, track, "track {number}:\n{written}");
+        assert_eq!(read.left_out, 0, "track {number}:\n{written}");
+        cues += track.cues.len();
+    }
+    assert!(cues > 4000, "{cues}");
+}
+
+#[test]
+fn a_thousand_tracks_in_srt() {
+    let mut random = Random(0x5eed_0002);
+    let mut cues = 0;
+    for number in 0..1000 {
+        let track = random_track(&mut random, false);
+        let written = track.to_srt();
+        let read = read_srt(&written).unwrap();
+        assert_eq!(read.track, track, "track {number}:\n{written}");
+        assert_eq!(read.left_out, 0, "track {number}:\n{written}");
+        cues += track.cues.len();
+    }
+    assert!(cues > 4000, "{cues}");
+}
+
+/// SRT has no place for a speaker, and nothing else is lost.
+#[test]
+fn srt_loses_the_speakers_only() {
+    let mut random = Random(0x5eed_0003);
+    for _ in 0..200 {
+        let track = random_track(&mut random, true);
+        let mut wanted = track.clone();
+        for cue in &mut wanted.cues {
+            cue.text = cue
+                .text
+                .spans()
+                .iter()
+                .map(|span| Span {
+                    speaker: None,
+                    ..span.clone()
+                })
+                .collect();
+        }
+        assert_eq!(read_srt(&track.to_srt()).unwrap().track, wanted);
+    }
+}
+
+fn styled(text: &str, bold: bool, italic: bool, speaker: Option<&str>) -> Span {
+    Span {
+        text: text.to_owned(),
+        style: Style {
+            bold,
+            italic,
+            underline: false,
+        },
+        speaker: speaker.map(Into::into),
+    }
+}
+
+#[test]
+fn how_it_looks() {
+    let first: Text = [
+        styled("Who's ", false, false, Some("Ann")),
+        styled("there?\n", false, true, Some("Ann")),
+        styled("R&B <3", true, true, Some("Bob")),
+    ]
+    .into_iter()
+    .collect();
+    let track = Track {
+        cues: vec![
+            Cue {
+                start: 1500,
+                end: 2000,
+                text: first,
+            },
+            // Neither can be seen.
+            Cue {
+                start: 2000,
+                end: 2000,
+                text: Text::plain("x"),
+            },
+            Cue {
+                start: 2000,
+                end: 3000,
+                text: Text::default(),
+            },
+            Cue {
+                start: 360_000_000,
+                end: 360_000_001,
+                text: Text::plain("a <i> b\n1 --> 2"),
+            },
+        ],
+    };
+    assert_eq!(
+        track.to_webvtt(),
+        "WEBVTT\n\n\
+         00:00:01.500 --> 00:00:02.000\n\
+         <v Ann>Who's <i>there?</i></v>\n<v Bob><b><i>R&amp;B &lt;3</i></b></v>\n\n\
+         100:00:00.000 --> 100:00:00.001\n\
+         a &lt;i&gt; b\n1 --&gt; 2\n"
+    );
+    assert_eq!(
+        track.to_srt(),
+        "1\n00:00:01,500 --> 00:00:02,000\n\
+         Who's <i>there?</i>\n<b><i>R&B <3</i></b>\n\n\
+         2\n100:00:00,000 --> 100:00:00,001\n\
+         a &lt;i> b\n1 --&gt; 2\n"
+    );
+    assert_eq!(Track::default().to_webvtt(), "WEBVTT\n");
+    assert_eq!(Track::default().to_srt(), "");
+}
