@@ -299,7 +299,7 @@ is missing.
 | A key does not come: no answer, a proxy that fails, 408, 429, 5xx | It is asked for again as often as a piece is, and the piece waits on the disk. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
-| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before |
+| 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before. The error has the server's answer, with the link that was refused |
 | A server that breaks the rules (see the limits) | `StreamError::Piece` after one try |
 
 A failed or cancelled fetch keeps the complete pieces for the next one, and the

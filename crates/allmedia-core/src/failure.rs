@@ -461,8 +461,13 @@ impl RunFailure {
         }
     }
 
-    /// The same with a better reason.
+    /// The same with a better reason. That the page has expired as well is
+    /// none: what is known about the answer to the link is worth more.
     pub(crate) fn because(self, why: Failure) -> Self {
+        let is_expired = |failure: &Failure| failure.kind == FailureKind::LinkExpired;
+        if is_expired(&self.failure) && is_expired(&why) && why.facts == FailureFacts::default() {
+            return self;
+        }
         Self::new(why, self.data)
     }
 }
@@ -710,7 +715,10 @@ impl From<StreamError> for Failure {
         let kind = match &e {
             // In the words the other ways to find these out have.
             StreamError::Drm { .. } => return ExtractError::Drm.into(),
-            StreamError::Expired { .. } => return EngineError::LinkExpired.into(),
+            StreamError::Expired { status, .. } => {
+                facts.status = (*status != 0).then_some(*status);
+                return Self::from(EngineError::LinkExpired).with(facts);
+            }
             // The words and the numbers a single file has for it.
             StreamError::NoRoom { needed, free } => {
                 let (needed, free) = (*needed, *free);
@@ -905,6 +913,32 @@ mod tests {
             (failed.failure.kind, failed.data),
             (FailureKind::Drm, Data::Useless)
         );
+    }
+
+    #[test]
+    fn a_stream_that_was_refused_keeps_the_answer() {
+        let refused = |status| {
+            RunFailure::from(Failure::from(StreamError::Expired {
+                piece: None,
+                status,
+                answer: None,
+            }))
+        };
+        let other = Failure::from(EngineError::LinkExpired);
+        let failed = refused(403).failure;
+        assert_eq!(
+            (failed.kind, &failed.message),
+            (other.kind, &other.message),
+            "the words of any link that has expired"
+        );
+        assert_eq!(failed.facts.status, Some(403));
+        // The page has gone the same way, which says nothing new.
+        assert_eq!(refused(403).because(other.clone()).failure, failed);
+        // Why there was no fresh link says more.
+        let gone = Failure::from(ExtractError::NotFound);
+        assert_eq!(*refused(403).because(gone.clone()).failure, gone);
+        // Nobody has answered.
+        assert_eq!(*refused(0).failure, other);
     }
 
     #[test]

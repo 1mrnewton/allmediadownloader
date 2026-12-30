@@ -432,7 +432,8 @@ async fn an_index_that_does_not_come_is_an_error_where_pieces_would_be_lost() {
         error,
         StreamError::Expired {
             piece: Some(PieceId::Segment(0)),
-            status: 403
+            status: 403,
+            ..
         }
     ));
 

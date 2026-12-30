@@ -214,10 +214,7 @@ fn content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
 /// A request that ended without a usable answer.
 pub(crate) fn refused(piece: PieceId, error: NetError) -> Failure {
     if error.is_link_expired() {
-        return Failure::Stop(StreamError::Expired {
-            piece: Some(piece),
-            status: error.status().map_or(0, |status| status.as_u16()),
-        });
+        return Failure::Stop(StreamError::expired(Some(piece), error));
     }
     match error {
         NetError::Status { status, .. } => Failure::Retry(PieceError::Status(status.as_u16())),
@@ -252,10 +249,12 @@ mod tests {
 
     use super::*;
 
-    /// Tries a piece that fails with these causes, one after the other, and
-    /// has these many bytes after each. Returns the tries it took, and the
-    /// error if there was one.
-    async fn tried(steps: &[(fn() -> PieceError, u64)], retries: u32) -> (usize, bool) {
+    /// The cause of a failure, and the bytes that are there after it.
+    type Step = (fn() -> PieceError, u64);
+
+    /// Tries a piece that fails like this, one step after the other. Returns
+    /// the tries it took, and whether it came in the end.
+    async fn tried(steps: &[Step], retries: u32) -> (usize, bool) {
         let (at, bytes) = (Cell::new(0), Cell::new(0));
         let stop = Cancel::new();
         let result = with_retries(

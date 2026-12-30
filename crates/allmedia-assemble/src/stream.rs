@@ -60,6 +60,7 @@ pub(crate) fn no_fresh_link() -> StreamError {
     StreamError::Expired {
         piece: None,
         status: 0,
+        answer: None,
     }
 }
 

@@ -283,8 +283,11 @@ async fn pieces_answering_403_410_or_401_end_in_the_expired_error() {
             StreamError::Expired {
                 piece: Some(PieceId::Segment(index)),
                 status: seen,
+                answer: Some(answer),
             } => {
                 assert!(index >= 4);
+                let link = server.url(&format!("/v/seg-{index}.ts"));
+                assert_eq!(answer.url(), Some(&link));
                 assert_eq!(seen, status);
                 // An expired link is not asked again: that would not help.
                 assert_eq!(server.hits(&format!("/v/seg-{index}.ts")), 1);
@@ -314,7 +317,8 @@ async fn a_playlist_that_is_refused_is_an_expired_link_too() {
         result,
         Err(StreamError::Expired {
             piece: None,
-            status: 403
+            status: 403,
+            answer: Some(_)
         })
     ));
     assert_eq!(server.targets().len(), 1);
