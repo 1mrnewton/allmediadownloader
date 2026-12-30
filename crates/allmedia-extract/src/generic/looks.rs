@@ -63,7 +63,7 @@ impl Looks {
         while let Some(url) = self.next(&best, video) {
             let is_dead = self.look(cx, headers, &url).await;
             if is_dead {
-                debug!(url = %shown(url), "a file that is not there, so not offered");
+                debug!(url = %shown(&url), "a file that is not there, so not offered");
                 video.formats.retain(|format| format.url != url);
             }
             self.is_dead.insert(url, is_dead);

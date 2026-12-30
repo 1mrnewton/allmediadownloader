@@ -17,6 +17,7 @@ use tokio::sync::broadcast;
 use super::*;
 use crate::{
     Command,
+    fresh::Adds,
     torrents::{TorrentFile, record::OnDisk, test_dir::TestDir},
 };
 
@@ -371,7 +372,7 @@ async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
     let magnet = torrent.magnet().with_peer(&peer).to_string();
     let (reply, added) = oneshot::channel();
     let both = [magnet, server.url().to_string()].map(|link| AddRequest::new(link).into());
-    let _ = commands.send(Command::AddMany(both.into(), reply));
+    let _ = commands.send(Command::Add(Adds::Many(both.into(), reply)));
     let mut left: Vec<JobId> = added.await.unwrap().jobs.into_iter().flatten().collect();
     assert_eq!(left.len(), 2);
     let all = async {

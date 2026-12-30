@@ -420,7 +420,7 @@ impl fmt::Display for DiskFull {
 /// A number of bytes for people, in units of 1024 like the rest of the app.
 /// What is to be there is rounded up, and what there is, down: whoever frees
 /// as much as it says has done enough.
-fn size(bytes: u64, up: bool) -> String {
+pub(crate) fn size(bytes: u64, up: bool) -> String {
     // In tenths of a unit.
     let tenths = |unit: u128| {
         let tenths = u128::from(bytes) * 10;

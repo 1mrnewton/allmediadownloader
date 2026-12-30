@@ -65,6 +65,8 @@
 //!     `Removed`.
 
 mod expand;
+#[path = "../fresh/actor.rs"]
+mod fresh;
 mod jobs;
 mod progress;
 mod row_facts;
@@ -110,6 +112,7 @@ use crate::{
     choice::{Found, Offer},
     cookies::Cookies,
     failure::RunFailure,
+    fresh::{OfJob as OwnLink, offer as offer_of_link},
     live::Sites,
     media::{Media, link_request, parse_selector},
     meta::JobMeta,
@@ -167,6 +170,8 @@ struct Entry {
     is_told: bool,
     /// What its row shows beside the job.
     row: OfJob,
+    /// Whether it waits for a fresh link.
+    fresh: OwnLink,
 }
 
 impl Entry {
@@ -188,6 +193,7 @@ impl Entry {
             has_looked: false,
             is_told: true,
             row: OfJob::default(),
+            fresh: OwnLink::default(),
         };
         entry.read_ranges();
         entry
@@ -344,6 +350,8 @@ pub(crate) struct Actor {
     next_generation: u64,
     /// The number of the next [`crate::Batch`].
     next_batch: u64,
+    /// How often a fresh link was asked for ([`crate::fresh`]).
+    links_asked: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
     shutdown: Option<Closing>,
@@ -467,6 +475,7 @@ impl Actor {
             news: VecDeque::new(),
             next_generation: 0,
             next_batch,
+            links_asked: 0,
             itx,
             irx,
             shutdown: None,
@@ -581,12 +590,11 @@ impl Actor {
             return;
         }
         match cmd {
-            Command::Add(req, reply) => {
-                let _ = reply.send(self.add(*req).await);
+            Command::Add(adds) => self.add_all(adds).await,
+            Command::WaitForFreshLink(id, reply) => {
+                let _ = reply.send(self.wait_for_fresh_link(id));
             }
-            Command::AddMany(requests, reply) => {
-                let _ = reply.send(self.add_many(requests).await);
-            }
+            Command::UseLink(id, link, reply) => self.use_link(id, &link, reply),
             Command::Pause(id, reply) => {
                 let r = self.pause(id).await;
                 self.schedule().await;
@@ -1061,6 +1069,7 @@ impl Actor {
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
+        entry.fresh.state_is(&state, &entry.meta);
         entry.rec.state = state;
         self.save(id, Part::State).await;
         if completed {
@@ -1112,6 +1121,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             has_room: entry.row.has_room && entry.lacked_room(),
             waits_for_network: entry.waits_for_network(),
             out_of_reach: entry.out_of_reach(),
+            fresh_link: offer_of_link(rec, meta, &entry.fresh),
             ranges: entry.ranges(),
             queue_position,
             awaiting_choice: entry.awaits_choice(),

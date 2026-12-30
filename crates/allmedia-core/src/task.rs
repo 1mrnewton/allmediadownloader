@@ -32,6 +32,7 @@ use crate::{
     choice::Offer,
     cookies::Sent,
     failure::{Data, RunFailure, after_a_look},
+    fresh::Judged,
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{Place, part_path, work_path},
@@ -144,6 +145,9 @@ pub(crate) enum Internal {
     Torrent(Event),
     /// From no run of a job: a server has said something to a look at a link.
     Answered,
+    /// From no run of a job: what links lead to that may be for one that waits
+    /// for a fresh link.
+    Fresh(Judged),
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),

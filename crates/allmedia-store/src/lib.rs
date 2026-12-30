@@ -250,6 +250,25 @@ impl Store {
             .await
     }
 
+    /// Records another link for a job, with the headers that go with it. The
+    /// old ones are gone with this.
+    pub async fn set_link(
+        &self,
+        id: JobId,
+        url: String,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), StoreError> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE jobs SET url = ?2, headers = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id.to_string(), url, to_json(&headers)?, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Records the filename and destination chosen after the probe.
     pub async fn set_destination(
         &self,

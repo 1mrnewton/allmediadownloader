@@ -37,6 +37,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// the middle of it must not leave a state without the facts behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Part {
+    /// Where it is downloaded from, and the headers that go with it.
+    Link,
     Destination,
     Progress,
     Meta,
@@ -47,6 +49,7 @@ pub(super) enum Part {
 
 /// One part of a job as it was when it was to be written.
 enum Write {
+    Link(String, Vec<(String, String)>),
     Destination(String, PathBuf),
     Progress(ProgressUpdate),
     Meta(Option<String>),
@@ -59,6 +62,7 @@ enum Write {
 impl Write {
     async fn run(self, store: &Store, id: JobId) -> Result<(), StoreError> {
         match self {
+            Self::Link(url, headers) => store.set_link(id, url, headers).await,
             Self::Destination(name, dest) => store.set_destination(id, name, dest).await,
             Self::Progress(update) => store.save_progress(vec![(id, update)]).await,
             Self::Meta(meta) => store.set_meta(id, meta).await,
@@ -241,6 +245,7 @@ impl Actor {
         }
         let rec = &self.jobs.get(&id)?.rec;
         Some(match part {
+            Part::Link => Write::Link(rec.url.clone(), rec.headers.clone()),
             Part::Destination => Write::Destination(rec.filename.clone()?, rec.dest.clone()?),
             Part::Progress => Write::Progress(ProgressUpdate {
                 total: rec.total,
