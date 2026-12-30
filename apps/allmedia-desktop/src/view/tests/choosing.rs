@@ -700,12 +700,24 @@ fn a_restart_changes_nothing_for_a_download_that_waits(cx: &mut TestAppContext) 
     assert_eq!(screen.counted(), Some(2));
     assert_eq!(names(&mut screen), shown);
     assert_eq!(site.looks.load(Ordering::SeqCst), looks, "nobody has asked");
+    // The core names the folder that they are sorted in.
+    let named = |screen: &mut Screen| {
+        screen.read(|view| {
+            let row = view.list.get(id).unwrap();
+            let folder = row.folder().map(Path::to_owned);
+            (folder, row.job.details.folder.clone().unwrap())
+        })
+    };
+    let downloads = screen.folders.0.downloads.clone();
+    assert_eq!(named(&mut screen), (None, downloads.clone()));
 
     screen.press_banner();
     let (_, shared) = screen.until_shared(2);
     assert_eq!(shared, titles);
     screen.keys("enter");
     assert!(screen.file(id) == *small);
+    let video = downloads.join("Video");
+    assert_eq!(named(&mut screen), (Some(video.clone()), video));
 }
 
 #[gpui::test]

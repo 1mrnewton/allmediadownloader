@@ -374,9 +374,15 @@ impl Row {
         known.or_else(|| format::host(&self.job.url))
     }
 
-    /// The folder its file is in, or will be.
+    /// The folder its file is in, or will be. `None` before the quality is
+    /// chosen: a video and its sound alone can go to different ones. That of
+    /// a torrent is known before its files are.
     pub(super) fn folder(&self) -> Option<&Path> {
-        let known = self.job.details.folder.as_deref();
+        let details = &self.job.details;
+        if details.awaiting_choice && details.torrent.is_none() {
+            return None;
+        }
+        let known = details.folder.as_deref();
         known.or_else(|| self.job.dest.as_deref()?.parent())
     }
 
