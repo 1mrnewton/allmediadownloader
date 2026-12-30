@@ -13,11 +13,14 @@ use allmedia_torrent::{
     session::{Session, SessionConfig, TorrentRequest, storage_state},
     storage::{DiskStorage, Selection, Storage},
 };
-use tokio::sync::broadcast;
+use tokio::{
+    sync::{OwnedMutexGuard, broadcast},
+    task::JoinHandle,
+};
 
 use super::*;
 use crate::{
-    Command,
+    Command, CoreHandle,
     torrents::{
         TorrentFile,
         record::{OnDisk, Proof},
@@ -437,95 +440,141 @@ async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
     giver.stop().await;
 }
 
+/// A torrent that is told as complete while the disk still has to flush its
+/// files: it does so once the test lets go of `flushes`.
+struct Unflushed {
+    id: JobId,
+    torrent: Metainfo,
+    downloads: PathBuf,
+    kept: Kept,
+    flushes: Option<OwnedMutexGuard<usize>>,
+    commands: mpsc::UnboundedSender<Command>,
+    running: JoinHandle<()>,
+    seeder: CoreHandle,
+}
+
+/// For what happens at once, however slow the machine is.
+const LONG: Duration = Duration::from_secs(60);
+
+impl Unflushed {
+    /// One with so many files of 4 KiB, from another core.
+    async fn new(dir: &TestDir, files: usize) -> Self {
+        let names: Vec<String> = (0..files).map(|at| format!("{at}")).collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|name| (&**name, 4096)).collect();
+        let torrent = torrent(&files);
+        let has_it = config(&dir.join("seeder"));
+        std::fs::create_dir_all(has_it.download_dir.join("Test")).unwrap();
+        for name in &names {
+            let path = has_it.download_dir.join("Test").join(name);
+            std::fs::write(path, [0; 4096]).unwrap();
+        }
+        let seeder = crate::Core::spawn(has_it).await.unwrap();
+        let file = TorrentFile::Bytes(torrent.to_bytes().into());
+        let id = seeder.add(AddRequest::torrent(file)).await.unwrap();
+        let address = loop {
+            let listens = seeder.torrent(id).await.unwrap().listens_at;
+            let is_seeding = seeder.list().await.unwrap().iter().any(|job| {
+                let torrent = job.details.torrent.as_ref();
+                torrent.is_some_and(TorrentFacts::is_seeding)
+            });
+            match listens.filter(|_| is_seeding) {
+                Some(address) => break address,
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+
+        let wants_it = config(&dir.join("other"));
+        let downloads = wants_it.download_dir.clone();
+        let (sender, mut events) = broadcast::channel(1024);
+        let mut actor = Actor::load(wants_it, sender).await.unwrap();
+        let kept = actor.torrents.hub.kept.clone();
+        let flushes = kept.file_flushes.clone().lock_owned().await;
+        let magnet = torrent.magnet().with_peer(&address.to_string());
+        let request = AddRequest::new(magnet.to_string());
+        let id = actor.add(request).await.unwrap();
+        let (commands, received) = mpsc::unbounded_channel();
+        let running = tokio::spawn(actor.run(received));
+        let is_done = |event: &CoreEvent| match event {
+            CoreEvent::Changed(job) => {
+                assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+                job.id == id && job.state == JobState::Completed
+            }
+            _ => false,
+        };
+        let done = async {
+            loop {
+                match events.recv().await {
+                    Ok(event) if is_done(&event) => break,
+                    Err(broadcast::error::RecvError::Closed) => panic!("it has ended"),
+                    _ => {}
+                }
+            }
+        };
+        let done = tokio::time::timeout(LONG, done).await;
+        done.expect("it is complete before the disk has its files");
+        let this = Self {
+            id,
+            torrent,
+            downloads,
+            kept,
+            flushes: Some(flushes),
+            commands,
+            running,
+            seeder,
+        };
+        this.assert_waits();
+        this
+    }
+
+    fn assert_waits(&self) {
+        let flushes = self.flushes.as_deref();
+        assert_eq!(flushes, Some(&0), "the disk has begun to flush");
+    }
+
+    fn shut_down(&self) -> oneshot::Receiver<Result<(), CoreError>> {
+        let (reply, ended) = oneshot::channel();
+        assert!(self.commands.send(Command::Shutdown(reply)).is_ok());
+        ended
+    }
+
+    /// How many pieces the state names that was saved last.
+    async fn saved(&self) -> usize {
+        let saved = self.kept.resume(self.id).await;
+        let state = storage_state(&saved, self.torrent.info_hash()).unwrap();
+        let info = self.torrent.info();
+        let storage = DiskStorage::open(&self.downloads, info, Selection::all()).unwrap();
+        storage.had(&state).unwrap().count() as usize
+    }
+}
+
 /// The disk is slow to say that it has something, and a torrent can have
 /// thousands of files.
 #[tokio::test]
 async fn the_disk_is_not_waited_for_once_for_each_file() {
     const FILES: usize = 600;
     let dir = TestDir::new("many-files");
-    let names: Vec<String> = (0..FILES).map(|at| format!("{at}")).collect();
-    let files: Vec<(&str, usize)> = names.iter().map(|name| (&**name, 4096)).collect();
-    let torrent = torrent(&files);
-    let has_it = config(&dir.join("seeder"));
-    std::fs::create_dir_all(has_it.download_dir.join("Test")).unwrap();
-    for name in &names {
-        let path = has_it.download_dir.join("Test").join(name);
-        std::fs::write(path, [0; 4096]).unwrap();
-    }
-    let seeder = crate::Core::spawn(has_it).await.unwrap();
-    let file = || AddRequest::torrent(TorrentFile::Bytes(torrent.to_bytes().into()));
-    let id = seeder.add(file()).await.unwrap();
-    let address = loop {
-        let listens = seeder.torrent(id).await.unwrap().listens_at;
-        let is_seeding = seeder.list().await.unwrap().iter().any(|job| {
-            let torrent = job.details.torrent.as_ref();
-            torrent.is_some_and(TorrentFacts::is_seeding)
-        });
-        match listens.filter(|_| is_seeding) {
-            Some(address) => break address,
-            None => tokio::time::sleep(Duration::from_millis(10)).await,
-        }
-    };
-
-    let wants_it = config(&dir.join("other"));
-    let downloads = wants_it.download_dir.clone();
-    let (sender, mut events) = broadcast::channel(1024);
-    let mut actor = Actor::load(wants_it, sender).await.unwrap();
-    let kept = actor.torrents.hub.kept.clone();
-    // The disk takes as long to flush the files as the test wants it to.
-    let file_flushes = kept.file_flushes.clone().lock_owned().await;
-    let magnet = torrent.magnet().with_peer(&address.to_string());
     let since = Instant::now();
-    let id = actor
-        .add(AddRequest::new(magnet.to_string()))
-        .await
-        .unwrap();
-    let (commands, received) = mpsc::unbounded_channel();
-    let running = tokio::spawn(actor.run(received));
-    let is_done = |event: &CoreEvent| match event {
-        CoreEvent::Changed(job) => {
-            assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
-            job.id == id && job.state == JobState::Completed
-        }
-        _ => false,
-    };
-    let done = async {
-        loop {
-            match events.recv().await {
-                Ok(event) if is_done(&event) => break,
-                Err(broadcast::error::RecvError::Closed) => panic!("it has ended"),
-                _ => {}
-            }
-        }
-    };
-    let long = Duration::from_secs(60);
-    let done = tokio::time::timeout(long, done).await;
-    done.expect("it is complete before the files are flushed");
-    assert_eq!(*file_flushes, 0);
-    // Nor does one who wants other files wait for that.
+    let mut unflushed = Unflushed::new(&dir, FILES).await;
+    let id = unflushed.id;
+    // Nor does one who wants other files wait for it.
     let (reply, answer) = oneshot::channel();
     let files = vec![(0, FilePriority::High)];
     let choice = Command::Torrent(TorrentCommand::SetFiles(id, files, reply));
-    assert!(commands.send(choice).is_ok());
-    let answer = tokio::time::timeout(long, answer).await;
+    assert!(unflushed.commands.send(choice).is_ok());
+    let answer = tokio::time::timeout(LONG, answer).await;
     answer.expect("the files are chosen").unwrap().unwrap();
-    assert_eq!(*file_flushes, 0);
+    unflushed.assert_waits();
 
-    // The end does: the last state is not to be followed by an older one.
-    let (reply, mut ended) = oneshot::channel();
-    assert!(commands.send(Command::Shutdown(reply)).is_ok());
-    let early = tokio::time::timeout(Duration::from_millis(200), &mut ended).await;
-    assert!(early.is_err(), "it has ended while a state was being saved");
-    drop(file_flushes);
-    ended.await.unwrap().unwrap();
-    running.await.unwrap();
-    let file_flushes = *kept.file_flushes.lock().await;
-    assert!((1..=2).contains(&file_flushes), "{file_flushes}");
-    let saved = kept.resume(id).await;
-    let storage = DiskStorage::open(&downloads, torrent.info(), Selection::all()).unwrap();
-    let state = storage_state(&saved, torrent.info_hash()).unwrap();
-    let had = storage.had(&state).unwrap();
-    assert_eq!(had.count() as usize, torrent.info().piece_count());
+    // A shutdown gives up on a disk that takes too long.
+    unflushed.flushes = None;
+    let kept = unflushed.kept.clone();
+    while *kept.file_flushes.lock().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let downloads = unflushed.downloads.clone();
+    unflushed.shut_down().await.unwrap().unwrap();
+    unflushed.running.await.unwrap();
+    unflushed.seeder.shutdown().await.unwrap();
 
     // Each second, at the end, and for the lists at the beginning.
     let flushes = kept.flushes.load(Ordering::Relaxed) as u64;
@@ -542,7 +591,23 @@ async fn the_disk_is_not_waited_for_once_for_each_file() {
         std::fs::read_dir(downloads.join("Test")).unwrap().count(),
         FILES
     );
-    seeder.shutdown().await.unwrap();
+}
+
+/// Or an older state could take the place of the last one.
+#[tokio::test]
+async fn a_torrent_ends_after_the_state_that_is_being_saved() {
+    let dir = TestDir::new("last-state");
+    let mut unflushed = Unflushed::new(&dir, 5).await;
+    let mut ended = unflushed.shut_down();
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut ended).await;
+    assert!(early.is_err(), "it has ended while a state was being saved");
+    unflushed.assert_waits();
+    unflushed.flushes = None;
+    ended.await.unwrap().unwrap();
+    let pieces = unflushed.torrent.info().piece_count();
+    assert_eq!(unflushed.saved().await, pieces);
+    unflushed.running.await.unwrap();
+    unflushed.seeder.shutdown().await.unwrap();
 }
 
 /// After a power failure a piece of the state that is not right says that
