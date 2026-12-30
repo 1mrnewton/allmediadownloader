@@ -287,6 +287,54 @@ async fn four_at_a_host_without_a_free_connection_do_not_keep_another_out() {
 }
 
 #[tokio::test]
+async fn two_at_two_busy_hosts_do_not_keep_each_other_from_a_connection() {
+    let torrent = Torrent::single("t", 64 * KIB, 64 * KIB);
+    let servers = [
+        WebServer::good(&torrent).await,
+        WebServer::good(&torrent).await,
+    ];
+    let links = servers.each_ref().map(|server| server.link("/t"));
+    let net = NetConfig {
+        max_connections_per_host: 1,
+        ..NetConfig::default()
+    };
+    let mut config = web_config();
+    config.net = Net::new(&net).unwrap();
+    // Three others take turns at each host, so there is always somebody in the
+    // queue.
+    let mut others = tokio::task::JoinSet::new();
+    for link in &links {
+        let url: allmedia_net::Url = link.parse().unwrap();
+        let first = config.net.limiter().acquire(&url).await.unwrap();
+        let mut first = Some(first);
+        for _ in 0..3 {
+            let (limiter, url) = (config.net.limiter().clone(), url.clone());
+            let mut permit = first.take();
+            others.spawn(async move {
+                loop {
+                    let held = match permit.take() {
+                        Some(held) => held,
+                        None => limiter.acquire(&url).await.unwrap(),
+                    };
+                    sleep(Duration::from_millis(400)).await;
+                    drop(held);
+                }
+            });
+        }
+    }
+    let folder = Folder::new();
+    let session = Session::start(config).await.unwrap();
+    let handle = session.add(web_request(&torrent, &folder, &links)).unwrap();
+    downloaded(&handle).await;
+    assert_same(&torrent, &folder);
+    others.shutdown().await;
+    for server in servers {
+        server.stop();
+    }
+    stop([session]).await;
+}
+
+#[tokio::test]
 async fn at_a_busy_host_they_go_on_when_there_is_a_connection() {
     let torrent = Torrent::single("t", 64 * KIB, 8192 * KIB);
     let busy = WebServer::good(&torrent).await;

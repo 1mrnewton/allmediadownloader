@@ -33,6 +33,10 @@ enum Server {
     Almost(u64, Duration),
     /// It cannot be reached before that time. From then on it is good.
     Down(Duration),
+    /// Good, but each request has to wait so long for a connection.
+    Queue(Duration),
+    /// The same, but until that time.
+    Busy(Duration),
 }
 
 /// One right head, and then a good byte twice a second.
@@ -46,6 +50,8 @@ struct Answer {
     /// When the last byte came.
     latest: Duration,
     sent: u64,
+    /// It is known that it waits for a connection.
+    is_queued: bool,
 }
 
 /// A peer that has everything and serves us.
@@ -196,6 +202,7 @@ impl Scene {
                 since: self.now,
                 latest: self.now,
                 sent: 0,
+                is_queued: false,
             });
         }
         self.swarm.settle(self.now);
@@ -208,6 +215,27 @@ impl Scene {
             if self.seeds.load(number).is_none() {
                 continue;
             }
+            let is_free = match answer.server {
+                Server::Queue(time) => self.now - answer.since >= time,
+                Server::Busy(until) => self.now >= until,
+                _ => true,
+            };
+            if !is_free {
+                if !answer.is_queued {
+                    answer.is_queued = true;
+                    let host = server(&answer.order.url).expect("a host");
+                    let what = What::Queued(host);
+                    let news = News { number, what };
+                    self.seeds.take(news, &mut self.swarm, self.now);
+                }
+                self.answers.push(answer);
+                continue;
+            }
+            if std::mem::take(&mut answer.is_queued) {
+                let what = What::Connected;
+                let news = News { number, what };
+                self.seeds.take(news, &mut self.swarm, self.now);
+            }
             let range = &answer.order.part.range;
             let left = range.end - range.start - answer.sent;
             let some = match answer.server {
@@ -217,7 +245,7 @@ impl Scene {
                     self.seeds.take(news, &mut self.swarm, self.now);
                     continue;
                 }
-                Server::Good | Server::Down(_) => left,
+                Server::Good | Server::Down(_) | Server::Queue(_) | Server::Busy(_) => left,
                 Server::Steady(bytes) => bytes.min(left),
                 Server::Almost(bytes, _) if left > 4 * KIB => bytes.min(left - 4 * KIB),
                 Server::Trickle(first, _) if answer.sent < first => (first - answer.sent).min(left),
@@ -453,6 +481,36 @@ fn one_that_begins_with_a_burst_has_a_stretch_more() {
         servers.push(Server::Good);
         let mut scene = Scene::new(MIB, &[(MIB, true)], &servers);
         scene.finish(bound(slow) * 2 + MOMENT);
+    }
+}
+
+#[test]
+fn web_seeds_at_busy_hosts_do_not_take_the_connection_from_one_another() {
+    // Any two that take turns would begin to wait anew each time.
+    for wait in [1, 10, 100] {
+        let wait = Duration::from_secs(wait);
+        for count in [1, 2, 6] {
+            let servers = vec![Server::Queue(wait); count as usize];
+            let mut scene = Scene::new(64 * KIB, &[(64 * KIB, true)], &servers);
+            // Each time they wait twice as long, and each of them does.
+            scene.finish(wait * 4 * count + MOMENT);
+        }
+    }
+}
+
+#[test]
+fn one_whose_host_is_free_again_does_not_wait_for_one_whose_host_is_not() {
+    let forever = Server::Busy(HOUR * 1000);
+    for minutes in [1, 30, 600] {
+        let busy = Duration::from_secs(minutes * 60);
+        for others in [1, 4] {
+            let mut servers = vec![forever; others];
+            servers.push(Server::Busy(busy));
+            let mut scene = Scene::new(64 * KIB, &[(64 * KIB, true)], &servers);
+            // The others can all have their turn before it.
+            let turn = busy.min(LONGEST_QUEUE);
+            scene.finish(busy + turn * others as u32 + MOMENT);
+        }
     }
 }
 

@@ -55,6 +55,10 @@ const LEAST_FOR_LONGER: u64 = LEAST / 4;
 /// makes room as well.
 const SOON: Duration = Duration::from_millis(250);
 
+/// After that it is the last in the queue again. So among web seeds that all
+/// had to do so, each may wait twice as long the next time, up to this.
+const LONGEST_QUEUE: Duration = Duration::from_secs(10 * 60);
+
 /// After so many bad pieces a web seed is not asked again.
 const MOST_BAD: u32 = 3;
 
@@ -225,8 +229,8 @@ struct Load {
     bytes: u64,
     /// A request is under way.
     is_asking: bool,
-    /// The host to which it waits for a connection.
-    queued: Option<String>,
+    /// The host to which it waits for a connection, and since when.
+    queued: Option<(String, Duration)>,
     task: Option<AbortHandle>,
 }
 
@@ -263,8 +267,12 @@ enum Waiting {
     /// Nobody knows how often it has failed: it can come back as somebody
     /// else.
     Peer,
-    /// A web seed that has failed so many times in a row.
-    Seed { failures: u32 },
+    Seed {
+        /// So many times in a row it has failed.
+        failures: u32,
+        /// See [`Seed::gave_way`].
+        gave_way: u32,
+    },
 }
 
 impl Pace {
@@ -290,7 +298,7 @@ impl Pace {
     fn is_over(&self, waiting: Waiting) -> bool {
         let times = match waiting {
             Waiting::Peer => self.for_peers,
-            Waiting::Seed { failures } => self.sent_away.min(failures),
+            Waiting::Seed { failures, .. } => self.sent_away.min(failures),
         };
         let doubled = times.saturating_sub(SHORT_TURNS - 1).min(20);
         let turn = (1 << doubled).min(self.most);
@@ -334,6 +342,8 @@ struct Seed {
     /// Another one, to which it leads, if it had to wait there and gave its
     /// place back.
     busy: Option<String>,
+    /// So often it had to do that since something has last come from it.
+    gave_way: u32,
     name: String,
     state: State,
     /// Its name in the picker, while the torrent is open. After a bad piece it
@@ -372,16 +382,33 @@ impl Seed {
     /// The host to which it waits for a connection.
     fn queued(&self) -> Option<&str> {
         match &self.state {
-            State::Loading(load) => load.queued.as_deref(),
+            State::Loading(load) => load.queued.as_ref().map(|(host, _)| &**host),
             _ => None,
+        }
+    }
+
+    /// How long it may wait for a connection while somebody else does.
+    fn longest_queue(&self, waiting: Waiting) -> Duration {
+        let times = match waiting {
+            Waiting::Peer => 0,
+            Waiting::Seed { gave_way, .. } => self.gave_way.min(gave_way),
+        };
+        match times {
+            0 => Duration::ZERO,
+            times => SOON.saturating_mul(1 << times.min(20)).min(LONGEST_QUEUE),
         }
     }
 
     /// True if it is asked for something that would come sooner from others who
     /// have nothing to do: it sends next to nothing, or cannot even be reached.
-    fn is_in_the_way(&self, waiting: Waiting) -> bool {
-        matches!(self.state, State::Loading(_))
-            && (self.queued().is_some() || self.pace.is_over(waiting))
+    fn is_in_the_way(&self, waiting: Waiting, now: Duration) -> bool {
+        let State::Loading(load) = &self.state else {
+            return false;
+        };
+        match &load.queued {
+            Some((_, since)) => now.saturating_sub(*since) >= self.longest_queue(waiting),
+            None => self.pace.is_over(waiting),
+        }
     }
 }
 
@@ -420,6 +447,7 @@ impl WebSeeds {
                 address,
                 server,
                 busy: None,
+                gave_way: 0,
                 state: match rule.addresses(&url) {
                     Some(_) => State::Ready,
                     None => State::Dropped(Fault::NotAllowed),
@@ -509,10 +537,13 @@ impl WebSeeds {
                 let seed = &mut self.seeds[at];
                 seed.pace.add(length, waited, stretch);
                 seed.downloaded += length;
+                if length > 0 {
+                    seed.gave_way = 0;
+                }
                 seed.down.add(length, now);
                 self.hand_on(at, swarm, now);
             }
-            What::Queued(host) => load.queued = Some(host),
+            What::Queued(host) => load.queued = Some((host, now)),
             What::Connected => {
                 load.queued = None;
                 self.seeds[at].busy = None;
@@ -634,7 +665,7 @@ impl WebSeeds {
             let key = self.seeds[*at].key;
             key.is_some_and(|key| swarm.web_keeps_from_peer(key))
         };
-        let mut in_the_way = self.in_the_way(Waiting::Peer).into_iter();
+        let mut in_the_way = self.in_the_way(Waiting::Peer, now).into_iter();
         if let Some(at) = in_the_way.find(keeps_from_peer) {
             self.send_away(at, Waiting::Peer, swarm, now);
             return orders;
@@ -656,11 +687,12 @@ impl WebSeeds {
         for at in ready {
             let waiting = Waiting::Seed {
                 failures: self.seeds[at].failures,
+                gave_way: self.seeds[at].gave_way,
             };
             let mut has_place = self.count_loading() < MOST_LOADING;
             // As many go as it takes for this one to have something to do.
             while !(has_place && self.begin(at, swarm, &mut new_key, now)) {
-                let Some(other) = self.in_the_way(waiting).first().copied() else {
+                let Some(other) = self.in_the_way(waiting, now).first().copied() else {
                     break;
                 };
                 self.send_away(other, waiting, swarm, now);
@@ -673,9 +705,9 @@ impl WebSeeds {
 
     /// Those that have to go because somebody has nothing to do. First come
     /// those without even a connection.
-    fn in_the_way(&self, waiting: Waiting) -> Vec<usize> {
+    fn in_the_way(&self, waiting: Waiting, now: Duration) -> Vec<usize> {
         let mut all: Vec<usize> = (0..self.seeds.len())
-            .filter(|at| self.seeds[*at].is_in_the_way(waiting))
+            .filter(|at| self.seeds[*at].is_in_the_way(waiting, now))
             .collect();
         all.sort_by_key(|at| self.seeds[*at].queued().is_none());
         all
@@ -688,9 +720,10 @@ impl WebSeeds {
         let (Some(key), State::Loading(load)) = (seed.key, &mut seed.state) else {
             return;
         };
-        if let Some(host) = load.queued.take() {
+        if let Some((host, _)) = load.queued.take() {
             // That is nobody's fault.
             seed.busy = Some(host);
+            seed.gave_way = seed.gave_way.saturating_add(1);
             seed.state = State::Ready;
             swarm.web_give_back(key);
         } else {
