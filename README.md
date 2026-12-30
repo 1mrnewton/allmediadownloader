@@ -16,8 +16,9 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 > Instagram and Bluesky; shared files on Google Drive, Dropbox, OneDrive,
 > MediaFire and GitHub or GitLab releases; playlists, a choice of quality, and
 > HLS and DASH streams as one file. Settings, a schedule and folders by kind of
-> file have their window. Torrents and the browser extension are built and being
-> joined to the window. Tried on macOS only. See [ROADMAP.md](ROADMAP.md).
+> file have their window. Torrents
+> run in the window. The browser extension is built and not yet tried in a real
+> browser. Tried on macOS only. See [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -35,7 +36,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-signed` | One envelope for signed files, checked with ed25519, no I/O |
 | `crates/allmedia-patches` | Fetches, checks and caches signed values that fix a site without a release |
 | `crates/allmedia-scripts` | Site extractors as signed scripts: runs them step by step in the sandbox and makes their requests |
-| `crates/allmedia-update` | Finds, downloads and checks a new version of the app; installs nothing |
+| `crates/allmedia-update` | Finds, downloads and checks a new version of the app, and puts it in place |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
 | `crates/allmedia-media-cutlass` | Media backend in pure Rust: MP4 merge, join and audio extraction |
