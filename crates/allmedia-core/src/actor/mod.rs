@@ -102,6 +102,7 @@ use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
     Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace,
     choice::{Found, Offer},
+    cookies::Cookies,
     failure::RunFailure,
     live::Sites,
     media::{Media, link_request, parse_selector},
@@ -314,6 +315,7 @@ pub(crate) struct Actor {
     store: Store,
     engine: Engine,
     media: Media,
+    cookies: Cookies,
     events: broadcast::Sender<CoreEvent>,
     order: Vec<JobId>,
     jobs: HashMap<JobId, Entry>,
@@ -385,6 +387,7 @@ impl Actor {
             &config.net,
         )?;
         let media = Media::new(sites, preferences.selector()?, tools);
+        let cookies = Cookies::load(&config);
         let max_active = preferences.max_active();
 
         let mut order = Vec::new();
@@ -435,6 +438,7 @@ impl Actor {
             store,
             engine,
             media,
+            cookies,
             events,
             order,
             jobs,
@@ -496,6 +500,10 @@ impl Actor {
 
     pub(crate) fn sites(&self) -> Sites {
         self.media.sites().clone()
+    }
+
+    pub(crate) fn cookies(&self) -> Cookies {
+        self.cookies.clone()
     }
 
     pub(crate) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -1388,6 +1396,7 @@ mod tests {
             events: actor.events.clone(),
             closing: actor.closing(),
             sites: actor.sites(),
+            cookies: actor.cookies(),
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         };

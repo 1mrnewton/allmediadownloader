@@ -86,6 +86,13 @@
 //! where the file goes, and [`JobDetails::batch`] tells which links were
 //! added together ([`CoreHandle::add_many`]).
 //!
+//! ## Posts that need a login
+//!
+//! The user can hand over the cookies of one site at a time, from a
+//! `cookies.txt` ([`CoreHandle::read_cookies_file`]) or through the browser
+//! extension ([`CoreHandle::import_cookies`]). The core
+//! never opens a browser's own cookies.
+//!
 //! ## Settings
 //!
 //! The core holds the user's [`Settings`] and keeps them in the database.
@@ -153,6 +160,7 @@
 
 mod actor;
 mod choice;
+mod cookies;
 mod error;
 mod failure;
 mod list;
@@ -194,6 +202,10 @@ pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
+pub use cookies::{
+    CookiePlace, CookieReason, CookieSite, CookieSource, CookiesError, CookiesFile, CookiesFrom,
+    RefusedCookie, SiteInFile,
+};
 pub use error::CoreError;
 pub use failure::{DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, Unreached};
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
@@ -273,6 +285,12 @@ pub struct CoreConfig {
     /// it is turned off, for an app that shows none. A core without a
     /// database has no place for them and fetches none.
     pub pictures: bool,
+    /// Keep the cookies that the user hands over
+    /// ([`CoreHandle::import_cookies`]) in the file `cookies.json` beside the
+    /// database, which only the user can read. On unless it is turned off, for
+    /// an app that takes none: then nothing is read or written there. Without
+    /// a file they are forgotten when the core ends.
+    pub cookies: bool,
     /// When there is no network, downloads wait for it and then go on by
     /// themselves ([`Conditions::no_network`]). Off for a program that is to
     /// end when nothing more can be done: there each of them just fails.
@@ -329,6 +347,7 @@ impl CoreConfig {
             ffmpeg_folders: None,
             media: None,
             pictures: true,
+            cookies: true,
             wait_for_network: true,
             watch: Watch::default(),
             timetable: true,
@@ -797,12 +816,14 @@ impl Core {
         let actor = actor::Actor::load(config, events.clone()).await?;
         let closing = actor.closing();
         let sites = actor.sites();
+        let cookies = actor.cookies();
         tokio::spawn(actor.run(cmd_rx));
         Ok(CoreHandle {
             tx: cmd_tx,
             events,
             closing,
             sites,
+            cookies,
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         })
@@ -831,6 +852,7 @@ pub struct CoreHandle {
     /// may be busy at that moment.
     closing: watch::Sender<bool>,
     sites: live::Sites,
+    cookies: cookies::Cookies,
     /// Where the core runs: a UI may ask from a thread without a timer.
     timer: tokio::runtime::Handle,
     runtime: Option<Arc<RuntimeGuard>>,
@@ -1286,6 +1308,7 @@ mod tests {
             events: broadcast::channel(1).0,
             closing: watch::Sender::new(false),
             sites: Sites::fixed(ExtractCx::new(net), Registry::new()),
+            cookies: cookies::Cookies::load(&CoreConfig::new("")),
             timer: tokio::runtime::Handle::current(),
             runtime: None,
         };
