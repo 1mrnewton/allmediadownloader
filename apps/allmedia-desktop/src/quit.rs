@@ -1,10 +1,12 @@
 //! Leaving the app without losing a download.
 //!
-//! There are three ways out: the Quit action, the window's close button, and
-//! a quit that comes from the system (the Dock, logging out). All of them
-//! save through one [`LastSave`], and only the first one does the work.
+//! There are four ways out: the Quit action, the window's close button, a
+//! quit that comes from the system (the Dock, logging out), and a signal
+//! ([`signals`]). All of them save through one [`LastSave`], and only the
+//! first one does the work.
 
 use std::{
+    io,
     pin::pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll, Wake, Waker},
@@ -13,6 +15,10 @@ use std::{
 };
 
 use allmedia_core::{CoreError, CoreHandle};
+use tokio::{
+    runtime::Builder,
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
 use tracing::{error, info};
 
 use crate::instance::Reception;
@@ -86,6 +92,82 @@ impl LastSave {
                 }
             }
         })
+    }
+}
+
+/// Listens for the signals that ask the process to end: a logout on Linux and
+/// `kill` send one, and Ctrl+C in the terminal it was started from. Without
+/// this they would end it on the spot. They keep coming for as long as the
+/// process runs, so one that comes while the app saves does not cut that
+/// short.
+///
+/// On a thread of its own: whoever gets them may be busy for a while.
+pub(crate) fn signals() -> io::Result<UnboundedReceiver<Signal>> {
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    let (told, signals) = mpsc::unbounded_channel();
+    let asked = {
+        let _inside = runtime.enter();
+        Asked::listen()?
+    };
+    thread::Builder::new()
+        .name("allmedia-signals".into())
+        .spawn(move || runtime.block_on(asked.tell(told)))?;
+    Ok(signals)
+}
+
+/// What the signal was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// Ctrl+C in the terminal.
+    Interrupt,
+    #[cfg(unix)]
+    Terminate,
+}
+
+#[cfg(unix)]
+struct Asked {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Asked {
+    fn listen() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn tell(mut self, told: UnboundedSender<Signal>) {
+        loop {
+            let signal = tokio::select! {
+                Some(()) = self.interrupt.recv() => Signal::Interrupt,
+                Some(()) = self.terminate.recv() => Signal::Terminate,
+                else => return,
+            };
+            // Nobody listens any more once the app is about to end.
+            let _ = told.send(signal);
+        }
+    }
+}
+
+/// Windows sends none to an app without a terminal. This is for one that was
+/// started from there.
+#[cfg(windows)]
+struct Asked(tokio::signal::windows::CtrlC);
+
+#[cfg(windows)]
+impl Asked {
+    fn listen() -> io::Result<Self> {
+        tokio::signal::windows::ctrl_c().map(Self)
+    }
+
+    async fn tell(mut self, told: UnboundedSender<Signal>) {
+        while self.0.recv().await.is_some() {
+            let _ = told.send(Signal::Interrupt);
+        }
     }
 }
 

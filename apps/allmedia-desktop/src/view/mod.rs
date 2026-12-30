@@ -36,6 +36,7 @@ use crate::{
     ui::{Motion, Pictures, Sample, Scrollbar, Stage, Toasts, keyboard_root},
 };
 
+mod background;
 mod banners;
 mod choosing;
 mod commands;
@@ -73,7 +74,8 @@ pub(crate) use words::error_text;
 
 pub(crate) struct MainView {
     core: CoreHandle,
-    window: AnyWindowHandle,
+    /// `None` while the app goes on without it.
+    window: Option<AnyWindowHandle>,
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
@@ -151,10 +153,10 @@ pub(crate) struct MainView {
     list_focus: FocusHandle,
     _events: Task<()>,
     _sampler: Task<()>,
-    /// Enter in the link field, the field's edits, the window coming to the
-    /// front or leaving it, and the keyboard leaving the filters and arriving
-    /// at the list; and any change of this view.
-    _subscriptions: [Subscription; 7],
+    /// Enter in the link field, the field's edits, and any change of this view.
+    _subscriptions: [Subscription; 4],
+    /// What the window that shows it tells.
+    _window: [Subscription; 3],
 }
 
 /// A text in the link field that the core did not take.
@@ -189,7 +191,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        keys::init(window.window_handle(), cx);
+        keys::init(cx);
         cx.set_global(KeyboardNav::default());
         let input =
             cx.new(|cx| TextInput::new("Paste a link", cx).tab_index(TabPlace::LinkField.index()));
@@ -208,21 +210,12 @@ impl MainView {
                 }
                 cx.notify();
             }),
-            // The selection marker is neutral while another window is in front.
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
-            // gpui tells of the focus while it draws, and does not draw what
-            // changes then. So the filters are made ready for the next time
-            // when they are left, and the list waits for the end of the
-            // drawing.
-            cx.on_blur(&nav_focus, window, |this, _, _| this.nav_at = this.filter),
-            cx.on_focus(&list_focus, window, |_, window, cx| {
-                cx.defer_in(window, |this, window, cx| this.list_focused(window, cx));
-            }),
             cx.observe_self(|this, cx| {
                 this.offers = None;
                 this.refresh_details(cx);
             }),
         ];
+        let heard = background::hear(&nav_focus, &list_focus, window, cx);
         window.focus(&input.focus_handle(cx));
 
         // Subscribe first, then read: a change racing the list is applied
@@ -263,7 +256,7 @@ impl MainView {
         let folder = downloads.folder(&settings).to_owned();
         let mut view = Self {
             core,
-            window: window.window_handle(),
+            window: Some(window.window_handle()),
             font: font.into(),
             settings,
             folder_name: paths::shown(&folder),
@@ -310,6 +303,7 @@ impl MainView {
             _events: events,
             _sampler: sampler,
             _subscriptions: subscriptions,
+            _window: heard,
         };
         if let Some(read) = first {
             view.reset(read, cx);
@@ -521,7 +515,7 @@ impl MainView {
 
     /// Adds the links on the clipboard. The field and what is being typed in
     /// it stay as they are.
-    fn add_from_clipboard(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn add_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         let copied = copied.unwrap_or_default();
         // Whether a single word is a link is for the core to say.
@@ -676,9 +670,9 @@ impl MainView {
     /// Pauses all while anything can be paused, else resumes all.
     fn toggle_all(&mut self, cx: &mut Context<Self>) {
         if self.list.any_can_pause() {
-            self.run(cx, async |core| core.pause_all().await);
+            self.pause_all(cx);
         } else if self.list.any_can_resume() {
-            self.run(cx, async |core| core.resume_all().await);
+            self.resume_all(cx);
         }
     }
 
@@ -706,7 +700,7 @@ impl MainView {
 
     /// Where a download's file is. The user may have moved it since; then
     /// the system would do nothing, so the window says so.
-    fn file_of(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<PathBuf> {
+    pub(crate) fn file_of(&mut self, id: JobId, cx: &mut Context<Self>) -> Option<PathBuf> {
         let file = self.list.get(id)?.job.dest.clone()?;
         self.is_there(&file, cx).then_some(file)
     }

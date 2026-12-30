@@ -141,6 +141,29 @@ pub(crate) struct DetailsPane {
 
 impl EventEmitter<DetailsEvent> for DetailsPane {}
 
+/// The keyboard arriving at the files, and at each of these buttons.
+fn hear_focus(
+    files: &FocusHandle,
+    buttons: [&FactButton; 2],
+    window: &mut Window,
+    cx: &mut Context<DetailsPane>,
+) -> [Subscription; 3] {
+    let files = cx.on_focus(files, window, |pane, _, cx| {
+        // Tab brings the ring back to where it was.
+        if is_keyboard_nav(cx) {
+            pane.reveal_file();
+            draw_again(cx);
+        }
+    });
+    let [folder, link] = buttons.map(|button| {
+        let at = button.place.clone();
+        cx.on_focus(&button.focus, window, move |pane, _, cx| {
+            pane.reveal(at.get(), cx);
+        })
+    });
+    [files, folder, link]
+}
+
 impl DetailsPane {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stop = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
@@ -148,23 +171,12 @@ impl DetailsPane {
         let area = ScrollHandle::new();
         let list = UniformListScrollHandle::new();
         let rows = list.0.borrow().base_handle.clone();
-        let files_focused = cx.on_focus(&files_focus, window, |pane, _, cx| {
-            // Tab brings the ring back to where it was.
-            if is_keyboard_nav(cx) {
-                pane.reveal_file();
-                draw_again(cx);
-            }
-        });
-        let mut button = || {
-            let (focus, place) = (stop(cx), Rc::<Cell<Bounds<Pixels>>>::default());
-            let at = place.clone();
-            let focused = cx.on_focus(&focus, window, move |pane, _, cx| {
-                pane.reveal(at.get(), cx);
-            });
-            (FactButton { focus, place }, focused)
+        let mut button = || FactButton {
+            focus: stop(cx),
+            place: Rc::default(),
         };
-        let (folder_button, folder_focused) = button();
-        let (link_button, link_focused) = button();
+        let (folder_button, link_button) = (button(), button());
+        let focused = hear_focus(&files_focus, [&folder_button, &link_button], window, cx);
         let stage = Stage::default();
         Self {
             details: Details::Nothing,
@@ -187,13 +199,19 @@ impl DetailsPane {
             list,
             graph: Rc::default(),
             pointed: None,
-            _focused: [files_focused, folder_focused, link_focused],
+            _focused: focused,
             #[cfg(test)]
             drawn: 0,
         }
     }
 
     // ---- what the owner says ----------------------------------------------------
+
+    /// It is in this window from now on.
+    pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let buttons = [&self.folder_button, &self.link_button];
+        self._focused = hear_focus(&self.files_focus, buttons, window, cx);
+    }
 
     /// Shows this. The tab stays, if it is there.
     pub(crate) fn set(&mut self, details: Details, cx: &mut Context<Self>) {

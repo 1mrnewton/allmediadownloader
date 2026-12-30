@@ -62,7 +62,7 @@ pub(crate) struct Setup {
 /// The settings as the app follows them, and their window while it is open.
 struct Keeper {
     setup: Setup,
-    main: WindowHandle<MainView>,
+    main: Entity<MainView>,
     now: Arc<Settings>,
     facts: Facts,
     open: Option<Open>,
@@ -98,8 +98,8 @@ pub(crate) fn follow_look(now: &Settings, forced: ThemeChoice, cx: &mut App) {
 }
 
 /// Follows the settings from now on, and opens their window when it is asked
-/// for. Called once, when there is the main window.
-pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: WindowHandle<MainView>, cx: &mut App) {
+/// for. Called once, when there is the main window. `main` is the view in it.
+pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: Entity<MainView>, cx: &mut App) {
     let window = Some(IN_WINDOW);
     cx.bind_keys([
         KeyBinding::new("secondary-w", CloseWindow, window),
@@ -423,8 +423,8 @@ impl Keeper {
             let _ = this.update(cx, |this, cx| {
                 this.know(Ffmpeg::of(&found, this.now.ffmpeg.as_deref()), cx);
                 let is_there = this.facts.ffmpeg.is_found();
-                let _ = this.main.update(cx, |main, window, cx| {
-                    main.ffmpeg_was_looked_for(is_there, window, cx);
+                this.main.update(cx, |main, cx| {
+                    main.ffmpeg_was_looked_for(is_there, cx);
                 });
             });
         }));

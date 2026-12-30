@@ -225,6 +225,19 @@ impl Choosing {
             .is_some_and(|reading| reading.left.contains(&id))
     }
 
+    /// Lets go of the open sheet and of those that were to follow, because
+    /// the window goes. Their downloads wait on, but for those whose quality
+    /// is chosen: the core is still told of that.
+    pub(super) fn leave(&mut self) {
+        let answer = self.open.take().and_then(|open| open.answer);
+        if let Some(answer) = answer {
+            answer.detach();
+        }
+        self.reading = None;
+        self.back = None;
+        self.questions.stop();
+    }
+
     /// What was found is no longer what a sheet is to offer.
     pub(super) fn forget_found(&mut self) {
         self.found.0.clear();
@@ -300,8 +313,13 @@ impl MainView {
         if due.is_empty() && self.gone_from_sheet(cx).is_empty() {
             return;
         }
+        // Without a window there is no open sheet, and none opens. The banner
+        // tells of these when it is back.
+        let Some(window) = self.window else {
+            return;
+        };
         let main = cx.weak_entity();
-        keys::on_window(self.window, cx, move |window, cx| {
+        keys::on_window(window, cx, move |window, cx| {
             let _ = main.update(cx, |this, cx| {
                 let gone = this.gone_from_sheet(cx);
                 if !gone.is_empty() {
@@ -998,12 +1016,7 @@ impl MainView {
     /// The core has looked for ffmpeg, and this is what came of it. Where there
     /// is one now, the banner goes, and a sheet that offers less for want
     /// of it looks again.
-    pub(crate) fn ffmpeg_was_looked_for(
-        &mut self,
-        is_there: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn ffmpeg_was_looked_for(&mut self, is_there: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.has_ffmpeg, is_there) == is_there {
             return;
         }
@@ -1016,11 +1029,21 @@ impl MainView {
             return;
         };
         let (ids, sheet) = (open.about.ids(), open.sheet.clone());
-        if sheet.read(cx).wants_ffmpeg() {
-            sheet.update(cx, |sheet, cx| sheet.set_busy(true, cx));
-            self.stop_asking();
-            self.read(ids, window, cx);
-        }
+        // An open sheet has a window around it.
+        let Some(window) = self.window.filter(|_| sheet.read(cx).wants_ffmpeg()) else {
+            return;
+        };
+        sheet.update(cx, |sheet, cx| sheet.set_busy(true, cx));
+        self.stop_asking();
+        let main = cx.weak_entity();
+        keys::on_window(window, cx, move |window, cx| {
+            let _ = main.update(cx, |this, cx| {
+                // It may have been closed, or be about others by now.
+                if this.choosing.sheet() == Some(sheet) {
+                    this.read(ids, window, cx);
+                }
+            });
+        });
     }
 
     /// The core has taken the answer for this download, and news of what it

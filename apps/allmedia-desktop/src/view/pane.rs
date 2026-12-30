@@ -43,31 +43,45 @@ pub(super) struct Pane {
     pub(super) left: f32,
     /// Around all of its controls.
     pub(super) focus: FocusHandle,
-    _changes: [Subscription; 2],
+    /// While its edge is dragged the list has what it leaves.
+    _changed: Subscription,
+    /// What it asks of the window it is in.
+    _heard: Subscription,
 }
 
 impl Pane {
     pub(super) fn new(window: &mut Window, cx: &mut Context<MainView>) -> Self {
         let view = cx.new(|cx| DetailsPane::new(window, cx));
-        let changes = [
-            cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-                this.hear_details(*event, window, cx);
-            }),
-            // While its edge is dragged the list has what it leaves.
-            cx.observe(&view, |this, view, cx| {
-                if this.pane.is_open && this.pane.left != view.read(cx).height() {
-                    this.content.update(cx, |_, cx| cx.notify());
-                }
-            }),
-        ];
+        let changed = cx.observe(&view, |this, view, cx| {
+            if this.pane.is_open && this.pane.left != view.read(cx).height() {
+                this.content.update(cx, |_, cx| cx.notify());
+            }
+        });
         Self {
+            _heard: Self::hear(&view, window, cx),
             view,
             is_open: false,
             given: None,
             left: 0.,
             focus: cx.focus_handle(),
-            _changes: changes,
+            _changed: changed,
         }
+    }
+
+    fn hear(
+        view: &Entity<DetailsPane>,
+        window: &mut Window,
+        cx: &mut Context<MainView>,
+    ) -> Subscription {
+        cx.subscribe_in(view, window, |this, _, event, window, cx| {
+            this.hear_details(*event, window, cx);
+        })
+    }
+
+    /// It is in this window from now on.
+    pub(super) fn enter(&mut self, window: &mut Window, cx: &mut Context<MainView>) {
+        self._heard = Self::hear(&self.view, window, cx);
+        self.view.update(cx, |view, cx| view.enter(window, cx));
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -118,9 +132,10 @@ impl MainView {
     }
 
     /// Gives the pane what there is to say now. It is drawn again only if
-    /// that is not what it says already. While it is closed this is nothing.
+    /// that is not what it says already. While it is closed, or there is no
+    /// window, this is nothing.
     pub(super) fn refresh_details(&mut self, cx: &mut Context<Self>) {
-        if !self.pane.is_open {
+        if !self.pane.is_open || self.window.is_none() {
             return;
         }
         let details = self.details();

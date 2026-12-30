@@ -28,6 +28,7 @@ use crate::{
         COL_ACTIONS_W, COL_PROGRESS_NARROW_W, COL_PROGRESS_W, COL_RATE_W, FileKind,
         ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS, SP_16,
     },
+    tray,
 };
 
 /// One line in the list.
@@ -56,6 +57,21 @@ pub(super) struct Row {
     pub(super) remove_moved: Option<Instant>,
     /// Its speed so far, and what happened to it.
     pub(super) history: History,
+}
+
+/// What the tray is told of a download.
+impl tray::Download for Row {
+    fn job(&self) -> &JobView {
+        &self.job
+    }
+
+    fn speed(&self) -> u64 {
+        self.speed
+    }
+
+    fn name(&self) -> Cow<'_, str> {
+        self.name()
+    }
 }
 
 impl Row {
