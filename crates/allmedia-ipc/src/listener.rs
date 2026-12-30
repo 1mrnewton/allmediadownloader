@@ -13,7 +13,8 @@ use tokio::{
 };
 
 use crate::{
-    ClientError, Endpoint, Error, LeftOut, Reason, Refusal, Reply, Request, VERSION,
+    ClientError, Endpoint, Error, Extension, LeftOut, Reason, Refusal, Reply, Request, VERSION,
+    extension,
     frame::{self, DecodeError, FrameError},
     link::Secrets,
     lock::Lock,
@@ -52,6 +53,10 @@ pub enum Event {
     /// A request that keeps to the limits. Never a [`Request::Ping`]. Links
     /// that break a limit are not in it any more: see [`Answer::left_out`].
     Request { request: Request, answer: Answer },
+    /// The browser extension that sent a request, just before that request if
+    /// it is one for the app. After a [`Request::Ping`] this is all the app
+    /// hears. Left out when the app does not keep up.
+    Heard(Extension),
     /// A client was dropped before it had a request. Nothing needs doing;
     /// [`ClientError::Version`] may be worth telling the user. Left out when
     /// the app does not keep up.
@@ -292,8 +297,8 @@ where
             Ok(()) = sent_away => None,
         }
     };
-    let request = match received.await {
-        Some(Ok(Some(request))) => request,
+    let (from, request) = match received.await {
+        Some(Ok(Some(received))) => received,
         // It only wanted to know whether somebody is here.
         Some(Ok(None)) => return Ok(()),
         Some(Err(error)) => {
@@ -304,6 +309,10 @@ where
         }
         None => return Err(ClientError::TooSlow),
     };
+    if let Some(from) = from {
+        // The client does not wait for the app to take note of it.
+        let _ = events.try_send(Event::Heard(from));
+    }
     let reply = match request {
         Ok((Request::Ping, _)) => Some(Reply::Accepted),
         Ok((request, left_out)) => ask(request, left_out, events).await,
@@ -323,10 +332,10 @@ where
     Ok(())
 }
 
-type Received = Result<(Request, Vec<LeftOut>), Refusal>;
+/// Who sent the request, and the request or why it must be refused.
+type Received = (Option<Extension>, Result<(Request, Vec<LeftOut>), Refusal>);
 
-/// The client's request, or why it must be refused. `None` if it left
-/// without one.
+/// The client's request. `None` if it left without one.
 async fn receive<S>(stream: &mut S, token: &Token) -> Result<Option<Received>, ClientError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -349,11 +358,12 @@ where
     let Some(body) = frame::read(stream).await? else {
         return Ok(None);
     };
-    match frame::decode::<Request>(&body) {
-        Ok(request) => Ok(Some(request.sorted().map_err(Refusal::invalid))),
-        Err(DecodeError::Unexpected) => Ok(Some(Err(message::not_understood(&body)))),
-        Err(DecodeError::NotJson) => Err(ClientError::Protocol),
-    }
+    let request = match frame::decode::<Request>(&body) {
+        Ok(request) => request.sorted().map_err(Refusal::invalid),
+        Err(DecodeError::Unexpected) => Err(message::not_understood(&body)),
+        Err(DecodeError::NotJson) => return Err(ClientError::Protocol),
+    };
+    Ok(Some((extension::sender(&body), request)))
 }
 
 /// Hands `request` to the app. `None` if it does not answer in time.

@@ -5,7 +5,7 @@
 
 use std::{error::Error, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
 use crate::{link, message::LeftOut};
 
@@ -103,12 +103,33 @@ impl Request {
     }
 }
 
+/// How the browser extension came by a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// It was seen while a player of the page loaded it. What the user wants
+    /// is the page's video, and this is one way to it.
+    Caught,
+    /// The user picked this very link on the page.
+    Chosen,
+    /// The browser had begun to download it.
+    Download,
+}
+
 /// One link to download, with what the browser knows about it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
     /// A web address, a magnet link, or whatever else the app takes as a
     /// command line argument.
     pub url: String,
+    /// `None` if nobody says so: it was typed, or it comes from a build that
+    /// knows no kinds or more of them.
+    #[serde(
+        default,
+        deserialize_with = "if_known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kind: Option<LinkKind>,
     /// The page the link was found on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_url: Option<String>,
@@ -127,6 +148,7 @@ impl Link {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            kind: None,
             page_url: None,
             page_title: None,
             headers: Vec::new(),
@@ -173,6 +195,7 @@ impl fmt::Debug for Link {
         }
         f.debug_struct("Link")
             .field("url", &format_args!("{}", self.shown()))
+            .field("kind", &self.kind)
             .field("page_url", &self.page_url.as_deref().map(link::shown))
             .field("page_title", &there(&self.page_title))
             .field("headers", &self.headers)
@@ -220,6 +243,25 @@ impl fmt::Debug for Header {
         };
         write!(f, "{name}: …")
     }
+}
+
+/// Reads a part that only helps. What can't be understood of it counts as left
+/// out, so that it never costs the request.
+pub(crate) fn if_known<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Part<T> {
+        Known(T),
+        Other(IgnoredAny),
+    }
+    Ok(match Part::deserialize(deserializer)? {
+        Part::Known(part) => Some(part),
+        Part::Other(_) => None,
+    })
 }
 
 struct Hidden;
@@ -298,6 +340,7 @@ mod tests {
     fn full() -> Link {
         Link {
             url: "https://user:hunter2@files.example/v.mp4?sig=s3cr3t".into(),
+            kind: Some(LinkKind::Caught),
             page_url: Some("https://user:hunter2@page.example/watch?sig=s3cr3t".into()),
             page_title: Some("A title s3cr3t".into()),
             headers: vec![
@@ -350,6 +393,56 @@ mod tests {
             serde_json::from_str::<Request>(json).unwrap(),
             Request::add(["https://a.example"])
         );
+    }
+
+    #[test]
+    fn a_kind_is_one_of_three_words() {
+        for (word, kind) in [
+            ("caught", LinkKind::Caught),
+            ("chosen", LinkKind::Chosen),
+            ("download", LinkKind::Download),
+        ] {
+            let json = format!(r#"{{"url":"a","kind":"{word}"}}"#);
+            let link: Link = serde_json::from_str(&json).unwrap();
+            assert_eq!(link.kind, Some(kind));
+            assert_eq!(serde_json::to_string(&link).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn a_kind_that_nobody_knows_does_not_cost_the_link() {
+        for kind in ["null", r#""dreamt""#, "7", r#"["caught"]"#, r#"{"a":[1]}"#] {
+            let json = format!(
+                r#"{{"request":"add","links":[{{"url":"a","kind":{kind}}},{{"url":"b"}}]}}"#
+            );
+            let request: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(request, Request::add(["a", "b"]), "{kind}");
+        }
+    }
+
+    /// A link as builds had it that knew of no kinds.
+    #[test]
+    fn an_older_build_reads_a_link_with_a_kind() {
+        #[derive(Deserialize)]
+        #[serde(tag = "request", rename_all = "snake_case")]
+        enum Older {
+            Add { links: Vec<OlderLink> },
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct OlderLink {
+            url: String,
+            #[serde(default)]
+            page_title: Option<String>,
+        }
+        let links = vec![full()];
+        let json = serde_json::to_string(&Request::Add { links }).unwrap();
+        assert!(json.contains(r#""kind":"caught""#));
+        let Older::Add { links } = serde_json::from_str(&json).unwrap();
+        let expected = OlderLink {
+            url: full().url,
+            page_title: full().page_title,
+        };
+        assert_eq!(links, [expected]);
     }
 
     #[test]
