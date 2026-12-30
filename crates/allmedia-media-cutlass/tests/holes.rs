@@ -386,6 +386,31 @@ fn a_wrong_bit_in_the_first_sound_of_a_clip_moves_none_of_its_pictures() {
     );
 }
 
+#[test]
+fn a_picture_shown_before_a_key_picture_goes_back_there() {
+    let mut cases = Vec::new();
+    for fixture in ["h264", "hevc"] {
+        for picture in 8..50 {
+            for bit in [20, 21, 23, 25, 29, 32] {
+                cases.push((fixture, picture, bit));
+            }
+        }
+    }
+    none_wrong(&cases, |&(fixture, picture, bit)| {
+        // Some of the pictures that follow a key picture are shown before it.
+        let whole = moving(fixture, 3.0, f64::MAX, CLOCK, true);
+        let mut left = whole.clone();
+        assert!(left.damage_time(ts::PICTURE, picture, true, bit));
+        let name = format!("shown-{fixture}-{picture}-{bit}");
+        let clip = Clip {
+            whole,
+            left,
+            missing: 0,
+        };
+        Some(format!("{name}: {}", wrong(&name, &[clip])?))
+    });
+}
+
 /// Puts a clip whose first picture is shown at 2 s, as the fixtures' is, to
 /// where the clock says `clock` then.
 fn starts_at(pieces: &mut Pieces, clock: f64) {

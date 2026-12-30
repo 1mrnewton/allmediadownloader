@@ -337,7 +337,8 @@ impl Picture {
     /// without the one bit that makes it wrong, where there is such a bit.
     /// Otherwise it is as long after it is decoded as the first was, which
     /// holds for all as long as they are stored in the order they are shown in.
-    /// It is not before the last key picture, which it needs.
+    /// It is not before the last key picture, which it needs, unless a bit says
+    /// so.
     fn right_show(&self, decode: i64, wrong: i64, is_key: bool) -> i64 {
         let usual = decode.saturating_add(self.delay.unwrap_or(0));
         let after = self.opened.filter(|_| !is_key);
@@ -346,12 +347,14 @@ impl Picture {
         if !self.reordered || (0..=SECOND).contains(&(decode - wrong)) {
             return usual;
         }
-        let least = after.map_or(decode, |opened| decode.max(opened));
         let most = usual.saturating_add(longest_wait(self.delay));
         let right = one_bit_off(wrong).map(|(_, show)| show);
-        let right = right.filter(|show| (least..=most).contains(show));
+        let right = right.filter(|show| (decode..=most).contains(show));
+        // A few that are decoded after a key picture are shown before it, and
+        // need the one before that. So it may, when no bit leads elsewhere.
+        let is_before = |show: i64| after.is_some_and(|opened| show < opened);
         right
-            .min_by_key(|show| (show - usual).abs())
+            .min_by_key(|show| (is_before(*show), (show - usual).abs()))
             .unwrap_or(usual)
     }
 
