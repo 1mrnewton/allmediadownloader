@@ -100,6 +100,75 @@ fn files() {
                 0,
             ),
             (
+                "empty lines everywhere, and a number is missing",
+                "1\n\n00:00:01,000 --> 00:00:02,000\n\nw1\n\n2\n\n00:00:02,000 --> 00:00:03,000\n\nw2\n\n\
+                 4\n\n00:00:04,000 --> 00:00:05,000\n\nw3\n\n5\n\n00:00:05,000 --> 00:00:06,000\n\nw4\n\n\
+                 6\n\n00:00:06,000 --> 00:00:07,000\n\nw5\n",
+                &[
+                    "1000-2000 w1",
+                    "2000-3000 w2",
+                    "4000-5000 w3",
+                    "5000-6000 w4",
+                    "6000-7000 w5",
+                ],
+                0,
+            ),
+            (
+                "empty lines everywhere, and numbers from 0",
+                "0\n\n00:00:01,000 --> 00:00:02,000\n\nw0\n\n1\n\n00:00:02,000 --> 00:00:03,000\n\nw1\n\n\
+                 2\n\n00:00:03,000 --> 00:00:04,000\n\nw2\n",
+                &["1000-2000 w0", "2000-3000 w1", "3000-4000 w2"],
+                0,
+            ),
+            (
+                "empty lines everywhere, numbers from 10 that start again, and words that are one",
+                "10\n\n00:00:01,000 --> 00:00:02,000\n\n7\n\n11\n\n00:00:02,000 --> 00:00:03,000\n\nb\n\n\
+                 1\n\n00:00:03,000 --> 00:00:04,000\n\nc\n\n8\n\n2\n\n00:00:04,000 --> 00:00:05,000\n\nd\n",
+                &["1000-2000 7", "2000-3000 b", "3000-4000 c/8", "4000-5000 d"],
+                0,
+            ),
+            (
+                "an empty line under a number that does not go on, and only there",
+                "1\n00:00:01,000 --> 00:00:02,000\na\n\n5\n\n00:00:03,000 --> 00:00:04,000\nb\n\n\
+                 6\n00:00:05,000 --> 00:00:06,000\nc\n",
+                &["1000-2000 a", "3000-4000 b", "5000-6000 c"],
+                0,
+            ),
+            (
+                "empty lines under the numbers and none above, and one is missing",
+                "1\n\n00:00:01,000 --> 00:00:02,000\na\n2\n\n00:00:02,000 --> 00:00:03,000\nb\n\
+                 4\n\n00:00:04,000 --> 00:00:05,000\nc\n5\n\n00:00:05,000 --> 00:00:06,000\nd\n\
+                 6\n\n00:00:06,000 --> 00:00:07,000\ne\n",
+                // The first behind the gap could be words.
+                &[
+                    "1000-2000 a",
+                    "2000-3000 b/4",
+                    "4000-5000 c",
+                    "5000-6000 d",
+                    "6000-7000 e",
+                ],
+                0,
+            ),
+            (
+                "no numbers, and words that look like the next",
+                "00:00:01,000 --> 00:00:02,000\n2\n\n00:00:03,000 --> 00:00:04,000\n\n3\n\n\
+                 00:00:05,000 --> 00:00:06,000\na\n\n4\nb\n\n00:00:07,000 --> 00:00:08,000\n10:30 - 11:00\n",
+                &[
+                    "1000-2000 2",
+                    "3000-4000 3",
+                    "5000-6000 a/4/b",
+                    "7000-8000 10:30 - 11:00",
+                ],
+                0,
+            ),
+            (
+                "damaged times with empty lines everywhere",
+                "1\n\n00:00:01,000 --> 00:00:02,000\n\na\n\n2\n\n#?!\n\nx\n\n\
+                 3\n\n00:00:03,000 00:00:04,000\n\nx\n\n4\n\n00:00:05,000 --> 00:00:06,000\n\nb\n",
+                &["1000-2000 a", "5000-6000 b"],
+                2,
+            ),
+            (
                 "damaged times: letters, reversed, no arrow, nothing left",
                 "1\n00:00:01,000 --> 00:00:02,000\na\n\n2\n00:0x:03,000 --> 00:00:04,000\nx\n\n\
                  3\n00:00:06,000 --> 00:00:05,000\nx\n\n4\n00:00:07,000 00:00:08,000\nx\n\n\
@@ -171,6 +240,56 @@ fn what_is_not_srt() {
         let error = read_srt(text).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotSrt, "{text}");
         assert_eq!(error.place.at, At::Line(line));
+    }
+}
+
+/// The same with other numbers, or none, and with empty lines everywhere. Only
+/// what still looks like times can be told from words there.
+#[test]
+fn one_damaged_cue_of_a_hundred_and_odd_numbers() {
+    /// The number of a cue, counted from 0.
+    type NumberOf = fn(usize) -> Option<usize>;
+    let layouts: [(&str, NumberOf); 6] = [
+        ("from 1", |cue| Some(cue + 1)),
+        ("from 0", Some),
+        ("from 10", |cue| Some(cue + 10)),
+        ("a gap", |cue| Some(cue + 1 + usize::from(cue >= 40))),
+        ("again from 1", |cue| Some(cue % 40 + 1)),
+        ("none", |_| None),
+    ];
+    for (name, number_of) in layouts {
+        for between in ["\n", "\n\n", "\n \n\n"] {
+            for damage in [
+                "00:00:4x,000 --> 00:00:41,000",
+                "00:00:40,000 00:00:41,000",
+                "00:00:40,000 -- 00:00:41,000",
+                "00:00:40,000 --> ",
+            ] {
+                let mut text = String::new();
+                for cue in 0..100 {
+                    let times = format!("00:00:{cue},000 --> 00:01:{cue},000");
+                    let times = if cue == 40 { damage } else { &times };
+                    if let Some(number) = number_of(cue) {
+                        text += &format!("{number}{between}");
+                    }
+                    text += &format!("{times}{between}line {cue}\n\n");
+                }
+                let what = format!("{name}, {between:?}, {damage}");
+                let subtitles = read_srt(&text).unwrap();
+                assert_eq!(subtitles.left_out, 1, "{what}");
+                let words: Vec<_> = subtitles
+                    .track
+                    .cues
+                    .iter()
+                    .map(|cue| cue.text.words())
+                    .collect();
+                let wanted: Vec<_> = (0..100)
+                    .filter(|cue| *cue != 40)
+                    .map(|cue| format!("line {cue}"))
+                    .collect();
+                assert_eq!(words, wanted, "{what}");
+            }
+        }
     }
 }
 

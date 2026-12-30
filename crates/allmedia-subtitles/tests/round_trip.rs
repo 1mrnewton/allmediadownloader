@@ -71,6 +71,39 @@ fn styled(text: &str, bold: bool, italic: bool, speaker: Option<&str>) -> Span {
     }
 }
 
+/// Words that begin like the times of a cue whose arrow is damaged.
+#[test]
+fn words_that_are_times() {
+    for spans in [
+        vec![styled("00:00:01,000 00:00:02,000", false, false, None)],
+        vec![styled("a\n00:00:01.5 -- 00:00:02\nb", false, true, None)],
+        vec![styled("00:00:01,000 --> 00:00:02,000", true, false, None)],
+        vec![
+            styled("00:00:01,000 ", false, false, None),
+            styled("00:00:02", false, true, None),
+        ],
+        vec![
+            styled("00:00:01", false, false, None),
+            styled(",000 00:00:02", false, true, None),
+        ],
+    ] {
+        let cue = |start| Cue {
+            start,
+            end: start + 500,
+            text: spans.iter().cloned().collect(),
+        };
+        let track = Track {
+            cues: vec![cue(0), cue(1000)],
+        };
+        for read in [
+            read_srt(&track.to_srt()).unwrap(),
+            read_webvtt(&track.to_webvtt()).unwrap(),
+        ] {
+            assert_eq!((read.track, read.left_out), (track.clone(), 0));
+        }
+    }
+}
+
 #[test]
 fn how_it_looks() {
     let first: Text = [

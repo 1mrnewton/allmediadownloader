@@ -75,11 +75,12 @@ impl Track {
             let has_arrow = words
                 .lines()
                 .any(|line| line.contains("-->") || srt::timing(line).is_some());
+            let mut written = String::new();
             for (index, span) in text.spans().iter().enumerate() {
                 if index > 0 && ends_line(&text, index - 1) {
-                    out.push('\n');
+                    written.push('\n');
                 }
-                write_span(&mut out, span, |words, out| {
+                write_span(&mut written, span, |words, out| {
                     if has_arrow {
                         let from = out.len();
                         srt::escape(words, out);
@@ -90,6 +91,7 @@ impl Track {
                     }
                 });
             }
+            srt::hide_times(&written, &mut out);
             out.push('\n');
         }
         out

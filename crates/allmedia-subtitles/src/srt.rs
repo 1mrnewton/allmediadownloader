@@ -7,6 +7,19 @@ use crate::model::{Look, Style, Text, TextBuilder};
 use crate::scan::{Line, Lines, References, decode, digits, reference, take};
 use crate::sink::{Found, LATEST, Sink};
 
+/// Where the file has the numbers of its cues, by the last one that was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Numbers {
+    /// There has been no cue yet.
+    Unknown,
+    /// No cue had one so far.
+    None,
+    /// Right above the times.
+    Above,
+    /// With empty lines between them and the times.
+    Apart,
+}
+
 /// The last line of words before the one that is looked at.
 #[derive(Debug, Clone, Copy)]
 struct Last {
@@ -15,6 +28,8 @@ struct Last {
     number: Option<u64>,
     /// Whether an empty line is in front of it, or the file begins with it.
     after_blank: bool,
+    /// Whether the cue it is in has no words in front of it.
+    is_first: bool,
     /// Whether nothing is between it and the line that is looked at.
     is_next: bool,
 }
@@ -32,8 +47,12 @@ struct Open {
 pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
     let mut open: Option<Open> = None;
     let mut last: Option<Last> = None;
-    // The number of the cue before, when its number is known.
-    let mut number = Some(0_u64);
+    let mut numbers = Numbers::Unknown;
+    // The number of the cue before, by its own or counted on.
+    let mut number = 0_u64;
+    // The number that was last taken for words. If the next one goes on from
+    // it, it was none.
+    let mut passed_over = None;
     let mut has_words = false;
     let mut first_words = 1;
     let mut after_blank = true;
@@ -51,35 +70,69 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
             has_words = true;
             first_words = line.number;
         }
-        // The number that should come next, and stands alone.
-        let expected = number.and_then(|number| number.checked_add(1));
-        let numbered = last.filter(|last| last.number.is_some());
+        // A line with nothing but a number, and whether that is one that could
+        // come next.
+        let numbered = last.and_then(|last| {
+            let own = last.number?;
+            // None has more than 18 digits, so there is always a next one.
+            let goes_on = own == number + 1 || passed_over.is_some_and(|passed| own == passed + 1);
+            Some((last, own, goes_on))
+        });
         let times = timing(line.text);
         let begins_cue = times.is_some()
             || is_like_timing(line.text)
-            || numbered.is_some_and(|last| {
-                last.is_next
-                    && (line.text.contains("-->") || (last.after_blank && last.number == expected))
+            || numbered.is_some_and(|(last, _, goes_on)| {
+                // What is behind the number of a cue should have been times.
+                let is_number = last.after_blank && goes_on;
+                match numbers {
+                    _ if last.is_next && line.text.contains("-->") => true,
+                    Numbers::None => false,
+                    Numbers::Unknown | Numbers::Above => last.is_next && is_number,
+                    Numbers::Apart => is_number && !last.is_first,
+                }
             });
         if !begins_cue {
             last = Some(Last {
                 start: line.start,
                 number: plain_number(&line),
                 after_blank,
+                is_first: last.is_none(),
                 is_next: true,
             });
             after_blank = false;
             continue;
         }
 
-        // A number right above is that of this cue. One further up is only
-        // if it is the one that should come.
-        let own = numbered.filter(|last| last.is_next || last.number == expected);
-        let end = own.map_or(line.start, |own| own.start);
+        // A number right above is that of this cue. One further up may be the
+        // words of the cue before, or the end of them.
+        let own = numbered.filter(|(last, _, goes_on)| {
+            last.is_next
+                || match numbers {
+                    // Nothing in front of the first cue is words.
+                    Numbers::Unknown => true,
+                    Numbers::None => last.after_blank && !last.is_first && *goes_on,
+                    Numbers::Above | Numbers::Apart => match (last.after_blank, last.is_first) {
+                        (true, true) => numbers == Numbers::Apart || *goes_on,
+                        // Nobody leaves a number alone between empty lines.
+                        (true, false) => true,
+                        (false, true) => false,
+                        (false, false) => *goes_on,
+                    },
+                }
+        });
+        let end = own.map_or(line.start, |(own, ..)| own.start);
         finish(text, open.take(), end, sink)?;
-        number = match own {
-            Some(own) => own.number,
-            None => expected,
+        (numbers, number, passed_over) = match own {
+            Some((last, own, _)) if last.is_next => (Numbers::Above, own, None),
+            Some((_, own, _)) => (Numbers::Apart, own, None),
+            None => (
+                match numbers {
+                    Numbers::Unknown => Numbers::None,
+                    known => known,
+                },
+                number + 1,
+                numbered.map(|(_, passed, _)| passed),
+            ),
         };
         open = Some(Open {
             at: At::Line(line.number),
@@ -120,9 +173,29 @@ fn plain_number(line: &Line<'_>) -> Option<u64> {
 }
 
 /// Whether a line was meant to have two times, readable or not.
-pub(crate) fn is_like_timing(line: &str) -> bool {
-    let line = line.trim_start();
-    line.starts_with(|first: char| first.is_ascii_digit() || first == '-') && line.contains("-->")
+fn is_like_timing(line: &str) -> bool {
+    let line = line.trim_start_matches('\u{feff}').trim_start();
+    line.starts_with(|first: char| first.is_ascii_digit() || first == '-')
+        && (line.contains("-->") || has_two_times(line))
+}
+
+/// Whether a line begins with hours, minutes, seconds and thousandths and has
+/// another time with hours further on. Then only the arrow is damaged. Words
+/// have times too, `10:30 - 11:00` or `2:01:39`, but not like this.
+fn has_two_times(line: &str) -> bool {
+    let mut rest = line;
+    let begins = clock(&mut rest).is_some_and(|time| time.has_hours && time.has_thousandths);
+    if !begins {
+        return false;
+    }
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        rest = &rest[at..];
+        if clock(&mut { rest }).is_some_and(|time| time.has_hours) {
+            return true;
+        }
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    false
 }
 
 /// `start --> end`, with whatever space, and an arrow of any length. Behind it
@@ -140,9 +213,21 @@ pub(crate) fn timing(line: &str) -> Option<(i64, i64)> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((start, end))
 }
 
+fn time(text: &mut &str) -> Option<i64> {
+    clock(text).map(|time| time.millis)
+}
+
+/// A time, and what of it is written.
+#[derive(Debug, Clone, Copy)]
+struct Time {
+    millis: i64,
+    has_hours: bool,
+    has_thousandths: bool,
+}
+
 /// `hours:minutes:seconds,thousandths`. Files leave the hours out, or the
 /// thousandths, write a dot, put in spaces, and have a second 60.
-fn time(text: &mut &str) -> Option<i64> {
+fn clock(text: &mut &str) -> Option<Time> {
     let mut rest = *text;
     let mut seconds = 0_i64;
     let mut count = 0;
@@ -166,6 +251,7 @@ fn time(text: &mut &str) -> Option<i64> {
     *text = rest;
     let mut thousandths = 0;
     let mut behind = rest.trim_start();
+    let mut has_thousandths = false;
     if take(&mut behind, ',') || take(&mut behind, '.') {
         behind = behind.trim_start();
         let digits = digits(&mut behind)?;
@@ -174,9 +260,14 @@ fn time(text: &mut &str) -> Option<i64> {
             thousandths = thousandths * 10 + i64::from(digit);
         }
         *text = behind;
+        has_thousandths = true;
     }
-    let time = seconds.checked_mul(1000)?.checked_add(thousandths)?;
-    (time <= LATEST).then_some(time)
+    let millis = seconds.checked_mul(1000)?.checked_add(thousandths)?;
+    (millis <= LATEST).then_some(Time {
+        millis,
+        has_hours: count == 3,
+        has_thousandths,
+    })
 }
 
 /// A mark in the words of a cue.
@@ -352,6 +443,25 @@ pub(crate) fn escape(words: &str, out: &mut String) {
     out.push_str(rest);
 }
 
+/// Writes the finished words of a cue so that no line of them is taken for the
+/// times of another cue whose arrow is damaged. The first digit of such a line
+/// is written as a reference.
+pub(crate) fn hide_times(words: &str, out: &mut String) {
+    for line in words.split_inclusive('\n') {
+        let digit = line.find(|c: char| c.is_ascii_digit());
+        match digit.filter(|_| is_like_timing(line)) {
+            Some(at) => {
+                out.push_str(&line[..at]);
+                out.push_str("&#");
+                out.push_str(&line.as_bytes()[at].to_string());
+                out.push(';');
+                out.push_str(&line[at + 1..]);
+            }
+            None => out.push_str(line),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +508,35 @@ mod tests {
         }
         assert!(is_like_timing(" 00:0x:01 --> "));
         assert!(!is_like_timing("a --> b"));
+        for (line, wanted) in [
+            ("00:00:40,000 00:00:41,000", true),
+            ("0:00:40.5 -- >0:00:41", true),
+            ("00:00:40,000 –> 00:00:41,000", true),
+            ("00:00:40,000 x 1 23 00:00:41,000 X1:5", true),
+            ("00:00:40,000 00:00", false),
+            ("00:00:40,000", false),
+            ("10:30 - 11:00 News", false),
+            ("1:23.456 1:24.012", false),
+            ("2:01:39 2:02:57", false),
+            ("at 00:00:40,000 00:00:41,000", false),
+        ] {
+            assert_eq!(is_like_timing(line), wanted, "{line}");
+        }
+    }
+
+    #[test]
+    fn times_in_the_words_are_hidden() {
+        for (words, written) in [
+            ("00:00:01,000 00:00:02,000", "&#48;0:00:01,000 00:00:02,000"),
+            (
+                "a\n9:00:01,5 9:00:02\n10:30",
+                "a\n&#57;:00:01,5 9:00:02\n10:30",
+            ),
+        ] {
+            let mut out = String::new();
+            hide_times(words, &mut out);
+            assert_eq!(out, written);
+        }
     }
 
     #[test]

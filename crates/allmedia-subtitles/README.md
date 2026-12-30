@@ -188,7 +188,8 @@ you take from a server.
 Entities are the ones that WebVTT and XML define, and numbers. Others, like
 `&eacute;`, stay as they are written. SRT has no way to write a `<` that is not
 a mark, so where one would be taken for a mark `to_srt` writes `&lt;`, and
-`read_srt` reads that.
+`read_srt` reads that. In the same way it writes the first digit of a line of
+words that would be taken for times.
 
 What is written is read back to the same track, for both formats, but for the
 speakers in SRT.
