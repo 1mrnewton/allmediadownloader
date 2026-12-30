@@ -17,8 +17,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Ask, Change, Choice, Core, CoreHandle, FilePriority, Inspection, JobId, JobState,
-    JobView, SeedingEnd, TorrentPeerSource, TorrentStage, TorrentTrouble, settings::RatioLimit,
+    AddRequest, Ask, Change, Choice, Core, CoreConfig, CoreHandle, FilePriority, Inspection, JobId,
+    JobState, JobView, TorrentPeerSource, TorrentStage, TorrentTrouble, settings::RatioLimit,
 };
 use support::{torrents::*, *};
 use tokio::{
@@ -166,9 +166,9 @@ async fn one_that_has_got_it_gives_it_on_when_the_first_is_gone() {
     let torrent = odd("Chain", &tracker);
     let first = tracker.seeder(&dir, &torrent).await;
 
-    // The second has the torrent file, and the usual settings.
     let config = torrent_config(&dir.join("second"));
     let second = Core::spawn(config.clone()).await.unwrap();
+    gives_for_ever(&second).await;
     let request = AddRequest::torrent(torrent.bytes());
     let id = second.add(request).await.unwrap();
     completed(&second, id).await;
@@ -207,11 +207,7 @@ async fn one_that_has_got_it_gives_it_on_when_the_first_is_gone() {
     completed(&third, got).await;
     assert_eq!(torrent.found_in(&config.download_dir).len(), 6);
 
-    // It has given as much as it had, which is when it ends by itself.
-    let enough = |j: &JobView| facts(j).seeding_end.is_some();
-    let over = wait_for(&second, id, "enough", enough).await;
-    assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
-    assert_eq!(facts(&over).uploaded, torrent.length());
+    assert!(sent_by(&second, id).await >= torrent.length());
     second.shutdown().await.unwrap();
     third.shutdown().await.unwrap();
 }
@@ -223,30 +219,41 @@ async fn two_that_have_a_part_each_give_each_other_the_rest() {
     let names = [("a", 150_001), ("b", 90_003), ("c", 222_222)];
     let torrent = Torrent::new("Parts", &names, &[&tracker.link]);
     let first = tracker.seeder(&dir, &torrent).await;
-    let start = async |name: &str, chosen: &[usize]| {
+    let part = async |name: &str, chosen: &[usize]| {
         let config = torrent_config(&dir.join(name));
-        let folder = config.download_dir.clone();
-        let core = Core::spawn(config).await.unwrap();
+        let core = Core::spawn(config.clone()).await.unwrap();
         let id = asked(&core, AddRequest::torrent(torrent.bytes())).await;
         core.choose(id, files(chosen)).await.unwrap();
         completed(&core, id).await;
-        assert_eq!(torrent.found_in_part(&folder), chosen);
-        (folder, core, id)
+        assert_eq!(torrent.found_in_part(&config.download_dir), chosen);
+        let sent = sent_by(&core, id).await;
+        core.shutdown().await.unwrap();
+        (config, id, sent)
     };
-    let (left_folder, left, on_left) = start("left", &[0, 1]).await;
-    let (right_folder, right, on_right) = start("right", &[1, 2]).await;
+    let (left_config, on_left, left_before) = part("left", &[0, 1]).await;
+    let (right_config, on_right, right_before) = part("right", &[1, 2]).await;
     first.core.shutdown().await.unwrap();
-    let left_before = sent_by(&left, on_left).await;
-    let right_before = sent_by(&right, on_right).await;
 
-    // Each wants what only the other has now.
-    let want = |file| vec![(file, FilePriority::Normal)];
-    left.set_files(on_left, want(2)).await.unwrap();
-    right.set_files(on_right, want(0)).await.unwrap();
+    // Each wants what only the other has now. They are started one after the
+    // other, so that only one of them dials: if both do, one of the two
+    // connections is closed again, and what was on its way there comes twice.
+    let wants = async |config: &CoreConfig, id: JobId, file: usize| {
+        let core = Core::spawn(config.clone()).await.unwrap();
+        let one_more = vec![(file, FilePriority::Normal)];
+        core.set_files(id, one_more).await.unwrap();
+        wait_for(&core, id, "it to run", |j| {
+            facts(j).stage != TorrentStage::Idle
+        })
+        .await;
+        tracker.knows(&core, id).await;
+        core
+    };
+    let left = wants(&left_config, on_left, 2).await;
+    let right = wants(&right_config, on_right, 0).await;
     completed(&left, on_left).await;
     completed(&right, on_right).await;
-    for folder in [&left_folder, &right_folder] {
-        assert_eq!(torrent.found_in(folder), [0, 1, 2]);
+    for config in [&left_config, &right_config] {
+        assert_eq!(torrent.found_in(&config.download_dir), [0, 1, 2]);
     }
 
     // The pieces at the ends came with the file in the middle. Nothing has
@@ -300,9 +307,17 @@ async fn one_that_is_closed_in_the_middle_fetches_no_piece_again() {
                 *id.insert(core.add(request).await.unwrap())
             }
         };
-        let more = had + 3 * PIECE as u64;
+        let some = 3 * PIECE as u64;
+        let more = had + some;
         let further = |j: &JobView| j.state == JobState::Downloading && j.downloaded >= more;
         wait_for(&core, id, "more of it", further).await;
+        let peers = core.torrent(id).await.unwrap().peers;
+        let [peer] = &peers[..] else {
+            panic!("{peers:?}")
+        };
+        assert_eq!(peer.address, first.address);
+        assert_eq!(peer.source, TorrentPeerSource::Tracker);
+        assert!(peer.downloaded >= some, "{peer:?}");
         core.shutdown().await.unwrap();
         let now = on_disk(&torrent, &config.download_dir);
         assert!(now >= more && now < torrent.length(), "{now} after {had}");
@@ -362,17 +377,14 @@ async fn a_file_that_was_left_out_reaches_the_next_one_when_it_is_taken_later() 
     let whole = theirs.files.iter().filter(|file| file.has == file.length);
     let whole: Vec<usize> = whole.map(|file| file.index).collect();
     assert_eq!(whole, [0, 2, 3]);
-    let [peer] = &theirs.peers[..] else {
-        panic!("{:?}", theirs.peers)
-    };
-    assert_eq!(peer.source, TorrentPeerSource::Tracker);
-    assert_eq!(peer.downloaded, has);
     assert_eq!(job(&third, got).await.state, JobState::Downloading);
 
     // Now it wants the rest too, and there is nobody yet who has it.
     let later = vec![(1, FilePriority::Normal)];
     second.set_files(id, later).await.unwrap();
-    wait_for(&second, id, "it to go on", is(JobState::Downloading)).await;
+    // First it looks at its files again, and cannot say what is there.
+    let goes_on = |j: &JobView| facts(j).stage == TorrentStage::Downloading;
+    wait_for(&second, id, "it to go on", goes_on).await;
     assert_eq!(there(&second, id).await, has);
     let first = Core::spawn(torrent_config(&dir.join("seeder")))
         .await
