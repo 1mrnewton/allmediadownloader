@@ -1459,6 +1459,63 @@ fn clips_with_their_sound_in_one_packet_stay_in_step_on_any_clock() {
 }
 
 #[test]
+fn clips_whose_clocks_go_round_the_circle_follow_on_from_each_other() {
+    // The circle is 95443.7 s. From the first to the second and on to the third
+    // is less than half of it each time, and together more.
+    let clocks = [
+        [50_122.8, 79.1, 20_000.0],
+        [1.4, 40_000.0, 80_000.0],
+        [80_000.0, 40_000.0, 1.4],
+        [30_000.0, 95_440.0, 60_000.0],
+    ];
+    let mut cases = Vec::new();
+    for fixture in ["plain", "h264", "hevc"] {
+        for (number, clocks) in clocks.into_iter().enumerate() {
+            for seconds in [0.2, 2.0, 8.0] {
+                for ahead in [-0.5, 0.0, 0.5] {
+                    cases.push((fixture, number, clocks, seconds, ahead));
+                }
+            }
+        }
+    }
+    each(&cases, |(fixture, number, clocks, seconds, ahead)| {
+        let clip = |clock, length, long| Clip {
+            pictures: moving(0.0, length),
+            end: length,
+            clock,
+            long,
+            ahead: *ahead,
+            early: false,
+        };
+        let clips = [
+            clip(clocks[0], 6.0, 2.0),
+            clip(clocks[1], *seconds, f64::MAX),
+            clip(clocks[2], 6.0, 2.0),
+        ];
+        // The sound of the one in the middle in one PES packet, or of all.
+        for gathers in [1..2, 0..3] {
+            let mut pieces = Vec::new();
+            let mut sounds = Vec::new();
+            for (at, clip) in clips.iter().enumerate() {
+                let (mut made, sound) = pieces_of(fixture, std::slice::from_ref(clip));
+                if gathers.contains(&at) {
+                    made.gather_sound();
+                }
+                pieces.extend(made.0);
+                sounds.extend(sound);
+            }
+            let name = format!("ts-circle-{fixture}-{number}-{seconds}-{ahead}-{gathers:?}");
+            for (at, off) in off_in(&name, &Pieces(pieces), sounds, &clips) {
+                assert!(
+                    off.abs() < 0.1,
+                    "{name}: the picture at {at} is off by {off}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn a_wrong_time_of_sound_in_one_packet_moves_only_that() {
     let mut cases = Vec::new();
     for fixture in ["plain", "h264", "hevc"] {

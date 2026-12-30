@@ -182,12 +182,8 @@ pub(super) fn open<'a>(
             }
             MediaKind::Data => return Err(incomplete().into()),
         };
-        let mut times = Shown::read(
-            is_sound,
-            params.timescale.get(),
-            &found.edits,
-            opened.movie_timescale,
-        )
+        let (edits, clock) = found.played(opened.movie_timescale);
+        let mut times = Shown::read(is_sound, params.timescale.get(), &edits, clock)
         .ok_or_else(|| {
             unfit("it plays its media in several cuts or at a changed speed, which can't be carried over yet".into())
         })?;

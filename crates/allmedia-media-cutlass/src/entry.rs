@@ -10,7 +10,8 @@
 //!
 //! So both are done here. [`Look::read`] takes it from the description of an
 //! input, and [`write()`] puts it into the finished file, before that gets its
-//! name.
+//! name. What is said of sound beside its samples goes the same way, see
+//! [`crate::gapless`].
 //!
 //! A transport stream says the shape of the pixels in the parameter sets of its
 //! pictures and nowhere else. They still say it in the output, and players go
@@ -195,13 +196,24 @@ fn entry_boxes(parts: &[([u8; 4], &[u8])]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Puts what these tracks look like into a file that Cutlass has finished,
-/// with its description at the end.
+/// What a finished file is to say beside what Cutlass writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Addition<'a> {
+    /// How the picture of a track is shown.
+    Look(u32, &'a Look),
+    /// Boxes for the table of a track's samples.
+    Table(u32, Vec<u8>),
+    /// Boxes for the whole movie.
+    Movie(Vec<u8>),
+}
+
+/// Puts these into a file that Cutlass has finished, with its description at
+/// the end.
 pub(crate) fn write(
     file: &mut (impl Read + Write + Seek),
-    looks: &[(u32, &Look)],
+    additions: &[Addition<'_>],
 ) -> io::Result<()> {
-    if looks.is_empty() {
+    if additions.is_empty() {
         return Ok(());
     }
     let unexpected = || io::Error::other("the file that was written has no description at its end");
@@ -231,8 +243,16 @@ pub(crate) fn write(
     let mut movie = Vec::new();
     file.seek(SeekFrom::Start(at))?;
     file.read_to_end(&mut movie)?;
-    for (track, look) in looks {
-        put(&mut movie, *track, look).ok_or_else(unexpected)?;
+    for addition in additions {
+        match addition {
+            Addition::Look(track, look) => put(&mut movie, *track, look),
+            Addition::Table(track, boxes) => tabled(&mut movie, *track, boxes),
+            Addition::Movie(boxes) => {
+                let whole = 0..movie.len();
+                insert(&mut movie, &[whole], boxes)
+            }
+        }
+        .ok_or_else(unexpected)?;
     }
     file.seek(SeekFrom::Start(at))?;
     file.write_all(&movie)?;
@@ -242,14 +262,7 @@ pub(crate) fn write(
 /// Puts it into a whole `moov`, which grows by the boxes of the look. `None`
 /// when that is not as Cutlass writes it.
 fn put(movie: &mut Vec<u8>, track: u32, look: &Look) -> Option<()> {
-    let whole = 0..movie.len();
-    let (trak, header, places) = within(movie, &whole, 8).find_map(|(kind, trak)| {
-        let header = child(movie, &trak, 8, b"tkhd").filter(|_| kind == *b"trak")?;
-        let contents = header.start + 8..header.end;
-        let places = Places::of(&movie[contents.clone()])?;
-        let id = number(&movie[contents], places.id)?;
-        (u32::from_be_bytes(id) == track).then_some((trak, header, places))
-    })?;
+    let (trak, header, places) = find(movie, track)?;
 
     let numbers = look.matrix.map(i32::to_be_bytes).concat();
     let mut set = |at: usize, bytes: &[u8]| {
@@ -264,21 +277,51 @@ fn put(movie: &mut Vec<u8>, track: u32, look: &Look) -> Option<()> {
     if look.boxes.is_empty() {
         return Some(());
     }
-    // From the outside in, every box that has the entry in it.
-    let mut around = vec![whole, trak];
-    for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
-        around.push(child(movie, around.last()?, 8, kind)?);
-    }
+    let mut around = down(movie, trak, &[b"mdia", b"minf", b"stbl", b"stsd"])?;
     // Its version and the number of entries come first.
     let (_, entry) = within(movie, around.last()?, 16).next()?;
-    let end = entry.end;
     around.push(entry);
-    for place in &around {
+    insert(movie, &around, &look.boxes)
+}
+
+/// Puts boxes behind the others in the table of a track's samples.
+fn tabled(movie: &mut Vec<u8>, track: u32, boxes: &[u8]) -> Option<()> {
+    let (trak, ..) = find(movie, track)?;
+    let around = down(movie, trak, &[b"mdia", b"minf", b"stbl"])?;
+    insert(movie, &around, boxes)
+}
+
+/// Where a track lies in a whole `moov`, and its header, and the parts of that.
+fn find(movie: &[u8], track: u32) -> Option<(Range<usize>, Range<usize>, Places)> {
+    within(movie, &(0..movie.len()), 8).find_map(|(kind, trak)| {
+        let header = child(movie, &trak, 8, b"tkhd").filter(|_| kind == *b"trak")?;
+        let contents = header.start + 8..header.end;
+        let places = Places::of(&movie[contents.clone()])?;
+        let id = number(&movie[contents], places.id)?;
+        (u32::from_be_bytes(id) == track).then_some((trak, header, places))
+    })
+}
+
+/// The boxes from the movie through a track to the last of these, each in the
+/// one before.
+fn down(movie: &[u8], trak: Range<usize>, kinds: &[&[u8; 4]]) -> Option<Vec<Range<usize>>> {
+    let mut around = vec![0..movie.len(), trak];
+    for kind in kinds {
+        around.push(child(movie, around.last()?, 8, kind)?);
+    }
+    Some(around)
+}
+
+/// Puts boxes at the end of the last of these, each of which is in the one
+/// before, and grows them all by it.
+fn insert(movie: &mut Vec<u8>, around: &[Range<usize>], boxes: &[u8]) -> Option<()> {
+    for place in around {
         let size = u32::from_be_bytes(number(movie, place.start)?);
-        let grown = size.checked_add(u32::try_from(look.boxes.len()).ok()?)?;
+        let grown = size.checked_add(u32::try_from(boxes.len()).ok()?)?;
         movie[place.start..place.start + 4].copy_from_slice(&grown.to_be_bytes());
     }
-    movie.splice(end..end, look.boxes.iter().copied());
+    let end = around.last()?.end;
+    movie.splice(end..end, boxes.iter().copied());
     Some(())
 }
 
@@ -455,7 +498,7 @@ mod tests {
             for track in [1, 2] {
                 let before = finished(large);
                 let mut file = Cursor::new(before.clone());
-                write(&mut file, &[(track, &look)]).expect("written");
+                write(&mut file, &[Addition::Look(track, &look)]).expect("written");
                 let after = file.into_inner();
                 assert_eq!(after.len(), before.len() + look.boxes.len());
                 let at = before.len() - (before.len() - find(&before, b"trak")) - 8;
@@ -487,7 +530,7 @@ mod tests {
         let none = boxed(b"ftyp", b"isom");
         for (bytes, track) in [(more, 1), (none, 1), (whole.clone(), 7), (vec![0; 40], 1)] {
             let mut file = Cursor::new(bytes.clone());
-            assert!(write(&mut file, &[(track, &look)]).is_err());
+            assert!(write(&mut file, &[Addition::Look(track, &look)]).is_err());
             assert_eq!(file.into_inner(), bytes);
         }
         let mut file = Cursor::new(whole.clone());

@@ -241,6 +241,56 @@ fn an_m4a_of_apples_encoder_is_as_long_as_what_went_into_it() {
     }
 }
 
+/// A copy of such a file plays the same, by ffmpeg and by Apple's own reader, and
+/// so does a copy of the copy. The same goes for one that ffmpeg made.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copied_m4a_of_apples_encoder_plays_as_long() {
+    let Some(bench) = Bench::new("copied-note") else {
+        return;
+    };
+    // The line that has the samples to play and those around them.
+    let told = |file: &Path| {
+        let done = Command::new("/usr/bin/afinfo").arg(file).output();
+        let said = String::from_utf8(done.expect("run afinfo").stdout).expect("text");
+        let line = said.lines().find(|line| line.contains("valid frames"));
+        line.map(str::to_owned).expect("a count")
+    };
+    let origin = bench.sound(&[TONES, OTHER], 44_100, "-c:a pcm_s16be", "in.caf");
+    let file = bench.path("in.m4a");
+    let done = Command::new("/usr/bin/afconvert")
+        .args(["-f", "m4af", "-d", "aac", "-b", "128000"])
+        .args([&origin, &file])
+        .output()
+        .expect("run afconvert");
+    assert!(done.status.success(), "{done:?}");
+    let edited = bench.sound(&[TONES, OTHER], 44_100, "-c:a aac", "edited.m4a");
+    for (file, from) in [(file, "note"), (edited, "edit")] {
+        println!("{from}: {}", told(&file));
+        let mut last = file.clone();
+        for (number, container) in [
+            Container::M4a,
+            Container::Mp4,
+            Container::Mp4,
+            Container::M4a,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = bench.path(&format!("{from}-{number}.{}", container.extension()));
+            let op = MediaOp::Remux {
+                input: Input::new(&last, aac(Container::M4a)),
+                out: Output::new(&out, container),
+            };
+            let backend = CutlassBackend::new();
+            block_on(backend.run(op, &NoProgress, CancelToken::new())).expect("copied");
+            assert_eq!(told(&out), told(&file), "{from}, copy {number}");
+            assert_eq!(bench.decode(&out).len(), bench.decode(&file).len());
+            last = out;
+        }
+    }
+}
+
 /// What a run by the router comes to, and if the input is not fit for the
 /// first backend, by a router without it. That is how `allmedia-assemble` goes
 /// on.
