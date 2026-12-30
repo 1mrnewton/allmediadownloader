@@ -360,7 +360,7 @@ cases:
 | Among pictures that stand long, a wrong time still lies between its neighbours, or a picture says it is shown later but before the sound of its clip is over | It is taken as it is. A clip after it starts later by as much as the picture is shown after the end |
 | Among pictures that stand long, a wrong time comes after the next one, but before the one after that, and nothing says at what pace they come | It may be taken as it is, and the next one is put after it instead |
 | A clip on a clock of its own, such as an advert, is cut in between slides whose sound lies in other pieces than they do | The slides after it may be out of step with their sound, by as long as some of them stand |
-| A piece ends early, exactly between two packets, in front of a clip with a count of its own, and neither its sound nor a gap says so | The last picture of the piece may be shown in part |
+| A piece ends early, exactly between two packets, in front of a clip with a count of its own, all sound of the clip is written before its last picture, and the cut is inside that one | The last picture of the piece may be shown in part |
 | A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
 | The first picture of slides is decoded early, the time it is shown at is wrong, and the sound of its clip has not started when the next two pictures have | It is shown when it is decoded, and the sound starts after it by as much as that is early |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
@@ -400,12 +400,30 @@ are told from those after a loss by two signs of three: the count of a table
 does not go on, everything counts from zero, and the clock is at another place,
 which is back or more than a minute ahead. The last picture before such a clip
 stays, although nothing in its own packets may say that it is whole. That is so
-when the last of them has no byte to spare, or two, in about one clip of 90. It
-is taken for cut in two cases, and in both no sound of its file comes after it.
-Either the last of that ends before the picture is over, or starts later. Or
-pictures that stand for less than half a second have a gap in front of it: those
-that are shown there are decoded after it, and are missing. When such a file has
-no sound at all, that of the file before has to last until the picture is over.
+when the last of them has no byte to spare, or two, in about one clip of 90.
+
+When sound of its file comes after such a picture, it is whole. Otherwise it is
+taken for cut, and left out, in each of these cases:
+
+- All pieces of the clip before this one end with sound. Many writers, ffmpeg
+  among them, put what they have left of the sound at the end of every piece.
+- The sound is not over with the picture. Its last PES packet has to start before
+  the picture ends and end after that, and either end right with it or be
+  shorter than others are, because it has what was left.
+- The stream has no sound.
+- Pictures move, and the piece has no sound. When it has several pictures,
+  the sound of the piece before may still end right with the last of them.
+- Pictures move, and there is a gap in front of it. Those that are shown there are
+  decoded after it, and are missing.
+
+So a whole picture can still be lost there: it has to fill its last packet, no
+sound may come after it, and one of these has to hold although nothing is
+missing. That happens to clips whose last piece is so short that its sound is in
+the one before, and to clips whose sound ends a little before the picture or, if
+it is written ahead, well after it. Among clips of 88 to 159 pictures that all
+fill their last packet it was none to one in 15 when the sound comes with the
+pictures or after them and is as long, one in 8 when it comes 0.2 s ahead, and
+up to four in ten when it is 0.2 s shorter.
 
 **A hole that can't be seen.** When the number of bytes that are missing is a
 multiple of 188 and they are not whole packets, everything after the hole is

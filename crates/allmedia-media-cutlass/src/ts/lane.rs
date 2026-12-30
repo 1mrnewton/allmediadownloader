@@ -80,12 +80,15 @@ impl Counting {
         self.here.table_broke |= !follows(last, count);
     }
 
-    pub(crate) fn next_file(&mut self) {
-        if std::mem::take(&mut self.broke) {
+    /// The file ends here. Returns whether it had a count of its own.
+    fn next_file(&mut self) -> bool {
+        let broke = std::mem::take(&mut self.broke);
+        if broke {
             self.on = 0;
         }
         self.known = self.on >= Self::PROOF;
         self.here = Firsts::default();
+        broke
     }
 
     /// Whether a new clip starts with this file, which has a count of its own.
@@ -113,6 +116,24 @@ fn follows(last: u8, count: u8) -> bool {
     (last + 1) & 0x0F == count
 }
 
+/// Whether the files of a clip end with a picture and no sound after it. A
+/// clip is what is counted on.
+#[derive(Default)]
+struct Ends {
+    /// The last file that has a picture.
+    last: Option<bool>,
+    /// Any before that.
+    before: Option<bool>,
+}
+
+impl Ends {
+    fn add(&mut self, with_picture: bool) {
+        if let Some(last) = self.last.replace(with_picture) {
+            self.before = Some(last || self.before == Some(true));
+        }
+    }
+}
+
 /// What the streams of a program share.
 #[derive(Default)]
 pub(crate) struct Common {
@@ -121,6 +142,7 @@ pub(crate) struct Common {
     /// other came after that in the same file.
     ended: [Option<(usize, bool)>; 2],
     pub(crate) counting: Counting,
+    ends: Ends,
     /// The number of the file that has what is being taken in, which may have
     /// waited until a later one was read. It stays when that is refused.
     pub(crate) taking: Option<usize>,
@@ -138,16 +160,34 @@ impl Common {
         }
     }
 
+    /// The file with this number ends here.
+    pub(crate) fn next_file(&mut self, file: usize) {
+        if self.counting.next_file() {
+            self.ends = Ends::default();
+        }
+        if let Some((last, is_followed)) = self.ended[Which::Picture as usize]
+            && last == file
+        {
+            self.ends.add(!is_followed);
+        }
+    }
+
     /// Whether the picture that a file ended with is whole, as far as that
-    /// shows in the sound of the file: some of it comes after the picture, or
-    /// it lasts until the picture is over. Writers put what is left of the
-    /// sound at the end. And no picture may be missing that is shown before it.
+    /// shows in the sound of the file. It is when some of that comes after it.
+    ///
+    /// Many writers put what they have left of the sound at the end of every
+    /// file. Where all files before this one end with sound, it is cut. Others
+    /// write the sound ahead, and then it has to be over with the picture. And
+    /// no picture may be missing that is shown before it.
     fn is_last_picture_whole(&self, lasts: Option<i64>) -> bool {
         let Some((file, is_followed)) = self.ended[Which::Picture as usize] else {
             return true;
         };
         let file = file as u64;
-        is_followed || self.line.end_together(file, lasts) && !self.line.ends_early(file, lasts)
+        is_followed
+            || self.ends.before != Some(false)
+                && self.line.end_together(file, lasts)
+                && !self.line.ends_early(file, lasts)
     }
 }
 
@@ -490,14 +530,14 @@ mod tests {
         let mut counting = Counting::default();
         counting.joins(3, 4);
         assert!(!counting.goes_on());
-        counting.next_file();
+        assert!(!counting.next_file());
         counting.joins(15, 0);
         assert!(counting.goes_on());
         counting.next_file();
         // It is known from the files before, and not from this one on.
         counting.joins(3, 5);
         assert!(counting.goes_on());
-        counting.next_file();
+        assert!(counting.next_file());
         assert!(!counting.goes_on());
         counting.joins(3, 5);
         counting.joins(3, 4);

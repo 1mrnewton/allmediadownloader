@@ -395,6 +395,41 @@ impl Pieces {
         }
     }
 
+    /// Has every PES packet of sound say how long it is, as most writers do.
+    pub(crate) fn state_sound(&mut self) {
+        for piece in &mut self.0 {
+            let mut lens = pes_of(piece, SOUND).into_iter().map(|pes| pes.len() - 6);
+            for packet in piece.as_chunks_mut::<PACKET>().0 {
+                if pid(packet) == SOUND && starts(packet) {
+                    let len = lens.next().and_then(|len| u16::try_from(len).ok());
+                    let at = contents(packet) + 4;
+                    packet[at..at + 2].copy_from_slice(&len.unwrap_or(0).to_be_bytes());
+                }
+            }
+        }
+    }
+
+    /// Writes each PES packet of sound where the next one starts, and the last
+    /// of a piece at its end, as a muxer does that collects sound until a
+    /// packet is full and puts what is left behind the pictures of the piece.
+    pub(crate) fn hold_sound(&mut self) {
+        for piece in &mut self.0 {
+            let (mut out, mut held) = (Vec::new(), Vec::new());
+            for packet in packets_of(piece) {
+                if pid(packet) != SOUND {
+                    out.extend(packet);
+                    continue;
+                }
+                if starts(packet) {
+                    out.append(&mut held);
+                }
+                held.extend(packet);
+            }
+            out.append(&mut held);
+            *piece = out;
+        }
+    }
+
     /// Puts so many PES packets of sound into each piece, behind its pictures,
     /// and what is left into the last. A muxer that gets the sound later than
     /// the pictures cuts a stream like that.

@@ -491,30 +491,36 @@ impl Line {
             .is_some_and(|((last, before), lasts)| last - before > lasts + lasts / 2)
     }
 
-    /// Whether the last sound that a file has goes on until its last picture is
-    /// over, which lasts so long, and starts before that. Yes when there is no
-    /// sound, or nothing says how long that lasts. A file may have none because
-    /// it has a slide alone. With pictures that move, the sound of the file
-    /// before counts then, and all of that is there.
+    /// Whether the sound of a file is over with its last picture, which lasts so
+    /// long: the last PES packet of it starts before the picture is over and
+    /// ends after that. And it ends right there, or is shorter than others are,
+    /// because it has what was left. Not all say where they end.
+    ///
+    /// Without any sound nothing says that it is. A file with slides may have one
+    /// alone, whose sound is in others. A file with pictures that move and no
+    /// sound has it in the file before, when it is written ahead. That has to end
+    /// right with the last picture, and says nothing of a first one that is alone.
     pub(crate) fn end_together(&self, file: u64, lasts: Option<i64>) -> bool {
         let lasts = lasts.unwrap_or(USUAL);
-        let sound = match self.spans_near(Which::Sound, file)[0] {
-            Some(sound) if sound.file == file || is_moving(lasts) => sound,
-            _ => return true,
+        let [Some(sound), _] = self.spans_near(Which::Sound, file) else {
+            return false;
         };
         let Some(picture) = self.span(Which::Picture, file) else {
             return true;
         };
         let shown = picture.shown.map_or(picture.most, |(_, last)| last);
         let over = moved(picture.first, shown + lasts);
+        let is_beside = distance(over, sound.ends()).abs() <= lasts.max(USUAL);
         if sound.file != file {
-            return distance(over, sound.ends()) >= -lasts / 2;
+            return !is_moving(lasts) || is_beside && picture.second.is_some();
         }
-        // The last may be shorter than others are.
         let most = self.spans[Which::Sound as usize].iter();
         let most = most.filter_map(|span| span.step).max();
         let after = distance(sound.last, over);
-        after >= -ROUNDING && most.is_none_or(|most| after <= most + EXACT)
+        let is_rest = most.is_none_or(|most| sound.lasts + EXACT < most);
+        after >= -ROUNDING
+            && most.is_none_or(|most| after <= most + EXACT)
+            && (sound.lasts == 0 || is_beside || is_rest)
     }
 
     /// Whether a time that one of the streams starts a file with is before its

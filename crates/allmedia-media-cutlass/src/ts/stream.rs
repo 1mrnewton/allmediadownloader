@@ -132,10 +132,10 @@ impl<'a> Stream<'a> {
                     lanes.try_for_each(|lane| lane.lose(&mut self.common))
                 })
             }
-            Some(Event::Ended(_)) => self.pass().and_then(|()| {
+            Some(Event::Ended(file)) => self.pass().and_then(|()| {
                 // A track that was not in the file does not go on in the
                 // next as if it had been.
-                self.common.counting.next_file();
+                self.common.next_file(file);
                 for (.., in_file) in &mut self.counts {
                     *in_file = false;
                 }

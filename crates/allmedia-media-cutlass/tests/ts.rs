@@ -531,48 +531,137 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
     }
 }
 
+/// A clip with a picture at each of these seconds, whose sound comes `ahead`
+/// seconds before them, in PES packets of at most `most` frames, and ends with
+/// the last of them or `longer` seconds later. The packets are counted on.
+fn clip(name: &str, pictures: &[f64], end: f64, ahead: f64, most: usize, longer: f64) -> Pieces {
+    const START: f64 = 2.0;
+    let mut clip = Pieces::paced(name, pictures, end + longer, ahead, 1.5);
+    let over = ((START + end + longer) * ts::SECOND as f64) as i64;
+    clip.pack_sound(most, |time| time < over);
+    clip.state_sound();
+    clip.recount(true);
+    clip
+}
+
+/// So many pictures at this pace.
+fn moving(count: u32, pace: f64) -> (Vec<f64>, f64) {
+    let pictures = (0..count).map(|at| f64::from(at) / pace).collect();
+    (pictures, f64::from(count) / pace)
+}
+
+/// Cuts the last piece of a clip at every packet in front of another clip, and
+/// returns the places where a picture that is not whole comes out.
+fn parts(name: &str, clip: &Pieces) -> Vec<usize> {
+    let both = |first: &Pieces| Pieces([first.0.clone(), clip.0.clone()].concat());
+    let whole = joined(name, &both(clip));
+    let whole: HashSet<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
+    let last = clip.0.last().expect("a piece");
+    let cuts = 3..last.len() / ts::PACKET;
+    let cuts = cuts.filter(|cut| {
+        // The new count is zero, which may be the next by chance.
+        let kept = ts::packets_of(last)[..*cut].iter().rev();
+        let mut kept = kept.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
+        if kept.next().is_some_and(|packet| packet[3] & 0x0F == 15) {
+            return false;
+        }
+        let mut first = clip.clone();
+        let end = first.0.last_mut().expect("a piece");
+        end.truncate(cut * ts::PACKET);
+        let got = joined(name, &both(&first));
+        let mut pictures = got.video().samples.iter();
+        !pictures.all(|sample| whole.contains(&sample.payload))
+    });
+    cuts.collect()
+}
+
 #[test]
 fn no_picture_comes_out_in_part_before_a_clip_with_its_own_count() {
-    let moving: Vec<f64> = (0..100).map(|at| f64::from(at) / 25.0).collect();
     for fixture in ["plain", "h264", "hevc"] {
         for ahead in [-0.5, 0.0, 0.5] {
-            let mut clip = Pieces::paced(fixture, &moving, 4.0, ahead, 1.5);
+            let (pictures, end) = moving(100, 25.0);
+            let mut clip = Pieces::paced(fixture, &pictures, end, ahead, 1.5);
             clip.recount(true);
             let name = format!("ts-cut-count-{fixture}-{ahead}");
-            let both = |first: &Pieces| Pieces([first.0.clone(), clip.0.clone()].concat());
-            let whole = joined(&name, &both(&clip));
-            let whole: HashSet<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
-            let last = clip.0.last().expect("a piece");
-            for cut in 3..last.len() / ts::PACKET {
-                // The new count is zero, which may be the next by chance.
-                let kept = ts::packets_of(last)[..cut].iter().rev();
-                let mut kept = kept.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
-                if kept.next().is_some_and(|packet| packet[3] & 0x0F == 15) {
-                    continue;
-                }
-                let mut first = clip.clone();
-                let end = first.0.last_mut().expect("a piece");
-                end.truncate(cut * ts::PACKET);
-                let got = joined(&name, &both(&first));
-                let mut pictures = got.video().samples.iter();
-                let is_whole = pictures.all(|sample| whole.contains(&sample.payload));
-                assert!(is_whole, "{name}, cut at {cut}");
-            }
+            assert!(parts(&name, &clip).is_empty(), "{name}");
         }
     }
+}
+
+#[test]
+fn a_picture_is_cut_where_the_pieces_before_it_end_with_sound() {
+    // The sound that was written last reaches over any picture near the end,
+    // and none of the pictures waits for another.
+    for (count, pace) in [
+        (88, 25.0),
+        (97, 25.0),
+        (100, 25.0),
+        (101, 30.0),
+        (116, 30.0),
+    ] {
+        let (pictures, end) = moving(count, pace);
+        for longer in [-0.2, 0.0, 0.2] {
+            let mut clip = clip("plain", &pictures, end, 0.0, 14, longer);
+            clip.hold_sound();
+            clip.recount(true);
+            let name = format!("ts-cut-held-{count}-{pace}-{longer}");
+            assert_eq!(parts(&name, &clip), [0; 0], "{name}");
+        }
+    }
+}
+
+#[test]
+fn without_sound_a_picture_is_cut_when_its_last_packet_is_full() {
+    let mut inside = 0;
+    for count in [97, 101, 108, 116] {
+        let (pictures, end) = moving(count, 25.0);
+        let mut clip = clip("plain", &pictures, end, 0.0, 14, 0.0);
+        clip.keep(|_, packet| pid(packet) != ts::SOUND);
+        clip.recount(true);
+        let before_another = |first: &Pieces| {
+            let dir = support::scratch("ts-cut-silent");
+            let both = Pieces([first.0.clone(), clip.0.clone()].concat());
+            let output = both.join_silent(&dir).expect("joined");
+            read(&output.path).expect("read back")
+        };
+        let whole = before_another(&clip);
+        let whole: Vec<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
+        assert_eq!(whole.len(), 2 * pictures.len());
+        let last = clip.0.last().expect("a piece");
+        let packets = ts::packets_of(last);
+        for cut in 4..packets.len() {
+            // The new count is zero, which may be the next by chance.
+            if ts::starts(&packets[cut]) || packets[cut - 1][3] & 0x0F == 15 {
+                continue;
+            }
+            inside += 1;
+            let mut first = clip.clone();
+            let end = first.0.last_mut().expect("a piece");
+            end.truncate(cut * ts::PACKET);
+            let got = before_another(&first);
+            let mut pictures = got.video().samples.iter();
+            assert!(
+                pictures.all(|s| whole.contains(&&s.payload)),
+                "{count}, {cut}"
+            );
+        }
+    }
+    assert!(inside > 0);
 }
 
 #[test]
 fn the_last_picture_before_a_clip_with_its_own_count_stays() {
     // Nothing says that it is whole when its last packet has no room to spare,
     // or for the flags of its filling alone.
-    let moving: Vec<f64> = (0..100).map(|at| f64::from(at) / 25.0).collect();
     let slides: Vec<f64> = (0..6).map(|at| f64::from(at) * 7.0).collect();
     for fixture in ["plain", "h264", "hevc"] {
-        for (what, pictures, end) in [("moving", &moving, 4.0), ("slides", &slides, 42.0)] {
+        for (what, (pictures, end)) in [
+            ("moving", moving(100, 25.0)),
+            ("slides", (slides.clone(), 42.0)),
+        ] {
             for spare in [0, 1, 2, 3, 10] {
                 for ahead in [-0.5, 0.0, 0.5] {
-                    let mut clip = Pieces::paced(fixture, pictures, end, ahead, 1.5);
+                    let mut clip = clip(fixture, &pictures, end, ahead, 14, 0.0);
                     clip.spare_at_the_end(spare);
                     clip.recount(true);
                     // The next one counts from zero. Or it goes on somewhere,
