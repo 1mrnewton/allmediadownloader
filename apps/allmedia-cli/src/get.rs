@@ -12,11 +12,14 @@
 //! ([`options_key`]): a command with other ones, a fresh cookie say, takes
 //! the place of the unfinished download instead of continuing it.
 
-use std::path::Path;
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
 use allmedia_core::{
     AddRequest, CoreConfig, CoreEvent, DEFAULT_FORMAT, FailureKind, JobProgress, JobState, JobView,
-    LiveFixes, Url,
+    LiveFixes, TorrentFile,
 };
 
 use crate::{
@@ -24,27 +27,38 @@ use crate::{
     args::GetArgs,
     dest::{Dest, options_key},
     failure::{self, Failed, Left},
-    ffmpeg, paths,
+    ffmpeg,
+    link::Source,
+    paths,
     record::Record,
     session::{Answer, Front, Next, Session},
     several::{Several, unfinished},
     stop::{Stop, interrupts},
+    torrent,
     ui::{self, Screen, Size},
-    wait::{Look, Meter},
+    wait::{self, Look, Meter},
 };
 
 /// The note that holds the headers and format of the job in the database, see
 /// [`options_key`].
 const OPTIONS: &str = "options";
 
-pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
+pub(crate) async fn get(source: Source, args: GetArgs) -> Result<()> {
+    if !matches!(source, Source::Link(_))
+        && let Some(option) = not_for_a_torrent(&args)
+    {
+        return Err(Stop::usage(format!("`{option}` doesn't go with a torrent")).with_next(
+            "All its files are downloaded, under their own names. --dir says into which folder.",
+        ));
+    }
+    let torrent_ip = paths::torrent_ip().map_err(Stop::usage)?;
     let default = match paths::downloads() {
         Some(dir) => dir,
         None => std::env::current_dir()
             .map_err(|e| Stop::failed(format!("the current folder can't be used: {e}")))?,
     };
     let dest = Dest::new(&args, &default).map_err(Stop::failed)?;
-    let record = Record::new(&dest.key(url.as_str(), args.items.as_ref()))?;
+    let record = Record::new(&dest.key(&source.key(), args.items.as_ref()))?;
     let is_new = !record.exists();
     if is_new {
         dest.check_free().map_err(Stop::failed)?;
@@ -52,23 +66,29 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
     let interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
     let folder = record.database().parent().filter(|_| is_new);
-    let other = folder.and_then(|dir| unfinished(dir, &dest.key(url.as_str(), None)));
+    let other = folder.and_then(|dir| unfinished(dir, &dest.key(&source.key(), None)));
     if let Some(items) = other {
         screen.say(format_args!(
             "An earlier run with --items {items} isn't finished. To go on with that one, give \
              the same items."
         ));
     }
+    let what = match &source {
+        Source::Link(_) => wait::LINK,
+        Source::Magnet(_) => wait::MAGNET,
+        Source::File(_) => wait::TORRENT,
+    };
     let mut front = Front {
-        look: Look::start(&mut screen),
+        look: Look::start(&mut screen, what),
         screen,
         interrupts,
     };
     let command = Command {
-        url,
+        source,
         args,
         dest,
         record,
+        torrent_ip,
     };
     match command.run(&mut front).await {
         // It fails every time, so it would be in the way of the download for
@@ -85,23 +105,38 @@ pub(crate) async fn get(url: Url, args: GetArgs) -> Result<()> {
          it can be deleted.",
         aside.display()
     ));
-    front.look = Look::start(&mut front.screen);
+    front.look = Look::start(&mut front.screen, what);
     let again = command.run(&mut front).await;
     again.unwrap_or_else(|e| Err(command.record.trouble(e)))
 }
 
+/// The option that says nothing about a torrent, if there is one. How many
+/// connections there may be is for each server, and a torrent has none.
+fn not_for_a_torrent(args: &GetArgs) -> Option<&'static str> {
+    let given = [
+        (args.output.is_some(), "--output"),
+        (args.format.is_some(), "--format"),
+        (args.items.is_some(), "--items"),
+        (!args.headers.is_empty(), "--header"),
+    ];
+    let (_, option) = given.into_iter().find(|(is_given, _)| *is_given)?;
+    Some(option)
+}
+
 /// What the user asked for, and where it is kept.
 pub(crate) struct Command {
-    url: Url,
+    source: Source,
     pub(crate) args: GetArgs,
     pub(crate) dest: Dest,
     pub(crate) record: Record,
+    /// Where others can reach a torrent. `None`: at every address.
+    torrent_ip: Option<IpAddr>,
 }
 
 impl Command {
     /// What it downloads and where to, whichever items it takes.
     pub(crate) fn download(&self) -> String {
-        self.dest.key(self.url.as_str(), None)
+        self.dest.key(&self.source.key(), None)
     }
 
     pub(crate) fn format(&self) -> &str {
@@ -130,6 +165,17 @@ impl Command {
         // anything runs.
         config.resume_on_start = false;
         config.ffmpeg_folders = paths::ffmpeg();
+        // The command ends with the download, and so does the torrent.
+        config.torrents.seeds = false;
+        // The other records are in the folder of this one.
+        config.torrents.folder = Some(self.record.torrents());
+        if let Some(ip) = self.torrent_ip {
+            config.torrents.ip = ip;
+            if ip.is_loopback() {
+                // Nobody out there could reach it.
+                config.torrents.dht = Some(false);
+            }
+        }
         if let Some(n) = self.args.connections {
             config.connections = Some(n);
             // The app opens no more than this to one server for all its
@@ -147,13 +193,18 @@ impl Command {
     }
 
     pub(crate) fn request(&self) -> AddRequest {
-        let mut request = AddRequest::new(self.url.clone());
+        let mut request = match &self.source {
+            Source::Link(url) => AddRequest::new(url.clone()),
+            Source::Magnet(magnet) => AddRequest::new(magnet.to_string()),
+            Source::File(file) => AddRequest::torrent(TorrentFile::Bytes(file.bytes.clone())),
+        };
         request.headers = self.args.headers.clone();
         request.dir = Some(self.dest.folder().to_owned());
         request.filename = self.dest.filename();
         request.replace = self.args.force;
-        // The torrent file itself: this tool doesn't download torrents yet.
-        request.open_torrent = false;
+        // With a name for one file, or as an item of a list, it is the torrent
+        // file itself that is wanted.
+        request.open_torrent = request.filename.is_none() && self.args.items.is_none();
         request
     }
 
@@ -282,7 +333,8 @@ impl Run<'_, '_> {
         let mut announced = false;
 
         loop {
-            match self.session.next(!announced).await? {
+            let looking = !announced && !torrent::is_checking(job.details.torrent.as_ref());
+            match self.session.next(looking).await? {
                 Next::Interrupted => return Ok(self.stop(job).await),
                 Next::Lagged => job = self.session.find(job.id).await?,
                 Next::Event(CoreEvent::Added(v) | CoreEvent::Changed(v)) if v.id == job.id => {
@@ -294,15 +346,19 @@ impl Run<'_, '_> {
                     };
                     self.had_data |= p.downloaded > 0;
                     self.had_folder |= p.downloaded > 0;
+                    let torrent = job.details.torrent.as_ref();
                     if let Some(before) = saved
-                        && let Some(lost) = started_over(before, p)
+                        && let Some(lost) = match torrent {
+                            Some(torrent) => torrent::started_over(torrent, p),
+                            None => started_over(before, p),
+                        }
                     {
                         saved = None;
                         announced = true;
                         self.say_continuing(&job, before, lost);
                     }
-                    if saved.is_none() {
-                        self.meter.draw(self.session.screen(), "", p, &job.state);
+                    if saved.is_none() || torrent::is_checking(torrent) {
+                        self.meter.draw(self.session.screen(), "", p, &job);
                     }
                 }
                 Next::Event(_) => continue,
@@ -380,9 +436,13 @@ impl Run<'_, '_> {
         };
         match self.dest.place(saved) {
             Ok(placed) => {
-                let size = ui::bytes(job.downloaded);
+                let size = size_of(job, Size::Exact(job.downloaded));
                 self.session
                     .say(format_args!("Saved {} ({size})", placed.path.display()));
+                if job.details.torrent.is_some() {
+                    self.session.forget(job.id).await;
+                    return End::Nothing(Ok(()));
+                }
                 if let Some(note) = placed.note() {
                     self.session.say(note);
                 }
@@ -464,7 +524,7 @@ pub(crate) async fn still_away(
 /// engine used the saved part, so if it isn't, this says only what is known.
 pub(crate) fn downloading(job: &JobView, dest: &Dest, saved: Option<(u64, bool)>) -> String {
     let path = dest.shown(core_path(job)).display();
-    let total = Size::of(job);
+    let total = size_of(job, Size::of(job));
     match saved {
         None => format!("downloading {path} ({total})"),
         Some((saved, false)) => {
@@ -475,6 +535,14 @@ pub(crate) fn downloading(job: &JobView, dest: &Dest, saved: Option<(u64, bool)>
             let saved = ui::bytes(saved);
             format!("the saved part of {path} ({saved}) can't be used any more; starting over.")
         }
+    }
+}
+
+/// `size`, and how many files that is if it is a torrent of several.
+fn size_of(job: &JobView, size: Size) -> String {
+    match &job.details.torrent {
+        Some(torrent) => torrent::amount(torrent, size),
+        None => size.to_string(),
     }
 }
 
@@ -520,9 +588,12 @@ pub(crate) fn started_over(saved: u64, p: &JobProgress) -> Option<bool> {
     }
 }
 
-/// The core finished this job, and its file is still where it put it.
+/// The core finished this job, and its file is still where it put it. That of
+/// a torrent can be a folder.
 pub(crate) fn is_finished(job: &JobView) -> bool {
-    job.state == JobState::Completed && job.dest.as_ref().is_some_and(|d| d.is_file())
+    let is_torrent = job.details.torrent.is_some();
+    let is_there = |dest: &PathBuf| dest.is_file() || is_torrent && dest.is_dir();
+    job.state == JobState::Completed && job.dest.as_ref().is_some_and(is_there)
 }
 
 pub(crate) fn of_total(job: &JobView) -> String {
@@ -560,10 +631,11 @@ mod tests {
         let folder = paths::data().join("live-fixes");
         let get = || {
             let command = Command {
-                url: server.url(),
+                source: Source::Link(server.url()),
                 args: GetArgs::default(),
                 dest: Dest::new(&GetArgs::default(), &paths::data()).unwrap(),
                 record: Record::new("live-fixes").unwrap(),
+                torrent_ip: None,
             };
             command.config()
         };

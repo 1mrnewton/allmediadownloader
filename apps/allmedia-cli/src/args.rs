@@ -15,10 +15,13 @@ pub(crate) const USAGE: &str = "\
 amd: All Media Downloader
 
 USAGE:
-    amd get <URL> [OPTIONS]     Download a file, or the video or audio on a page
+    amd get <URL> [OPTIONS]     Download a file, the video or audio on a page, or
+                                all files of a torrent
     amd info <URL> [OPTIONS]    Show the formats on a page, the items of a list,
                                 or a file's name, size and type
     amd --help | --version
+
+In place of <URL> there can be a magnet link or the path of a .torrent file.
 
 GET OPTIONS:
     -o, --output <FILE>         Save to this exact path (.gz or the like is
@@ -52,6 +55,16 @@ ALLMEDIA_DOWNLOAD_DIR names, else in the current folder.
 A few formats need ffmpeg to become one file. It is looked for in the folders
 of PATH and where it is mostly installed, or only in the folder that
 ALLMEDIA_FFMPEG_DIR names.
+
+TORRENTS:
+All the files are downloaded, under their own names. Of the options for get,
+only --dir and --limit go with a torrent; --connections counts for nothing.
+While it is downloaded, others can get from you what you have so far. With the
+last piece that ends. A link to a .torrent file downloads the torrent too, but
+with --output or --items the .torrent file itself.
+If ALLMEDIA_TORRENT_IP is an IP address, others can connect to you at that one
+only. With 127.0.0.1 nobody else can, and the DHT isn't asked for others who
+have the torrent. Its trackers still are.
 
 FORMAT EXAMPLES:
     -f 'b[res<=?720]'           The best single file up to 720p

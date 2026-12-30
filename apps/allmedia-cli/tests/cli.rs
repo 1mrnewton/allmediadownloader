@@ -14,6 +14,9 @@ use std::{
 
 use allmedia_testkit::{Gate, Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged};
 
+#[path = "cli/torrents.rs"]
+mod torrents;
+
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 

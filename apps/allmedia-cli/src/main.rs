@@ -22,6 +22,7 @@ mod record;
 mod session;
 mod several;
 mod stop;
+mod torrent;
 mod ui;
 mod wait;
 
@@ -51,14 +52,14 @@ fn main() -> ExitCode {
         )),
         Command::Version => print(&format!("amd {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Info(i) => {
-            let url = link::parse(&i.url, "info", has_options);
-            log::start("info", url.as_ref().ok(), i.verbose);
-            url.and_then(|url| run(async { print(&info::info(url, i).await?) }))
+            let source = link::source(&i.url, "info", has_options);
+            log::start("info", source.as_ref().ok(), i.verbose);
+            source.and_then(|source| run(async { print(&info::info(source, i).await?) }))
         }
         Command::Get(g) => {
-            let url = link::parse(&g.url, "get", has_options);
-            log::start("get", url.as_ref().ok(), g.verbose);
-            url.and_then(|url| run(get::get(url, g)))
+            let source = link::source(&g.url, "get", has_options);
+            log::start("get", source.as_ref().ok(), g.verbose);
+            source.and_then(|source| run(get::get(source, g)))
         }
     };
     let Err(stop) = result else {

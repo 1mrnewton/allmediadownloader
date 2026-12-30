@@ -14,21 +14,23 @@ use std::{
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FailureKind,
     FileInfo, Format, FormatKind, Inspection, LiveFixes, MediaInfo, Playlist, PlaylistEntry,
-    Protocol, Url,
+    Protocol, TorrentInfo, Url,
 };
 use allmedia_extract::{ExtractCx, Selection, Selector, util::percent_decode};
 use allmedia_net::{Net, NetResponse, header::CONTENT_TYPE};
+use allmedia_torrent::Metainfo;
 use tokio::time::timeout;
 
 use crate::{
     Result,
     args::InfoArgs,
     ffmpeg, kind,
-    link::{of_site, without_login},
+    link::{Source, of_site, without_login},
     paths,
     stop::{Stop, interrupts},
+    torrent,
     ui::{self, Screen, Size},
-    wait::Look,
+    wait::{self, Look},
 };
 
 /// How long to wait for the size or the type of a file when the first look
@@ -46,10 +48,22 @@ pub(crate) fn config() -> CoreConfig {
 }
 
 /// Looks at the link and returns the text to print.
-pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
+pub(crate) async fn info(source: Source, args: InfoArgs) -> Result<String> {
+    let text = match &source {
+        Source::Link(url) => return of_link(url.clone(), args).await,
+        Source::Magnet(magnet) => torrent::describe_magnet(magnet),
+        Source::File(file) => torrent::describe(&file.info()),
+    };
+    match args.headers.is_empty() {
+        true => Ok(text),
+        false => Err(Stop::usage("`--header` doesn't go with a torrent")),
+    }
+}
+
+async fn of_link(url: Url, args: InfoArgs) -> Result<String> {
     let mut interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
-    let mut look = Look::start(&mut screen);
+    let mut look = Look::start(&mut screen, wait::LINK);
     let config = config();
     let net = Net::new(&config.net).map_err(|e| Stop::failed(e.to_string()))?;
     let core = Core::spawn(config).await?;
@@ -85,6 +99,7 @@ fn describe(url: &Url, found: &Inspection, kind: Option<&str>) -> Result<String>
         }
         Inspection::File(file) => site_file(url, file),
         Inspection::Playlist(list) => playlist(url, list),
+        Inspection::Torrent(info) => torrent::describe(info),
         Inspection::Plain {
             name,
             size,
@@ -114,9 +129,17 @@ async fn look_at(
             let answer = size_on_server(core, url, headers, file);
             file.size = timeout(EXTRA_WAIT, answer).await.ok().flatten();
         }
-        Inspection::Plain { url: last, .. } => {
-            let answer = type_on_server(net, url, headers, last);
+        Inspection::Plain {
+            name, url: last, ..
+        } => {
+            let answer = type_on_server(net.clone(), url, headers.clone(), last);
             kind = timeout(EXTRA_WAIT, answer).await.ok().flatten();
+            // The core opens one only for a download.
+            if torrent::is_one(name, kind.as_deref())
+                && let Some(info) = torrent_on_server(net, url, headers, last).await
+            {
+                found = Inspection::Torrent(Box::new(info));
+            }
         }
         _ => {}
     }
@@ -131,12 +154,7 @@ async fn type_on_server(
     headers: Vec<(String, String)>,
     last: &Url,
 ) -> Option<String> {
-    let mut last = last.clone();
-    // The login in the user's link is for its own server, like the headers.
-    if last.origin() == url.origin() && last.username().is_empty() {
-        last.set_username(url.username()).ok()?;
-        last.set_password(url.password()).ok()?;
-    }
+    let last = with_login_of(url, last)?;
     let cx = ExtractCx::new(net).with_link_headers(url, &headers);
     if let Ok(reply) = cx.head(&last, &[]).await
         && let Some(kind) = type_in(&reply)
@@ -147,6 +165,38 @@ async fn type_on_server(
     // the ones that run out and lead to a page. Nothing of the file is read.
     let reply = cx.get(&last, &[("Range", "bytes=0-0")]).await.ok()?;
     type_in(&reply)
+}
+
+/// Reads the torrent file at `last`, where the link led. `None` if that is no
+/// torrent file after all, or can't be had again.
+async fn torrent_on_server(
+    net: Net,
+    url: &Url,
+    headers: Vec<(String, String)>,
+    last: &Url,
+) -> Option<TorrentInfo> {
+    let last = with_login_of(url, last)?;
+    let cx = ExtractCx::new(net).with_link_headers(url, &headers);
+    let mut reply = cx.get(&last, &[]).await.ok()?;
+    let mut bytes = Vec::new();
+    while let Some(more) = reply.chunk().await.ok()? {
+        bytes.extend_from_slice(&more);
+        if bytes.len() > torrent::MOST_BYTES {
+            return None;
+        }
+    }
+    Some(torrent::info(&Metainfo::from_bytes(&bytes).ok()?))
+}
+
+/// The address that the link led to, with the login in the user's link if it is
+/// on the same server. It is for that one alone, like the headers.
+fn with_login_of(url: &Url, last: &Url) -> Option<Url> {
+    let mut last = last.clone();
+    if last.origin() == url.origin() && last.username().is_empty() {
+        last.set_username(url.username()).ok()?;
+        last.set_password(url.password()).ok()?;
+    }
+    Some(last)
 }
 
 /// The type that a reply names, without what may follow it, as in

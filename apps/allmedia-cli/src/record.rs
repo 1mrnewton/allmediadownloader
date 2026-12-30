@@ -21,6 +21,9 @@ use crate::{Result, failure, paths, stop::Stop, ui};
 /// How long to wait for the core to close its database.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
+/// The end of the name of [`Record::torrents`].
+const TORRENTS: &str = ".torrents";
+
 /// The files of one command, all named after its key.
 #[derive(Debug)]
 pub(crate) struct Record {
@@ -49,6 +52,11 @@ impl Record {
     /// The place of a note of this name.
     pub(crate) fn note(&self, name: &str) -> PathBuf {
         with_end(&self.database, &format!(".{name}"))
+    }
+
+    /// The folder for what the core saves of a torrent.
+    pub(crate) fn torrents(&self) -> PathBuf {
+        with_end(&self.database, TORRENTS)
     }
 
     /// Writes a note, which only its owner can read, as the database.
@@ -101,13 +109,18 @@ impl Record {
     }
 
     /// Deletes the closed database and everything SQLite, the store and this
-    /// tool keep beside it (`-wal`, `-shm`, the lock file, the notes).
+    /// tool keep beside it (`-wal`, `-shm`, the lock file, the notes, the
+    /// folder for a torrent).
     pub(crate) async fn delete(&self) {
         let deadline = Instant::now() + CLOSE_WAIT;
         for path in self.files() {
             // Windows refuses while another program (a virus scanner, mostly)
             // has the file open.
-            while let Err(e) = std::fs::remove_file(&path) {
+            let remove = || match path.is_dir() {
+                true => std::fs::remove_dir_all(&path),
+                false => std::fs::remove_file(&path),
+            };
+            while let Err(e) = remove() {
                 if e.kind() == ErrorKind::NotFound {
                     break;
                 }
@@ -163,7 +176,7 @@ impl Record {
         let aside = self.free_name();
         // The database last: with its log still there, SQLite would take that
         // for the one of the next database.
-        for end in ["-wal", "-shm", ".options", ".items", ""] {
+        for end in ["-wal", "-shm", ".options", ".items", TORRENTS, ""] {
             let (from, to) = (with_end(&self.database, end), with_end(&aside, end));
             match std::fs::rename(&from, &to) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(e)),

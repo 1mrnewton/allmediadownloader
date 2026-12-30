@@ -12,12 +12,11 @@
 
 use std::{fmt::Display, path::PathBuf};
 
-use allmedia_core::Url;
-use allmedia_log::{Config, Level, bare_link};
+use allmedia_log::{Config, Level};
 use allmedia_store::private::make_folder;
 use tracing::{error, info};
 
-use crate::{failure::plain, paths, ui};
+use crate::{failure::plain, link::Source, paths, ui};
 
 /// The log takes everything from targets that start with `allmedia`, and
 /// from others warnings only. This crate is called `amd`.
@@ -30,7 +29,7 @@ pub(crate) fn file() -> PathBuf {
 /// Starts the log and writes down which command runs. Without a log the
 /// command works all the same, after a warning. A text that is no link is
 /// not written down: nobody knows what it is.
-pub(crate) fn start(command: &str, link: Option<&Url>, verbose: bool) {
+pub(crate) fn start(command: &str, source: Option<&Source>, verbose: bool) {
     // Before the log makes its own folder in it, for which it would make this
     // one as any other. If there can be none, the log says so.
     let _ = make_folder(&paths::data());
@@ -48,7 +47,7 @@ pub(crate) fn start(command: &str, link: Option<&Url>, verbose: bool) {
         target: TARGET,
         version = env!("CARGO_PKG_VERSION"),
         pid = std::process::id(),
-        link = link.map_or("none".into(), |link| bare_link(link.as_str())),
+        link = source.map_or("none".into(), Source::in_the_log),
         "amd {command}"
     );
 }
@@ -68,7 +67,8 @@ pub(crate) fn bare_links(text: &str) -> String {
         // Something may stand right before the link, a bracket mostly.
         let in_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
         let before = word[..colon].trim_end_matches(in_scheme).len();
-        format!("{}{}", &word[..before], bare_link(&word[before..]))
+        let link = allmedia_log::bare_link(&word[before..]);
+        format!("{}{link}", &word[..before])
     };
     text.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }

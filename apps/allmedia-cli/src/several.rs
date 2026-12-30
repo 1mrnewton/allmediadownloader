@@ -530,8 +530,8 @@ impl<'a, 'f> Several<'a, 'f> {
             1 => String::new(),
             n => format!("{} of {n}  ", done.count() + 1),
         };
-        let state = &self.rows[at].job.state;
-        self.meter.draw(self.session.screen(), &place, p, state);
+        let job = &self.rows[at].job;
+        self.meter.draw(self.session.screen(), &place, p, job);
     }
 
     /// The core tells of the jobs for a list a moment after it has made them.

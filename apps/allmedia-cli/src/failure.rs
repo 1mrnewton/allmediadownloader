@@ -280,6 +280,10 @@ fn has_data(job: &JobView) -> bool {
     let Some(dest) = &job.dest else {
         return false;
     };
+    // A torrent writes to its files themselves.
+    if job.details.torrent.is_some() {
+        return dest.exists();
+    }
     let mut partial = dest.clone().into_os_string();
     partial.push(".amdpart");
     let parts = dest.with_file_name(format!(".amd-{}", job.id));
