@@ -21,7 +21,7 @@ use super::{
     timetable::{expected_name, sort},
 };
 use crate::{
-    Failure, FailureKind,
+    DiskProblem, Failure, FailureKind,
     caught::{self, Decided},
     choice::Offer,
     failure::{CRASHED, Data, RunFailure},
@@ -30,7 +30,7 @@ use crate::{
         Place, first_good, is_empty_file, next_dest, part_path, reserve_again, reserve_dest,
         work_path,
     },
-    saved::{FileId, FileMark, Home, OnDisk, Saved, is_other_part, is_own_part},
+    saved::{FileId, FileMark, Home, HomeId, OnDisk, Saved, is_other_part, is_own_part},
     task::{Ended, Internal, JobTask, Lists},
 };
 
@@ -77,9 +77,9 @@ impl Left {
                 is_own_part(entry.meta.part, saved.as_ref(), &part) && !entry.meta.released
             }
         };
-        // It was away before the run, which has not got to the folder: that
-        // there is one now says nothing about the disk.
-        let was_away = home.is_none() && entry.out_of_reach().is_some();
+        // The run has not got to the folder. That there is one says nothing
+        // about the disk.
+        let is_elsewhere = home.is_none() && entry.is_elsewhere(dest);
         let is_lost = match (&saved, data) {
             (_, Data::Useless) => true,
             // One that has no bytes has no use for its file.
@@ -88,10 +88,10 @@ impl Left {
                 (is_file && !is_ours) || saved.on_disk(dest, entry.rec.id) != OnDisk::There
             }
             // But it has to be known until it can be taken away.
-            (_, data) => data == Data::Gone || (was_away && !entry.has_made(&part)),
+            (_, data) => data == Data::Gone || is_elsewhere,
         };
         let data = match is_lost {
-            true if was_away && data == Data::Kept => OnDisk::Away,
+            true if is_elsewhere && data == Data::Kept => OnDisk::Away,
             true => OnDisk::Gone,
             false => OnDisk::There,
         };
@@ -527,6 +527,7 @@ impl Actor {
         entry.meta.released = false;
         entry.meta.away = false;
         entry.meta.part = FileId::at(&part_path(&place.dest));
+        entry.meta.home = HomeId::of(&place.dest);
         entry.home = Home::of(&place.dest);
         entry.meta.found_name = None;
         if total.is_some() {
@@ -587,13 +588,26 @@ impl Actor {
     /// Reserves the place the job has already, or its first one, which is
     /// named after the first of `names` that is good for a file. Before it
     /// stands the place that was wanted.
+    ///
+    /// A job whose disk is not connected gets none, whatever is in its place:
+    /// see [`DiskProblem::Away`].
     fn reserve_place(
         &self,
         entry: &Entry,
         names: Vec<String>,
     ) -> Result<(PathBuf, Place), Failure> {
         let rec = &entry.rec;
-        let folder = rec.dest.as_deref().map_or(Some(&*rec.dir), Path::parent);
+        // Before anything is made there.
+        let own = rec.dest.as_deref();
+        if let Some(dest) = own.filter(|dest| entry.waits_for_folder(dest)) {
+            let folder = dest.parent().unwrap_or(dest).display();
+            let reason = format!(
+                "the folder {folder} is gone, or another one is in its place; connect its disk \
+                 again, or remove the download to start over"
+            );
+            return Err(Failure::disk(DiskProblem::Away, reason));
+        }
+        let folder = own.map_or(Some(&*rec.dir), Path::parent);
         let failed = |what: &Path, e: &io::Error| {
             let reason = format!("couldn't create {}: {e}", what.display());
             Failure::disk(e.into(), reason)
@@ -811,6 +825,7 @@ impl Actor {
             entry.meta.away = (left.as_ref()).is_some_and(|left| left.data == OnDisk::Away);
             if end == Ok(JobState::Completed) {
                 entry.meta.part = None;
+                entry.meta.home = None;
                 entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);
             }
             // Of parts that were left by an earlier run, when this one ended

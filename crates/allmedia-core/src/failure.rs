@@ -295,6 +295,15 @@ pub enum DiskProblem {
     NoPermission,
     /// The folder is not there: deleted, or on a disk that isn't connected.
     MissingFolder,
+    /// The download has begun in this folder, and what it left there is out of
+    /// reach ([`crate::JobDetails::out_of_reach`]): the folder is gone, or
+    /// there is another one in its place, as where a disk is not connected.
+    ///
+    /// Nothing was downloaded and nothing touched. The job goes on when the
+    /// folder is back, and never starts over by itself, which would leave the
+    /// old file on its disk for good. Whoever wants that removes the job and
+    /// adds its link again.
+    Away,
     /// Any other, also one from a newer version of the app.
     #[serde(other)]
     Other,
@@ -351,7 +360,7 @@ impl DiskProblem {
     /// in it. And where a disk is not connected, making the folder anew is
     /// refused, because the place for disks belongs to the system.
     pub(crate) fn of_folder(self, folder: &Path) -> Self {
-        if matches!(self, Self::Full { .. }) {
+        if matches!(self, Self::Full { .. } | Self::Away) {
             return self;
         }
         match std::fs::metadata(folder) {

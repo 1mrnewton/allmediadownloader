@@ -43,11 +43,13 @@
 //!    there from the moment the name is chosen, also for a download made of
 //!    parts, and no run goes without it. `meta.part` tells it from every
 //!    other file, whatever its length (`Entry::owns`): one that is damaged,
-//!    or that parts take the place of, is emptied and used again. While its
-//!    folder is not there, everything stays as it is, for the folder may
-//!    come back. A job that stops with nothing in
-//!    it gives the name back (`release`); its partial file is then not the
-//!    job's to touch until the name is reserved again.
+//!    or that parts take the place of, is emptied and used again. A job that
+//!    stops with nothing in it gives the name back (`release`); its partial
+//!    file is then not the job's to touch until the name is reserved again.
+//!    While its folder is not there, or another one is in its place
+//!    (`Entry::is_elsewhere`), everything stays as it is, for the folder may
+//!    come back. No run starts over then (`Entry::waits_for_folder`): it
+//!    ends with [`DiskProblem::Away`].
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
@@ -113,11 +115,11 @@ use crate::{
     live::Sites,
     media::{Media, link_request, parse_selector},
     meta::JobMeta,
-    naming::name_from_url,
+    naming::{name_from_url, part_path},
     preferences::{Preferences, selector_for},
     ranges::{held, share},
     row_facts::{OfJob, RowFacts},
-    saved::{Home, Saved, is_other_part, is_own_part},
+    saved::{Home, HomeId, OnDisk, Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     timetable::{Scheduled, Timetable},
@@ -278,6 +280,38 @@ impl Entry {
     fn has_made(&self, part: &Path) -> bool {
         let made = self.meta.part.filter(|_| !self.meta.released);
         made.is_some_and(|made| made.is_at(part))
+    }
+
+    /// Whether what this job left at `dest`, where its file goes, is out of
+    /// reach: its folder is gone, or is another one with nothing of it.
+    ///
+    /// In a folder that is still the same, somebody has deleted the file, or
+    /// its disk has lost it. Then there is nothing to wait for.
+    fn is_elsewhere(&self, dest: &Path) -> bool {
+        let was_away = self.out_of_reach().is_some();
+        if !was_away && self.rec.downloaded == 0 {
+            return false;
+        }
+        let has_data = || {
+            let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
+            let is_there = saved.on_disk(dest, self.rec.id) == OnDisk::There;
+            Some(saved.downloaded() > 0 && is_there)
+        };
+        HomeId::is_gone(self.meta.home, dest).unwrap_or(was_away)
+            && !self.has_made(&part_path(dest))
+            && !has_data().unwrap_or(false)
+    }
+
+    /// Whether a run may not begin at `dest`, because it would start over: it
+    /// would throw away what was saved, and leave the old file for good on a
+    /// disk that is only not connected.
+    ///
+    /// If nothing was saved and the disk is there, neither can happen. One
+    /// that was pulled out may never have got the folder.
+    fn waits_for_folder(&self, dest: &Path) -> bool {
+        let has_saved = || self.rec.downloaded > 0 || self.out_of_reach() > Some(0);
+        let has_disk = || (self.meta.home).is_some_and(|home| home.has_its_disk(dest));
+        self.is_elsewhere(dest) && (has_saved() || !has_disk())
     }
 
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
@@ -1351,7 +1385,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn what_was_on_a_disk_that_went_away_under_its_folder_is_not_lost() {
-        use crate::{naming::part_path, saved::FileId, torrents::test_dir::TestDir};
+        use crate::{saved::FileId, torrents::test_dir::TestDir};
 
         let dir = TestDir::new("away-under-its-folder");
         let dest = dir.join("a.bin");
@@ -1420,7 +1454,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_partial_file_of_no_use_is_known_until_its_disk_is_back() {
-        use crate::{naming::part_path, saved::FileId, torrents::test_dir::TestDir};
+        use crate::{saved::FileId, torrents::test_dir::TestDir};
 
         let dir = TestDir::new("away-with-nothing");
         let dest = dir.join("a.bin");

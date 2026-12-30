@@ -155,8 +155,44 @@ impl Setup {
         }
     }
 
+    /// The job doesn't start over in place of what it has somewhere: it makes
+    /// no folder, writes nothing in one that is there, and still says how much
+    /// it `had`.
+    async fn stays_away(&self, id: JobId, had: u64) {
+        let was_there = self.downloads().exists();
+        self.core.resume(id).await.unwrap();
+        let reason = expect_failure(&self.core, id, FailureKind::Disk).await;
+        let failed = job(&self.core, id).await;
+        assert_eq!(failed.details.facts.disk, Some(DiskProblem::Away));
+        let words = format!("the folder {} is gone", self.downloads().display());
+        assert!(reason.contains(&words), "{reason}");
+        assert_eq!(failed.downloaded, 0);
+        assert_eq!(failed.details.out_of_reach, Some(had));
+        assert!(failed.details.keeps_folder);
+        assert_eq!(self.files(), [""; 0]);
+        assert_eq!(self.downloads().exists(), was_there);
+    }
+
+    /// Nor does it after a restart, or with another folder in the place. What
+    /// is removed and added again has nothing to lose.
+    async fn starts_over_when_added_again(&mut self, id: JobId, path: &str) -> Vec<u8> {
+        let had = job(&self.core, id).await.details.out_of_reach.unwrap();
+        self.stays_away(id, had).await;
+        self.restart().await;
+        std::fs::create_dir_all(self.downloads()).unwrap();
+        self.stays_away(id, had).await;
+        self.core.remove(id, true).await.unwrap();
+        let link = AddRequest::new(self.server.url_for(path));
+        let id = self.core.add(link).await.unwrap();
+        self.is_done(id).await
+    }
+
     async fn completes(&self, id: JobId) -> Vec<u8> {
         self.core.resume(id).await.unwrap();
+        self.is_done(id).await
+    }
+
+    async fn is_done(&self, id: JobId) -> Vec<u8> {
         let done = wait_for(&self.core, id, "completion", is(JobState::Completed)).await;
         std::fs::read(done.dest.unwrap()).unwrap()
     }
@@ -182,7 +218,8 @@ async fn a_folder_that_was_deleted() {
     let_through(&s.server);
     expect_failure(&s.core, id, FailureKind::Disk).await;
     s.is_out_of_reach(id).await;
-    assert!(s.completes(id).await == *s.server.body);
+    let made = s.starts_over_when_added_again(id, "/file.bin").await;
+    assert!(made == *s.server.body);
     assert_eq!(s.files(), ["file.bin"]);
     s.core.shutdown().await.unwrap();
 }
@@ -206,7 +243,7 @@ async fn a_folder_that_was_deleted_before_a_download_stopped_for_another_reason(
             s.is_out_of_reach(id).await;
             s.links_live();
             let_through(&s.server);
-            let made = s.completes(id).await;
+            let made = s.starts_over_when_added_again(id, path).await;
             if path == "/file.bin" {
                 assert!(made == *s.server.body);
             } else {
@@ -269,8 +306,7 @@ async fn a_folder_that_goes_away_in_the_middle_of_a_download_and_comes_back() {
 
             let from = s.server.state.range_log.lock().unwrap().len();
             let made = if end == End::None {
-                let done = wait_for(&s.core, id, "completion", is(JobState::Completed)).await;
-                std::fs::read(done.dest.unwrap()).unwrap()
+                s.is_done(id).await
             } else {
                 s.completes(id).await
             };
@@ -354,7 +390,7 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
         let_through(&s.server);
         let away = s.take_folder();
 
-        // The link is dead, or the folder can't be made again.
+        // The link is dead, or something else is in the folder's place.
         for is_dead in [true, false] {
             if is_dead {
                 s.links_die();
@@ -380,6 +416,76 @@ async fn a_folder_that_is_away_costs_nothing_when_it_comes_back() {
         s.links_live();
         s.completes(id).await;
         assert_eq!(job(&s.core, id).await.details.out_of_reach, None);
+        assert_eq!(s.files().len(), 1, "{:?}", s.files());
+        s.core.shutdown().await.unwrap();
+    }
+}
+
+/// The disk goes away after the download has stopped, or before. Until it is
+/// back no try makes a folder in its place, or uses the one that is there: the
+/// half of a file would stay on the disk for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_never_starts_over_beside_the_folder_it_is_in() {
+    for path in ["/file.bin", "/watch/1"] {
+        for stops_first in [true, false] {
+            let case = format!("{path}, stops first: {stops_first}");
+            let mut s = Setup::new("lost-beside").await;
+            let id = s.half_way(path).await;
+            let (away, had) = if stops_first {
+                let had = s.pauses(id).await.downloaded;
+                (s.take_folder(), had)
+            } else {
+                let away = s.take_folder();
+                s.core.pause(id).await.unwrap();
+                let paused = wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
+                (away, paused.details.out_of_reach.unwrap())
+            };
+            let_through(&s.server);
+            s.stays_away(id, had).await;
+            s.restart().await;
+            std::fs::create_dir_all(s.downloads()).unwrap();
+            for _ in 0..2 {
+                s.stays_away(id, had).await;
+            }
+            // Other downloads are free to use it.
+            let link = AddRequest {
+                filename: Some("other.bin".into()),
+                ..AddRequest::new(s.server.url_for("/v.mp4"))
+            };
+            let other = s.core.add(link).await.unwrap();
+            s.is_done(other).await;
+
+            std::fs::remove_dir_all(s.downloads()).unwrap();
+            std::fs::rename(&away, s.downloads()).unwrap();
+            let from = s.server.state.range_log.lock().unwrap().len();
+            s.completes(id).await;
+            let asked = ranges_since(&s.server, from);
+            let goes_on = asked.iter().any(|r| range_start(r) > 0);
+            assert!(goes_on, "{case}: {asked:?}");
+            assert_eq!(s.files().len(), 1, "{case}: {:?}", s.files());
+            s.core.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Its folder is there, and what it had is not: somebody has deleted that, or
+/// the disk has lost it when it was pulled out. There is nothing to wait for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_comes_back_without_the_file_is_a_new_start() {
+    for path in ["/file.bin", "/watch/1"] {
+        let s = Setup::new("lost-back-empty").await;
+        let id = s.half_way(path).await;
+        let had = s.pauses(id).await.downloaded;
+        let_through(&s.server);
+        let away = s.take_folder();
+        s.stays_away(id, had).await;
+        for name in files_in(&away) {
+            let gone = away.join(name);
+            let _ = std::fs::remove_file(&gone);
+            let _ = std::fs::remove_dir_all(&gone);
+        }
+        std::fs::rename(&away, s.downloads()).unwrap();
+        s.completes(id).await;
         assert_eq!(s.files().len(), 1, "{:?}", s.files());
         s.core.shutdown().await.unwrap();
     }
@@ -451,7 +557,7 @@ async fn a_missing_folder_that_cannot_be_made_is_missing_and_not_forbidden() {
     std::fs::rename(disks.join("mine"), &away).unwrap();
     allow(&disks, 0o555);
     s.core.resume(id).await.unwrap();
-    assert_eq!(problem(id).await, Some(DiskProblem::MissingFolder));
+    assert_eq!(problem(id).await, Some(DiskProblem::Away));
     assert_eq!(job(&s.core, id).await.details.out_of_reach, Some(had));
     let new = add().await;
     assert_eq!(problem(new).await, Some(DiskProblem::MissingFolder));
@@ -507,7 +613,8 @@ async fn the_same_for_a_download_made_of_parts() {
     let_through(&s.server);
     expect_failure(&s.core, id, FailureKind::Disk).await;
     s.is_out_of_reach(id).await;
-    assert_eq!(movie(&s.completes(id).await), joined());
+    let made = s.starts_over_when_added_again(id, "/watch/1").await;
+    assert_eq!(movie(&made), joined());
     s.core.shutdown().await.unwrap();
 }
 
@@ -676,6 +783,9 @@ async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
             wait_for_failure(&s.core, id).await;
             s.is_out_of_reach(id).await;
             s.links_live();
+            // The folder that the disk has left can be written to.
+            let had = job(&s.core, id).await.details.out_of_reach.unwrap();
+            s.stays_away(id, had).await;
 
             let _mounted = Mounted::new(&image, &s.downloads());
             let from = s.server.state.range_log.lock().unwrap().len();
@@ -697,6 +807,39 @@ async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
             s.core.shutdown().await.unwrap();
         }
     }
+}
+
+/// The server sends its file only as a whole, so nothing was saved, and the
+/// partial file is on the disk all the same. No second one is made beside it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes and mounts disk images"]
+async fn a_disk_that_goes_away_with_a_file_of_no_use_is_waited_for() {
+    let mut s = Setup::new("lost-under-useless").await;
+    let image = s.dir.join("disk.dmg");
+    make_disk(&image, "APFS");
+    let mounted = Mounted::new(&image, &s.downloads());
+    s.server.state.ranges.store(false, Ordering::SeqCst);
+    let gate = s.server.hold("/file.bin", 300 * KIB as u64);
+    let id = s.core.add(AddRequest::new(s.server.url())).await.unwrap();
+    gate.holds(1).await;
+    let part = s.downloads().join("file.bin.amdpart");
+    let has_some = || std::fs::metadata(&part).is_ok_and(|file| file.len() > 0);
+    wait_for(&s.core, id, "some of it", |_| has_some()).await;
+    drop(mounted);
+    gate.open();
+    expect_failure(&s.core, id, FailureKind::Disk).await;
+    for _ in 0..2 {
+        s.stays_away(id, 0).await;
+        s.restart().await;
+    }
+
+    let _mounted = Mounted::new(&image, &s.downloads());
+    assert!(s.completes(id).await == *s.server.body);
+    let files = s.files();
+    let own: Vec<_> = files.iter().filter(|name| !name.starts_with('.')).collect();
+    assert_eq!(own, ["file.bin"], "{files:?}");
+    s.core.shutdown().await.unwrap();
 }
 
 /// A disk that is pulled out loses what the system had not brought to it yet,

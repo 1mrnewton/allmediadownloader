@@ -719,9 +719,11 @@ pub struct JobDetails {
     /// next try takes its place, so nothing of the job is left lying about.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
-    /// is not connected. If it comes back with what was in it, the next try
-    /// goes on from there; if not, that starts over. So this is no progress
-    /// to promise, and no job to throw away as one that has nothing.
+    /// is not connected. When it is back, the next try goes on from what was
+    /// in it. Until then every try fails with [`DiskProblem::Away`], and to
+    /// start over the job has to be removed and its link added again. So this
+    /// is no progress to promise, and no job to throw away as one that has
+    /// nothing.
     pub out_of_reach: Option<u64>,
     /// Which of the [`JobView::downloaded`] bytes are on disk, as they were
     /// last saved; they add up to that number. For a job that is not
