@@ -504,12 +504,15 @@ async fn nobody_waits_while_the_files_of_a_torrent_are_removed() {
     // paused.
     let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(70_000)).await;
     let request = AddRequest::new(server.url().to_string());
-    let file = ask(&commands, |r| Command::Add(Box::new(request.into()), r)).await;
-    until(&mut events, file.unwrap(), JobState::Completed).await;
+    let add = |request: AddRequest| {
+        let adding = Box::new(request.into());
+        ask(&commands, |r| Command::Add(Adds::One(adding, r)))
+    };
+    let file = add(request).await.unwrap().id;
+    until(&mut events, file, JobState::Completed).await;
     let other = TorrentFile::Bytes(torrent(&[("c", 50_000)]).to_bytes().into());
     let request = AddRequest::torrent(other);
-    let other = ask(&commands, |r| Command::Add(Box::new(request.into()), r)).await;
-    let other = other.unwrap();
+    let other = add(request).await.unwrap().id;
     until(&mut events, other, JobState::Downloading).await;
     let paused = ask(&commands, |r| Command::Pause(other, r)).await;
     paused.unwrap();
