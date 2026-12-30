@@ -95,8 +95,12 @@ impl Choker {
     }
 
     /// How many peers are served, beside the one on trial. With 0 nobody is
-    /// served at all. Counts from the next round on.
+    /// served at all. Another number than before makes a round due at once,
+    /// however long ago the last one was.
     pub fn set_slots(&mut self, slots: usize) {
+        if slots != self.slots {
+            self.last_round = None;
+        }
         self.slots = slots;
     }
 
@@ -186,13 +190,14 @@ impl Choker {
         known.is_some_and(|known| known.is_snubbed(now))
     }
 
-    /// When the next round is due. Zero before the first one.
+    /// When the next round is due. Zero before the first one, and after
+    /// [`set_slots`](Self::set_slots).
     pub fn next_round(&self) -> Duration {
         self.last_round.map_or(Duration::ZERO, |last| last + ROUND)
     }
 
     /// Chooses anew whom to serve, if the last time was 10 seconds ago or
-    /// more. Returns what is different from before, and nothing between two
+    /// more, or there are more or fewer slots since. Returns what is different from before, and nothing between two
     /// rounds.
     pub fn round(&mut self, now: Duration) -> Changes {
         if now < self.next_round() {
@@ -408,6 +413,22 @@ mod tests {
         choker.interested(PeerKey(1), false);
         assert!(choker.round(Duration::from_millis(14_999)).is_empty());
         assert_eq!(choker.round(s(15)).choke, [PeerKey(1)]);
+    }
+
+    #[test]
+    fn another_number_of_slots_does_not_wait_for_its_round() {
+        let mut choker = choker(10);
+        choker.round(s(0));
+        assert_eq!(unchoked(&choker).len(), 5);
+        choker.set_slots(1);
+        assert_eq!(choker.round(s(1)).choke.len(), 3);
+        assert_eq!(unchoked(&choker).len(), 2);
+        // The same number is no news.
+        choker.set_slots(1);
+        assert_eq!(choker.next_round(), s(11));
+        choker.set_slots(6);
+        assert_eq!(choker.round(s(2)).choke.len(), 0);
+        assert_eq!(unchoked(&choker).len(), 7);
     }
 
     #[test]
