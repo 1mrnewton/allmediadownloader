@@ -9,13 +9,24 @@ mod support;
 
 use std::sync::atomic::Ordering;
 
-use allmedia_core::{AddRequest, Core, CoreError, FailureKind, Inspection, JobState, Protocol};
+use allmedia_core::{
+    AddRequest, Core, CoreError, CoreEvent, FailureKind, Inspection, JobState, Protocol,
+};
 use allmedia_extract::{
     ExtractError, Extraction,
     types::{FileInfo, Playlist},
 };
 use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 use support::*;
+use tokio::sync::broadcast;
+
+/// Whether nothing was told about a job. How much room is left on the disk is
+/// told as soon as that is known.
+fn assert_no_job(events: &mut broadcast::Receiver<CoreEvent>) {
+    while let Ok(event) = events.try_recv() {
+        assert!(matches!(event, CoreEvent::Conditions(_)), "{event:?}");
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn media_comes_with_the_format_a_download_takes() {
@@ -49,7 +60,7 @@ async fn media_comes_with_the_format_a_download_takes() {
 
     // Looking is not adding: no job, no event, no byte of the media.
     assert!(core.list().await.unwrap().is_empty());
-    assert!(events.try_recv().is_err());
+    assert_no_job(&mut events);
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 0);
 
     // A download of the same link takes exactly that format.
@@ -132,7 +143,7 @@ async fn a_plain_file_comes_with_its_name_and_size() {
     assert_eq!(url, server.url());
 
     assert!(core.list().await.unwrap().is_empty());
-    assert!(events.try_recv().is_err());
+    assert_no_job(&mut events);
     // One look at what the link is and one byte to learn its size; no part
     // of the file is asked for.
     assert_eq!(server.state.requests.load(Ordering::SeqCst), 2);
@@ -250,7 +261,7 @@ async fn a_link_that_cannot_be_looked_at_fails_with_its_kind() {
         }
     }
     assert!(core.list().await.unwrap().is_empty());
-    assert!(events.try_recv().is_err());
+    assert_no_job(&mut events);
     core.shutdown().await.unwrap();
     assert!(matches!(
         core.inspect("http://127.0.0.1:9/watch/1").await,
