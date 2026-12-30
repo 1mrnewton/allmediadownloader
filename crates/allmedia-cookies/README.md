@@ -18,7 +18,8 @@ out. Written from [RFC 6265](https://www.rfc-editor.org/rfc/rfc6265).
 - **Nothing gets out of the header.** A name or value with a line break,
   another control character or a `;` is refused on its way in.
 - **Built for files you do not trust**: it never panics, and the size of a file
-  and the number and length of cookies are bounded.
+  and the number and length of cookies are bounded. Only an ordinary file is
+  read: a named pipe would have its reader wait for ever.
 - No network, no async runtime, no global state. The dependencies are `url`,
   `serde` and `serde_json`.
 

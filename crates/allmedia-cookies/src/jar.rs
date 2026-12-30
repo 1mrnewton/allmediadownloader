@@ -342,7 +342,8 @@ impl CookieJar {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`], and those of [`from_bytes`](Self::from_bytes).
+    /// [`Error::Io`], [`Error::NotAFile`], and those of
+    /// [`from_bytes`](Self::from_bytes).
     pub fn load(path: &Path) -> Result<Self, Error> {
         match file::read(path, saved::MAX_BYTES) {
             Ok(bytes) => Self::from_bytes(&bytes),

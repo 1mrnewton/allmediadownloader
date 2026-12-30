@@ -73,7 +73,7 @@ impl CookieList {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`], and those of
+    /// [`Error::Io`], [`Error::NotAFile`], and those of
     /// [`from_cookies_txt`](Self::from_cookies_txt).
     pub fn open_cookies_txt(path: &Path) -> Result<Self, Error> {
         Self::from_cookies_txt(&file::read(path, Self::MAX_BYTES)?)

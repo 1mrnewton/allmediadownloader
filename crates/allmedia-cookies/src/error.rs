@@ -12,6 +12,9 @@ use std::{fmt, io};
 pub enum Error {
     /// The file could not be read or written.
     Io(io::Error),
+    /// There is something else in the place of the file: a folder, or a named
+    /// pipe, which would have its reader wait for ever.
+    NotAFile,
     /// The input is larger than cookies ever are.
     TooLarge {
         /// The most that is read, in bytes.
@@ -49,6 +52,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(f, "the cookies file can't be used: {error}"),
+            Self::NotAFile => f.write_str("this is not an ordinary file"),
             Self::TooLarge { limit } => write!(
                 f,
                 "too large for a file of cookies: more than {} MB",

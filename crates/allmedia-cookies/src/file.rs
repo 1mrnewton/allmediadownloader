@@ -11,17 +11,26 @@ use std::{
 
 use crate::Error;
 
-/// The content of a file, if it is no longer than `limit`.
+/// The content of an ordinary file, if it is no longer than `limit`.
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
+    // Before it is opened: that alone waits, for a named pipe, until somebody
+    // writes to it. And after it, for it can be another one by then.
+    is_ordinary(&fs::metadata(path)?)?;
+    let file = File::open(path)?;
+    is_ordinary(&file.metadata()?)?;
     let mut bytes = Vec::new();
     // What is read counts, not the size the file system gives: that can
     // change, and some files have none.
     let one_more = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    File::open(path)?.take(one_more).read_to_end(&mut bytes)?;
+    file.take(one_more).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(Error::TooLarge { limit });
     }
     Ok(bytes)
+}
+
+fn is_ordinary(about: &fs::Metadata) -> Result<(), Error> {
+    about.is_file().then_some(()).ok_or(Error::NotAFile)
 }
 
 /// Puts `bytes` at `path`, whole or not at all. Any number of threads and
@@ -373,5 +382,22 @@ mod tests {
         fs::write(&path, b"12345").unwrap();
         assert_eq!(read(&path, 5).unwrap(), b"12345");
         assert!(matches!(read(&path, 4), Err(Error::TooLarge { limit: 4 })));
+    }
+
+    /// The pipe has no writer, so a test that opens it does not end.
+    #[test]
+    fn only_an_ordinary_file_is_read() {
+        let folder = Folder::new("ordinary");
+        assert!(matches!(read(&folder.0, 5), Err(Error::NotAFile)));
+        #[cfg(unix)]
+        {
+            let pipe = folder.0.join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            let link = folder.0.join("link");
+            std::os::unix::fs::symlink(&pipe, &link).unwrap();
+            assert!(matches!(read(&pipe, 5), Err(Error::NotAFile)));
+            assert!(matches!(read(&link, 5), Err(Error::NotAFile)));
+        }
     }
 }
