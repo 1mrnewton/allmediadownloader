@@ -455,6 +455,30 @@ impl Line {
         Some(time::unwrap(last.ends(), near))
     }
 
+    /// Whether the last sound that a file has goes on until its last picture is
+    /// over, which lasts so long, and starts before that. Yes when the file has
+    /// no sound, or nothing says how long that lasts.
+    pub(crate) fn end_together(&self, file: u64, lasts: Option<i64>) -> bool {
+        let spans = [Which::Picture, Which::Sound].map(|which| self.span(which, file));
+        let [Some(picture), Some(sound)] = spans else {
+            return true;
+        };
+        let shown = picture.shown.map_or(picture.most, |(_, last)| last);
+        let over = moved(picture.first, shown + lasts.unwrap_or(USUAL));
+        // The last may be shorter than others are.
+        let most = self.spans[Which::Sound as usize].iter();
+        let most = most.filter_map(|span| span.step).max();
+        let after = distance(sound.last, over);
+        after >= -ROUNDING && most.is_none_or(|most| after <= most + EXACT)
+    }
+
+    /// Whether a time that one of the streams starts a file with is before its
+    /// last, or so long after it that the clock is at another place.
+    pub(crate) fn is_elsewhere(&self, which: Which, time: u64) -> bool {
+        let last = self.heard[which as usize];
+        last.is_some_and(|last| !(-ROUNDING..=MINUTE).contains(&distance(last.time, time)))
+    }
+
     /// Whether the times of one of the streams only go forward from one file to
     /// another. `None` while nothing of it was there in that one or after it.
     pub(crate) fn goes_forward(&self, which: Which, from: u64, to: u64) -> Option<bool> {
@@ -521,6 +545,11 @@ impl Times {
             wrong: 0,
             held: 0,
         }
+    }
+
+    /// How far the last two that hold are apart.
+    pub(crate) fn apart(&self) -> Option<i64> {
+        self.apart
     }
 
     /// The bytes that wait.

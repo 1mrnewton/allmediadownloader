@@ -491,10 +491,19 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
     // The packets are counted on through the pieces, so the third shows
     // what the second lacks.
     for name in ["h264", "plain", "hevc"] {
-        for spread in [None, Some((150, false)), Some((150, true))] {
+        for (spread, tables) in [
+            (None, false),
+            (None, true),
+            (Some((150, false)), false),
+            (Some((150, true)), false),
+        ] {
             let mut whole = Pieces::of(name);
             if let Some((size, stated)) = spread {
                 whole.spread_pictures(size, stated);
+            }
+            // Then their count does not go on after most cuts either.
+            if tables {
+                whole.repeat_tables(7);
             }
             whole.recount(true);
             let want = origin(name);
@@ -517,6 +526,41 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
                     missing.iter().all(|at| *at < third),
                     "{name}, {spread:?}, cut at {cut}: {missing:?}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_last_picture_before_a_clip_with_its_own_count_stays() {
+    // Nothing says that it is whole when its last packet has no room to spare,
+    // or for the flags of its filling alone.
+    let moving: Vec<f64> = (0..100).map(|at| f64::from(at) / 25.0).collect();
+    let slides: Vec<f64> = (0..6).map(|at| f64::from(at) * 7.0).collect();
+    for fixture in ["plain", "h264", "hevc"] {
+        for (what, pictures, end) in [("moving", &moving, 4.0), ("slides", &slides, 42.0)] {
+            for spare in [0, 1, 2, 3, 10] {
+                for ahead in [-0.5, 0.0, 0.5] {
+                    let mut clip = Pieces::paced(fixture, pictures, end, ahead, 1.5);
+                    clip.spare_at_the_end(spare);
+                    clip.recount(true);
+                    // The next one counts from zero. Or it goes on somewhere,
+                    // and its clock is another one.
+                    for (counts, clock) in [(0, 0), (0, 4), (9, -1), (9, 3000)] {
+                        let mut next = clip.clone();
+                        next.each(|_, packet| {
+                            packet[3] = packet[3] & 0xF0 | (packet[3] + counts) & 0x0F;
+                        });
+                        next.retime(|_, time| time + clock * ts::SECOND);
+                        let both = Pieces([clip.0.clone(), next.0].concat());
+                        let name =
+                            format!("ts-count-{fixture}-{what}-{spare}-{ahead}-{counts}-{clock}");
+                        let got = joined(&name, &both);
+                        let there = got.video().samples.len();
+                        assert_eq!(there, 2 * pictures.len(), "{name}");
+                        assert_eq!(got.audio().samples.len(), 2 * clip.sounds(), "{name}");
+                    }
+                }
             }
         }
     }

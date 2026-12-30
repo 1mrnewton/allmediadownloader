@@ -421,6 +421,43 @@ impl Pieces {
         }
     }
 
+    /// Makes the last picture so long that its last packet has so many bytes
+    /// to spare, with zeros that belong to no unit.
+    pub(crate) fn spare_at_the_end(&mut self, spare: usize) {
+        let piece = self.0.last_mut().expect("a piece");
+        let all = packets_of(piece);
+        let is_picture = |packet: &[u8; PACKET]| pid(packet) == PICTURE;
+        let from = all
+            .iter()
+            .rposition(|packet| is_picture(packet) && starts(packet))
+            .expect("a picture");
+        let mut count = all[from][3] & 0x0F;
+        let mut last = pes_of(&piece[from * PACKET..], PICTURE).remove(0);
+        let room = PACKET - 4;
+        let over = (last.len() + spare) % room;
+        last.resize(last.len() + (room - over) % room, 0);
+        let rest = all[from..].iter().filter(|packet| !is_picture(packet));
+        let rest: Vec<u8> = rest.flatten().copied().collect();
+        piece.truncate(from * PACKET);
+        piece.extend(packets(PICTURE, &last, &mut count));
+        piece.extend(rest);
+    }
+
+    /// Repeats the tables of every piece after each so many packets.
+    pub(crate) fn repeat_tables(&mut self, every: usize) {
+        for piece in &mut self.0 {
+            let all = packets_of(piece);
+            let is_table = |packet: &&[u8; PACKET]| matches!(pid(packet.as_slice()), PAT | PMT);
+            let tables: Vec<u8> = all.iter().filter(is_table).flatten().copied().collect();
+            let mut out = Vec::new();
+            for some in piece.chunks(every * PACKET) {
+                out.extend(some);
+                out.extend(&tables);
+            }
+            *piece = out;
+        }
+    }
+
     /// Loses one packet of a stream: this one of the PES packet with this
     /// number. Returns whether there is one.
     pub(crate) fn lose(&mut self, stream: u16, number: usize, packet: usize) -> bool {

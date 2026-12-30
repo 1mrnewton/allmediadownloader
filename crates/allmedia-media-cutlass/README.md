@@ -377,6 +377,16 @@ of a stream, in a stream that counts anew in every piece, and when a multiple of
 16 packets is missing, because the count goes to 16. Two streams or tables have
 to agree that the count goes on before it is relied on.
 
+**A new clip brings a count of its own**, and that is no loss. Its first packets
+are told from those after a loss by two signs of three: the count of a table
+does not go on, everything counts from zero, and the clock is at another place,
+which is back or more than a minute ahead. The last picture before such a clip
+stays, although nothing in its own packets may say that it is whole. That is so
+when the last of them has no byte to spare, or two, in about one clip of 90. It
+is taken for cut only when the sound of its file says so: none of that comes
+after the picture, and the last of it ends before the picture is over, or
+starts later.
+
 **A hole that can't be seen.** When the number of bytes that are missing is a
 multiple of 188 and they are not whole packets, everything after the hole is
 where it should be, and the packet it starts in passes for whole. The same goes
@@ -648,7 +658,8 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
 - `tests/audio_memory.rs`: two hours of sound through every way there is, in a
   process that grows by less than 16 MiB over what two minutes take.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, slides alone in
-  a piece with the sound of theirs in others, tables that
+  a piece with the sound of theirs in others, clips that end in a packet with no
+  room to spare in front of one with a count of its own, tables that
   change, several programs, a picture or sound that starts late, holes, damage,
   packets lost at every place, bytes missing from inside them, protection, changed parameter
   sets, and 300 streams damaged at random. The pieces were cut from an MP4

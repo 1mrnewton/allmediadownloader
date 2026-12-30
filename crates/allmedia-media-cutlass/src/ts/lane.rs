@@ -47,6 +47,17 @@ pub(crate) struct Counting {
     broke: bool,
     /// Whether it was known before this file.
     known: bool,
+    /// What the packets say that were the first of their streams in this file.
+    here: Firsts,
+}
+
+/// The first packets of the streams and tables in one file, so far.
+#[derive(Default)]
+struct Firsts {
+    /// Whether one of a table does not follow on from the last.
+    table_broke: bool,
+    /// Whether one has another count than zero.
+    counted: bool,
 }
 
 impl Counting {
@@ -54,10 +65,19 @@ impl Counting {
     /// on by chance is not rare: the counts go to 16.
     const PROOF: u32 = 2;
 
-    /// Takes the first packet that one of the streams has in a file.
-    pub(crate) fn joins(&mut self, follows: bool) {
+    /// Takes the count of the first packet that one of the streams has in a
+    /// file, and that of its last before.
+    pub(crate) fn joins(&mut self, last: u8, count: u8) {
+        let follows = follows(last, count);
         self.on += u32::from(follows);
         self.broke |= !follows;
+        self.here.counted |= count != 0;
+    }
+
+    /// The same for the packets of a table.
+    pub(crate) fn table_joins(&mut self, last: u8, count: u8) {
+        self.joins(last, count);
+        self.here.table_broke |= !follows(last, count);
     }
 
     pub(crate) fn next_file(&mut self) {
@@ -65,6 +85,20 @@ impl Counting {
             self.on = 0;
         }
         self.known = self.on >= Self::PROOF;
+        self.here = Firsts::default();
+    }
+
+    /// Whether a new clip starts with this file, which has a count of its own.
+    /// `count` is that of the first packet of a stream that does not follow
+    /// on, and `is_elsewhere` that its clock is at another place.
+    ///
+    /// The end of the last file may be missing with a table in it, and then
+    /// neither count goes on. Nor does it say anything that one goes on, which
+    /// it may do by chance. So it takes two signs of three.
+    fn starts_anew(&self, count: u8, is_elsewhere: bool) -> bool {
+        let is_zero = count == 0 && !self.here.counted;
+        let signs = [self.here.table_broke, is_zero, is_elsewhere];
+        signs.iter().filter(|sign| **sign).count() >= 2
     }
 
     /// Whether a packet that does not follow on at the start of this file
@@ -75,7 +109,7 @@ impl Counting {
 }
 
 /// Whether a packet with this count comes next after one with that.
-pub(crate) fn follows(last: u8, count: u8) -> bool {
+fn follows(last: u8, count: u8) -> bool {
     (last + 1) & 0x0F == count
 }
 
@@ -83,10 +117,37 @@ pub(crate) fn follows(last: u8, count: u8) -> bool {
 #[derive(Default)]
 pub(crate) struct Common {
     pub(crate) line: Line,
+    /// The file each stream had its last packet in, and whether one of the
+    /// other came after that in the same file.
+    ended: [Option<(usize, bool)>; 2],
     pub(crate) counting: Counting,
     /// The number of the file that has what is being taken in, which may have
     /// waited until a later one was read. It stays when that is refused.
     pub(crate) taking: Option<usize>,
+}
+
+impl Common {
+    /// Takes note of a packet of one of the streams.
+    fn hears(&mut self, which: Which, file: usize) {
+        for (number, ended) in self.ended.iter_mut().enumerate() {
+            match ended {
+                _ if number == which as usize => *ended = Some((file, false)),
+                Some((last, is_followed)) => *is_followed |= *last == file,
+                None => {}
+            }
+        }
+    }
+
+    /// Whether the picture that a file ended with is whole, as far as that
+    /// shows in the sound of the file: some of it comes after the picture, or
+    /// it lasts until the picture is over. Writers put what is left of the
+    /// sound at the end.
+    fn is_last_picture_whole(&self, lasts: Option<i64>) -> bool {
+        let Some((file, is_followed)) = self.ended[Which::Picture as usize] else {
+            return true;
+        };
+        is_followed || self.line.end_together(file as u64, lasts)
+    }
 }
 
 pub(crate) struct Lane {
@@ -118,16 +179,12 @@ pub(crate) struct Lane {
 
 impl Lane {
     pub(crate) fn new(media: Media, kind: Kind, pid: Option<u16>) -> Self {
-        let which = match media {
-            Media::Picture(_) => Which::Picture,
-            Media::Sound(_) => Which::Sound,
-        };
         Self {
-            media,
             kind,
             pid,
             assembler: Assembler::default(),
-            times: Times::new(which),
+            times: Times::new(which(&media)),
+            media,
             last: None,
             filled: false,
             scrambled: 0,
@@ -138,6 +195,10 @@ impl Lane {
             ready_bytes: 0,
             out: Vec::new(),
         }
+    }
+
+    fn which(&self) -> Which {
+        which(&self.media)
     }
 
     pub(crate) fn front(&self) -> Option<&Frame> {
@@ -194,6 +255,12 @@ impl Lane {
         }
         self.scrambled = self.scrambled.saturating_sub(1);
 
+        let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
+        // The time that a PES packet which starts here has, and when that is
+        // shown.
+        let started = header.start.then(|| pes_times(payload));
+        let started = started.and_then(|(shown, decoded)| Some((decoded.or(shown)?, shown)));
+        let which = self.which();
         let first_in_file = !std::mem::replace(&mut self.in_file, true);
         if let Some((number, last)) = &self.last {
             // A packet may be sent twice.
@@ -203,10 +270,16 @@ impl Lane {
             let follows = follows(*number, header.continuity);
             // Many writers count from zero in every file, or start a new
             // count on purpose. Then this has to be a new PES packet.
-            let may_break = first_in_file && !common.counting.goes_on();
+            let is_new_clip = || {
+                let is_elsewhere =
+                    started.is_some_and(|(time, _)| common.line.is_elsewhere(which, time));
+                common.counting.starts_anew(header.continuity, is_elsewhere)
+                    && (which == Which::Sound || common.is_last_picture_whole(self.times.apart()))
+            };
+            let may_break = first_in_file && (!common.counting.goes_on() || is_new_clip());
             let anew = header.start && (may_break || parsed.adaptation.discontinuity);
             if first_in_file {
-                common.counting.joins(follows);
+                common.counting.joins(*number, header.continuity);
             }
             // What was over at the end of the last file does not go on, even
             // if the number happens to be the next.
@@ -215,17 +288,14 @@ impl Lane {
                 self.lose(common)?;
             }
         }
+        common.hears(which, file);
         self.last = Some((header.continuity, *bytes));
         self.filled = is_filled(bytes);
         self.quiet = false;
 
-        let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
-        if header.start {
-            let (shown, decoded) = pes_times(payload);
-            if let Some(time) = decoded.or(shown) {
-                self.times
-                    .starts(time, shown, file as u64, &mut common.line);
-            }
+        if let Some((time, shown)) = started {
+            self.times
+                .starts(time, shown, file as u64, &mut common.line);
         }
         let mut whole = Vec::new();
         self.assembler
@@ -367,6 +437,13 @@ impl Lane {
     }
 }
 
+fn which(media: &Media) -> Which {
+    match media {
+        Media::Picture(_) => Which::Picture,
+        Media::Sound(_) => Which::Sound,
+    }
+}
+
 /// Whether a packet has filling in it. A packet has to be full, and what
 /// comes after a PES packet starts in a new one, so its last has some unless
 /// it fits by chance. None of the others needs any.
@@ -410,20 +487,47 @@ mod tests {
     #[test]
     fn counting_on_is_known_when_two_agree_and_none_does_not() {
         let mut counting = Counting::default();
-        counting.joins(true);
+        counting.joins(3, 4);
         assert!(!counting.goes_on());
         counting.next_file();
-        counting.joins(true);
+        counting.joins(15, 0);
         assert!(counting.goes_on());
         counting.next_file();
         // It is known from the files before, and not from this one on.
-        counting.joins(false);
+        counting.joins(3, 5);
         assert!(counting.goes_on());
         counting.next_file();
         assert!(!counting.goes_on());
-        counting.joins(false);
-        counting.joins(true);
-        counting.joins(true);
+        counting.joins(3, 5);
+        counting.joins(3, 4);
+        counting.joins(3, 4);
         assert!(!counting.goes_on());
+    }
+
+    #[test]
+    fn a_clip_with_a_count_of_its_own_is_told_from_a_loss() {
+        // The last and the first count of a table, and of the other stream if
+        // that comes first, then the first count of this one.
+        let is_new = |table: (u8, u8), other: Option<(u8, u8)>, count, is_elsewhere| {
+            let mut counting = Counting::default();
+            counting.table_joins(table.0, table.1);
+            if let Some((last, count)) = other {
+                counting.joins(last, count);
+            }
+            counting.starts_anew(count, is_elsewhere)
+        };
+        // Everything counts from zero, or the clock is at another place.
+        assert!(is_new((3, 0), None, 0, false));
+        assert!(is_new((3, 0), Some((9, 0)), 0, false));
+        assert!(is_new((3, 7), Some((9, 4)), 5, true));
+        // The end of a file is missing, with a table or without.
+        assert!(!is_new((3, 7), Some((9, 4)), 5, false));
+        assert!(!is_new((3, 0), Some((9, 4)), 0, false));
+        assert!(!is_new((3, 4), None, 5, true));
+        // A table or a stream may follow on by chance.
+        assert!(!is_new((15, 0), None, 0, false));
+        assert!(is_new((15, 0), None, 0, true));
+        assert!(is_new((3, 0), Some((15, 0)), 0, false));
+        assert!(is_new((3, 7), Some((9, 10)), 5, true));
     }
 }

@@ -34,7 +34,7 @@ use cutlass_mpegts::{
 
 use super::{
     Frame, LARGEST,
-    lane::{Common, Lane, Media, follows},
+    lane::{Common, Lane, Media},
     packets::{Event, Packets},
     sets::Refused,
     tables::{self, Tables},
@@ -231,8 +231,8 @@ impl<'a> Stream<'a> {
             return;
         };
         if !std::mem::replace(in_file, true) {
-            let follows = follows(*last, header.continuity);
-            self.common.counting.joins(follows);
+            let counting = &mut self.common.counting;
+            counting.table_joins(*last, header.continuity);
         }
         *last = header.continuity;
     }
