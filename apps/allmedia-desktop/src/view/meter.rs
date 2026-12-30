@@ -26,6 +26,7 @@ impl MainView {
         // The two sizes of the reading share a baseline. The reading stands
         // 4 px under the first line.
         let reading = div()
+            .debug_selector(|| "meter reading".to_owned())
             .flex()
             .flex_none()
             .items_baseline()

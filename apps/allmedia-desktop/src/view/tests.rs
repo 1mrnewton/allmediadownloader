@@ -21,6 +21,7 @@ mod facts;
 mod offers;
 mod pictures;
 mod settings;
+mod torrent_rows;
 mod torrents;
 
 use crate::{
