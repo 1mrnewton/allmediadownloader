@@ -12,7 +12,7 @@ use std::{
 use allmedia_core::{Change, DiskLook, LookAtDisk, TorrentFile, settings::RatioLimit};
 use allmedia_torrent::{InfoHash, Metainfo, bencode::Item};
 
-use super::{choosing::Site, *};
+use super::{super::model::State, choosing::Site, *};
 use crate::torrents::TorrentSheet;
 
 const KIB: usize = 1024;
@@ -367,8 +367,10 @@ fn torrent_files_are_picked_and_each_is_a_download(cx: &mut TestAppContext) {
         });
     }
     screen.until_closed();
-    let facts = screen.read(|view| view.list.rows()[0].facts());
-    assert_eq!(facts, ["no peers yet"]);
+    screen.until("the running rows", |view| {
+        let mut rows = view.list.rows().iter();
+        rows.all(|row| row.state() == State::Downloading && row.facts() == ["no peers yet"])
+    });
 }
 
 #[gpui::test]
@@ -673,4 +675,20 @@ fn a_sheet_neutralises_the_names_of_strangers(cx: &mut TestAppContext) {
     for name in shown {
         assert!(!name.chars().any(crate::format::is_hidden), "{name:?}");
     }
+}
+
+#[gpui::test]
+fn a_magnet_link_that_names_no_torrent_is_refused_in_the_link_field(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-empty-magnet", cx);
+    for link in ["magnet:?", "MAGNET:?dn=something"] {
+        screen.paste_text(link);
+        screen.until("the refusal", |view| view.not_a_link.is_some());
+        let (text, why) = screen.refusal().unwrap();
+        let mistake = "This link has a mistake in it. Copy it again.";
+        assert_eq!((&*text, &*why), (link, mistake));
+        // It stays there to be mended.
+        assert_eq!(screen.typed(), link);
+        screen.keys("secondary-a backspace");
+    }
+    assert!(screen.read(|view| view.list.rows().is_empty()));
 }
