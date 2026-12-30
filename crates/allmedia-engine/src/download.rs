@@ -23,7 +23,7 @@ use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
     error::PartFileGone,
-    file::{PartFile, remove_if_empty, reserve_beside},
+    file::{PartFile, create_beside, remove_if_empty},
     marks::{Found, KnownBy, Marks},
     packed::Encoding,
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
@@ -922,22 +922,13 @@ async fn run(
     } else {
         run_single(&engine, &request, req, &info, &path, &shared, &mut held).await
     };
-    // Nobody but this download knows a path beside the one it was given, so
-    // nobody else could delete the file.
     if shared.is_cancelled() && !matches!(ended, Ok(Outcome::Completed { .. })) {
-        // It is not unlocked: a write can still be under way, and the lock
-        // goes when that is done.
-        let is_anothers = match &ended {
-            Err(EngineError::PartialInUse(_)) => true,
-            Err(e) => e.is_partial_file_gone(),
-            Ok(_) => false,
-        };
-        if is_beside && !is_anothers {
-            let delete = tokio::task::spawn_blocking(move || match held {
-                Some(file) => file.discard(false),
-                // It was not opened yet.
-                None => drop(std::fs::remove_file(path)),
-            });
+        // Nobody but this download knows a path beside the one it was given,
+        // so nobody else could delete the file. Only one that is open can be
+        // told from another one at its path. It is not unlocked: a write can
+        // still be under way, and the lock goes when that is done.
+        if let Some(file) = held.filter(|_| is_beside) {
+            let delete = tokio::task::spawn_blocking(move || file.delete());
             let _ = tokio::time::timeout(CLEAN_UP, delete).await;
         }
         return Ok(Outcome::Paused(None));
@@ -960,8 +951,8 @@ struct Partial {
     /// The state that `path` has the bytes of, if the download goes on with
     /// them.
     resumed: Option<ResumeState>,
-    /// The file at `path`, locked, if it was opened to look at those bytes.
-    /// So nobody has changed them since.
+    /// The file at `path`, locked, if it was opened to look at those bytes, or
+    /// made. So nobody has changed them since.
     file: Option<PartFile>,
 }
 
@@ -1003,15 +994,15 @@ impl Partial {
                     None
                 }
                 Found::Anothers => {
-                    let new = reserve_beside(&asked)?;
+                    let new = create_beside(&asked)?;
                     warn!(
                         path = %path.display(),
-                        new = %new.display(),
+                        new = %new.path().display(),
                         "partial file is another one or was changed; leaving it alone and starting over"
                     );
-                    path = new;
-                    // Of no concern to this download.
-                    file = None;
+                    path = new.path().to_owned();
+                    // The one before is of no concern to this download.
+                    file = Some(new);
                     None
                 }
             };
@@ -1197,8 +1188,9 @@ async fn run_segmented(
     if let Err(e) = file.set_len(total) {
         // A disk without sparse files can turn out to be full here.
         let e = room::write_error(e, part_path, missing);
+        *held = Some(file);
         if resumed.is_none() {
-            file.discard(reserved);
+            discard(shared, held, reserved);
         }
         return Err(e);
     }
@@ -1314,8 +1306,7 @@ async fn run_segmented(
         synced = sync(shared, &file) => synced.map_err(disk_failed)?,
         () = shared.cancelled() => return Ok(Outcome::Paused(None)),
     }
-    *held = None;
-    let path = finish(request, file, info.packed).await?;
+    let path = finish(request, file, held, info.packed).await?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
 }
@@ -1380,15 +1371,21 @@ async fn patience(shared: Arc<Shared>, mut watch: Watch) {
 }
 
 /// Gives the complete `file`, which is synced, its name, and returns that.
+/// `held` has the file for as long as it has a use for it.
 async fn finish(
     request: &DownloadRequest,
     file: PartFile,
+    held: &mut Option<PartFile>,
     packed: Option<Packing>,
 ) -> Result<PathBuf, EngineError> {
     let part_path = file.path().to_owned();
     let (dest, replace) = saved_as(request, packed);
-    let check = request.options.check.clone();
-    let named = file.finish(dest, replace, check).await;
+    if let Some(check) = request.options.check.clone() {
+        file.check(check).await?;
+    }
+    // Not every system moves an open file.
+    *held = None;
+    let named = file.finish(dest, replace).await;
     named.map_err(|e| match e {
         // Also a new name takes a little space.
         EngineError::Io(e) => room::write_error(e, &part_path, 0),
@@ -2360,7 +2357,7 @@ async fn run_single(
                 // Wherever the pause met the attempt, also before it had an
                 // answer: what an earlier one left can't be resumed.
                 if matches!(outcome, Outcome::Paused(_)) {
-                    discard(shared, held.take(), reserved);
+                    discard(shared, held, reserved);
                 }
                 return Ok(outcome);
             }
@@ -2377,7 +2374,7 @@ async fn run_single(
             refusals += 1;
             debug!(refusals, "refused with nobody else at work");
             if wait_or_stop(shared, retry_wait(opts.retry_delay, refusals)).await {
-                discard(shared, held.take(), reserved);
+                discard(shared, held, reserved);
                 return Ok(Outcome::Paused(None));
             }
             continue;
@@ -2385,7 +2382,7 @@ async fn run_single(
         refusals = 0;
         if matches!(error, EngineError::DiskFull { .. }) {
             // It can't be resumed, and the disk needs the room.
-            discard(shared, held.take(), reserved);
+            discard(shared, held, reserved);
             return Err(error);
         }
         if !error.is_transient() || failures >= opts.max_retries {
@@ -2396,17 +2393,32 @@ async fn run_single(
         warn!(%error, failures, "download failed, restarting from zero");
         shared.downloaded.store(0, Ordering::Relaxed);
         if wait_or_stop(shared, retry_wait(opts.retry_delay, failures)).await {
-            discard(shared, held.take(), reserved);
+            discard(shared, held, reserved);
             return Ok(Outcome::Paused(None));
         }
     }
 }
 
-/// See [`PartFile::discard`]. Of a download that was cancelled the file is only
-/// closed: that never takes long, and the caller deletes it.
-fn discard(shared: &Shared, file: Option<PartFile>, reserved: bool) {
-    if let Some(file) = file.filter(|_| !shared.is_cancelled()) {
-        file.discard(reserved);
+/// Drops what was written: a paused download that can't be resumed has no use
+/// for it. A `reserved` file stays, empty, because it is what keeps the path
+/// for this download.
+///
+/// Does nothing if the download was cancelled. What happens to the file then is
+/// up to [`run`], which needs it open for that.
+fn discard(shared: &Shared, held: &mut Option<PartFile>, reserved: bool) {
+    if shared.is_cancelled() {
+        return;
+    }
+    if !reserved {
+        if let Some(file) = held.take() {
+            file.delete();
+        }
+    } else if let Some(file) = held {
+        // If this fails, what was written stays on disk until the next run
+        // truncates the file. No reason to fail the pause. It does fail on
+        // a full APFS disk, which has no room to note the new length. Only
+        // deleting works there, but that would give a reserved path away.
+        let _ = file.clear();
     }
 }
 
@@ -2571,8 +2583,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         }
         () = shared.cancelled() => return Ok(Outcome::Paused(None)),
     }
-    *held = None;
-    let path = finish(request, file, packed).await?;
+    let path = finish(request, file, held, packed).await?;
     info!(path = %path.display(), bytes = offset, "download complete");
     Ok(Outcome::Completed {
         path,

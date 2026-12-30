@@ -18,7 +18,7 @@ use allmedia_engine::{
     DownloadHandle, DownloadRequest, Engine, Outcome, ResumeState, UrlSource, reserve,
 };
 use allmedia_net::{Net, NetConfig, Url};
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Server, ServerConfig, serve};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -245,6 +245,53 @@ async fn a_download_that_is_cancelled_leaves_the_file_it_was_given_and_no_other(
         let handle = engine().start(r);
         handle.cancel();
         assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+    }
+}
+
+/// A download that has begun in `out.bin (1).part`, because a file of someone
+/// else is at `out.bin.part`. It has some bytes, never gets the last ones, and
+/// doesn't look for its file by itself.
+async fn beside_another_file(ranges: bool, dir: &TempDir) -> (DownloadHandle, Server) {
+    let first = serve(ServerConfig::new(MIB)).await;
+    first.hold("/file.bin", 100 * KIB as u64);
+    let handle = engine().start(request(first.url(), &dir.path("out.bin")));
+    until(|| handle.progress().downloaded > 0).await;
+    let state = paused(handle).await;
+    std::fs::write(dir.path("out.bin.part"), vec![9; MIB]).unwrap();
+
+    let server = serve(ServerConfig {
+        ranges,
+        ..ServerConfig::new(MIB)
+    })
+    .await;
+    server.hold("/file.bin", 100 * KIB as u64);
+    let mut r = request(server.url(), &dir.path("out.bin"));
+    r.resume = Some(state);
+    r.options.sync_every = Duration::from_secs(3600);
+    let handle = engine().start(r);
+    until(|| handle.progress().downloaded > 0).await;
+    assert_eq!(dir.names(), ["out.bin (1).part", "out.bin.part"]);
+    (handle, server)
+}
+
+#[tokio::test]
+async fn a_download_that_is_cancelled_deletes_only_its_own_file_beside() {
+    for ranges in [true, false] {
+        let dir = TempDir::new();
+        let (handle, _server) = beside_another_file(ranges, &dir).await;
+        handle.cancel();
+        assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+        assert_eq!(dir.names(), ["out.bin.part"], "ranges: {ranges}");
+
+        // Another one has the place of its own.
+        let dir = TempDir::new();
+        let (handle, _server) = beside_another_file(ranges, &dir).await;
+        let beside = dir.path("out.bin (1).part");
+        std::fs::remove_file(&beside).unwrap();
+        std::fs::write(&beside, [7; 500]).unwrap();
+        handle.cancel();
+        assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+        assert_eq!(std::fs::read(&beside).unwrap(), [7; 500], "{ranges}");
     }
 }
 

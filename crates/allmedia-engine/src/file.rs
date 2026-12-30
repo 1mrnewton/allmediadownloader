@@ -189,18 +189,10 @@ impl PartFile {
             .map_err(io::Error::other)?
     }
 
-    /// Drops what was written: a paused download that can't be resumed has
-    /// no use for it. A `reserved` file stays, empty, because it is what
-    /// keeps the path for this download. If ours was deleted and another
-    /// file has the path by now, that one is left alone.
-    pub(crate) fn discard(self, reserved: bool) {
-        // If this fails, what was written stays on disk until the next run
-        // truncates the file. No reason to fail the pause. It does fail on
-        // a full APFS disk, which has no room to note the new length. Only
-        // deleting works there, but that would give a reserved path away.
-        if reserved {
-            let _ = self.file.set_len(0);
-        } else if !matches!(self.is_in_place(false), Ok(false)) {
+    /// Deletes the file. If it was deleted already and another one has the
+    /// path by now, that one is left alone. Blocks.
+    pub(crate) fn delete(self) {
+        if !matches!(self.is_in_place(false), Ok(false)) {
             // While it is locked, so that nobody has begun to write to it.
             let path = self.path;
             if std::fs::remove_file(&path).is_err_and(|e| !is_missing(&e)) {
@@ -225,33 +217,33 @@ impl PartFile {
         }
     }
 
+    /// Fails with [`EngineError::Rejected`] if `check` has something against
+    /// the complete file, and with [`PartFileGone`] if that is no longer where
+    /// it was opened.
+    pub(crate) async fn check(&self, check: FileCheck) -> Result<(), EngineError> {
+        let checked = self.blocking(move |file| {
+            if matches!(file.is_in_place(false), Ok(false)) {
+                return Err(PartFileGone::error(&file.path));
+            }
+            if !can_be_read(&file.path) {
+                // By others, while it is locked.
+                let _ = file.file.unlock();
+            }
+            Ok(check.look(&file.path))
+        });
+        checked.await?.map_err(EngineError::Rejected)
+    }
+
     /// Moves the file to its final name, which it returns: `dest`, or with
     /// `replace` off and something there already, the next free name after it
-    /// ([`numbered`]). With a `check` only if that has nothing against it.
-    /// [`sync`](Self::sync) comes first: this does not do it.
+    /// ([`numbered`]). [`sync`](Self::sync) comes first: this does not do it.
     ///
     /// Fails with [`PartFileGone`] if the file is no longer where it was
     /// opened.
-    pub(crate) async fn finish(
-        self,
-        dest: PathBuf,
-        replace: bool,
-        check: Option<FileCheck>,
-    ) -> Result<PathBuf, EngineError> {
+    pub(crate) async fn finish(self, dest: PathBuf, replace: bool) -> Result<PathBuf, EngineError> {
         tokio::task::spawn_blocking(move || {
             if matches!(self.is_in_place(false), Ok(false)) {
                 return Err(PartFileGone::error(&self.path).into());
-            }
-            if let Some(check) = check {
-                if !can_be_read(&self.path) {
-                    // By others, while it is locked.
-                    let _ = self.file.unlock();
-                }
-                let checked = check.look(&self.path);
-                if checked.is_err() {
-                    let _ = self.file.unlock();
-                }
-                checked.map_err(EngineError::Rejected)?;
             }
             let Self { file, path } = self;
             // Locked until it has its name, or another download could take
@@ -375,18 +367,28 @@ pub fn reserve(part_path: impl Into<PathBuf>) -> Result<Reservation, ReserveErro
     }
 }
 
-/// Claims the first free numbered name after `path`, where another file is
-/// that is to stay as it is ([`reserve`]). Blocks.
-pub(crate) fn reserve_beside(path: &Path) -> io::Result<PathBuf> {
+/// Makes and locks a file with the first free numbered name after `path`,
+/// where another file is that is to stay as it is. Blocks.
+///
+/// It is open from the start, so that it can always be told from one that
+/// has its name later.
+pub(crate) fn create_beside(path: &Path) -> Result<PartFile, EngineError> {
     // The new name is kept as text, so what isn't text in it is given up.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut n = 1;
     loop {
-        match reserve(path.with_file_name(numbered(&name, n))) {
-            Ok(reservation) => return Ok(reservation.keep()),
-            Err(ReserveError::Taken) => n += 1,
-            Err(ReserveError::Io(e)) => return Err(e),
+        let beside = path.with_file_name(numbered(&name, n));
+        match create_new(&beside) {
+            Ok(file) => match PartFile::locked(file, &beside) {
+                // Somebody found it in the instant before it was locked, and
+                // writes to it.
+                Err(EngineError::PartialInUse(_)) => {}
+                locked => return locked,
+            },
+            Err(e) if is_taken(&e, &beside) => {}
+            Err(e) => return Err(e.into()),
         }
+        n += 1;
     }
 }
 
