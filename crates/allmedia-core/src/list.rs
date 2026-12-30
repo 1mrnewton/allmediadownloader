@@ -11,7 +11,9 @@ use allmedia_net::Url;
 use allmedia_store::{JobId, JobRecord};
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Failure, FailureFacts, FailureKind, media::Facts, meta::JobMeta};
+use crate::{
+    CoreError, Failure, FailureFacts, FailureKind, caught::of_item, media::Facts, meta::JobMeta,
+};
 
 /// How many lists deep a link is followed: the list behind it, the lists in
 /// that, and the lists in those.
@@ -59,6 +61,25 @@ pub(crate) struct Item {
 }
 
 impl Item {
+    /// The entry at `index` of `list`, to be found there again. `None` for
+    /// one with a link of its own.
+    pub(crate) fn at(list: &Playlist, index: usize) -> Option<Self> {
+        let PlaylistEntry::Media(info) = list.entries.get(index)? else {
+            return None;
+        };
+        let is_same = |entry: &&PlaylistEntry| matches!(entry, PlaylistEntry::Media(other) if other.id == info.id);
+        let had = list.entries.iter().filter(is_same).count();
+        let not = list.left_out.iter().filter(|item| item.id == info.id);
+        let is_clear = !info.id.is_empty() && had + not.count() == 1;
+        let whole = list.entries.len() + list.left_out.len();
+        Some(Self {
+            id: info.id.clone(),
+            index: *places(list.entries.len(), &list.left_out).get(index)?,
+            unclear_among: (!is_clear).then_some(whole),
+            counts_left_out: true,
+        })
+    }
+
     /// The item as the page has it now; `entries` are those of its list, or
     /// the one media that is left, and `left_out` what could not be had of
     /// it. Something else is never taken for it.
@@ -122,6 +143,19 @@ fn not_had(item: &LeftOut) -> Failure {
         _ => FailureKind::Other,
     };
     Failure::new(kind, &item.message)
+}
+
+/// Why none of the items of `list` could be had. `None` if one could, or if
+/// there are none. That one is protected says more than what became of the
+/// others.
+pub(crate) fn none_had(list: &Playlist) -> Option<Failure> {
+    if !list.entries.is_empty() {
+        return None;
+    }
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let mut items = list.left_out.iter();
+    let why = items.clone().find(is_protected).or_else(|| items.next())?;
+    Some(not_had(why))
 }
 
 /// The failure of a job whose [`Item`] is not behind its link any more.
@@ -299,6 +333,7 @@ pub(crate) fn children(
                     unclear_among: (!is_clear).then_some(whole),
                     counts_left_out: true,
                 });
+                child.caught = of_item(meta);
                 let facts = Facts::of(info);
                 child.title = facts.title;
                 child.site = Some(facts.site);

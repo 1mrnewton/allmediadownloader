@@ -100,7 +100,7 @@ use timetable::{expected_name, known_name, sort};
 
 use crate::{
     Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
-    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace,
+    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, caught,
     choice::{Found, Offer},
     failure::RunFailure,
     live::Sites,
@@ -734,7 +734,7 @@ impl Actor {
                 return;
             }
         };
-        let (media, engine) = (self.media_to_choose_from(), self.engine.clone());
+        let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
         self.look(Some((id, offer.clone())), reply, async move {
             offer.inspect(&media, &engine, link, &selector).await
         });
@@ -759,7 +759,7 @@ impl Actor {
                 return;
             }
         };
-        let (media, engine) = (self.media_to_choose_from(), self.engine.clone());
+        let (media, engine) = (self.media_to_choose_from(id), self.engine.clone());
         self.look(Some((id, offer.clone())), reply, async move {
             offer.offers(&media, &engine, link, &selectors).await
         });
@@ -773,14 +773,19 @@ impl Actor {
             return Err(jobs::NOT_WAITING);
         }
         let url = jobs::parse_link(&entry.rec.url)?;
-        Ok((link_request(url, &entry.rec.headers), entry))
+        let link = link_request(url, &entry.rec.headers);
+        Ok((caught::follow(&entry.meta, link), entry))
     }
 
     /// With the ffmpeg that may have been installed since the last look: the
     /// user is about to see what can't be had without one.
-    fn media_to_choose_from(&mut self) -> Media {
+    fn media_to_choose_from(&mut self, id: JobId) -> Media {
         self.look_for_ffmpeg();
-        self.media.clone()
+        let media = self.media.clone();
+        match self.jobs.get(&id) {
+            Some(entry) => caught::for_choice(media, &entry.meta),
+            None => media,
+        }
     }
 
     /// Runs a look at a link in a task of its own and sends its answer: the
@@ -1036,6 +1041,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
         name: (known_name(rec, meta).map(str::to_owned))
             .or_else(|| meta.title.as_deref().map(sanitize_filename))
             .filter(|name| !name.is_empty())
+            .or_else(|| caught::row_name(rec, meta))
             .unwrap_or_else(|| name_from_url(&rec.url)),
         dest: rec.dest.clone(),
         state: rec.state.clone(),
@@ -1046,6 +1052,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             title: meta.title.clone(),
             site: meta.site.clone(),
             host: host_of(&rec.url),
+            page_host: caught::page_link(meta).and_then(host_of),
             thumbnail: meta.thumbnail.clone(),
             picture: entry.row.picture.clone(),
             duration_ms: meta.duration_ms,
@@ -1261,12 +1268,12 @@ mod tests {
         let name = format!("amd-choice-ffmpeg-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&folder).unwrap();
-        let (mut actor, _) = actor_with_paused_jobs(1).await;
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
         actor.media.set_tools(Tools::of_test(&folder));
         assert!(actor.media.tools().kit().await.lacks_ffmpeg);
 
         crate::tools::install_ffmpeg(&folder);
-        let media = actor.media_to_choose_from();
+        let media = actor.media_to_choose_from(ids[0]);
         // Until it is found, a choice is judged by what there was.
         assert!(media.tools().kit_now().unwrap().lacks_ffmpeg);
         assert!(!media.tools().kit().await.lacks_ffmpeg);

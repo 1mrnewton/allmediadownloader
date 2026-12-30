@@ -273,6 +273,11 @@ impl Sites {
         now.extract(link).await
     }
 
+    /// The id of the site extractor for `url`, if there is one.
+    pub(crate) fn site_of(&self, url: &Url) -> Option<&'static str> {
+        self.0.current().registry.site_for(url).map(|e| e.id())
+    }
+
     pub(crate) fn status(&self) -> LiveStatus {
         let current = self.0.current();
         let last = *lock(&self.0.last_look);

@@ -15,7 +15,7 @@ use gpui::{
 use tracing::error;
 
 use crate::{
-    APP_ID, APP_NAME, Quit, log, paths,
+    APP_ID, APP_NAME, Quit, format, log, paths,
     refused::not_added,
     settings_window::follow_appearance,
     theme::{
@@ -88,6 +88,30 @@ impl Failure {
             sentence: why.into(),
             folder: None,
             error,
+        }
+    }
+
+    /// The running app has taken links, all of them or all but `left_out`,
+    /// and its window did not come forward to show them.
+    pub(crate) fn not_shown(links: usize, left_out: usize, why: Option<String>) -> Self {
+        let taken = links.saturating_sub(left_out);
+        let title = match (links, left_out) {
+            (1, _) => "The link was added".to_owned(),
+            (_, 0) => format!("{} links were added", format::count(links)),
+            _ => {
+                let verb = if taken == 1 { "was" } else { "were" };
+                let (taken, links) = (format::count(taken), format::count(links));
+                format!("{taken} of {links} links {verb} added")
+            }
+        };
+        let them = if taken == 1 { "it" } else { "them" };
+        Self {
+            title,
+            sentence: format!(
+                "The running app didn’t show its window. Start it again to see {them} in the list."
+            ),
+            folder: None,
+            error: why,
         }
     }
 

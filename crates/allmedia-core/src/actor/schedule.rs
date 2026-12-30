@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     Failure, FailureKind,
+    caught::{self, Decided},
     choice::Offer,
     failure::{CRASHED, Data, RunFailure},
     media::{Facts, Plan, link_request},
@@ -163,6 +164,7 @@ impl Actor {
             media: self.media.clone(),
             itx: self.itx.clone(),
             link,
+            caught: entry.meta.caught.clone(),
             plan,
             ask,
             chosen: entry.meta.chosen && entry.rec.dest.is_none(),
@@ -212,6 +214,15 @@ impl Actor {
 
     pub(super) async fn internal(&mut self, msg: Internal) {
         match msg {
+            Internal::Decided {
+                id,
+                generation,
+                decided,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.decided(id, decided).await;
+                }
+            }
             Internal::Learned {
                 id,
                 generation,
@@ -338,6 +349,17 @@ impl Actor {
                 let crashed = Failure::new(FailureKind::Internal, CRASHED);
                 self.finished(id, Err(crashed.into())).await;
             }
+        }
+    }
+
+    /// Keeps which of its links a job goes for.
+    async fn decided(&mut self, id: JobId, decided: Decided) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        if caught::keep(&mut entry.meta, decided) {
+            self.save_meta(id).await;
+            self.announce(id);
         }
     }
 

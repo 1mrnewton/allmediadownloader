@@ -16,7 +16,7 @@ use allmedia_stream::{
 };
 
 use crate::{
-    CoreError, Failure, FailureKind, FormatPick,
+    CoreError, Failure, FailureKind, FormatPick, caught,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     live::Sites,
@@ -106,6 +106,9 @@ pub(crate) struct Media {
     sites: Sites,
     selector: Arc<Selector>,
     tools: Tools,
+    /// What is known of the job this is for, if its link was caught on a
+    /// page.
+    caught: Option<caught::Seen>,
 }
 
 /// How a job chooses its format.
@@ -236,7 +239,34 @@ impl Media {
             sites,
             selector: Arc::new(selector),
             tools,
+            caught: None,
         }
+    }
+
+    /// The same for a job whose link was caught on a page.
+    pub(crate) fn caught(mut self, caught: Option<caught::Seen>) -> Self {
+        self.caught = caught;
+        self
+    }
+
+    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
+        let mut found = self.sites.extract(link).await;
+        if let (Some(caught), Ok(found)) = (&self.caught, &mut found) {
+            caught.name(found);
+        }
+        found
+    }
+
+    /// Filenames for a file, the best first: the one from its `title`, if it
+    /// has that, and the one its server gives.
+    pub(crate) fn names(&self, title: Option<String>, servers: &str) -> Vec<String> {
+        let caught = self.caught.as_ref();
+        let pages = caught.and_then(|caught| caught.file_name(servers));
+        title
+            .into_iter()
+            .chain(pages)
+            .chain([servers.to_owned()])
+            .collect()
     }
 
     /// For whoever takes a clone from now on. A job that runs keeps its own.
@@ -273,7 +303,7 @@ impl Media {
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
-        let looked = match self.sites.extract(link).await {
+        let looked = match self.extract(link).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
@@ -330,7 +360,7 @@ impl Media {
     }
 
     /// The download `plan` chooses from `info`, the media at `link`.
-    async fn media(
+    pub(crate) async fn media(
         &self,
         info: Box<MediaInfo>,
         plan: &Plan,
@@ -470,7 +500,11 @@ impl Media {
 
     /// The same without a word about the formats of a media.
     pub(crate) async fn look(&self, engine: &Engine, link: SourceRequest) -> Result<Look, Failure> {
-        let found = match self.sites.extract(&link).await {
+        let found = match (self.extract(&link).await, &self.caught) {
+            (Ok(found), Some(caught)) => Ok(caught.item_of(found)?),
+            (found, _) => found,
+        };
+        let found = match found {
             Ok(Extraction::Media(info)) => return Ok(Look::Media(info)),
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),

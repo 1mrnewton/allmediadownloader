@@ -27,6 +27,7 @@ use tracing::{error, info, warn};
 use crate::{
     Failure, FailureKind, JobRange,
     actor::Tried,
+    caught::{Caught, Decided},
     choice::Offer,
     failure::{Data, RunFailure, after_a_look},
     list::{became_list, choose_again, empty},
@@ -45,6 +46,13 @@ const MOST_NAMES: usize = 20;
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
+    /// Which of its links a job that was caught on a page goes for. Sent
+    /// before anything else.
+    Decided {
+        id: JobId,
+        generation: u64,
+        decided: Decided,
+    },
     /// The link was a page, and this is what it told: the title, the site,
     /// the format chosen. Sent before anything else, so a job that fails
     /// later (no format to download, a probe that is refused) still has its
@@ -277,6 +285,9 @@ pub(crate) struct JobTask {
     pub(crate) itx: mpsc::UnboundedSender<Internal>,
     /// The link the user added.
     pub(crate) link: SourceRequest,
+    /// The page it was caught on, until [`JobTask::look`] has settled what
+    /// that means for the job.
+    pub(crate) caught: Option<Caught>,
     /// How the job chooses its format.
     pub(crate) plan: Plan,
     /// Whether to stop once a media or a list has been found, so that the
@@ -329,8 +340,10 @@ impl JobTask {
         abort
     }
 
-    async fn run(self) {
+    async fn run(mut self) {
         let (id, generation) = (self.id, self.generation);
+        let asks_all = self.ask == AskQuality::Always;
+        let looked = self.look(!asks_all).await;
         let finish = |result| {
             let _ = self.itx.send(Internal::Finished {
                 id,
@@ -339,14 +352,13 @@ impl JobTask {
             });
         };
 
-        let asks_all = self.ask == AskQuality::Always;
         let Looked {
             mut facts,
             media,
             list,
             download,
             ..
-        } = self.media.resolve(&self.link, &self.plan, !asks_all).await;
+        } = looked;
         // If no format can be downloaded there is nothing to ask, and the
         // job fails below with the reason.
         let choosable = match media {
@@ -550,7 +562,7 @@ impl JobTask {
             Err(e) if is_seen => return Err(after_a_look(e).into()),
             Err(e) => return Err(e.into()),
         };
-        let names = name.into_iter().chain([probe.filename.clone()]).collect();
+        let names = self.media.names(name, &probe.filename);
         let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
         else {
             return Ok(None);

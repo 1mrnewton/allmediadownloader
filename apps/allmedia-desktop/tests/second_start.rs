@@ -1,11 +1,14 @@
 //! The app is started a second time while another one runs. The other one is
-//! this test, so no window opens: a second start ends before it would.
+//! this test, so no window opens: a second start ends, or is ended, before
+//! it would.
 #![allow(clippy::unwrap_used)]
 
 use std::{
     env, fs,
+    io::{BufRead, BufReader},
     path::PathBuf,
     process::{self, Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +52,7 @@ impl Folders {
             .env("ALLMEDIA_DATA_DIR", self.data())
             .env("ALLMEDIA_DOWNLOAD_DIR", self.0.join("downloads"))
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         SecondStart(child)
@@ -76,6 +80,20 @@ impl SecondStart {
             assert!(Instant::now() < until, "the second start goes on");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The first line for the terminal. The window that says the same comes
+    /// after it, and the test does not wait for that one.
+    fn said(mut self) -> String {
+        let mut errors = BufReader::new(self.0.stderr.take().unwrap());
+        let (line, said) = mpsc::channel();
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = errors.read_line(&mut text);
+            let _ = line.send(text);
+        });
+        let said = said.recv_timeout(LIMIT).unwrap();
+        said.trim_end().to_owned()
     }
 }
 
@@ -136,9 +154,14 @@ async fn without_links_it_asks_for_the_window() {
 async fn links_that_were_taken_are_not_sent_again() {
     let folders = Folders::new("once");
     let mut app = folders.app().await;
-    let mut second = folders.start(&["https://a.example/f.zip"]);
+    let second = folders.start(&["https://a.example/f.zip"]);
     assert!(matches!(accept(&mut app).await, Request::Add { .. }));
-    // The app ends before it has shown its window.
+    // The app ends before it has shown its window. The links are in its list,
+    // so the user is told that much, and the second start is done with them.
     app.close().await;
-    assert!(second.ended().success());
+    assert_eq!(
+        second.said(),
+        "The link was added. The running app didn’t show its window. \
+         Start it again to see it in the list."
+    );
 }

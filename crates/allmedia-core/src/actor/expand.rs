@@ -38,6 +38,7 @@ use super::{
 };
 use crate::{
     CoreError, CoreEvent, DiskProblem, Failure,
+    caught::as_followed,
     list::{checked, children, choose_again, cut_off, may_expand, order_key},
     meta::JobMeta,
 };
@@ -137,6 +138,7 @@ impl Actor {
         let Some(Entry { rec, meta, .. }) = self.jobs.get(&id) else {
             return Ok(());
         };
+        let rec = &*as_followed(rec, meta);
         let member = meta.member.as_ref();
         let others = member.map_or(0, |m| self.jobs_of(m.root).saturating_sub(1));
         let adding = chosen.map_or(list.entries.len(), <[_]>::len);
