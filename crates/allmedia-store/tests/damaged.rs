@@ -122,7 +122,7 @@ async fn a_header_that_does_not_fit_the_rest_is_damage() {
         let mut bytes = good.clone();
         bytes[at] = value;
         let db = folder.with(&format!("{name}.sqlite3"), &bytes);
-        assert_damaged(&Store::open(&db).unwrap_err(), &db, why);
+        assert_damaged(&refused(&db), &db, why);
     }
 }
 
