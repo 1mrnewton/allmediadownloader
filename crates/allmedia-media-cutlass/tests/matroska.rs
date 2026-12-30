@@ -1260,6 +1260,87 @@ fn packets_that_share_a_block_get_a_time_each() {
     }
 }
 
+/// The same packets with the last three in one block, which says how long they
+/// are together, if at all, and what of them is not to be heard. In front of
+/// them are three more that share a block, of which the same is said, if that
+/// is wanted.
+fn opus_that_shares(lengths: Option<u64>, is_silent_inside: bool) -> Segment {
+    let mut segment = opus_without_lengths();
+    let packets = read(&webm("opus.webm"))[0].blocks.clone();
+    let mut cluster = Vec::new();
+    put_uint(&mut cluster, ids::TIMESTAMP, 0);
+    let single = |cluster: &mut Vec<u8>, number: usize| {
+        let at = i16::try_from(number * 20).expect("small");
+        let block = [
+            &[0x81][..],
+            &at.to_be_bytes(),
+            &[0x80],
+            &packets[number].bytes,
+        ]
+        .concat();
+        put_bytes(cluster, ids::SIMPLE_BLOCK, &block);
+    };
+    let shared = |cluster: &mut Vec<u8>, number: usize| {
+        let at = i16::try_from(number * 20).expect("small");
+        let three = &packets[number..number + 3];
+        // Sizes in the way of Xiph.
+        let mut block = [&[0x81][..], &at.to_be_bytes(), &[0x02, 2]].concat();
+        for packet in &three[..2] {
+            block.push(u8::try_from(packet.bytes.len()).expect("small"));
+        }
+        three.iter().for_each(|packet| block.extend(&packet.bytes));
+        let mut group = Vec::new();
+        put_bytes(&mut group, ids::BLOCK, &block);
+        if let Some(length) = lengths {
+            put_uint(&mut group, ids::BLOCK_DURATION, length);
+        }
+        let silent = 13_500_000i64.to_be_bytes();
+        put_bytes(&mut group, ids::DISCARD_PADDING, &silent);
+        put_master(cluster, ids::BLOCK_GROUP, &group);
+    };
+    (0..20).for_each(|number| single(&mut cluster, number));
+    if is_silent_inside {
+        shared(&mut cluster, 20);
+    } else {
+        (20..23).for_each(|number| single(&mut cluster, number));
+    }
+    (23..48).for_each(|number| single(&mut cluster, number));
+    shared(&mut cluster, 48);
+    segment.parts.retain(|(id, _)| *id != ids::CLUSTER);
+    segment.parts.push((ids::CLUSTER, cluster));
+    segment
+}
+
+/// Only the last of the packets that share a block ends with something that is
+/// not to be heard, and the others are whole.
+#[test]
+fn what_is_silent_in_a_shared_block_is_taken_off_its_last_packet() {
+    let dir = support::scratch("webm-shared-end");
+    let (path, out) = (dir.join("in.webm"), dir.join("out"));
+    for (lengths, is_silent_inside) in [(None, false), (Some(46), false), (Some(46), true)] {
+        let segment = opus_that_shares(lengths, is_silent_inside);
+        fs::write(&path, segment.whole()).expect("write");
+        for container in [Container::WebM, Container::Mkv] {
+            run(remux(&path, vec![opus()], &out, container)).expect("remuxed");
+            let got = &read(&out)[0].blocks;
+            assert_eq!(got.len(), 51);
+            for (number, got) in (0..).zip(got) {
+                assert_eq!(got.at, number * 20 * MS, "{lengths:?}, {number}");
+            }
+            let found = discards(&out).into_iter().enumerate();
+            let found = found.filter_map(|(number, silent)| Some((number, silent?)));
+            let found: Vec<_> = found.collect();
+            assert_eq!(found.last(), Some(&(50, 13_500_000)), "{lengths:?}");
+            // In the middle the length of the block says it, to a millisecond.
+            match (&found[..found.len() - 1], is_silent_inside) {
+                ([], false) => {}
+                ([(22, silent)], true) => assert!((silent - 13_500_000).abs() <= MS),
+                (other, _) => panic!("{lengths:?}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// Packets that do not even say themselves how long they are, behind a time
 /// that is far out. What is guessed for each adds up.
 #[test]
@@ -1491,6 +1572,22 @@ mod ffmpeg {
                     run(remux(&path, vec![desc.clone()], &out, container)).expect("remuxed");
                     assert_eq!(decoded(&out, "a"), want, "{desc:?} into {container}");
                 }
+            }
+        }
+    }
+
+    /// ffmpeg takes what is silent at the end of a shared block off each of its
+    /// packets, so here only the output is asked.
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn packets_that_shared_a_block_are_heard_to_the_last_sample() {
+        let dir = support::scratch("webm-shared-decoded");
+        let (path, out) = (dir.join("in.webm"), dir.join("out"));
+        for lengths in [None, Some(46)] {
+            fs::write(&path, opus_that_shares(lengths, false).whole()).expect("write");
+            for container in [Container::WebM, Container::Mkv] {
+                run(remux(&path, vec![opus()], &out, container)).expect("remuxed");
+                assert_eq!(decoded(&out, "a"), decoded(&webm("opus.webm"), "a"));
             }
         }
     }

@@ -75,6 +75,9 @@ struct Copied {
     padding: Option<u64>,
     /// How many of its packets were read of this piece.
     read: u64,
+    /// The last of its blocks that several packets of Opus share, if their
+    /// lengths had to be looked into.
+    shared: Option<Mark>,
     /// How long a block lasts that does not say so itself, if that is stated.
     usual: Option<i64>,
     /// When the block that is shown last starts, on the input's clock.
@@ -366,6 +369,7 @@ pub(super) fn open<'a>(
             },
             padding: None,
             read: 0,
+            shared: None,
             usual: entry.default_duration.and_then(|ns| i64::try_from(ns).ok()),
             latest: None,
             last: None,
@@ -509,6 +513,7 @@ impl<'a> Webm<'a> {
         for track in &mut self.tracks {
             track.read = 0;
             track.padding = None;
+            track.shared = None;
             if track.codec.is_sound() {
                 let silent = silence(&mut file, &piece.clusters, track.number.into());
                 let silent = silent.map_err(|trouble| stopped(control, trouble.of(path)))?;
@@ -597,6 +602,12 @@ impl<'a> Webm<'a> {
             copied.beside.see(&packet);
             let number = copied.read;
             copied.read += 1;
+            let is_known = copied.shared.is_some_and(|mark| mark.has(number));
+            if !is_known && copied.codec == Copyable::Opus && is_odd(&packet) {
+                let mark = self.mark(track, number)?;
+                self.tracks[track].shared = mark.filter(|mark| mark.packets > 1);
+            }
+            let copied = &mut self.tracks[track];
             let path = &self.paths[self.file];
             return Ok(Some(copied.timed(track, number, packet, path)?));
         }
@@ -658,6 +669,8 @@ impl Copied {
     ///
     /// A packet of Opus says how long it is, so a length that the container
     /// rounded is not used, unless it is one that leaves out some of the sound.
+    /// Where packets share a block, the reader cuts its length into equal parts.
+    /// But all of them are whole except the last, which has what is left.
     fn timed(
         &mut self,
         track: usize,
@@ -673,31 +686,22 @@ impl Copied {
                 .ok_or_else(|| damaged_times(path))
         };
         let time = packet.timestamp();
+        let given = time.presentation().map(exact).transpose()?;
         let mut lasts = time.duration().map(exact).transpose()?;
-        let tick = i64::try_from(i128::from(NS) / scale)
-            .unwrap_or(1)
-            .max(NS / 1000);
-        // The reader gives the usual length rounded to its ticks.
-        if let (Some(stated), Some(usual)) = (lasts, self.usual)
-            && (stated - usual).abs() < tick
-        {
-            lasts = Some(usual);
-        }
-        if self.codec == Copyable::Opus {
-            let samples = opus_packet_samples(packet.bytes()).map(i64::from);
-            let whole = samples.map(|samples| samples * NS / i64::from(OPUS_RATE));
-            lasts = match (lasts, whole) {
-                (Some(stated), Some(whole)) if (stated - whole).abs() < tick => Some(whole),
-                (stated, whole) => stated.or(whole),
-            };
-        }
-        let at = match (time.presentation(), self.last) {
-            (Some(at), _) => exact(at)?,
-            // The later packets of a lace, where nobody says how long each is.
-            (None, Some((last, lasted))) if self.codec == Copyable::Opus => last
+        let whole = match self.codec {
+            Copyable::Opus => opus_length(packet.bytes()),
+            _ => None,
+        };
+        let shared = self.shared.filter(|mark| mark.has(number));
+        let is_first = shared.is_none_or(|mark| mark.first == number);
+        let at = match (given, self.last) {
+            (Some(at), _) if is_first || whole.is_none() => at,
+            // The later packets of a lace.
+            (_, Some((last, lasted))) if self.codec == Copyable::Opus => last
                 .checked_add(lasted)
                 .filter(|at| *at <= LATEST)
                 .ok_or_else(|| damaged_times(path))?,
+            (Some(at), _) => at,
             (None, _) => {
                 return Err(MediaError::unfit(
                     path,
@@ -706,6 +710,25 @@ impl Copied {
                 ));
             }
         };
+        let tick = tick(&packet);
+        // The reader gives the usual length rounded to its ticks.
+        if let (Some(stated), Some(usual)) = (lasts, self.usual)
+            && (stated - usual).abs() < tick
+        {
+            lasts = Some(usual);
+        }
+        if let (Some(mark), Some(given), Some(part)) = (shared, given, lasts)
+            && whole.is_some()
+        {
+            let is_last = number + 1 == mark.first + mark.packets;
+            let left = given.saturating_add(part).saturating_sub(at);
+            lasts = Some(left).filter(|left| is_last && *left > 0).or(whole);
+        }
+        if let Some(whole) = whole
+            && lasts.is_none_or(|stated| (stated - whole).abs() < tick)
+        {
+            lasts = Some(whole);
+        }
         if let Some(lasts) = lasts {
             self.last = Some((at, lasts));
         }
@@ -766,6 +789,30 @@ impl Copied {
         }
         Some(block)
     }
+}
+
+/// How long a packet of Opus lasts by its own account, in nanoseconds.
+fn opus_length(packet: &[u8]) -> Option<i64> {
+    let samples = opus_packet_samples(packet)?;
+    Some(time(samples.into(), OPUS_RATE))
+}
+
+/// What may be lost where a length is rounded: the unit of a packet's times,
+/// and a millisecond at least.
+fn tick(packet: &Packet) -> i64 {
+    let scale = i64::from(packet.timescale().ticks_per_second().max(1));
+    (NS / scale).max(NS / 1000)
+}
+
+/// Whether the length that is stated for a packet of Opus is not its own.
+fn is_odd(packet: &Packet) -> bool {
+    let scale = i128::from(packet.timescale().ticks_per_second().max(1));
+    let stated = packet.timestamp().duration();
+    let stated = stated.map(|ticks| i128::from(ticks) * i128::from(NS) / scale);
+    let whole = opus_length(packet.bytes());
+    stated.zip(whole).is_some_and(|(stated, whole)| {
+        (stated - i128::from(whole)).abs() >= i128::from(tick(packet))
+    })
 }
 
 /// How long so many samples last, in nanoseconds.

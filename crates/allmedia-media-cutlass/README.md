@@ -456,7 +456,8 @@ refused. So is a piece that describes its tracks otherwise than the first.
 whole file and in every piece, with an index or without, however long the
 picture goes on after it (`src/matroska/marks.rs`). It goes to the last packet of the output as a
 whole. The end of a piece in the middle can be silent in Opus alone, as only
-its packets say how long they are.
+its packets say how long they are. So where several packets of Opus share a block,
+only the last of them is cut, whatever length the block states.
 
 **Protected media** is recognised by its `ContentEncryption`, before anything
 else is asked of the track, and the input refused as protected.
@@ -599,7 +600,8 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   the packets, times and descriptions compared; pieces joined, with a clock that
   breaks, a hole, and pieces that are missing, empty, of another stream or cut
   short at any byte; live files, laced blocks, encrypted and packed tracks,
-  languages, HDR10, HDR10+, see-through pictures, and sound that is silent at the end.
+  languages, HDR10, HDR10+, see-through pictures, and sound that is silent at the end,
+  also in a shared block.
   The ignored part has ffprobe read merges of what six encoders write, ffmpeg
   decode them, seek in ten minutes of video, and say how a picture is shown.
 - `tests/matroska_hostile.rs`: 10,000 files and pieces, cut, changed or made of
