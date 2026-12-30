@@ -6,6 +6,8 @@
 //! graph does not have the list drawn again, and a list that goes on does not
 //! have the pane drawn again as long as it is about another download.
 
+use std::time::{Duration, Instant};
+
 use allmedia_core::JobId;
 use gpui::{
     AnyView, Context, Div, Entity, FocusHandle, ScrollStrategy, StyleRefinement, Subscription,
@@ -25,14 +27,21 @@ use crate::{
     theme::{SIDEBAR_W, STATUS_BAR_H},
 };
 
+/// Of a running download the core says how far it is several times a second.
+/// This soon after it did, a second more in the graph waits for the next time
+/// and has the pane not drawn once more.
+const SOON: Duration = Duration::from_millis(500);
+
 pub(super) struct Pane {
     /// It keeps its tab and its height by itself, also while it is closed.
-    view: Entity<DetailsPane>,
+    pub(super) view: Entity<DetailsPane>,
     is_open: bool,
+    /// When it was last given something else to show.
+    given: Option<Instant>,
     /// The height that the regions have left it.
-    left: f32,
+    pub(super) left: f32,
     /// Around all of its controls.
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     _changes: [Subscription; 2],
 }
 
@@ -53,6 +62,7 @@ impl Pane {
         Self {
             view,
             is_open: false,
+            given: None,
             left: 0.,
             focus: cx.focus_handle(),
             _changes: changes,
@@ -113,9 +123,14 @@ impl MainView {
             return;
         }
         let details = self.details();
+        let now = cx.background_executor().now();
+        let given = self.pane.given;
+        let is_soon = given.is_some_and(|given| now.saturating_duration_since(given) < SOON);
         self.pane.view.update(cx, |pane, cx| {
-            if *pane.shown() != details {
+            let shown = pane.shown();
+            if *shown != details && !(is_soon && details.is_a_second_after(shown)) {
                 pane.set(details, cx);
+                self.pane.given = Some(now);
             }
         });
     }

@@ -13,7 +13,7 @@ use super::Details;
 use crate::{
     theme::{
         BORDER, CONTROL_SM, DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, DETAILS_TAB_BAR_H,
-        MARKER, MS_DONE_FADE, MS_DONE_HOLD, R_SM, Ring, SP_2, SP_12, SP_16, SP_20, SPLITTER_HIT,
+        MARKER, MS_DONE_FADE, MS_DONE_HOLD, R_SM, Ring, SP_4, SP_12, SP_16, SP_20, SPLITTER_HIT,
         STATE_DOT, TEXT_MD, TEXT_MD_STRONG, TextExt, Theme, WINDOW_DEFAULT, focus_ring,
     },
     ui::{
@@ -384,17 +384,18 @@ impl DetailsPane {
                         .child(word.absolute().top_0().left_0())
                         .when(tab == Tab::Log && has_error, |word| {
                             // In the space between two words, which stay
-                            // where they are.
+                            // where they are, and clear of the ring.
                             let dot = state_dot(t.state_failed).absolute();
                             let dot = dot.debug_selector(|| "error dot".into());
                             word.child(
                                 dot.left(relative(1.))
-                                    .ml(px(SP_2))
+                                    .ml(px(SP_4))
                                     .top(px((TEXT_MD.line - STATE_DOT) / 2.)),
                             )
                         })
                         .when(is_current && has_ring, |word| {
-                            word.child(focus_ring(Ring::Outside, R_SM, cx))
+                            let ring = focus_ring(Ring::Outside, R_SM, cx);
+                            word.child(ring.debug_selector(|| "ring tab".into()))
                         }),
                 )
                 .when(is_current, |place| {

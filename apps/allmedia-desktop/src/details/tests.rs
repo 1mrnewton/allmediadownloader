@@ -602,6 +602,10 @@ fn an_error_in_the_log_has_a_dot_beside_the_word(cx: &mut TestAppContext) {
     assert_eq!(pane.bounds("tab Log"), word);
     let dot = pane.bounds("error dot");
     assert!(dot.right() <= word.right(), "{dot:?} in {word:?}");
+    // Also beside the ring.
+    pane.keys("tab end");
+    let ring = pane.bounds("ring tab");
+    assert!(dot.left() >= ring.right(), "{dot:?} beside {ring:?}");
     assert!((dot.center().y - word.center().y).abs() < px(1.));
 }
 

@@ -43,6 +43,20 @@ impl Details {
         }
     }
 
+    /// Nothing has changed since `before` but that a second more is known of
+    /// its speed.
+    pub(crate) fn is_a_second_after(&self, before: &Self) -> bool {
+        let (Self::One(now), Self::One(before)) = (self, before) else {
+            return false;
+        };
+        let without_it = Download {
+            speeds: before.speeds.clone(),
+            average_speed: before.average_speed,
+            ..Download::clone(now)
+        };
+        without_it == **before
+    }
+
     /// There is an error to read about in the log.
     pub(super) fn has_error(&self) -> bool {
         self.download()

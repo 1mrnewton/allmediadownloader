@@ -461,7 +461,8 @@ impl MainView {
     }
 
     fn sample_speed(&mut self, cx: &mut Context<Self>) {
-        self.list.second(Instant::now(), history::now());
+        let now = cx.background_executor().now();
+        self.list.second(now, history::now());
         self.refresh_details(cx);
         let now = Sample {
             down: self.list.total_speed(),
@@ -812,6 +813,9 @@ impl Render for MainView {
 struct Content {
     main: WeakEntity<MainView>,
     _changes: Subscription,
+    /// How often it was drawn.
+    #[cfg(test)]
+    drawn: usize,
 }
 
 impl Content {
@@ -819,12 +823,18 @@ impl Content {
         Self {
             main: main.downgrade(),
             _changes: cx.observe(main, |_, _, cx| cx.notify()),
+            #[cfg(test)]
+            drawn: 0,
         }
     }
 }
 
 impl Render for Content {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.drawn += 1;
+        }
         // The window holds the main view for as long as it draws this one.
         self.main
             .update(cx, |main, cx| main.render_content(window, cx))
