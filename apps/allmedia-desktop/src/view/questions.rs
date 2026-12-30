@@ -356,6 +356,36 @@ mod tests {
     }
 
     #[test]
+    fn links_do_not_wait_for_a_magnet_that_asks_its_peers() {
+        let mut questions = Questions::default();
+        let [magnet, video, file] = ids();
+        for id in [magnet, video, file] {
+            questions.added(id, Some(7));
+        }
+        assert_eq!(questions.note(video, Stage::Waits), []);
+        assert_eq!(questions.note(magnet, Stage::AskingPeers), []);
+        assert_eq!(questions.note(file, Stage::Settled), [video]);
+        // It has its turn when they have answered.
+        assert_eq!(questions.note(magnet, Stage::Waits), [magnet]);
+    }
+
+    #[test]
+    fn each_torrent_has_a_sheet_of_its_own() {
+        let mut questions = Questions::default();
+        let [first, second, video, other] = ids();
+        questions.begin(vec![first, second, video, other], Opened::ByHand);
+        let leads_to = |id| match [first, second].contains(&id) {
+            true => Some(LeadsTo::Torrent),
+            false => Some(LeadsTo::One),
+        };
+        assert_eq!(questions.share(leads_to), [first]);
+        questions.leave(first);
+        assert_eq!(questions.share(leads_to), [second]);
+        questions.leave(second);
+        assert_eq!(questions.share(leads_to), [video, other]);
+    }
+
+    #[test]
     fn a_batch_that_waits_for_its_turn_is_no_secret() {
         let mut questions = Questions::default();
         let [video, file, late] = ids();
