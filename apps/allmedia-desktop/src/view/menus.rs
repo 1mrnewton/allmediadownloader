@@ -25,6 +25,8 @@ pub(super) struct Labels {
     pub(super) resumes_all: bool,
     /// The list has the focus, so its single keys act.
     pub(super) in_list: bool,
+    /// The details pane is open: the item closes it.
+    pub(super) has_details: bool,
 }
 
 pub(super) fn set(labels: Labels, cx: &App) {
@@ -100,6 +102,11 @@ fn menus(labels: Labels) -> Vec<Menu> {
         menu(
             "View",
             vec![
+                MenuItem::action(
+                    pick(labels.has_details, "Hide details", "Show details"),
+                    keys::ToggleDetails,
+                ),
+                line(),
                 MenuItem::action("All", keys::FilterAll),
                 MenuItem::action("Active", keys::FilterActive),
                 MenuItem::action("Paused", keys::FilterPaused),
@@ -152,6 +159,7 @@ mod tests {
         toggle: Command::Pause,
         resumes_all: false,
         in_list: false,
+        has_details: false,
     };
 
     fn names(menu: &Menu) -> Vec<String> {
@@ -179,7 +187,10 @@ mod tests {
             ),
             ("File", "Add link · Add link from clipboard · Close window"),
             ("Edit", "Undo · Redo · Cut · Copy · Paste · Select all"),
-            ("View", "All · Active · Paused · Done · Needs attention"),
+            (
+                "View",
+                "Show details · All · Active · Paused · Done · Needs attention",
+            ),
             (
                 "Download",
                 "Pause · Start now · Choose quality… · Open · Show in Finder · \
@@ -223,6 +234,7 @@ mod tests {
             toggle: Command::Resume,
             resumes_all: true,
             in_list: true,
+            ..REST
         });
         assert!(paused.contains(&"Resume".to_owned()));
         assert!(paused.contains(&"Resume all".to_owned()));
@@ -233,6 +245,11 @@ mod tests {
         });
         assert_eq!(failed[..2], ["Retry", "Start now"]);
         assert_eq!((rest.len(), paused.len()), (failed.len(), failed.len()));
+        let with_details = Labels {
+            has_details: true,
+            ..REST
+        };
+        assert_eq!(names(&menus(with_details)[3])[0], "Hide details");
     }
 
     /// Away from the list, then in it.

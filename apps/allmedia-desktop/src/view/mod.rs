@@ -49,6 +49,7 @@ mod menus;
 mod messages;
 mod meter;
 mod model;
+mod pane;
 mod quality;
 mod questions;
 mod row;
@@ -128,6 +129,8 @@ pub(crate) struct MainView {
     content: Entity<Content>,
     stage: Stage,
     motion: Entity<Motion>,
+    /// The details of what is selected, a view of its own under the list.
+    pane: pane::Pane,
     /// What the menu bar was last set with.
     menus: Option<menus::Labels>,
     scroll: UniformListScrollHandle,
@@ -204,7 +207,10 @@ impl MainView {
             cx.on_focus(&list_focus, window, |_, window, cx| {
                 cx.defer_in(window, |this, window, cx| this.list_focused(window, cx));
             }),
-            cx.observe_self(|this, _| this.offers = None),
+            cx.observe_self(|this, cx| {
+                this.offers = None;
+                this.refresh_details(cx);
+            }),
         ];
         window.focus(&input.focus_handle(cx));
 
@@ -279,6 +285,7 @@ impl MainView {
             content: cx.new(|cx| Content::new(&main, cx)),
             motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
+            pane: pane::Pane::new(window, cx),
             menus: None,
             scrollbar: cx.new(|_| Scrollbar::of_list(&scroll)),
             scroll,
@@ -455,6 +462,7 @@ impl MainView {
 
     fn sample_speed(&mut self, cx: &mut Context<Self>) {
         self.list.second(Instant::now(), history::now());
+        self.refresh_details(cx);
         let now = Sample {
             down: self.list.total_speed(),
             up: 0,
@@ -717,6 +725,7 @@ impl MainView {
             toggle: offers.toggle,
             resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
+            has_details: self.pane.is_open(),
         };
         if self.menus != Some(labels) {
             self.menus = Some(labels);
@@ -752,6 +761,7 @@ impl MainView {
             .children(self.render_banner(cx))
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
+            .children(self.render_details_room(cx))
             .child(self.render_status_bar(&t));
         div()
             .size_full()
@@ -786,6 +796,7 @@ impl Render for MainView {
             .text_color(t.text_primary)
             .child(content.cached(StyleRefinement::default().size_full()))
             .child(self.motion.clone())
+            .children(self.render_details(window, cx))
             .children(self.render_link_message(&t, cx))
             .child(self.toasts.clone())
             .children(self.render_row_menu())

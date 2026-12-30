@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -237,9 +238,15 @@ impl Row {
     }
 
     /// The server the link names.
-    fn host(&self) -> Option<String> {
+    pub(super) fn host(&self) -> Option<String> {
         let known = self.job.details.host.clone();
         known.or_else(|| format::host(&self.job.url))
+    }
+
+    /// The folder its file is in, or will be.
+    pub(super) fn folder(&self) -> Option<&Path> {
+        let known = self.job.details.folder.as_deref();
+        known.or_else(|| self.job.dest.as_deref()?.parent())
     }
 
     /// What a failed row says after its state word. It names the folder of
@@ -1381,7 +1388,9 @@ impl Downloads {
         self.rows.iter().filter(needs).count()
     }
 
-    fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
+    /// These rows, in the order they are asked for, without those that `keep`
+    /// leaves out.
+    pub(super) fn those(&self, ids: &[JobId], keep: impl Fn(&Row) -> bool) -> Vec<&Row> {
         // Looked up one by one, a long list that is all selected would take
         // long.
         let places: HashMap<JobId, &Row> = self.rows.iter().map(|row| (row.job.id, row)).collect();

@@ -203,7 +203,8 @@ impl MainView {
 
     /// A click selects the row, the platform's modifier adds it or takes it
     /// out, Shift selects up to it. A second click opens a finished file, or
-    /// the sheet of a download that waits for its quality.
+    /// the sheet of a download that waits for its quality. Of any other it
+    /// shows the details, or hides them.
     fn click_row(
         &mut self,
         id: JobId,
@@ -223,8 +224,10 @@ impl MainView {
             if click.click_count() == 2 {
                 if !self.list.with_file(&[id]).is_empty() {
                     self.open(id, cx);
-                } else {
+                } else if self.list.waits(id) {
                     self.choose_quality(&[id], window, cx);
+                } else {
+                    self.toggle_details(window, cx);
                 }
             }
         }
