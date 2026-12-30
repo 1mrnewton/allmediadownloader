@@ -1,10 +1,15 @@
 //! Not a site: what a file itself tells, where its site doesn't. The size of
 //! the picture in an MP4 file is in its index, and a small part of the file is
-//! enough to read it. What kind of file it is, its server states.
+//! enough to read it. What kind of sound it is, its server states or its first
+//! bytes show.
 
 use std::time::Duration;
 
-use allmedia_extract::{ExtractCx, Url, util::ext_from_mime};
+use allmedia_extract::{
+    ExtractCx, Url,
+    types::FormatKind,
+    util::{ext_from_mime, kind_from_mime},
+};
 use allmedia_net::SendOptions;
 use tokio::time::Instant;
 use tracing::debug;
@@ -12,6 +17,9 @@ use tracing::debug;
 /// How much of a file is asked for. The index says how big the picture is
 /// before it lists where everything is, which is the long part of it.
 const PART: u64 = 64 * 1024;
+
+/// How much of a file shows what kind of sound it is.
+const START: u64 = 16;
 
 /// How long the looks at the files of one post may take together, waits for a
 /// free connection included. What they tell is a detail of a post that is
@@ -46,16 +54,21 @@ impl Looks {
         self.within(look(cx, url, headers)).await
     }
 
-    /// The extension for the type of media that the server states for the file
-    /// at `url`. Takes one request, for its first byte.
-    pub(crate) async fn ext_of(
+    /// The extension for the kind of sound that the file at `url` is. `None` if
+    /// it can't be had, or is no sound that is known here.
+    ///
+    /// What the server states counts if it is a sound. Many servers call any
+    /// file a video, or say nothing of it: then its first bytes tell. Takes one
+    /// request, for these.
+    pub(crate) async fn sound_of(
         &mut self,
         cx: &ExtractCx,
         url: &Url,
         headers: &[(String, String)],
     ) -> Option<&'static str> {
-        let first = self.within(part(cx, url, headers, 0, 1)).await?;
-        ext_from_mime(&first.content_type?)
+        let start = self.within(part(cx, url, headers, 0, START)).await?;
+        let stated = start.content_type.as_deref().and_then(sound_called);
+        stated.or_else(|| sound_starting(&start.bytes))
     }
 
     async fn within<T>(&mut self, look: impl Future<Output = Option<T>>) -> Option<T> {
@@ -69,6 +82,39 @@ impl Looks {
             debug!("no time left to look at the files of this post");
             None
         })
+    }
+}
+
+/// The extension for a type of media that is a sound. A list of streams has
+/// an `audio/` type as well and is none.
+pub(crate) fn sound_called(mime: &str) -> Option<&'static str> {
+    let is_sound = kind_from_mime(mime, "") == FormatKind::AudioOnly;
+    ext_from_mime(mime).filter(|_| is_sound)
+}
+
+/// The extension for a sound whose file starts with these bytes.
+fn sound_starting(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"ID3") {
+        return Some("mp3");
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return Some("m4a");
+    }
+    // Both kinds of frame start with a row of ones, and then say which layer
+    // of MPEG audio they are. It is the third for MP3. AAC has none, and one
+    // more bit in its row.
+    let &[0xff, second, third, ..] = bytes else {
+        return None;
+    };
+    let (version, layer) = (second >> 3 & 0b11, second >> 1 & 0b11);
+    match layer {
+        0b00 if second & 0xf0 == 0xf0 => Some("aac"),
+        // The rest are values that no frame has.
+        0b01 if second & 0xe0 == 0xe0 && version != 0b01 => {
+            let (bitrate, rate) = (third >> 4, third >> 2 & 0b11);
+            (bitrate != 0b1111 && rate != 0b11).then_some("mp3")
+        }
+        _ => None,
     }
 }
 
@@ -288,6 +334,51 @@ mod tests {
             (Vec::new(), None),
         ] {
             assert_eq!(size(&[head(), moov(&tracks)].concat()), want);
+        }
+    }
+
+    #[test]
+    fn what_the_first_bytes_of_a_sound_say() {
+        for (bytes, want) in [
+            (&b"ID3\x03\0\0"[..], Some("mp3")),
+            // MPEG 1, 2 and 2.5, each with a checksum and without.
+            (b"\xff\xfb\x90\x64", Some("mp3")),
+            (b"\xff\xfa\x90\x64", Some("mp3")),
+            (b"\xff\xf3\x40\xc0", Some("mp3")),
+            (b"\xff\xe2\x40\xc0", Some("mp3")),
+            (b"\xff\xf1\x50\x80", Some("aac")),
+            (b"\xff\xf8\x50\x80", Some("aac")),
+            (b"\0\0\0\x1cftypmp42", Some("m4a")),
+            // Frames that can't be, and other layers.
+            (b"\xff\xfb\xf0\x64", None),
+            (b"\xff\xfb\x9c\x64", None),
+            (b"\xff\xeb\x90\x64", None),
+            (b"\xff\xe1\x50\x80", None),
+            (b"\xff\xfd\x90\x64", None),
+            // Text in UTF-16, and a picture.
+            (b"\xff\xfe<\0h\0", None),
+            (b"\xff\xd8\xff\xe0", None),
+            (b"<html>", None),
+            (b"\xff\xfb", None),
+            (b"", None),
+        ] {
+            assert_eq!(sound_starting(bytes), want, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn types_that_are_sounds() {
+        for (mime, want) in [
+            ("audio/mpeg", Some("mp3")),
+            (" Audio/MP4; codecs=\"mp4a.40.2\"", Some("m4a")),
+            ("audio/aac", Some("aac")),
+            ("audio/x-unheard-of", None),
+            ("audio/mpegurl", None),
+            ("video/mp4", None),
+            ("application/octet-stream", None),
+            ("", None),
+        ] {
+            assert_eq!(sound_called(mime), want, "{mime}");
         }
     }
 
