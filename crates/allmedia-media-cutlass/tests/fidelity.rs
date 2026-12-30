@@ -263,6 +263,21 @@ fn opened(record: &[u8]) -> Vec<u8> {
     record
 }
 
+/// The settings with a zero behind every set, as some writers leave one.
+fn filled(record: &[u8]) -> Vec<u8> {
+    let mut out = record[..23].to_vec();
+    for (kind, units) in lists(record) {
+        out.push(kind);
+        out.extend(u16::try_from(units.len()).expect("few").to_be_bytes());
+        for mut unit in units {
+            unit.extend(is_set(kind).then_some(0));
+            out.extend(u16::try_from(unit.len()).expect("small").to_be_bytes());
+            out.extend(unit);
+        }
+    }
+    out
+}
+
 fn measured(unit: &[u8]) -> Vec<u8> {
     let len = u32::try_from(unit.len()).expect("small");
     [&len.to_be_bytes(), unit].concat()
@@ -295,12 +310,15 @@ fn hevc_comes_out_under_the_name_that_plays_everywhere() {
     // Some streams have their sets among the pictures and nowhere else.
     let mut bare = open[..23].to_vec();
     bare[22] = 0;
+    // A zero more in one place than in the other changes nothing.
+    let filled = filled(&open);
 
     for fragmented in [false, true] {
         for (name, samples, settings) in [
             ("bare", &plain, &open),
             ("repeated", &repeated, &open),
             ("inside", &repeated, &bare),
+            ("filled", &repeated, &filled),
         ] {
             let input = dir.join(format!("{name}-{fragmented}.mp4"));
             written(&input, origin, fragmented, samples, settings.clone());

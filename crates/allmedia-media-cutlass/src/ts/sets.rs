@@ -514,11 +514,18 @@ pub(crate) fn units(picture: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         let body = start? + 3;
         start = find_start_code(picture, body);
-        let unit = &picture[body..start.unwrap_or(picture.len())];
-        let end = unit.iter().rposition(|byte| *byte != 0);
-        Some(&unit[..end.map_or(0, |last| last + 1)])
+        Some(without_filling(
+            &picture[body..start.unwrap_or(picture.len())],
+        ))
     })
     .filter(|unit| !unit.is_empty())
+}
+
+/// A unit without the zeros behind it. None ends in one of its own: the last
+/// byte of its contents has the bit that ends them.
+pub(crate) fn without_filling(unit: &[u8]) -> &[u8] {
+    let end = unit.iter().rposition(|byte| *byte != 0);
+    &unit[..end.map_or(0, |last| last + 1)]
 }
 
 #[cfg(test)]

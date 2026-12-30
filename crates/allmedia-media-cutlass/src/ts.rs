@@ -50,7 +50,7 @@ use cutlass_mpegts::{
     psi::{Elementary, Kind, Pmt},
 };
 
-pub(crate) use self::sets::{Codec, Place};
+pub(crate) use self::sets::{Codec, Place, without_filling};
 use self::{
     lane::{Lane, Media},
     packets::{Event, Packets},

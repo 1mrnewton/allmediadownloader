@@ -225,6 +225,10 @@ name alone.
 | Stay the same, whatever the input's name is | `hvc1` | In the description, whose lists are marked complete. Those among the pictures are taken out, and one the description did not have is added to it |
 | One comes again under its number with other contents | `hev1` | The pictures of an MP4 stay byte for byte as they are; those of a transport stream carry the sets they need |
 
+Zeros behind a set are filling and no part of it, and some writers leave one in
+the description or among the pictures. Sets are compared and written without
+them, so they do not make a file `hev1`.
+
 The second row is a decision. The description can hold only one of the two, so
 `hvc1` would not be true, and players that trust it would decode with the wrong
 settings. Such a file plays in ffmpeg and what is built on it, and not in
