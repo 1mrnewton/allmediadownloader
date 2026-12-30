@@ -914,6 +914,9 @@ async fn fetch(loader: &Loader, order: &Order) -> Result<(), End> {
         if let Some(to) = reply.redirect() {
             // The login is not for anybody else.
             let is_same = to.origin() == url.origin();
+            // Nothing has come, and that took time as well.
+            let nothing = What::Bytes(Vec::new(), std::mem::take(&mut waited));
+            tell(loader, order, nothing).await?;
             request = Request::new(Method::GET, to);
             *request.headers_mut() = match is_same {
                 true => headers,
@@ -1512,7 +1515,7 @@ mod tests {
         // The first request is allowed, since a tracker is there.
         let link = format!("http://{address}/t");
         let rule = Rule::new(false, [&link]);
-        let (owner, _news) = mpsc::channel(9);
+        let (owner, mut news) = mpsc::channel(9);
         let net = Net::new(&NetConfig::default()).expect("a client");
         let mut stage = Stage::new(4, &[&link], rule.clone());
         let order = stage.order();
@@ -1525,6 +1528,15 @@ mod tests {
         };
         let end = fetch(&loader, &order).await;
         assert!(matches!(end, Err(End::Fault(Fault::NotAllowed, None))));
+        // The time for being sent elsewhere counts at once, not only when
+        // something comes at last.
+        let Ok((_, FromPeer::Web(first))) = news.try_recv() else {
+            panic!("no news");
+        };
+        let What::Bytes(nothing, waited) = first.what else {
+            panic!("{first:?}");
+        };
+        assert!(nothing.is_empty() && waited > Duration::ZERO);
 
         // And by address: a link says itself where it leads, but a name can
         // lead elsewhere later.
