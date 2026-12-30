@@ -26,6 +26,12 @@ pub enum Made {
     Hev1,
     /// `wide.mp4`: a picture whose pixels are not square.
     Wide,
+    /// `wider.mp4`: one with the pixels of 40:33 that broadcasts have.
+    Wider,
+    /// `mirrored.mp4`: a picture that is shown the other way round.
+    Mirrored,
+    /// `transposed.mp4`: one that is turned as well.
+    Transposed,
     /// `titled.mp4`: a file with a title.
     Titled,
     /// `vp9.webm`
@@ -37,12 +43,15 @@ pub enum Made {
 }
 
 impl Made {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::Dash,
         Self::Ts,
         Self::Cmaf,
         Self::Hev1,
         Self::Wide,
+        Self::Wider,
+        Self::Mirrored,
+        Self::Transposed,
         Self::Titled,
         Self::Vp9,
         Self::Opus,
@@ -65,6 +74,12 @@ impl Made {
             Self::Cmaf => "-i h264.mp4 -c copy -movflags +cmaf cmaf.mp4",
             Self::Hev1 => "-i hevc.mp4 -c copy -tag:v hev1 hev1.mp4",
             Self::Wide => "-i av.mp4 -c copy -aspect 16:9 wide.mp4",
+            // 64x48 pixels of 40:33.
+            Self::Wider => "-i av.mp4 -c copy -aspect 160:99 wider.mp4",
+            Self::Mirrored => "-display_hflip -i av.mp4 -c copy mirrored.mp4",
+            Self::Transposed => {
+                "-display_rotation 90 -display_hflip -i av.mp4 -c copy transposed.mp4"
+            }
             Self::Titled => "-i av.mp4 -c copy -metadata title=Before titled.mp4",
             Self::Vp9 => {
                 "-f lavfi -i testsrc=size=64x48:rate=25 -t 1 -pix_fmt yuv420p -c:v libvpx-vp9 \

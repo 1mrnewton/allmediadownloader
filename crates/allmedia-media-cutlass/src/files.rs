@@ -378,7 +378,10 @@ impl Scratch {
         loop {
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = out.with_file_name(format!(".{name}.{}-{number}.part", std::process::id()));
-            match File::options().write(true).create_new(true).open(&path) {
+            let mut options = File::options();
+            // It is read again when something has to be put into it.
+            options.read(true).write(true).create_new(true);
+            match options.open(&path) {
                 Ok(file) => {
                     return Ok((
                         Self {

@@ -638,13 +638,20 @@ async fn a_finish_that_could_not_read_a_part_keeps_all_of_them() {
     s.core.shutdown().await.unwrap();
 }
 
+/// A whole video with a name that Cutlass does not copy.
+fn dolby() -> Vec<u8> {
+    let mut video = fixture("hevc.mp4");
+    let entry = video.windows(4).position(|name| name == b"hvc1").unwrap();
+    video[entry..entry + 4].copy_from_slice(b"dvh1");
+    video
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn parts_that_only_cannot_be_copied_are_kept() {
-    // Its video is stored turned on its side.
-    let s = Setup::new("parts-turned", |_| {}).await;
+    // Its video is Dolby Vision.
+    let s = Setup::new("parts-dolby", |_| {}).await;
     s.offer_pair(200 * KIB);
-    s.server
-        .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
+    s.server.add_body(VIDEO, dolby(), "\"dolby\"");
     let id = s.add().await;
     expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
     assert_eq!(s.files(), [format!(".amd-{id}")]);
@@ -693,9 +700,8 @@ async fn a_wrong_guess_is_put_right_with_the_real_ffmpeg() {
         assert_eq!((made.video.len(), made.sound.len()), (1, 1), "{codec}");
         s.core.remove(id, true).await.unwrap();
     }
-    // The picture turned on its side.
-    s.server
-        .add_body(VIDEO, fixture("rotated.mp4"), "\"turned\"");
+    // The picture is Dolby Vision, by its name.
+    s.server.add_body(VIDEO, dolby(), "\"dolby\"");
     let id = s.add().await;
     s.completes(id).await;
     s.core.shutdown().await.unwrap();

@@ -137,7 +137,7 @@ pub enum Allowed {
     /// The unit a track's times are counted in.
     Clock,
     /// All tracks start later by the same amount, and no output begins later
-    /// than [`FRAMES`] after zero.
+    /// than two frames after zero.
     Start,
     /// Times within [`NEAR`].
     Rounding,

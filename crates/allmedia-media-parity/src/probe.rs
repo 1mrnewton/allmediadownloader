@@ -25,18 +25,17 @@ const ENTRIES: &str = "format=format_name,duration:format_tags\
      :stream=index,codec_type,codec_name,codec_tag_string,time_base,extradata_hash,\
      width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,\
      sample_rate,channels\
-     :stream_side_data=rotation\
+     :stream_side_data=displaymatrix\
      :stream_tags=language,handler_name:stream_disposition=attached_pic\
      :packet=stream_index,pts_time,duration_time,size,pos,flags,data,data_hash";
 
 /// Those of a stream that say what is to be shown, whatever the samples are.
 ///
-/// The rotation is in degrees. A picture that is mirrored has one too, of 0 or
-/// of 180, and one that is shown as it is stored has none.
-const LOOKS: [&str; 10] = [
+/// The matrix that turns or mirrors a picture is one of them as well,
+/// [`MATRIX`]. ffprobe prints it on lines of its own.
+const LOOKS: [&str; 9] = [
     "width",
     "height",
-    "rotation",
     "sample_aspect_ratio",
     "color_range",
     "color_space",
@@ -45,6 +44,12 @@ const LOOKS: [&str; 10] = [
     "sample_rate",
     "channels",
 ];
+
+/// How a picture is turned, mirrored and moved: three rows of three numbers,
+/// one after the other. One that is shown as it is stored has none. The angle
+/// that ffprobe also gives is the same for some that are mirrored and some
+/// that are not.
+const MATRIX: &str = "displaymatrix";
 
 /// The ffprobe of this machine.
 #[derive(Debug, Clone)]
@@ -206,11 +211,18 @@ impl Reading {
         let mut open: Vec<&str> = Vec::new();
         let mut section: BTreeMap<&str, &str> = BTreeMap::new();
         let mut data = Vec::new();
+        let mut matrix = Vec::new();
         for line in text.lines() {
             if open == ["PACKET"]
                 && let Some(bytes) = dumped(line)
             {
                 data.extend(bytes);
+                continue;
+            }
+            if open == ["STREAM", "SIDE_DATA"]
+                && let Some(numbers) = row(line)
+            {
+                matrix.extend(numbers);
                 continue;
             }
             let mark = line.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
@@ -220,7 +232,8 @@ impl Reading {
                 }
                 // MPEG-TS has its streams once more inside its programs.
                 if open.is_empty() {
-                    reading.take(name, &section, mem::take(&mut data), &mut samples)?;
+                    let matrix = mem::take(&mut matrix).join(" ");
+                    reading.take(name, &section, &matrix, mem::take(&mut data), &mut samples)?;
                     section.clear();
                 }
             } else if let Some(name) = mark {
@@ -262,6 +275,7 @@ impl Reading {
         &mut self,
         name: &str,
         section: &BTreeMap<&str, &str>,
+        matrix: &str,
         data: Vec<u8>,
         samples: &mut Vec<(usize, Sample)>,
     ) -> Result<(), String> {
@@ -303,7 +317,9 @@ impl Reading {
                     settings: text("extradata_hash").map(str::to_owned),
                     looks: LOOKS
                         .into_iter()
-                        .filter_map(|key| Some((key.to_owned(), text(key)?.to_owned())))
+                        .filter_map(|key| Some((key, text(key)?)))
+                        .chain((!matrix.is_empty()).then_some((MATRIX, matrix)))
+                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
                         .collect(),
                     language: text("TAG:language")
                         .filter(|language| *language != "und")
@@ -374,6 +390,14 @@ fn words(sample: &[u8]) -> Option<Vec<u8>> {
     let (length, rest) = sample.split_first_chunk::<2>()?;
     let length = usize::from(u16::from_be_bytes(*length));
     rest.get(..length).map(<[u8]>::to_vec)
+}
+
+/// The numbers on a line of a matrix: where the line begins, a colon, and three
+/// numbers.
+fn row(line: &str) -> Option<impl Iterator<Item = &str>> {
+    let (place, numbers) = line.split_once(": ")?;
+    let is_place = place.len() == 8 && place.bytes().all(|b| b.is_ascii_digit());
+    is_place.then(|| numbers.split_whitespace())
 }
 
 /// The bytes on a line of a dump, up to sixteen of them: where the line begins,
@@ -480,7 +504,11 @@ sample_aspect_ratio=4:3
 color_range=unknown
 extradata_hash=MD5:dd
 [SIDE_DATA]
-rotation=-90
+displaymatrix=
+00000000:            0       65536           0
+00000001:       -65536           0           0
+00000002:      3145728           0  1073741824
+
 [/SIDE_DATA]
 DISPOSITION:attached_pic=0
 TAG:language=und
@@ -519,7 +547,7 @@ TAG:Title=a = b
         assert_eq!(video.entry.as_deref(), Some("avc1"));
         assert_eq!((&cover.entry, &video.language), (&None, &None));
         let looks = [
-            ("rotation", "-90"),
+            ("displaymatrix", "0 65536 0 -65536 0 0 3145728 0 1073741824"),
             ("sample_aspect_ratio", "4:3"),
             ("width", "64"),
         ];

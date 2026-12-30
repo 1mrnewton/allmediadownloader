@@ -12,6 +12,7 @@ use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use cutlass_isobmff::{Packet, StreamParams};
 
 use crate::{
+    entry::Look,
     files::{Pieces, Watch},
     heads::Head,
     job::Control,
@@ -46,6 +47,8 @@ pub(crate) struct Found {
     /// Everything the input says about it. The number is the input's own.
     pub(crate) params: StreamParams,
     pub(crate) edits: Vec<Cut>,
+    /// How its picture is shown, if that is not as it is stored.
+    pub(crate) look: Option<Look>,
     /// What the output is told about the track.
     pub(crate) wrote: StreamDesc,
 }
@@ -66,7 +69,8 @@ pub(crate) enum Step {
 /// start. Nearly always that is nothing.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Known {
-    /// Where the parameter sets of pictures go.
+    /// Where the parameter sets of pictures go. Those of H.264 stay where an
+    /// MP4 has them.
     pub(crate) place: Place,
     /// Whether the picture or the sound of an input may turn up late, so
     /// that all of it has to be looked through for them.
@@ -142,7 +146,7 @@ pub(crate) fn open<'a>(
         };
         ts::open(pieces, input, take, known, watch.control)?
     } else {
-        mp4::open(pieces, input, watch.control)?
+        mp4::open(pieces, input, known, watch.control)?
     };
     if let Err(reason) = check(input, &opened.tracks) {
         return Err(MediaError::unfit(path, reason, opened.holds).into());

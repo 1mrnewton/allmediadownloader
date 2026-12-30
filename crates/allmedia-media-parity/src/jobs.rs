@@ -195,17 +195,6 @@ impl Job {
         }
         job
     }
-
-    /// The run is known to fail, with these words.
-    fn fails(mut self, backend: &'static str, words: &'static str, reason: &'static str) -> Self {
-        self.known.push(Known {
-            backend,
-            wrong: Wrong::Run(words),
-            reason,
-            seen_in: None,
-        });
-        self
-    }
 }
 
 fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
@@ -426,12 +415,7 @@ pub fn all() -> Vec<Job> {
         }
         .needs(&[Made::Hev1])
         .picture("hevc.mp4")
-        .sound("aac.m4a")
-        .known(
-            "cutlass",
-            &[About::Entry, About::Settings],
-            "it keeps the name hev1, which Apple's players do not open; hvc1 is what they take",
-        ),
+        .sound("aac.m4a"),
         merge(
             "merge AV1 + AAC into MP4",
             ("av1.mp4", stream(Av1, Mp4)),
@@ -531,12 +515,16 @@ pub fn all() -> Vec<Job> {
         )
         .needs(&[Made::Wide])
         .picture("wide.mp4")
-        .sound("wide.mp4")
-        .known(
-            "cutlass",
-            &[About::Looks],
-            "it writes no shape of the pixels, so the picture is shown too narrow or too wide",
-        ),
+        .sound("wide.mp4"),
+        remux(
+            "remux MP4 whose pixels are a little wide into MP4",
+            "wider.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::Wider])
+        .picture("wider.mp4")
+        .sound("wider.mp4"),
         remux(
             "remux MP4 whose picture is turned into MP4",
             "rotated.mp4",
@@ -544,13 +532,25 @@ pub fn all() -> Vec<Job> {
             Mp4,
         )
         .picture("rotated.mp4")
-        .sound("rotated.mp4")
-        .fails(
-            "cutlass",
-            "the turn can't be carried over yet",
-            "it says that it does this, since nobody tells it of the turn beforehand, and refuses \
-             when it has opened the file",
-        ),
+        .sound("rotated.mp4"),
+        remux(
+            "remux MP4 whose picture is mirrored into MP4",
+            "mirrored.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::Mirrored])
+        .picture("mirrored.mp4")
+        .sound("mirrored.mp4"),
+        remux(
+            "remux MP4 whose picture is mirrored and turned into MP4",
+            "transposed.mp4",
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::Transposed])
+        .picture("transposed.mp4")
+        .sound("transposed.mp4"),
         remux(
             "remux MP4 with a title into MP4",
             "titled.mp4",
@@ -564,7 +564,7 @@ pub fn all() -> Vec<Job> {
         .known(
             "cutlass",
             &[About::Tags],
-            "it leaves out what an input says about itself",
+            "it leaves out what an input says about itself, since its writer has no place for text",
         ),
         remux(
             "remux fragmented M4A into M4A",

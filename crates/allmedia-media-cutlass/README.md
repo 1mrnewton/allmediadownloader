@@ -14,8 +14,10 @@ MP4, in pure Rust with no external program:
 | `ExtractAudio` | an MP4 with an AAC track | that track alone, unconverted, as M4A |
 
 Nothing is decoded or encoded. Every sample goes into the output byte for
-byte. The pictures of a transport stream get the form an MP4 stores them in,
-which changes the marks between their units and nothing in them.
+byte, with two exceptions. The pictures of a transport stream get the form an
+MP4 stores them in, which changes the marks between their units and nothing in
+them. And parameter sets that HEVC has among its pictures go where
+[its name](#the-name-of-hevc) says they are.
 
 ```rust
 use std::sync::Arc;
@@ -54,7 +56,7 @@ but whether it handles real files from sites is not known.
 
 | Operation | Cutlass crates | State | What was checked |
 |---|---|---|---|
-| Merge H.264/HEVC/AV1 video + AAC audio → MP4 | `cutlass-isobmff` (reader `IsoBmff`, writer `IsoBmffMux`) | **Ready, done here** | Run. H.264, HEVC and AV1 with AAC, from plain and fragmented inputs. Sample entries read and written: `avc1`/`avc3`, `hvc1`/`hev1`, `av01`, `mp4a`. Outputs read back sample for sample, and checked with ffprobe and an ffmpeg decode. |
+| Merge H.264/HEVC/AV1 video + AAC audio → MP4 | `cutlass-isobmff` (reader `IsoBmff`, writer `IsoBmffMux`) | **Ready, done here** | Run. H.264, HEVC and AV1 with AAC, from plain and fragmented inputs. Sample entries read: `avc1`/`avc3`, `hvc1`/`hev1`, `av01`, `mp4a`; written: the same, but `hvc1` for both names of HEVC. Outputs read back sample for sample, and checked with ffprobe and an ffmpeg decode. |
 | DASH fMP4 segments → progressive MP4 | `cutlass-isobmff` | **Ready, done here** | Run on an init piece and `moof`+`mdat` pieces laid end to end; the reader takes them as one fragmented file. The fixture's pieces come from an HLS packager; DASH pieces are the same boxes. Not run: pieces cut by byte range from one file whose `sidx` was not downloaded. |
 | HLS with fMP4 segments | `cutlass-isobmff` | **Ready, done here** | Run, including a missing piece and pieces from the middle of a stream. |
 | Extract audio → M4A (no re-encode) | `cutlass-isobmff` | **Ready, done here** | Run, from plain and fragmented MP4. Writes the `M4A ` brand. |
@@ -115,8 +117,22 @@ ignored ffprobe test.
 ### What the output keeps
 
 Every sample's bytes, key-frame mark and distance from decode to show, and
-their number and order; each track's codec configuration, sample entry code, timescale,
-language and colour tags; and the moment every sample is shown.
+their number and order; each track's codec configuration, sample entry code
+(for HEVC see [below](#the-name-of-hevc)), timescale, language and colour tags;
+how a picture is shown; and the moment every sample is shown.
+
+**How a picture is shown** is what a file says beside its samples: the matrix
+that turns or mirrors it, the size it is shown at, the shape of its pixels
+(`pasp`) and the part of it that is to be seen (`clap`). A phone writes an
+upright video as a sideways picture and such a matrix. Cutlass's writer writes
+none of the four, so they are read from the input's description here and put
+into the finished file before it gets its name (`src/entry.rs`). That is a
+bounded step: only the description is read into memory and written again, and
+it is the last box of the file. When a matrix of the file and one of the track
+together give numbers that have no room in one, the input is refused.
+
+A transport stream says the shape of the pixels inside its pictures only, and
+there it stays. ffprobe and AVFoundation both go by it when there is no `pasp`.
 
 Samples get decode times from zero, because that is what a plain MP4 holds.
 A fragmented input may start anywhere, so where each track starts goes into
@@ -177,6 +193,26 @@ The limits of this:
 
 The two files of a merge have a clock each, and neither is corrected.
 
+### The name of HEVC
+
+An MP4 has two names for HEVC (ISO/IEC 14496-15). `hvc1` says that the parameter
+sets are in the track's description and nowhere else. `hev1` says that there may
+be some among the pictures too. Many sites serve the second, and Apple's players
+don't open it: `avconvert` and AVFoundation on macOS 27 refuse a file for the
+name alone.
+
+| The parameter sets | Name | What is written |
+|---|---|---|
+| Stay the same, whatever the input's name is | `hvc1` | In the description, whose lists are marked complete. Those among the pictures are taken out, and one the description did not have is added to it |
+| One comes again under its number with other contents | `hev1` | The pictures of an MP4 stay byte for byte as they are; those of a transport stream carry the sets they need |
+
+The second row is a decision. The description can hold only one of the two, so
+`hvc1` would not be true, and players that trust it would decode with the wrong
+settings. Such a file plays in ffmpeg and what is built on it, and not in
+Apple's players. It is not refused, because without another backend there would
+be no file at all. That a set changes is seen only when the change comes, and
+the copy then starts over.
+
 ### Transport streams
 
 A `.ts` file is read as packets of 188 bytes (also with the 4 bytes in front
@@ -196,7 +232,7 @@ the copy starts over and looks through the whole stream first.
 **Whether an input is one** is told by its first bytes, and by what the
 operation says when those say nothing.
 
-**Where the parameter sets go.** The track is `avc1` or `hvc1`, always.
+**Where the parameter sets go.**
 
 | The sets (SPS, PPS, VPS) | What is written |
 |---|---|
@@ -205,10 +241,9 @@ operation says when those say nothing.
 | One comes again under its number with other contents | The copy starts over. Every key picture then carries the sets it needs, and the description has the first ones |
 | Another picture size, colour format or bit depth | Refused, with both sizes in the message: one track can't hold it |
 
-The standard's names for tracks with sets among the pictures are `avc3` and
-`hev1`. Apple's players refuse files that have them. With the usual names
-AVFoundation (macOS 27) played the same files and showed every picture as
-ffmpeg does, so those are written.
+An H.264 track is `avc1` in every case. In the third one the standard has a name
+of its own for it, `avc3`, but Apple's players refuse files that have it, and
+play this one under the usual name. HEVC goes by the rule below.
 
 **Times.** They have 33 bits and start again from zero after 26.5 hours; a
 turn is no break. Between pieces the rule above holds. A frame that starts in
@@ -353,9 +388,6 @@ both are set right here.
 - **Protected media.** A track with an encrypted sample entry (`encv`,
   `enca`), or a transport stream that is scrambled or encrypted, is recognised and the input refused by name. Nothing here
   decrypts.
-- **A picture stored turned.** A phone writes an upright video as a
-  sideways picture and a note to turn it. Cutlass's writer does not write
-  that note, so such a file is refused, not copied sideways.
 - **Dolby Vision** (`dvh1`, `dvhe`): the writer drops its configuration
   box, so it is refused.
 - **Edit lists of several cuts or a changed speed** are copied only when no
@@ -372,10 +404,9 @@ both are set right here.
 ### What it leaves out without saying
 
 - Tracks that are neither video nor audio: chapters, timecode, metadata.
-- Tags and cover art of the input.
-- The pixel aspect ratio box (`pasp`). Cutlass neither reads nor writes
-  it. Video from sites has square pixels almost always; a file that does
-  not will play stretched.
+- Tags and cover art of the input, its title among them. Cutlass's writer has
+  no place for text, and the operations other than `Tag`, which is not done
+  here, have none for a title either.
 
 ## Tests
 
@@ -383,6 +414,7 @@ both are set right here.
 cargo test -p allmedia-media-cutlass
 cargo test -p allmedia-media-cutlass --test ffprobe -- --ignored   # needs ffprobe and ffmpeg
 cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpeg with x264 and x265
+cargo test -p allmedia-media-cutlass --test fidelity -- --ignored  # the same, and a Mac for a part
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
@@ -426,7 +458,13 @@ cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpe
   pictures at any times with sound in PES packets of any length, and single bits
   changed in the first sound of a clip and in the time a picture is shown at.
 - `tests/edges.rs`: holes, pieces from the middle, bad and mislabelled
-  inputs, protected and turned files, existing outputs, progress.
+  inputs, protected files, existing outputs, progress.
+- `tests/fidelity.rs`: pictures turned by 90, 180 and 270 degrees, mirrored, and
+  both; pixels of 4:3, 40:33 and 1:2; HEVC under both names, with its sets in
+  the description, repeated, only among the pictures, and changing. Plain,
+  fragmented and in pieces. Two more tests need ffmpeg and are ignored by
+  default. One has ffmpeg decode HEVC from every kind of input, and on a Mac
+  `avconvert` too.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output and
   compares an ffmpeg decode of it with a decode of its inputs. It also checks a
   stream whose times had to be mended, transport streams made on the spot whose

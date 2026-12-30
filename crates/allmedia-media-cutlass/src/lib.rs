@@ -57,8 +57,11 @@
 //! [`MediaError::Cancelled`]. Dropping the future does the same.
 //!
 //! What the output keeps of an input: every sample byte for byte, each
-//! track's codec configuration, timescale, language and colour tags, the
-//! decode order and the time every sample is shown. Where the times of a
+//! track's codec configuration, timescale, language and colour tags, which way
+//! up its picture is and the shape of its pixels, the decode order and the
+//! time every sample is shown. HEVC is written as `hvc1`, the name Apple's
+//! players open, with its parameter sets in the track's description; where they
+//! change part-way that would not be true, and it is `hev1`. Where the times of a
 //! stream's pieces do not join up they are mended for all tracks together,
 //! so that picture and sound stay in step; the README has the rule. What
 //! changes is the layout: one index at the end of the file and the media in
@@ -69,9 +72,11 @@
 
 mod clock;
 mod copy;
+mod entry;
 mod fault;
 mod files;
 mod heads;
+mod hevc;
 mod input;
 mod job;
 mod language;
