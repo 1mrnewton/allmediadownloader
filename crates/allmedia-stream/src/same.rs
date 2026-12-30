@@ -40,7 +40,12 @@ pub enum Held {
     Nothing,
     /// Its pieces are pieces of this stream, and a fetch goes on with all of
     /// them.
-    Same,
+    Same {
+        /// How many pieces the stream has: as many as
+        /// [`Progress::pieces_total`](crate::Progress::pieces_total) said of
+        /// the one that was fetched.
+        pieces: usize,
+    },
     /// It has pieces that are not of this stream, or that a fetch would give
     /// up.
     Another,
@@ -83,6 +88,7 @@ pub(crate) async fn compare(
     options: &FetchOptions,
 ) -> Result<Held, StreamError> {
     let folder = folder.to_owned();
+    let pieces = layout.pieces.len();
     let samples = match aside(move |_| look(&folder, layout.pieces)).await? {
         Found::Nothing => return Ok(Held::Nothing),
         Found::Others => return Ok(Held::Another),
@@ -94,7 +100,7 @@ pub(crate) async fn compare(
             return Ok(Held::Another);
         }
     }
-    Ok(Held::Same)
+    Ok(Held::Same { pieces })
 }
 
 /// What is in a folder.

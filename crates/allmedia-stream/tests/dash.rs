@@ -606,7 +606,10 @@ async fn another_film_with_the_same_names_is_told_by_its_bytes() {
     let options = options();
     let fetched = dash::fetch(&net(), &request("v"), "v", &folder, &options).await;
     assert_eq!(fetched.unwrap().segments.len(), 5);
-    for (place, held) in [("moved", Held::Same), ("other", Held::Another)] {
+    for (place, held) in [
+        ("moved", Held::Same { pieces: 6 }),
+        ("other", Held::Another),
+    ] {
         let (net, request) = (net(), request(place));
         let read = dash::DashManifest::read(&net, &request, &options.limits).await;
         let found = dash::holds(&net, &request, &read.unwrap(), "v", &folder, &options).await;

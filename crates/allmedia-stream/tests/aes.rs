@@ -360,7 +360,7 @@ async fn pieces_on_disk_are_compared_with_what_the_server_has_encrypted() {
             fetch(&support::net(), &request("v"), &folder, &options)
                 .await
                 .unwrap();
-            for (place, held) in [("v", Held::Same), ("other", Held::Another)] {
+            for (place, held) in [("v", Held::Same { pieces: 2 }), ("other", Held::Another)] {
                 let found = holds(&support::net(), &request(place), &folder, &options).await;
                 assert_eq!(found.unwrap(), held, "{name}, {has_ranges}");
             }

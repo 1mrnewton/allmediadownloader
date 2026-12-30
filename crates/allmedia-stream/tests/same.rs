@@ -57,7 +57,10 @@ fn other_from(first: usize, count: usize) -> Vod {
 async fn the_same_stream_is_known_by_its_bytes() {
     let server = site(vec![("a", Vod::ts(6)), ("moved", Vod::ts(6))]).await;
     let folder = have_a(&server, "same-moved").await;
-    assert_eq!(held(&server, "moved", &folder).await.unwrap(), Held::Same);
+    assert_eq!(
+        held(&server, "moved", &folder).await.unwrap(),
+        Held::Same { pieces: 6 }
+    );
     // The playlist, the end and the middle.
     let asked = server.targets();
     let segments: Vec<_> = asked.iter().filter_map(|to| segment_index(to)).collect();
@@ -134,7 +137,10 @@ async fn a_server_without_ranges_is_asked_for_the_whole_piece() {
     })
     .await;
     let folder = have_a(&server, "same-no-ranges").await;
-    assert_eq!(held(&server, "a", &folder).await.unwrap(), Held::Same);
+    assert_eq!(
+        held(&server, "a", &folder).await.unwrap(),
+        Held::Same { pieces: 4 }
+    );
     assert_eq!(
         held(&server, "other", &folder).await.unwrap(),
         Held::Another
@@ -196,7 +202,10 @@ async fn the_beginning_of_a_piece_is_compared_too() {
     let stopped = fetch(&net(), &stream(&server, "a"), &folder, &options).await;
     assert!(matches!(stopped, Err(StreamError::Cancelled)));
 
-    assert_eq!(held(&server, "moved", &folder).await.unwrap(), Held::Same);
+    assert_eq!(
+        held(&server, "moved", &folder).await.unwrap(),
+        Held::Same { pieces: 1 }
+    );
     assert_eq!(
         held(&server, "other", &folder).await.unwrap(),
         Held::Another
