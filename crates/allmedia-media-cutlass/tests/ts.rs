@@ -5,8 +5,8 @@ mod support;
 use std::{fs, sync::Mutex};
 
 use allmedia_media::{
-    CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, StreamDesc,
-    StreamKind, VideoCodec,
+    AudioCodec, CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress,
+    StreamDesc, StreamKind, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
 use support::{
@@ -733,20 +733,45 @@ fn sound_that_is_not_copied_is_named() {
             format!("its audio is {called}, which can't be copied yet")
         );
     }
-    // What is there is told, so that it can be planned again.
+    // What is there is told, so that it can be planned again. The tables have
+    // one word for MP3 and MP2, and only the frames tell them apart.
     let dir = support::scratch("ts-holds");
-    let error = support::run(MediaOp::Remux {
-        input: Input::new(fixture("ts/ac3.ts"), both(VideoCodec::H264)),
-        out: Output::new(dir.join("out.mp4"), Container::Mp4),
-    });
-    let holds = [
-        StreamDesc::video(VideoCodec::H264).in_container(Container::Ts),
-        StreamDesc::audio(None).in_container(Container::Ts),
-    ];
-    assert!(
-        matches!(&error, Err(MediaError::InputUnfit { holds: there, .. }) if *there == holds),
-        "{error:?}"
-    );
+    let mp3 = fs::read(fixture("ts/mp3.ts")).expect("read");
+    let mut mp2 = mp3.clone();
+    let starts = mp2.windows(4).enumerate();
+    let starts = starts.filter(|(_, four)| *four == [0, 0, 1, 0xC0]);
+    let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
+    assert!(!starts.is_empty());
+    for at in starts {
+        // Behind the header of its packet, a frame begins with its own.
+        let frame = at + 9 + usize::from(mp2[at + 8]);
+        assert_eq!(
+            (mp2[frame], mp2[frame + 1] & 0b1110_0110),
+            (0xFF, 0b1110_0010)
+        );
+        mp2[frame + 1] ^= 0b110;
+    }
+    let ac3 = fs::read(fixture("ts/ac3.ts")).expect("read");
+    for (name, bytes, sound) in [
+        ("mp3", mp3, Some(AudioCodec::Mp3)),
+        ("mp2", mp2, None),
+        ("ac3", ac3, None),
+    ] {
+        let file = dir.join(format!("{name}.ts"));
+        fs::write(&file, bytes).expect("written");
+        let error = support::run(MediaOp::Remux {
+            input: Input::new(file, both(VideoCodec::H264)),
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        });
+        let holds = [
+            StreamDesc::video(VideoCodec::H264).in_container(Container::Ts),
+            StreamDesc::audio(sound).in_container(Container::Ts),
+        ];
+        assert!(
+            matches!(&error, Err(MediaError::InputUnfit { holds: there, .. }) if *there == holds),
+            "{name}: {error:?}"
+        );
+    }
     // And when it changes to that on the way.
     let mut pieces = Pieces::of("h264");
     pieces.0[1] = fs::read(fixture("ts/mp3.ts")).expect("read");
