@@ -23,7 +23,7 @@ use tracing::info;
 use self::{notice::Notice, window::Place};
 pub(crate) use self::{
     state::{Download, has_work, state},
-    window::{close_soon, show},
+    window::{close_soon, show, show_if_gone},
 };
 use crate::{refused::Refused, settings::Row, settings_window, view::MainView};
 

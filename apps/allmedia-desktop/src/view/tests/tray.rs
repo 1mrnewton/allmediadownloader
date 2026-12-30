@@ -445,6 +445,42 @@ fn closing_quits_without_an_icon_and_without_a_dock(cx: &mut TestAppContext) {
     assert!(!screen.is_hidden());
 }
 
+/// A click on the icon in the Dock is told of only if there is no window.
+#[gpui::test]
+fn the_settings_are_never_the_only_window(cx: &mut TestAppContext) {
+    let mut app = kept("tray-settings", DOCK, cx);
+    app.desk
+        .screen
+        .download("/a.bin", LEN, JobState::Downloading);
+    app.choose(TrayEvent::Settings);
+    assert!(app.desk.pane().is_some());
+    app.desk.screen.close();
+    assert!(app.desk.screen.cx.windows().is_empty() && !app.has_quit());
+
+    // From the menu in the tray, and as the menu bar does it.
+    for in_the_tray in [true, false] {
+        if in_the_tray {
+            app.choose(TrayEvent::Settings);
+        } else {
+            app.desk
+                .screen
+                .app(|cx| crate::settings_window::open(None, cx));
+        }
+        app.desk.screen.follow();
+        assert!(app.desk.pane().is_some());
+        assert_eq!(app.desk.screen.cx.windows().len(), 2);
+        // The settings are in front.
+        assert!(
+            !app.desk
+                .screen
+                .cx
+                .update(|window, _| window.is_window_active())
+        );
+        app.desk.screen.close();
+        assert!(app.desk.screen.cx.windows().is_empty() && !app.has_quit());
+    }
+}
+
 #[gpui::test]
 fn an_unseen_window_takes_the_place_of_the_last_one(cx: &mut TestAppContext) {
     let system = System {

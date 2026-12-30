@@ -116,6 +116,10 @@ fn hide(cx: &mut App) {
             .update(cx, |_, window, _| minimise(window))
             .map(|()| Place::Minimised(window))
     } else {
+        // gpui tells of a click on the icon in the Dock only if the app has no
+        // window at all. So the settings go with the main window, and bring it
+        // along when they open ([`show_if_gone`]).
+        settings_window::close(cx);
         let stand_in = match hiding {
             Hiding::StandIn => stand_in(cx),
             _ => None,
@@ -198,6 +202,15 @@ pub(crate) fn show(cx: &mut App) -> Option<WindowHandle<MainView>> {
             error!("can't open the window again: {e:#}");
             None
         }
+    }
+}
+
+/// The settings are about to open. They are never the only window, as the main
+/// one could not be had from the Dock then.
+pub(crate) fn show_if_gone(cx: &mut App) {
+    let is_gone = with(cx, |keeper| matches!(keeper.place, Place::Gone(_)));
+    if is_gone == Some(true) {
+        show(cx);
     }
 }
 
