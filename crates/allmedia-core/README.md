@@ -95,8 +95,11 @@ opens no browser's own store. What a cookie is, and which link it is for, is in
   jar is asked for exactly that link, and again after each redirect. The small
   pictures and the look for the network get none.
 - **A `Cookie` header that came with a link** counts alone at that link's own
-  server. One that an extractor sends is joined with the saved ones, and wins
-  where both have a cookie of the same name.
+  server (scheme, host and port), which gets no saved ones. After a redirect to
+  another server and back it gets none at all, as without saved cookies: one
+  server never sees two logins in one download. A header that an extractor sends
+  is joined with the saved ones, and wins where both have a cookie of the same
+  name.
 - **A change counts for what begins afterwards.** A download that failed with
   `FailureKind::SignInNeeded` can be resumed after an import. If it fails for
   that again, `FailureFacts::cookies_sent` says that the server that refused had

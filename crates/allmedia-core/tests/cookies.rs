@@ -530,18 +530,24 @@ async fn a_cookie_that_came_with_the_link_wins_at_its_own_server() {
     own.redirect("/watch/1", &format!("{}/watch/1", other.base));
     other.add_body("/watch/1", format!("{}/clip.mp4", own.base).into(), "\"p\"");
     own.add_body("/clip.mp4", b"clip".to_vec(), "\"c\"");
+    // And one that leads away and back.
+    own.redirect("/round.bin", &format!("{}/round.bin", other.base));
+    other.redirect("/round.bin", &format!("{}/back.bin", own.base));
+    own.add_body("/back.bin", b"back".to_vec(), "\"b\"");
     let dir = temp_dir("cookies-own");
     let mut cfg = config(&dir);
     cfg.extractors = members();
     let core = Core::spawn(cfg).await.unwrap();
     let file = cookies_txt(&dir, "c.txt", &[("127.0.0.1", "sid", "saved")]);
     import(&core, &file, "127.0.0.1").await;
-    let with_cookie = AddRequest {
-        headers: vec![("cookie".into(), "sid=fresh".into())],
-        ..AddRequest::new(format!("{}/watch/1", own.base))
-    };
-    let id = core.add(with_cookie).await.unwrap();
-    wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    for path in ["/watch/1", "/round.bin"] {
+        let with_cookie = AddRequest {
+            headers: vec![("cookie".into(), "sid=fresh".into())],
+            ..AddRequest::new(own.url_for(path))
+        };
+        let id = core.add(with_cookie).await.unwrap();
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    }
     core.shutdown().await.unwrap();
 
     let saved = format!("sid=saved-{SECRET}");
@@ -549,9 +555,12 @@ async fn a_cookie_that_came_with_the_link_wins_at_its_own_server() {
         let log = server.state.request_log.lock().unwrap().clone();
         assert!(!log.is_empty());
         for request in log {
-            assert_eq!(request.header("cookie"), Some(cookie), "{}", request.path);
+            // The header stayed behind, and no other login is in its place.
+            let cookie = (request.path != "/back.bin").then_some(cookie);
+            assert_eq!(request.header("cookie"), cookie, "{}", request.path);
         }
     }
+    assert!(!own.state.requests_to("/back.bin").is_empty());
     log_hides();
 }
 

@@ -58,10 +58,11 @@ impl Cookies {
             .any(|(name, _)| name.trim().eq_ignore_ascii_case(COOKIE.as_str()));
         let own = brings_own.then(|| link.url.origin());
         let hop = HopHeaders::new(move |url, headers| {
-            let is_own = own.as_ref().is_some_and(|own| *own == url.origin());
-            if is_own && headers.contains_key(COOKIE) {
+            if own.as_ref().is_some_and(|own| *own == url.origin()) {
                 // What came with the link is what a browser would send right
-                // now, all of it.
+                // now, all of it. Also where it is not sent again, after a
+                // redirect has led away and back: the server would see two
+                // different logins in one download.
                 return HeaderMap::new();
             }
             let Some(value) = header(&jar, url, headers) else {
@@ -262,7 +263,9 @@ mod tests {
         let cookies = saved(&[("example.com", "FALSE", "sid", "saved")]);
         let (link, _) = cookies.with(link(&[("cOOkie", "a=1")]));
         assert_eq!(sent(&link, "https://example.com/x", &["a=1"]), ["a=1"]);
-        // Its own were left behind on the way here.
+        // Left behind on a way that led elsewhere and back.
+        assert_eq!(sent(&link, "https://example.com/x", &[]), [""; 0]);
+        // Another server, for all that a header knows.
         assert_eq!(sent(&link, "http://example.com/x", &[]), ["sid=saved"]);
     }
 
