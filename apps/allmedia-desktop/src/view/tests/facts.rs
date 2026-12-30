@@ -343,7 +343,19 @@ impl Screen<'_> {
 
 #[gpui::test]
 fn one_banner_shows_at_a_time_and_goes_with_its_matter(cx: &mut TestAppContext) {
-    let mut screen = open("banners", cx);
+    let ground = Ground::new("banners");
+    let mut config = CoreConfig::new(&ground.folders.0.downloads);
+    // The core tells of a change of the disk, which would come between what
+    // is made up here. This disk never changes.
+    config.watch.disk = LookAtDisk::new(|_: &Path| {
+        Ok(DiskLook {
+            id: "disk".to_owned(),
+            name: Some("Macintosh HD".to_owned()),
+            free: 1 << 40,
+        })
+    });
+    let mut screen = open_on(ground, config, cx);
+    screen.until("a look", |view| !view.conditions.disks.is_empty());
     let place = |matter: &Matter| match matter {
         Matter::Folder => 0,
         Matter::NoNetwork => 1,
