@@ -92,3 +92,66 @@ fn close_to_others(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+
+    use super::*;
+
+    /// An empty folder, removed when dropped.
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let name = format!("allmedia-store-private-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// There is no moment at which others could open it.
+    #[test]
+    fn a_file_is_made_with_its_rights() {
+        let folder = TempFolder::new("made");
+        let file = folder.0.join("file");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        for_owner_only(&mut options).open(&file).unwrap();
+        assert_eq!(mode(&file), 0o600);
+    }
+
+    #[test]
+    fn a_new_database_is_there_before_sqlite_opens_it() {
+        let folder = TempFolder::new("before");
+        let db = folder.0.join("amd.sqlite3");
+        close_files(&db).unwrap();
+        assert_eq!((mode(&db), fs::read(&db).unwrap().len()), (0o600, 0));
+        // What is in the way of another file is no file of ours.
+        let log = folder.0.join("amd.sqlite3-wal");
+        fs::create_dir(&log).unwrap();
+        let before = mode(&log);
+        close_files(&db).unwrap();
+        assert_eq!(mode(&log), before);
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_made_is_an_error() {
+        let folder = TempFolder::new("no-folder");
+        assert!(close_files(&folder.0.join("not there").join("amd.sqlite3")).is_err());
+    }
+}
