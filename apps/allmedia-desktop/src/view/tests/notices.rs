@@ -10,13 +10,19 @@ use std::{
 
 use allmedia_core::{
     Unreached,
-    settings::{Change, WhenDone},
+    settings::{Change, WhenAllDone, WhenDone},
 };
 use allmedia_notify::{Note, Unavailable};
 use gpui::App;
 
-use super::{settings::config, *};
-use crate::notices::{self, Setup, System};
+use super::{
+    settings::{config, start},
+    *,
+};
+use crate::{
+    notices::{self, End, Setup, System},
+    quit::{LastSave, QUIT_WAIT},
+};
 
 /// A little more than the end of a batch.
 const OVER: Duration = Duration::from_secs(4);
@@ -33,6 +39,11 @@ pub(super) struct StandIn {
     awake: Rc<Cell<[usize; 2]>>,
     opened: RefCell<Vec<PathBuf>>,
     revealed: RefCell<Vec<PathBuf>>,
+    /// The save, sleeping or shutting down, and quitting, as they came.
+    done: RefCell<Vec<String>>,
+    cant_save: Cell<bool>,
+    /// What the system says when it can't sleep.
+    cant_end: Cell<Option<&'static str>>,
 }
 
 struct Guard(Rc<Cell<[usize; 2]>>);
@@ -66,6 +77,12 @@ impl System for StandIn {
 
     fn reveal(&self, file: &Path, _: &mut App) {
         self.revealed.borrow_mut().push(file.to_owned());
+    }
+
+    fn end(&self, end: End, _: &mut App) -> Task<Result<(), String>> {
+        self.done.borrow_mut().push(format!("{end:?}"));
+        let why = self.cant_end.get().map(str::to_owned);
+        Task::ready(why.map_or(Ok(()), Err))
     }
 
     fn is_active(&self) -> Option<bool> {
@@ -102,12 +119,30 @@ impl Screen<'_> {
     /// Has the app act on what ends, in the place of [`notices::OfSystem`].
     pub(super) fn notice(&mut self) -> Rc<StandIn> {
         let system = Rc::new(StandIn::default());
-        let (view, setup) = (
-            self.view.clone(),
-            Setup {
-                system: system.clone(),
-            },
-        );
+        let last_save = Arc::new(LastSave::new(self.core(), QUIT_WAIT));
+        let view = self.view.clone();
+        let setup = Setup {
+            system: system.clone(),
+            save: Rc::new({
+                let (system, last_save) = (system.clone(), last_save.clone());
+                move |cx| {
+                    let saved = crate::save(last_save.clone(), cx);
+                    let system = system.clone();
+                    cx.spawn(async move |_| {
+                        let is_saved = saved.await && !system.cant_save.get();
+                        system.done.borrow_mut().push("saved".to_owned());
+                        is_saved
+                    })
+                }
+            }),
+            quit: Rc::new({
+                let system = system.clone();
+                move |cx| {
+                    system.done.borrow_mut().push("quit".to_owned());
+                    crate::quit(last_save.clone(), cx);
+                }
+            }),
+        };
         self.app(|cx: &mut App| notices::begin(setup, &view, cx));
         system
     }
@@ -262,11 +297,7 @@ fn nothing_is_said_while_the_window_shows_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn nothing_is_said_with_the_setting_off(cx: &mut TestAppContext) {
-    let ground = Ground::new("notices-off");
-    let config = config(&ground);
-    let mut screen = open_on(ground, config, cx);
-    screen.keep(|_| {});
-    let system = screen.notice();
+    let (mut screen, system) = app("notices-off", cx);
     screen.leave();
     let set = |screen: &mut Screen, to: bool| {
         let core = screen.read(|view| view.core.clone());
@@ -510,4 +541,277 @@ fn many_finished_together_show_their_folder_once(cx: &mut TestAppContext) {
     screen.passes(OVER);
     assert_eq!(system.opened(), file);
     screen.change(CoreEvent::Removed(runs));
+}
+
+// ---- when everything has finished ------------------------------------------------
+
+const SECOND: Duration = Duration::from_secs(1);
+
+impl Screen<'_> {
+    fn when_all_done(&mut self, then: WhenAllDone) {
+        wait_for(
+            self.core().change_setting(Change::WhenAllDone(then)),
+            PATIENCE,
+        )
+        .unwrap()
+        .unwrap();
+        self.until("the setting", |view| view.settings.when_all_done == then);
+    }
+
+    /// The title and the text of the question before the computer goes off.
+    fn asks_about_the_end(&mut self) -> Option<[String; 2]> {
+        let dialog = self.app(|cx| notices::dialog(cx))?;
+        Some(dialog.read_with(self.cx, |dialog, _| {
+            [dialog.title(), dialog.body()].map(str::to_owned)
+        }))
+    }
+
+    pub(super) fn until_the_end_is_asked(&mut self) {
+        let end = Instant::now() + PATIENCE;
+        while self.asks_about_the_end().is_none() {
+            assert!(Instant::now() < end, "timed out waiting for the question");
+            self.a_while();
+        }
+    }
+
+    pub(super) fn cancel_the_end(&mut self) {
+        self.click("dialog cancel");
+        self.passes(SECOND);
+        assert_eq!(self.asks_about_the_end(), None);
+    }
+
+    fn has_stopped(&self) -> bool {
+        wait_for(self.core().list(), PATIENCE).unwrap().is_err()
+    }
+}
+
+impl StandIn {
+    fn done(&self) -> Vec<String> {
+        self.done.take()
+    }
+}
+
+/// The app as it is when it runs, so that its window can go and come back.
+fn app<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Rc<StandIn>) {
+    let ground = Ground::new(name);
+    let config = config(&ground);
+    let mut screen = start(ground, config, cx).screen;
+    screen.keep(|_| {});
+    let system = screen.notice();
+    (screen, system)
+}
+
+/// An app whose last download has just ended, with this to follow.
+fn ended<'a>(
+    name: &str,
+    then: WhenAllDone,
+    cx: &'a mut TestAppContext,
+) -> (Screen<'a>, Rc<StandIn>) {
+    let (mut screen, system) = app(name, cx);
+    screen.when_all_done(then);
+    screen.download("/last.bin", 2000, JobState::Completed);
+    screen.until_the_end_is_asked();
+    (screen, system)
+}
+
+/// The two of them, and what the question about them says.
+fn sleep(left: &str) -> [String; 2] {
+    let text = format!("Everything has finished. The computer goes to sleep in {left}.");
+    ["Put the computer to sleep?".to_owned(), text]
+}
+
+fn shut_down(left: &str) -> [String; 2] {
+    let text = format!("Everything has finished. The computer shuts down in {left}.");
+    ["Shut down the computer?".to_owned(), text]
+}
+
+#[gpui::test]
+fn the_computer_sleeps_after_sixty_seconds_and_the_save(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-sleep", WhenAllDone::Sleep, cx);
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("60 seconds")));
+    // It stays awake until then.
+    assert_eq!(system.awake.get()[0], 1);
+    screen.passes(SECOND);
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("59 seconds")));
+    screen.passes(SECOND * 58);
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("1 second")));
+    screen.passes(SECOND - Duration::from_millis(1));
+    assert!(system.done().is_empty() && !screen.has_stopped());
+
+    screen.passes(Duration::from_millis(1));
+    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+    assert!(screen.has_stopped());
+    assert_eq!(screen.asks_about_the_end(), None);
+    assert_eq!(system.awake.get()[0], 0);
+    screen.passes(SECOND * 600);
+    assert!(system.done().is_empty());
+}
+
+#[gpui::test]
+fn the_button_does_it_at_once_and_only_once(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-now", WhenAllDone::ShutDown, cx);
+    assert_eq!(screen.asks_about_the_end(), Some(shut_down("60 seconds")));
+    let at = screen.place("dialog action").center();
+    crate::testing::double_click(at, screen.cx);
+    screen.cx.run_until_parked();
+    assert_eq!(system.done(), ["saved", "ShutDown", "quit"]);
+    screen.passes(SECOND * 600);
+    assert!(system.done().is_empty());
+}
+
+#[gpui::test]
+fn return_is_no_yes_to_a_question_that_nobody_expects(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-return", WhenAllDone::Sleep, cx);
+    // The user was typing a link.
+    screen.keys("a enter");
+    assert!(system.done().is_empty() && screen.asks_about_the_end().is_some());
+    // Nor does anything behind it hear the keys.
+    screen.keys("secondary-l b");
+    assert_eq!(screen.typed(), "");
+    screen.keys("tab enter");
+    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+}
+
+#[gpui::test]
+fn cancel_and_escape_leave_the_computer_as_it_is(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-cancel", WhenAllDone::Sleep, cx);
+    screen.passes(SECOND * 30);
+    screen.cancel_the_end();
+    assert_eq!(system.awake.get()[0], 0);
+    screen.passes(SECOND * 600);
+    assert!(system.done().is_empty() && !screen.has_stopped());
+
+    // The next time everything has finished it asks again, from the start.
+    screen.download("/next.bin", 2000, JobState::Completed);
+    screen.until_the_end_is_asked();
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("60 seconds")));
+    screen.keys("escape");
+    screen.passes(SECOND * 600);
+    assert_eq!(screen.asks_about_the_end(), None);
+    assert!(system.done().is_empty() && !screen.has_stopped());
+}
+
+#[gpui::test]
+fn a_new_link_takes_the_question_back(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-link", WhenAllDone::Sleep, cx);
+    screen.passes(SECOND * 59);
+    let id = screen.download("/more.bin", 4 << 20, JobState::Downloading);
+    assert_eq!(screen.asks_about_the_end(), None);
+    let began = Instant::now();
+    screen.passes(SECOND * 600);
+    let done = system.done();
+    let job = screen.job(id);
+    eprintln!("PROBE took {:?} done {done:?} state {:?} {} asks {:?}", began.elapsed(), job.state, job.downloaded, screen.asks_about_the_end());
+    assert!(done.is_empty() && !screen.has_stopped());
+
+    // Stopping it is no end.
+    wait_for(screen.core().pause(id), PATIENCE)
+        .unwrap()
+        .unwrap();
+    screen.until("the pause", |view| {
+        view.list.get(id).unwrap().job.state == JobState::Paused
+    });
+    screen.a_while();
+    assert_eq!(screen.asks_about_the_end(), None);
+}
+
+#[gpui::test]
+fn another_wish_takes_the_question_back(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-setting", WhenAllDone::Sleep, cx);
+    screen.when_all_done(WhenAllDone::Nothing);
+    assert_eq!(screen.asks_about_the_end(), None);
+    screen.passes(SECOND * 600);
+    assert!(system.done().is_empty());
+
+    // With nothing to follow, nothing is asked.
+    screen.download("/next.bin", 2000, JobState::Completed);
+    screen.a_while();
+    assert_eq!(screen.asks_about_the_end(), None);
+}
+
+#[gpui::test]
+fn who_quits_wants_nothing_else(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-quit", WhenAllDone::ShutDown, cx);
+    let last_save = Arc::new(LastSave::new(screen.core(), QUIT_WAIT));
+    screen.app(|cx| crate::quit(last_save, cx));
+    screen.passes(SECOND * 600);
+    assert!(screen.has_stopped() && system.done().is_empty());
+}
+
+#[gpui::test]
+fn the_window_comes_to_ask(cx: &mut TestAppContext) {
+    let (mut screen, system) = app("end-hidden", cx);
+    screen.when_all_done(WhenAllDone::Sleep);
+    let id = screen.download("/last.bin", 64 << 10, JobState::Downloading);
+    screen.close();
+    assert!(screen.is_hidden());
+    screen.server.set_chunk_delay("/last.bin", Duration::ZERO);
+    screen.until("the end", |view| {
+        view.list.get(id).unwrap().job.state == JobState::Completed
+    });
+    screen.until_the_end_is_asked();
+    screen.follow();
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("60 seconds")));
+    screen.passes(SECOND * 10);
+
+    // Closing it is no answer, though there is nothing to go on with.
+    screen.close();
+    assert!(screen.is_hidden() && !screen.has_stopped());
+    assert_eq!(screen.asks_about_the_end(), None);
+    screen.passes(SECOND * 10);
+    screen.show_again();
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("40 seconds")));
+    screen.keys("escape");
+    screen.passes(SECOND * 600);
+    assert!(system.done().is_empty());
+}
+
+#[gpui::test]
+fn the_computer_sleeps_also_without_the_window(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-closed", WhenAllDone::Sleep, cx);
+    screen.close();
+    assert!(screen.is_hidden());
+    screen.passes(SECOND * 60);
+    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+}
+
+#[gpui::test]
+fn the_window_stays_where_nobody_could_get_it_back(cx: &mut TestAppContext) {
+    let mut screen = open("end-reach", cx);
+    screen.keep_out_of_reach();
+    let system = screen.notice();
+    screen.when_all_done(WhenAllDone::Sleep);
+    screen.download("/last.bin", 2000, JobState::Completed);
+    screen.until_the_end_is_asked();
+    screen.close();
+    assert!(!screen.is_hidden());
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("60 seconds")));
+    screen.passes(SECOND * 60);
+    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+}
+
+#[gpui::test]
+fn a_system_that_refuses_is_quoted(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-refused", WhenAllDone::ShutDown, cx);
+    system.cant_end.set(Some("Not authorized. (-1743)"));
+    screen.close();
+    screen.passes(SECOND * 60);
+    // It is there to say so, and the user decides what comes next.
+    assert_eq!(system.done(), ["saved", "ShutDown"]);
+    screen.follow();
+    let why = "Couldn’t shut down the computer. Not authorized. (-1743)";
+    assert_eq!(screen.told().last().unwrap(), why);
+    // Its button is the one that was drawn last.
+    screen.click("toast action");
+    assert_eq!(system.done(), ["quit"]);
+}
+
+#[gpui::test]
+fn without_the_save_the_computer_stays_on(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-unsaved", WhenAllDone::ShutDown, cx);
+    system.cant_save.set(true);
+    screen.passes(SECOND * 60);
+    assert_eq!(system.done(), ["saved"]);
+    let why = "Couldn’t save every download, so the computer stays on.";
+    assert_eq!(screen.told(), [why]);
 }

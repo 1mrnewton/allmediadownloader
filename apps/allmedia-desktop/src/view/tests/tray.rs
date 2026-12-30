@@ -93,6 +93,10 @@ impl Screen<'_> {
         self.keep_on(DOCK, &Asked::default(), quit);
     }
 
+    pub(super) fn keep_out_of_reach(&mut self) {
+        self.keep_on(NO_DOCK, &Asked::default(), |_| panic!("it quits"));
+    }
+
     fn keep_on(&mut self, system: System, asked: &Asked, quit: impl Fn(&mut App) + 'static) {
         let main = self.cx.window_handle().downcast().unwrap();
         let Asked {

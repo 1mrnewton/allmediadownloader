@@ -1,6 +1,6 @@
 //! What the app does for downloads, beside showing them in the list: the
-//! notifications of the system (§5.17), keeping the computer awake, and showing
-//! or opening what is finished.
+//! notifications of the system (§5.17), keeping the computer awake, showing or
+//! opening what is finished, and what follows the last of them.
 //!
 //! The view of the main window tells what happens as [`News`], also while
 //! there is no window, and is asked for the words of its rows. Nothing of this
@@ -9,18 +9,32 @@
 //!
 //! The app begins with [`begin`], once it has its window.
 
+mod countdown;
 mod files;
+mod power;
 mod system;
 
 use std::{any::Any, collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
 
-use allmedia_core::{CoreEvent, JobId, settings::WhenDone};
+use allmedia_core::{
+    CoreEvent, JobId,
+    settings::{WhenAllDone, WhenDone},
+};
 use allmedia_notify::{Batches, Event, Note, QUIET, Unavailable};
-use gpui::{App, AppContext, BorrowAppContext, Entity, Global, SharedString, Subscription, Task};
+use gpui::{
+    App, AppContext, BorrowAppContext, Entity, Global, SharedString, Subscription, Task,
+    WindowHandle,
+};
 
-use self::files::Act;
-pub(crate) use self::system::{OfSystem, System};
-use crate::{tray, view::MainView};
+use self::{
+    countdown::{Countdown, Question},
+    files::Act,
+};
+pub(crate) use self::{
+    power::End,
+    system::{OfSystem, System},
+};
+use crate::{tray, ui::Dialog, view::MainView};
 
 /// What the view tells of the downloads, once its list has it. What it finds in
 /// the core's list at a start is no news.
@@ -34,6 +48,12 @@ pub(crate) enum News {
     },
     /// One has failed, and does not wait for the network as far as is known.
     Failed(JobId),
+    /// Nothing is left to do: [`CoreEvent::AllFinished`].
+    AllFinished(WhenAllDone),
+    /// There is something again: [`CoreEvent::MoreToDo`].
+    MoreToDo,
+    /// The settings have changed. Not each change is seen in the window.
+    Settings,
 }
 
 impl News {
@@ -45,6 +65,9 @@ impl News {
                 file: file.clone(),
                 then: *then,
             }),
+            CoreEvent::AllFinished(then) => Some(Self::AllFinished(*then)),
+            CoreEvent::MoreToDo => Some(Self::MoreToDo),
+            CoreEvent::Settings(_) => Some(Self::Settings),
             _ => None,
         }
     }
@@ -69,9 +92,16 @@ const HOLD: Duration = Duration::from_secs(90);
 /// [`wait_for_click`].
 const LOOK: Duration = Duration::from_millis(500);
 
+/// Saves everything, and says whether that worked.
+type Save = dyn Fn(&mut App) -> Task<bool>;
+
 /// What this needs of the app.
 pub(crate) struct Setup {
     pub(crate) system: Rc<dyn System>,
+    /// The save that comes before every end of the app.
+    pub(crate) save: Rc<Save>,
+    /// The one way out.
+    pub(crate) quit: Rc<dyn Fn(&mut App)>,
 }
 
 struct Notices {
@@ -97,6 +127,11 @@ struct Notices {
     files: Vec<(PathBuf, WhenDone)>,
     /// Waits for the last of them.
     act: Option<Task<()>>,
+    /// To what follows the last download.
+    countdown: Option<Countdown>,
+    question: Option<Question>,
+    /// It is over, and everything is being saved.
+    is_ending: bool,
     _heard: [Subscription; 2],
 }
 
@@ -117,9 +152,11 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         awake: None,
         files: Vec::new(),
         act: None,
+        countdown: None,
+        question: None,
+        is_ending: false,
         _heard: [
             cx.subscribe(view, |_, news: &News, cx| hear(news, cx)),
-            // The settings come through the view, too.
             cx.observe(view, |_, cx| follow(cx)),
         ],
         view: view.clone(),
@@ -160,13 +197,21 @@ fn hear(news: &News, cx: &mut App) {
             }
         }
         News::Failed(id) => has_failed(*id, cx),
+        News::AllFinished(then) => countdown::begin(*then, cx),
+        News::MoreToDo => countdown::stop(cx),
+        News::Settings => follow(cx),
     }
 }
 
 /// Goes along with whatever has changed in the view.
 fn follow(cx: &mut App) {
-    let now = ask(cx, |view| (view.settings().notify, view.comes_in()));
-    let Some((is_wanted, comes_in)) = now else {
+    let now = ask(cx, |view| {
+        let settings = view.settings();
+        let end = End::of(settings.when_all_done);
+        let has_more = view.may_finish_soon();
+        (settings.notify, view.comes_in(), end, has_more)
+    });
+    let Some((is_wanted, comes_in, end, has_more)) = now else {
         return;
     };
     let now = cx.background_executor().now();
@@ -181,12 +226,51 @@ fn follow(cx: &mut App) {
             notices.batch = None;
             notices.held.clear();
         }
-        if !comes_in {
+        // A computer that nobody touches is not to sleep in the middle of it,
+        // either.
+        let is_needed = comes_in || notices.countdown.is_some() || notices.is_ending;
+        if !is_needed {
             notices.awake = None;
         } else if notices.awake.is_none() {
             notices.awake = Some(notices.setup.system.stay_awake());
         }
     });
+    // The user has changed the setting. Or there is more to do, and nobody has
+    // said so, because it was lost among very many news.
+    let is_off = |counts: &Countdown| Some(counts.end) != end || has_more;
+    if with(cx, |notices| notices.countdown.as_ref().is_some_and(is_off)) == Some(true) {
+        countdown::stop(cx);
+    }
+}
+
+// ---- the main window ----------------------------------------------------------
+
+/// The main window is there again, or for the first time.
+pub(crate) fn has_window(window: WindowHandle<MainView>, cx: &mut App) {
+    countdown::ask_in(window, cx);
+}
+
+/// It goes, and what was asked in it goes with it. The time goes on.
+pub(crate) fn leave_window(cx: &mut App) {
+    with(cx, |notices| notices.question = None);
+}
+
+/// The user leaves the app, and nothing is to happen to the computer any more.
+pub(crate) fn quits(cx: &mut App) {
+    countdown::stop(cx);
+}
+
+/// The dialog that the window shows over everything else.
+pub(crate) fn dialog(cx: &App) -> Option<Entity<Dialog>> {
+    let question = cx.try_global::<Notices>()?.question.as_ref()?;
+    Some(question.dialog.clone())
+}
+
+/// Whether the app counts down to sleep or to shutting down, or is about to do
+/// it. It goes on until then, with its window or without.
+pub(crate) fn counts_down(cx: &App) -> bool {
+    let notices = cx.try_global::<Notices>();
+    notices.is_some_and(|notices| notices.countdown.is_some() || notices.is_ending)
 }
 
 // ---- notifications ----------------------------------------------------------
@@ -316,7 +400,9 @@ fn wait_for_click(cx: &mut App) {
             let goes_on = cx.update(|cx| {
                 let is = is_active(cx).unwrap_or_default();
                 let is_opened = is && !std::mem::replace(&mut was, is);
-                if is_opened {
+                // With a window of the app in front, it was that window that
+                // was clicked, and all of them have come along.
+                if is_opened && cx.active_window().is_none() {
                     tray::show(cx);
                 }
                 !is_opened && with(cx, |notices| notices.is_in_front) == Some(false)

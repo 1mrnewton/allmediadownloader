@@ -7,7 +7,7 @@ use allmedia_core::{
     GoesTo, Settings,
     settings::{
         AskQuality, Change, Field, Limit, OnClose, Quality, Slot, ThemeChoice as Theming, Time,
-        WhenDone,
+        WhenAllDone, WhenDone,
     },
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
@@ -741,8 +741,21 @@ impl Desk<'_> {
                 assert!(system.revealed().is_empty());
                 self.remove_all();
             }
+            Row::WhenAllDone => {
+                self.screen.keep(|_| {});
+                let _system = self.screen.notice();
+                pane.keys("tab tab tab tab tab enter down enter");
+                let is_set = |now: &Settings| now.when_all_done != WhenAllDone::Nothing;
+                self.until_set("what follows", is_set);
+                self.screen.download("/last.bin", 2000, JobState::Completed);
+                self.screen.until_the_end_is_asked();
+                self.screen.cancel_the_end();
+                pane.keys("enter up enter");
+                self.until_set("nothing", |now| !is_set(now));
+                self.remove_all();
+            }
             Row::ThenRun => {
-                pane.keys("tab tab tab tab tab");
+                pane.keys("tab tab tab tab tab tab");
                 let note = self.screen.folders.0.data.join("then");
                 let command = match cfg!(windows) {
                     true => format!("cmd /c echo> {}", note.display()),
@@ -851,7 +864,6 @@ impl Desk<'_> {
                 pane.keys("escape");
             }
             Row::Density
-            | Row::WhenAllDone
             | Row::LimitUpload
             | Row::Subtitles
             | Row::TorrentPort
@@ -931,7 +943,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
             (Row::Theme, 6),
-            (Row::SaveTo, 6),
+            (Row::SaveTo, 7),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
             // One browser, and no cookies.
@@ -1014,7 +1026,7 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
         ("'' all done", "Enter the program first."),
     ] {
         let mut pane = desk.open_at(Row::ThenRun);
-        pane.keys("tab tab tab tab tab");
+        pane.keys("tab tab tab tab tab tab");
         pane.write(command);
         pane.keys("tab");
         assert_eq!(desk.until_error(Row::ThenRun), wrong);

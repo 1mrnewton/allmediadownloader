@@ -28,7 +28,7 @@ use crate::{
     format::Day,
     input::{Clip, Submit, TextInput},
     instance::add_each,
-    notices::News,
+    notices::{self, News},
     paths::{self, SaveFolder},
     refused::Refused,
     settings::{PickPath, system_picker},
@@ -923,6 +923,7 @@ impl Render for MainView {
             .children(self.logins.importer.read(cx).dialog())
             .children(self.link_dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
+            .children(notices::dialog(cx))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())
     }

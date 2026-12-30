@@ -8,7 +8,7 @@ use allmedia_tray::TrayState;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Subscription, Window};
 
 use super::MainView;
-use crate::{clipboard::Watcher, tray, ui::Toast};
+use crate::{clipboard::Watcher, notices, tray, ui::Toast};
 
 /// What the view follows of its window.
 pub(super) fn hear(
@@ -50,6 +50,7 @@ impl MainView {
             || self.linking.is_some()
             || self.choosing.is_open()
             || self.asks_for_cookies(cx)
+            || notices::dialog(cx).is_some()
     }
 
     /// The window is about to go, and the app goes on. An open menu, question
@@ -71,6 +72,7 @@ impl MainView {
         let on = window.focused(cx).filter(|_| !is_covered);
         // First, for it still asks the rest of the view.
         self.leave_sheets(cx);
+        notices::leave_window(cx);
         let Self {
             // It goes with the window.
             window: shown_in,

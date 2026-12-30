@@ -263,13 +263,7 @@ impl MainView {
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen());
         let root = Self::takes_files(root, cx);
-        if self.row_menu.is_some()
-            || self.asking.is_some()
-            || self.crashed.is_some()
-            || self.choosing.is_open()
-            || self.asks_for_cookies(cx)
-            || self.linking.is_some()
-        {
+        if self.row_menu.is_some() || self.has_panel(cx) {
             return root;
         }
         let offers = self.offers();

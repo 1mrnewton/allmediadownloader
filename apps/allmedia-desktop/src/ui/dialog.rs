@@ -54,6 +54,8 @@ pub(crate) struct Dialog {
     /// The action deletes files or loses an unfinished download: its button
     /// is red, and Return does not press it unless it has the focus.
     danger: bool,
+    /// Nobody has asked for it: see [`Dialog::open_by_itself`].
+    by_itself: bool,
     option: Option<(SharedString, bool)>,
     /// The panel, which holds the focus of everything in it.
     panel: FocusHandle,
@@ -116,6 +118,7 @@ impl Dialog {
             Self {
                 text,
                 danger,
+                by_itself: false,
                 option: None,
                 panel: cx.focus_handle(),
                 cancel,
@@ -126,6 +129,23 @@ impl Dialog {
         });
         let open = &mut cx.default_global::<OpenDialogs>().0;
         open.insert(here, dialog.downgrade());
+        dialog
+    }
+
+    /// Opens a dialog that comes by itself, while the user may be typing
+    /// something. So the focus goes to Cancel, and Return is no yes: it presses
+    /// the action only when that has the focus. Nothing is lost by it, so the
+    /// button is not red.
+    pub(crate) fn open_by_itself(
+        text: DialogText,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let dialog = Self::open(text, true, window, cx);
+        dialog.update(cx, |dialog, _| {
+            dialog.danger = false;
+            dialog.by_itself = true;
+        });
         dialog
     }
 
@@ -146,6 +166,17 @@ impl Dialog {
     #[cfg(test)]
     pub(crate) fn title(&self) -> &str {
         &self.text.title
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body(&self) -> &str {
+        &self.text.body
+    }
+
+    /// Says something else under the title, such as how much time is left.
+    pub(crate) fn set_body(&mut self, body: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.text.body = body.into();
+        cx.notify();
     }
 
     fn give_back(&mut self, window: &mut Window, cx: &mut App) {
@@ -211,7 +242,8 @@ impl Dialog {
             "enter" => {
                 cx.stop_propagation();
                 // Held down since before the dialog opened, it is no answer.
-                let meant = !self.is_danger() || self.action.is_focused(window);
+                let is_asked_for = !self.is_danger() && !self.by_itself;
+                let meant = is_asked_for || self.action.is_focused(window);
                 if meant && !event.is_held {
                     self.confirm(window, cx);
                 }

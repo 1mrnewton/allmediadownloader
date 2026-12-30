@@ -9,9 +9,10 @@ use std::{
 };
 
 use allmedia_notify::{Awake, Note, Notifier, Shows, Unavailable};
-use gpui::App;
+use gpui::{App, AppContext, Task};
 use tokio::sync::mpsc;
 
+use super::power::{self, End};
 use crate::{APP_ID, APP_NAME, tray};
 
 /// The app, as the notifications name it.
@@ -37,6 +38,10 @@ pub(crate) trait System {
     /// Shows a file in its folder.
     fn reveal(&self, file: &Path, cx: &mut App);
 
+    /// Puts the computer to sleep or shuts it down. The error is what the
+    /// system says.
+    fn end(&self, end: End, cx: &mut App) -> Task<Result<(), String>>;
+
     /// Whether the app is the active one, on a system where that is all that
     /// a click on a notification does.
     fn is_active(&self) -> Option<bool>;
@@ -48,8 +53,10 @@ pub(crate) trait System {
 /// what asks for one can't be called: the compiler sees to that, and no test
 /// has to try it.
 #[cfg(not(test))]
+#[derive(Clone, Copy)]
 pub(super) struct Leave(());
 #[cfg(test)]
+#[derive(Clone, Copy)]
 pub(super) enum Leave {}
 
 impl Leave {
@@ -71,7 +78,7 @@ pub(crate) struct OfSystem {
     notifier: Notifier,
     answer: Arc<Mutex<Answer>>,
     awake: Awake,
-    _leave: Leave,
+    leave: Leave,
 }
 
 impl OfSystem {
@@ -106,7 +113,7 @@ impl OfSystem {
             notifier,
             answer,
             awake: Awake::new(APP),
-            _leave: leave,
+            leave,
         })
     }
 }
@@ -136,6 +143,11 @@ impl System for OfSystem {
         cx.reveal_path(file);
     }
 
+    fn end(&self, end: End, cx: &mut App) -> Task<Result<(), String>> {
+        let leave = self.leave;
+        cx.background_spawn(async move { power::run(end, leave) })
+    }
+
     #[cfg(target_os = "macos")]
     fn is_active(&self) -> Option<bool> {
         let main = objc2::MainThreadMarker::new()?;
@@ -150,6 +162,8 @@ impl System for OfSystem {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
 
     /// No notification can be shown from here, and nothing else of the real
@@ -157,13 +171,15 @@ mod tests {
     /// compile if there could be one.
     #[test]
     fn nobody_can_ask_the_real_system_in_a_test_build() {
-        fn nobody(leave: Leave) -> std::convert::Infallible {
+        fn nobody(leave: Leave) -> Infallible {
             match leave {}
         }
-        fn of_system(system: OfSystem) -> std::convert::Infallible {
-            nobody(system._leave)
+        fn of_system(system: OfSystem) -> Infallible {
+            nobody(system.leave)
         }
-        let _: [fn(OfSystem) -> std::convert::Infallible; 1] = [of_system];
+        let _: fn(OfSystem) -> Infallible = of_system;
+        // The one place that starts a program for it wants a leave, too.
+        let _: fn(End, Leave) -> Result<(), String> = power::run;
         assert!(Leave::of_this_build().is_none());
         assert_eq!(size_of::<Option<Leave>>(), 0, "`Some` needs no room");
     }
