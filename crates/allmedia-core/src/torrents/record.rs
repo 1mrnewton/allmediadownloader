@@ -1,6 +1,6 @@
 //! What is saved with the job of a torrent, in its [`crate::meta::JobMeta`].
 
-use std::time::Duration;
+use std::{collections::HashMap, fs::Metadata, time::Duration};
 
 use allmedia_settings::{RatioLimit, TimeLimit, Values};
 use allmedia_torrent::{
@@ -8,11 +8,12 @@ use allmedia_torrent::{
     peer::Bitfield,
     picker::Priority,
     session,
-    storage::{Owner, Selection},
+    storage::{Note, Owner, Selection},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::facts::{FilePriority, SeedingEnd};
+use crate::saved::{self, FileId};
 
 /// When a torrent stops uploading, instead of what the settings say
 /// ([`crate::Choice::Torrent`]).
@@ -196,10 +197,13 @@ impl Origins {
         self.0[file] = origin;
     }
 
-    pub(crate) fn note_made(&mut self, files: impl IntoIterator<Item = usize>) {
-        for file in files {
-            if self.of(file) == Origin::Unknown {
-                self.set(file, Origin::Made);
+    /// Takes in what was noted while a run went on, and not saved with the
+    /// job if that was cut off. Whether such a file is still there is for the
+    /// [proof](Proof) to say.
+    pub(crate) fn note(&mut self, proofs: &Proofs) {
+        for (file, proof) in proofs {
+            if matches!(self.of(*file), Origin::Unknown | Origin::Made) {
+                self.set(*file, proof.origin());
             }
         }
     }
@@ -242,6 +246,49 @@ impl FromIterator<(usize, Origin)> for Origins {
             origins.set(file, origin);
         }
         origins
+    }
+}
+
+/// Tells a file that the torrent has made from any other that has its place
+/// later. It is saved at once, so it is good after a crash too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Proof {
+    Made(FileId),
+    /// All of it was there, and this is how the torrent has left it.
+    Whole(saved::FileMark),
+}
+
+/// Those that there are, by the number of the file.
+pub(crate) type Proofs = HashMap<usize, Proof>;
+
+impl Proof {
+    pub(crate) fn of(note: Note<'_>) -> Self {
+        match note {
+            Note::Made(found) => Self::Made(FileId::of(found)),
+            Note::Whole(found) => Self::Whole(saved::FileMark::of(found)),
+        }
+    }
+
+    pub(crate) fn origin(self) -> Origin {
+        match self {
+            Self::Made(_) => Origin::Made,
+            Self::Whole(_) => Origin::Whole,
+        }
+    }
+
+    /// Whether this is the file, whatever has been written to it.
+    pub(crate) fn is_of(self, found: &Metadata) -> bool {
+        let id = match self {
+            Self::Made(id) => id,
+            Self::Whole(mark) => mark.id(),
+        };
+        found.is_file() && id.is(FileId::of(found))
+    }
+
+    /// Whether this is the file, complete and as the torrent has left it.
+    pub(crate) fn is_whole(self, found: &Metadata) -> bool {
+        matches!(self, Self::Whole(mark) if mark.is(saved::FileMark::of(found))) && found.is_file()
     }
 }
 
@@ -415,6 +462,26 @@ mod tests {
         assert_eq!(text, "\"w--w-m\"");
         assert_eq!(serde_json::from_str::<Origins>(&text).unwrap(), origins);
         assert!(serde_json::from_str::<Origins>("\"x\"").is_err());
+    }
+
+    #[test]
+    fn what_was_noted_adds_to_what_was_saved() {
+        use Origin::{Found, Made, Unknown, Whole};
+        let here = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+        let (made, whole) = (Note::Made(&here), Note::Whole(&here));
+        let (made, whole) = (Proof::of(made), Proof::of(whole));
+        let mut origins = Origins(vec![Unknown, Made, Whole, Found]);
+        origins.note(&[(0, made), (1, whole), (2, made), (3, whole)].into());
+        assert_eq!(origins.0, [Made, Whole, Whole, Found]);
+
+        assert!(made.is_of(&here) && whole.is_of(&here));
+        assert!(whole.is_whole(&here) && !made.is_whole(&here));
+        let folder = std::fs::metadata(std::env::temp_dir()).unwrap();
+        assert!(!made.is_of(&folder) && !whole.is_whole(&folder));
+        for proof in [made, whole] {
+            let text = serde_json::to_string(&proof).unwrap();
+            assert_eq!(serde_json::from_str::<Proof>(&text).unwrap(), proof);
+        }
     }
 
     #[test]

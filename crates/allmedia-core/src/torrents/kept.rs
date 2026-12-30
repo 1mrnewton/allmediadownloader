@@ -3,10 +3,11 @@
 //!
 //! In the folder `torrents` next to the database are, for each job, its
 //! torrent file (`<job>.torrent`) and what the session had to say about the
-//! pieces on the disk when it was last asked (`<job>.resume`). While it runs
-//! there is also a list of the files that it has made (`<job>.made`): after a
-//! crash nothing else tells them from those of the user. `dht.nodes` is for
-//! all of them.
+//! pieces on the disk when it was last asked (`<job>.resume`). There is also a
+//! list of the files that it has made, with what tells each from any other
+//! that has its place later (`<job>.made`). It grows line by line while the
+//! torrent runs: after a crash nothing else tells those files from the user's.
+//! `dht.nodes` is for all of them.
 //!
 //! A core without a database keeps it in memory.
 
@@ -22,6 +23,8 @@ use std::{
 use allmedia_store::JobId;
 use allmedia_torrent::Metainfo;
 use tracing::warn;
+
+use super::record::{Proof, Proofs};
 
 const FOLDER: &str = "torrents";
 const METAINFO: &str = "torrent";
@@ -68,29 +71,26 @@ impl Kept {
         self.write(file(id, RESUME), state).await;
     }
 
-    /// Adds a file of the torrent to those that it has made. Waits for the
-    /// disk.
-    pub(crate) fn note_made(&self, id: JobId, made: usize) {
-        if let Err(e) = self
-            .0
-            .append(&file(id, MADE), format!("{made}\n").as_bytes())
-        {
-            warn!(%id, "couldn't save that file {made} of the torrent was made: {e}");
+    /// Adds what was noted about a file that the torrent has made. Waits for
+    /// the disk.
+    pub(crate) fn note(&self, id: JobId, at: usize, proof: Proof) {
+        if let Err(e) = self.0.append(&file(id, MADE), line(at, proof).as_bytes()) {
+            warn!(%id, "couldn't save that file {at} of the torrent is its own: {e}");
         }
     }
 
-    pub(crate) async fn made(&self, id: JobId) -> Vec<usize> {
+    pub(crate) async fn proofs(&self, id: JobId) -> Proofs {
         let bytes = self.read(file(id, MADE)).await.unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
-        // One that was cut off has no end.
-        let lines = text.split_inclusive('\n');
-        let lines = lines.filter_map(|line| line.strip_suffix('\n'));
-        lines.filter_map(|line| line.parse().ok()).collect()
+        // The last one about a file counts, and one that was cut off is none.
+        let proofs = text.lines().map(serde_json::from_str::<(usize, Proof)>);
+        proofs.filter_map(Result::ok).collect()
     }
 
-    /// The files are saved with the job now.
-    pub(crate) async fn forget_made(&self, id: JobId) {
-        self.with(move |place| place.remove(&file(id, MADE))).await;
+    /// In place of all that were noted until now.
+    pub(crate) async fn keep_proofs(&self, id: JobId, proofs: &Proofs) {
+        let lines: String = proofs.iter().map(|(at, proof)| line(*at, *proof)).collect();
+        self.write(file(id, MADE), lines.into()).await;
     }
 
     pub(crate) async fn dht(&self) -> Option<Vec<u8>> {
@@ -141,6 +141,13 @@ impl Kept {
 
 fn file(id: JobId, kind: &str) -> String {
     format!("{id}.{kind}")
+}
+
+/// Begins with an end, for the one before may have been cut off.
+fn line(at: usize, proof: Proof) -> String {
+    // Numbers and names of its own can always be written.
+    let proof = serde_json::to_string(&(at, proof)).unwrap_or_default();
+    format!("\n{proof}\n")
 }
 
 impl Place {
@@ -239,6 +246,8 @@ fn remove_quietly(path: &Path) {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use allmedia_torrent::storage::Note;
+
     use super::*;
     use crate::torrents::test_dir::TestDir;
 
@@ -267,21 +276,27 @@ mod tests {
     #[tokio::test]
     async fn the_files_that_a_torrent_has_made_are_listed_one_by_one() {
         let dir = TestDir::new("made");
+        let here = fs::metadata(&*dir).unwrap();
+        let made = Proof::of(Note::Made(&here));
+        let whole = Proof::of(Note::Whole(&here));
+        let both = Proofs::from([(12, whole), (0, made)]);
         for kept in [Kept::new(Some(&dir.join("jobs.sqlite3"))), Kept::new(None)] {
             let id = JobId::new();
-            assert!(kept.made(id).await.is_empty());
-            kept.note_made(id, 12);
-            kept.note_made(id, 0);
+            assert!(kept.proofs(id).await.is_empty());
+            kept.note(id, 12, made);
+            kept.note(id, 0, made);
+            kept.note(id, 12, whole);
             kept.tidy(HashSet::from([id])).await;
-            assert_eq!(kept.made(id).await, [12, 0]);
-            // The app was cut off in the middle of a number.
-            kept.0.append(&file(id, MADE), b"34").unwrap();
-            assert_eq!(kept.made(id).await, [12, 0]);
-            kept.forget_made(id).await;
-            assert!(kept.made(id).await.is_empty());
-            kept.note_made(id, 1);
+            assert_eq!(kept.proofs(id).await, both);
+            // The app was cut off in the middle of a line.
+            kept.0.append(&file(id, MADE), b"\n[34,{\"ma").unwrap();
+            assert_eq!(kept.proofs(id).await, both);
+            kept.note(id, 3, made);
+            assert_eq!(kept.proofs(id).await.len(), 3);
+            kept.keep_proofs(id, &both).await;
+            assert_eq!(kept.proofs(id).await, both);
             kept.forget(id).await;
-            assert!(kept.made(id).await.is_empty());
+            assert!(kept.proofs(id).await.is_empty());
         }
     }
 

@@ -40,7 +40,7 @@ use super::{
     failures,
     hub::Hub,
     place::{self, Mending, Past, Place},
-    record::{Marks, Numbers, OnDisk, Origin, Origins},
+    record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs},
 };
 use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
 
@@ -134,8 +134,8 @@ pub(crate) struct Plan {
     pub(crate) upload_slots: usize,
     /// Its place, if it has one.
     pub(crate) root: Option<PathBuf>,
-    /// What is known about the files in there, without those that a run has
-    /// made that was cut off.
+    /// What is known about the files in there, without what a run has noted
+    /// that was cut off.
     pub(crate) origins: Origins,
     /// Such a run was the last.
     pub(crate) was_cut_off: bool,
@@ -344,11 +344,9 @@ impl TorrentTask {
             Some(Go::Wait) => return Err(Before::Waits),
             Some(Go::Stop) | None => return Err(STOPPED),
         };
-        let (root, resume, mut origins) = self.place(&metainfo, &plan).await?;
+        let (root, resume, mut past) = self.place(&metainfo, &plan).await?;
         if !self.only_seeds {
-            origins = self
-                .settle(&metainfo, &plan, &root, &resume, origins)
-                .await?;
+            past = self.settle(&metainfo, &plan, &root, past).await?;
         }
         let mut files = Files {
             root: root.clone(),
@@ -356,9 +354,7 @@ impl TorrentTask {
             storage: None,
         };
         self.files = Some(files.clone());
-        let storage = self
-            .storage(&metainfo, &plan, root, &resume, &origins)
-            .await?;
+        let storage = self.storage(&metainfo, &plan, root, past).await?;
         files.storage = Some(storage.clone());
         self.files = Some(files);
 
@@ -445,13 +441,13 @@ impl TorrentTask {
         }
     }
 
-    /// The folder for the files, and what is known about the pieces and the
-    /// files that are in it.
+    /// The folder for the files, what the session has saved about them, and
+    /// what else is known.
     async fn place(
         &mut self,
         metainfo: &Arc<Metainfo>,
         plan: &Plan,
-    ) -> Result<(PathBuf, Vec<u8>, Origins), Before> {
+    ) -> Result<(PathBuf, Vec<u8>, Past), Before> {
         if let Some(root) = &plan.root {
             if plan.has_begun && !root.exists() {
                 return Err(match self.only_seeds {
@@ -459,10 +455,12 @@ impl TorrentTask {
                     false => failures::folder_missing(root).into(),
                 });
             }
+            let proofs = self.hub.kept.proofs(self.id).await;
             let mut origins = plan.origins.clone();
-            origins.note_made(self.hub.kept.made(self.id).await);
+            origins.note(&proofs);
             let resume = self.hub.kept.resume(self.id).await;
-            return Ok((root.clone(), resume, origins));
+            let past = past(plan, self.info_hash, &resume, origins, proofs);
+            return Ok((root.clone(), resume, past));
         }
         let mut folder = plan.search.folder.clone();
         let mut others = plan.search.others.clone();
@@ -476,7 +474,11 @@ impl TorrentTask {
             let (root, resume) = (place.root.clone(), place.resume.clone());
             let origins = place.origins(&plan.marks);
             match self.ask(|reply| Step::Placed(place, reply)).await {
-                Some(Taken::No) => return Ok((root, resume, origins)),
+                Some(Taken::No) => {
+                    let proofs = Proofs::new();
+                    let past = past(plan, self.info_hash, &resume, origins, proofs);
+                    return Ok((root, resume, past));
+                }
                 Some(Taken::Again(search)) => Search { folder, others } = search,
                 Some(Taken::Stop) | None => return Err(STOPPED),
             }
@@ -491,25 +493,28 @@ impl TorrentTask {
         metainfo: &Arc<Metainfo>,
         plan: &Plan,
         root: &Path,
-        resume: &[u8],
-        origins: Origins,
-    ) -> Result<Origins, Before> {
+        past: Past,
+    ) -> Result<Past, Before> {
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let (root, shared) = (root.to_owned(), self.shared.clone());
-        let past = past(plan, metainfo.info_hash(), resume, origins);
         let mending = plan.mending;
         let settled = blocking(move || {
             let info = metainfo.info();
             let all: Vec<usize> = (0..info.files().len()).collect();
-            place::settle(&root, info, &marks, &all, &past, mending, &shared.cancel)
+            let settled = place::settle(&root, info, &marks, &all, &past, mending, &shared.cancel)?;
+            Ok::<_, Failure>(Past {
+                origins: settled.origins.into_iter().collect(),
+                proofs: settled.proofs,
+                ..past
+            })
         });
-        let origins: Origins = settled.await??.into_iter().collect();
+        let past = settled.await??;
         let noted = self
-            .ask(|reply| Step::Origins(origins.clone(), reply))
+            .ask(|reply| Step::Origins(past.origins.clone(), reply))
             .await;
         noted.ok_or(STOPPED)?;
-        self.hub.kept.forget_made(self.id).await;
-        Ok(origins)
+        self.hub.kept.keep_proofs(self.id, &past.proofs).await;
+        Ok(past)
     }
 
     /// Opens the files, without making any but those that get bytes out of
@@ -520,25 +525,29 @@ impl TorrentTask {
         metainfo: &Arc<Metainfo>,
         plan: &Plan,
         root: PathBuf,
-        resume: &[u8],
-        origins: &Origins,
+        past: Past,
     ) -> Result<Arc<DiskStorage>, Before> {
         let (id, generation) = (self.id, self.generation);
         let (kept, itx) = (self.hub.kept.clone(), self.itx.clone());
-        let owners = Owners::new(origins.owners(), move |file, note| {
-            if !matches!(note, Note::Made(_)) {
+        let proofs = past.proofs.clone();
+        let owners = Owners::new(past.origins.owners(), move |file, note| {
+            let proof = Proof::of(note);
+            if proofs.get(&file) == Some(&proof) {
                 return;
             }
             // First of all what outlives a crash.
-            kept.note_made(id, file);
+            kept.note(id, file, proof);
+            let step = match note {
+                Note::Made(_) => Step::Made(file),
+                Note::Whole(_) => Step::Whole(vec![file]),
+            };
             let _ = itx.send(Internal::Torrent(Event::Run {
                 id,
                 generation,
-                step: Step::Made(file),
+                step,
             }));
         });
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
-        let past = past(plan, metainfo.info_hash(), resume, origins.clone());
         let (only_seeds, shared) = (self.only_seeds, self.shared.clone());
         blocking(move || {
             let info = metainfo.info();
@@ -689,9 +698,10 @@ impl TorrentTask {
 
 /// What the files were like when nobody had looked yet. `resume` is what the
 /// session has saved, or the storage before there was a session.
-fn past(plan: &Plan, info_hash: InfoHash, resume: &[u8], origins: Origins) -> Past {
+fn past(plan: &Plan, info_hash: InfoHash, resume: &[u8], origins: Origins, proofs: Proofs) -> Past {
     Past {
         origins,
+        proofs,
         saved: storage_state(resume, info_hash).unwrap_or(resume.to_vec()),
         is_last: !plan.was_cut_off,
     }

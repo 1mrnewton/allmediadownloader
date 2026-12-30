@@ -388,7 +388,7 @@ impl Actor {
         };
         self.order.retain(|j| *j != id);
         if entry.meta.torrent.is_some() {
-            self.purge_torrent(&entry, delete_files).await;
+            removed.left = self.purge_torrent(&entry, delete_files).await;
         } else if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;

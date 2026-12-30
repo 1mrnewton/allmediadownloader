@@ -122,6 +122,16 @@ pub(crate) fn theirs_changed(path: &Path) -> Failure {
     failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
 }
 
+/// Another file is at the place of one that was complete.
+pub(crate) fn replaced(path: &Path) -> Failure {
+    let words = format!(
+        "{} isn't the file that was downloaded any more, so nothing is written to it; move it away \
+         or leave this file out",
+        path.display()
+    );
+    failure(FailureKind::Other, TorrentProblem::DataDamaged, words)
+}
+
 pub(crate) fn is_damage(failure: &Failure) -> bool {
     failure.facts.torrent == Some(TorrentProblem::DataDamaged)
 }

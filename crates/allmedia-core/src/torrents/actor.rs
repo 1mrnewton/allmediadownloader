@@ -634,18 +634,23 @@ impl Actor {
         let ending = self.torrents.ending.clone();
         tokio::spawn(async move {
             let saved = kept.resume(id).await;
+            let proofs = kept.proofs(id).await;
+            let mut origins = look.origins;
+            origins.note(&proofs);
             let looked = tokio::task::spawn_blocking(move || {
                 let info = look.metainfo.info();
                 let saved = storage_state(&saved, info.info_hash()).unwrap_or_default();
                 let have = place::pieces(&look.root, info, &saved);
                 let past = Past {
-                    origins: look.origins,
+                    origins,
+                    proofs,
                     saved,
                     is_last: !look.is_open,
                 };
                 let (root, marks, files) = (&look.root, &look.marks, &look.files);
                 let refused = Mending::Refused;
-                let origins = place::settle(root, info, marks, files, &past, refused, &ending)?;
+                let settled = place::settle(root, info, marks, files, &past, refused, &ending)?;
+                let origins = settled.origins;
                 Ok(Looked { origins, have })
             });
             let looked = looked.await.unwrap_or_else(|_| Err(failures::stopped()));
@@ -1364,10 +1369,13 @@ impl Actor {
     }
 
     /// The part of [`Actor::purge`] that is about the files of a torrent.
-    pub(super) async fn purge_torrent(&mut self, entry: &Entry, delete_files: bool) {
-        let (id, Some(torrent)) = (entry.rec.id, &entry.meta.torrent) else {
-            return;
-        };
+    /// Gives one that was to be deleted and was left.
+    pub(super) async fn purge_torrent(
+        &mut self,
+        entry: &Entry,
+        delete_files: bool,
+    ) -> Option<PathBuf> {
+        let (id, torrent) = (entry.rec.id, entry.meta.torrent.as_ref()?);
         if let Some(live) = self.torrents.live.remove(&id) {
             live.stop();
         }
@@ -1381,26 +1389,40 @@ impl Actor {
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
         let ending = self.torrents.ending.clone();
         let removal = tokio::spawn(async move {
+            let mut left = None;
             if let Some(info_hash) = info_hash {
                 hub.forget(info_hash).await;
             }
             if let (Some(root), Some(known)) = (root, known) {
                 let state = hub.kept.resume(id).await;
-                origins.note_made(hub.kept.made(id).await);
+                let proofs = hub.kept.proofs(id).await;
+                origins.note(&proofs);
+                let past = Past {
+                    origins,
+                    proofs,
+                    saved: storage_state(&state, known.info_hash()).unwrap_or_default(),
+                    is_last: !is_open,
+                };
                 let removal = place::Removal {
-                    saved: storage_state(&state, known.info_hash()).filter(|_| !is_open),
                     info: known.info().clone(),
                     root,
-                    origins,
+                    past,
                     is_apart,
                     all: delete_files,
                 };
-                let _ = tokio::task::spawn_blocking(move || removal.run(&ending)).await;
+                let run = tokio::task::spawn_blocking(move || removal.run(&ending));
+                left = run.await.ok().flatten();
             }
             hub.kept.forget(id).await;
+            left
         });
         // It goes on by itself if it takes longer.
-        let _ = tokio::time::timeout(REMOVAL, removal).await;
+        let removal = tokio::time::timeout(REMOVAL, removal).await;
+        let left = removal.ok().and_then(Result::ok).flatten();
+        if let Some(left) = &left {
+            info!(%id, "{} is not as the torrent has left it: it stays", left.display());
+        }
+        left
     }
 
     /// Tells all torrents to stop.

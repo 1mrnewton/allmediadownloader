@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, Metadata},
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -12,13 +12,13 @@ use std::{
 use allmedia_torrent::{
     Info, InfoHash,
     peer::{Bitfield, Block},
-    storage::{DiskStorage, Error, Layout, Owner, Owners, Selection, Storage},
+    storage::{DiskStorage, Error, Layout, Note, Owner, Owners, Selection, Storage},
 };
 use tracing::warn;
 
 use super::{
     failures,
-    record::{Marks, OnDisk, Origin, Origins},
+    record::{Marks, OnDisk, Origin, Origins, Proof, Proofs},
 };
 use crate::Failure;
 
@@ -186,10 +186,93 @@ const LONGEST_PIECE: u64 = 64 << 20;
 #[derive(Debug, Clone)]
 pub(crate) struct Past {
     pub(crate) origins: Origins,
+    pub(crate) proofs: Proofs,
     /// The state of the storage when it was last saved.
     pub(crate) saved: Vec<u8>,
     /// Nothing was written since then. Not so if the app was cut off.
     pub(crate) is_last: bool,
+}
+
+/// Compares what is at the places of the files with what is known about them.
+struct Sight<'a> {
+    storage: &'a DiskStorage,
+    info: &'a Info,
+    past: &'a Past,
+    /// The files that are not as they were in the saved state. `None` if there
+    /// is none.
+    changed: Option<HashSet<usize>>,
+    /// Ends the reading of files.
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Sight<'a> {
+    fn new(
+        storage: &'a DiskStorage,
+        info: &'a Info,
+        past: &'a Past,
+        cancel: &'a AtomicBool,
+    ) -> Result<Self, Error> {
+        let changed = storage.changed_since(&past.saved)?;
+        Ok(Self {
+            storage,
+            info,
+            past,
+            changed: changed.map(|files| files.into_iter().collect()),
+            cancel,
+        })
+    }
+
+    /// Whether a file is as it was in the saved state.
+    fn is_as_saved(&self, file: usize) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|changed| !changed.contains(&file))
+    }
+
+    /// Whether `found` is known to be another file than the one that the
+    /// torrent has made.
+    fn is_other(&self, file: usize, found: &Metadata) -> bool {
+        let proof = self.past.proofs.get(&file);
+        proof.is_some_and(|proof| !proof.is_of(found))
+    }
+
+    /// Whether `found` is a file that the torrent has made and not finished,
+    /// with nothing in it from anybody else, as far as that can be told.
+    fn is_unfinished(&self, file: usize, found: &Metadata) -> Result<bool, Error> {
+        let Past { saved, is_last, .. } = self.past;
+        if !self.past.proofs.contains_key(&file) {
+            return Ok(*is_last && self.is_as_saved(file));
+        }
+        if self.is_other(file, found) {
+            return Ok(false);
+        }
+        if *is_last && self.changed.is_some() {
+            return Ok(self.is_as_saved(file) || self.storage.still_has(saved, file, self.cancel)?);
+        }
+        // The torrent has written to it since, so not all can be compared.
+        self.storage.has_some_of(saved, file, self.cancel)
+    }
+
+    /// Whether `found`, at `path`, is a file that the torrent has finished,
+    /// and as it was then. Its time may be another.
+    fn is_whole(&self, file: usize, found: &Metadata, path: &Path) -> Result<bool, Failure> {
+        if self.is_other(file, found) {
+            return Ok(false);
+        }
+        let proof = self.past.proofs.get(&file);
+        if self.is_as_saved(file) || proof.is_some_and(|proof| proof.is_whole(found)) {
+            return Ok(true);
+        }
+        Ok(proof.is_some() && (self.is_right(file, path)? || self.still_has(file)?))
+    }
+
+    fn still_has(&self, file: usize) -> Result<bool, Failure> {
+        let still_has = (self.storage).still_has(&self.past.saved, file, self.cancel);
+        still_has.map_err(|e| failures::of_storage(&e))
+    }
+
+    fn is_right(&self, file: usize, path: &Path) -> Result<bool, Failure> {
+        is_right(path, file, self.info, self.storage, self.cancel)
+    }
 }
 
 /// What becomes of a file that the torrent has downloaded, and that somebody
@@ -203,6 +286,14 @@ pub(crate) enum Mending {
     Asks,
     /// The user has chosen other files, and that does not go together.
     Refused,
+}
+
+/// What there is at the places of some files.
+#[derive(Debug, Default)]
+pub(crate) struct Settled {
+    pub(crate) origins: Vec<(usize, Origin)>,
+    /// Of those that are the torrent's.
+    pub(crate) proofs: Proofs,
 }
 
 /// Looks at the places of some files before the torrent writes there, and
@@ -220,22 +311,15 @@ pub(crate) fn settle(
     past: &Past,
     mending: Mending,
     cancel: &AtomicBool,
-) -> Result<Vec<(usize, Origin)>, Failure> {
+) -> Result<Settled, Failure> {
     let of_storage = |e: Error| failures::of_storage(&e);
     let storage = DiskStorage::open(root, info, Selection::only([])).map_err(of_storage)?;
-    let changed = storage.changed_since(&past.saved).map_err(of_storage)?;
-    let is_known = changed.is_some();
-    let changed: HashSet<usize> = changed.unwrap_or_default().into_iter().collect();
-    let still_has = |file| {
-        storage
-            .still_has(&past.saved, file, cancel)
-            .map_err(of_storage)
-    };
-    let mut settled = Vec::with_capacity(files.len());
+    let sight = Sight::new(&storage, info, past, cancel).map_err(of_storage)?;
+    let mut settled = Settled::default();
     let mut damaged = Vec::new();
     for &file in files {
         let Some(path) = info.safe_path(file) else {
-            settled.push((file, Origin::Unknown));
+            settled.origins.push((file, Origin::Unknown));
             continue;
         };
         let path = root.join(path);
@@ -249,34 +333,41 @@ pub(crate) fn settle(
                 return Err(Failure::disk((&e).into(), words));
             }
         };
-        let is_right = || is_right(&path, file, info, &storage, cancel);
-        let now = match (was, found) {
-            // Whatever comes there now is not what was there.
-            (_, None) => Origin::Unknown,
-            (Origin::Unknown, _) if !is_wanted => Origin::Unknown,
-            (Origin::Whole | Origin::Found, _) if is_known && !changed.contains(&file) => was,
-            // It can be the same all the same, with another time.
-            (Origin::Whole | Origin::Found, Some(found))
-                if found.is_file() && (is_right()? || still_has(file)?) =>
-            {
+        // Whatever comes there now is not what was there.
+        let Some(found) = found.filter(|_| was != Origin::Unknown || is_wanted) else {
+            settled.origins.push((file, Origin::Unknown));
+            continue;
+        };
+        let is_other = sight.is_other(file, &found);
+        let mut proof = past.proofs.get(&file).copied();
+        let now = match was {
+            Origin::Whole if sight.is_whole(file, &found, &path)? => {
+                proof = Some(Proof::of(Note::Whole(&found)));
                 was
             }
-            (Origin::Whole | Origin::Found, _) if !is_wanted => Origin::Unknown,
-            (Origin::Found, _) => return Err(failures::theirs_changed(&path)),
-            (Origin::Whole, _) => {
+            Origin::Made if sight.is_unfinished(file, &found).map_err(of_storage)? => {
+                proof = proof.or(Some(Proof::of(Note::Made(&found))));
+                was
+            }
+            Origin::Found if sight.is_as_saved(file) => was,
+            // Somebody has it from elsewhere.
+            _ if found.is_file() && sight.is_right(file, &path)? => Origin::Found,
+            Origin::Found if sight.still_has(file)? => was,
+            _ if !is_wanted => Origin::Unknown,
+            Origin::Found => return Err(failures::theirs_changed(&path)),
+            Origin::Whole if is_other => return Err(failures::replaced(&path)),
+            Origin::Whole => {
                 if mending != Mending::Agreed {
                     damaged.push(path);
                 }
                 was
             }
-            (Origin::Made, _) if !past.is_last || !is_known || !changed.contains(&file) => was,
-            // Somebody has it from elsewhere.
-            (_, Some(found)) if found.is_file() && is_right()? => Origin::Found,
-            (Origin::Made, _) if still_has(file)? => was,
-            _ if !is_wanted => Origin::Unknown,
-            _ => return Err(failures::in_the_way(&path)),
+            Origin::Made | Origin::Unknown => return Err(failures::in_the_way(&path)),
         };
-        settled.push((file, now));
+        settled.origins.push((file, now));
+        if let Some(proof) = proof.filter(|_| matches!(now, Origin::Made | Origin::Whole)) {
+            settled.proofs.insert(file, proof);
+        }
     }
     match (damaged.first(), mending) {
         (None, _) => Ok(settled),
@@ -368,13 +459,10 @@ pub(crate) fn on_disk(root: &Path, info: &Info, have: Option<&Bitfield>) -> OnDi
 pub(crate) struct Removal {
     pub(crate) root: PathBuf,
     pub(crate) info: Info,
-    pub(crate) origins: Origins,
+    pub(crate) past: Past,
     pub(crate) is_apart: bool,
     /// The user wants the files deleted.
     pub(crate) all: bool,
-    /// The state of the storage at the end of the last run. `None`: nobody
-    /// knows what has become of the files since.
-    pub(crate) saved: Option<Vec<u8>>,
 }
 
 impl Removal {
@@ -383,50 +471,37 @@ impl Removal {
     /// bytes of their neighbours. Then the folders that are empty.
     ///
     /// What somebody else has put there stays, and so do the folders it is
-    /// in, also if it has taken the place of an unfinished file. And unless
-    /// all is to go, so does every file that was complete once, and every
-    /// other that is not just as the torrent has left it.
+    /// in, also if it has taken the place of a file of the torrent's or was
+    /// written into one. And unless all is to go, so does every file that was
+    /// complete once, and every other that is not just as the torrent has left
+    /// it. If all was to go, the first that stays is the result.
     ///
     /// `cancel` ends the reading of files. Those that nothing can be told
     /// about then stay.
-    pub(crate) fn run(self, cancel: &AtomicBool) {
+    pub(crate) fn run(self, cancel: &AtomicBool) -> Option<PathBuf> {
         let Self { root, info, .. } = &self;
         // With no file selected it takes nothing out of the side file.
         let storage = DiskStorage::open(root, info, Selection::only([])).ok();
         let side_file = storage.as_ref().and_then(DiskStorage::side_file);
         let mut useless: Vec<PathBuf> = side_file.into_iter().collect();
-        let in_part = match (&storage, &self.saved) {
-            (Some(storage), Some(saved)) if !self.all => storage.left_in_part(saved),
-            _ => Ok(Vec::new()),
-        };
-        let in_part = in_part.unwrap_or_else(|e| {
-            warn!("couldn't find out which files of a torrent are unfinished: {e}");
+        let own = storage.as_ref().map(|storage| self.own(storage, cancel));
+        let own = own.unwrap_or_else(|| Ok(Vec::new())).unwrap_or_else(|e| {
+            warn!("couldn't find out which files are those of the torrent: {e}");
             Vec::new()
         });
-        let changed = match (&storage, &self.saved) {
-            (Some(storage), Some(saved)) if self.all => storage.changed_since(saved),
-            _ => Ok(None),
-        };
-        // Then the files stay that nobody can tell anything about.
-        let changed = changed.map(Option::unwrap_or_default).unwrap_or_else(|e| {
-            warn!("couldn't find out which files of a torrent have changed: {e}");
-            (0..info.files().len()).collect()
-        });
-        let is_left = |file: usize| {
-            let (Some(storage), Some(saved)) = (&storage, &self.saved) else {
-                return true;
-            };
-            !changed.contains(&file) || storage.still_has(saved, file, cancel).unwrap_or(false)
-        };
+        let mut left = None;
         for file in 0..info.files().len() {
-            let is_useless = match self.origins.of(file) {
-                Origin::Made if self.all => is_left(file),
-                Origin::Made => in_part.contains(&file),
-                Origin::Whole => self.all,
-                Origin::Found | Origin::Unknown => false,
+            let Some(path) = info.safe_path(file).map(|path| root.join(path)) else {
+                continue;
             };
-            if is_useless && let Some(path) = info.safe_path(file) {
-                useless.push(root.join(path));
+            if own.contains(&file) {
+                useless.push(path);
+            } else if self.all
+                && left.is_none()
+                && self.past.origins.of(file) != Origin::Unknown
+                && exists(&path)
+            {
+                left = Some(path);
             }
         }
         let mut folders = Vec::new();
@@ -446,6 +521,30 @@ impl Removal {
             // One that is not empty stays.
             let _ = fs::remove_dir(folder);
         }
+        left
+    }
+
+    /// The files to delete, but for the side file.
+    fn own(&self, storage: &DiskStorage, cancel: &AtomicBool) -> Result<Vec<usize>, Error> {
+        let sight = Sight::new(storage, &self.info, &self.past, cancel)?;
+        let in_part = match self.past.is_last && !self.all {
+            true => storage.left_in_part(&self.past.saved)?,
+            false => Vec::new(),
+        };
+        let is_own = |file: &usize| {
+            let path = self.info.safe_path(*file).map(|path| self.root.join(path));
+            let found = path.and_then(|path| Some((fs::symlink_metadata(&path).ok()?, path)));
+            let Some((found, path)) = found else {
+                return false;
+            };
+            match self.past.origins.of(*file) {
+                Origin::Made if self.all => sight.is_unfinished(*file, &found).unwrap_or(false),
+                Origin::Made => in_part.contains(file) && !sight.is_other(*file, &found),
+                Origin::Whole if self.all => sight.is_whole(*file, &found, &path).unwrap_or(false),
+                Origin::Whole | Origin::Found | Origin::Unknown => false,
+            }
+        };
+        Ok((0..self.info.files().len()).filter(is_own).collect())
     }
 }
 
@@ -472,3 +571,7 @@ pub(crate) fn are_gone(root: &Path, info: &Info, marks: &Marks) -> bool {
     let mut paths = marks.wanted().filter_map(|file| info.safe_path(file));
     !paths.any(|path| exists(&root.join(path)))
 }
+
+#[cfg(test)]
+#[path = "place_tests.rs"]
+mod tests;
