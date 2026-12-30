@@ -6,6 +6,7 @@ mod scan;
 mod sink;
 mod srt;
 mod webvtt;
+mod write;
 
 pub use error::{At, Error, ErrorKind, Place};
 pub use model::{Cue, Span, Style, Text, Track};
