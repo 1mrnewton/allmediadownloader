@@ -20,7 +20,7 @@ use crate::cookies::tests::{SECRET, VALID, cookies_txt};
 const FILM: &str = "what is in the film";
 
 /// A server with one file, for whoever sends the right cookie. All others get
-/// a 401.
+/// a 401, or what it was started with.
 struct Members {
     base: String,
     /// The requests, and whether each had a cookie.
@@ -29,6 +29,10 @@ struct Members {
 
 impl Members {
     fn start(cookie: String) -> Self {
+        Self::refusing(cookie, "401 Unauthorized")
+    }
+
+    fn refusing(cookie: String, status: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::<Mutex<Vec<bool>>>::default();
@@ -37,7 +41,7 @@ impl Members {
         thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 let (cookie, log) = (cookie.clone(), log.clone());
-                thread::spawn(move || answer(socket, &cookie, &log));
+                thread::spawn(move || answer(socket, &cookie, status, &log));
             }
         });
         Self { base, requests }
@@ -48,7 +52,7 @@ impl Members {
     }
 }
 
-fn answer(mut socket: TcpStream, cookie: &str, log: &Mutex<Vec<bool>>) {
+fn answer(mut socket: TcpStream, cookie: &str, refusal: &str, log: &Mutex<Vec<bool>>) {
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -62,7 +66,7 @@ fn answer(mut socket: TcpStream, cookie: &str, log: &Mutex<Vec<bool>>) {
     log.lock().unwrap().push(has_some);
     let (status, body) = match request.contains(cookie) {
         true => ("200 OK", FILM),
-        false => ("401 Unauthorized", "sign in"),
+        false => (refusal, "sign in"),
     };
     let _ = write!(
         socket,
@@ -305,6 +309,48 @@ fn a_private_post_offers_the_import_in_its_menu_too(cx: &mut TestAppContext) {
         let row = view.list.get(id).unwrap();
         row.needs_login() && !row.has_new_login(&view.surroundings())
     });
+}
+
+/// A 403 can mean anything. The row says that the login was sent, and leaves
+/// the import to its menu.
+#[gpui::test]
+fn a_403_with_a_saved_login_does_not_say_that_it_is_dead(cx: &mut TestAppContext) {
+    let members = Members::refusing(format!("=right-{SECRET}"), "403 Forbidden");
+    let mut screen = open("login-403", cx);
+    let link = format!("{}/film.bin", members.base);
+    let core = screen.read(|view| view.core.clone());
+    let id = wait_for(core.add(AddRequest::new(link)), PATIENCE)
+        .unwrap()
+        .unwrap();
+    screen.until_failed(
+        id,
+        "127.0.0.1 refused the download (403). The link may have expired or need a login.",
+    );
+    assert!(!screen.offers_import(id));
+
+    let import = |screen: &mut Screen, value: &str| {
+        let cookies = file(&screen.data(), &format!("{value}.txt"), value);
+        screen.picks(cookies);
+        screen.press("row film.bin", MouseButton::Right);
+        screen.click("item Import cookies…");
+        screen.until_asked();
+        screen.keys("enter");
+        screen.until_it_says("Cookies for 127.0.0.1 imported.");
+    };
+    import(&mut screen, "ended");
+    screen.click("retry film.bin");
+    let sentence = "127.0.0.1 refused the download (403), with your saved login too. Retry, or \
+                    import new cookies.";
+    screen.until_failed(id, sentence);
+    assert!(!screen.offers_import(id));
+
+    import(&mut screen, "right");
+    screen.until_failed(
+        id,
+        "There are cookies for this site now. Retry to use them.",
+    );
+    screen.click("retry film.bin");
+    screen.until_state(id, "Done");
 }
 
 /// A file that is of no use says so in the window it was picked in.

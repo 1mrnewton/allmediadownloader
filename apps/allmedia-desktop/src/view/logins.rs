@@ -65,6 +65,12 @@ impl Row {
         self.state() == State::Failed && failures::needs_login(details.failure, &details.facts)
     }
 
+    /// The same, or it was refused with the saved login.
+    pub(super) fn is_about_login(&self) -> bool {
+        let details = &self.job.details;
+        self.state() == State::Failed && failures::is_about_login(details.failure, &details.facts)
+    }
+
     /// The same, or it may be so: the server only said no.
     fn may_need_login(&self) -> bool {
         let details = &self.job.details;
@@ -80,10 +86,10 @@ impl Row {
         )
     }
 
-    /// Whether it needs a login and there is one that it was not tried with.
+    /// Whether a login could help and there is one that it was not tried with.
     pub(super) fn has_new_login(&self, around: &Surroundings) -> bool {
         let got_some = self.job.details.facts.cookies_sent;
-        self.needs_login()
+        self.is_about_login()
             && around
                 .logins
                 .has_new(self.job.id, &self.wants_cookies_of(), got_some)
