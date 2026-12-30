@@ -1,8 +1,9 @@
 # Packaging
 
 What turns a release build into something people can install. macOS is built
-and tried. The packages for Linux are built, and not tried there yet. The
-installer for Windows is written, and not built yet.
+and tried. The packages for Linux are made with stand-ins for the programs, and
+not tried there yet. The installer for Windows is written and checked as text,
+and not built yet.
 
 | File | What it is |
 |---|---|
@@ -248,8 +249,10 @@ What it needs and leaves out is written at its top.
 
 ## Windows
 
-[`windows/README.md`](windows/README.md) has what the installer does, what was
-checked of it on a Mac, and the steps to make and try it on Windows.
+`windows/package.ps1` makes an `.msi` for the user who starts it, with the app,
+the native host, the extension, and the links and files as above. It needs
+Windows. [`windows/README.md`](windows/README.md) has what the installer does,
+what was checked of it on a Mac, and the steps to make and try it on Windows.
 
 ## Linux
 
@@ -486,7 +489,7 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
    ```
 
 10. The manifest for Firefox: load the extension there, and it finds the app
-   without `install`. Firefox as a Snap or a Flatpak may not be allowed to.
+    without `install`. Firefox as a Snap or a Flatpak may not be allowed to.
 
 11. Take it off again. `dpkg -L allmediadownloader` must know nothing any more,
     and the downloads and the data folder must still be there:

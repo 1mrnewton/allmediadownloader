@@ -12,7 +12,7 @@ The sources of an `.msi` and the script that makes it.
 | `package.ps1` | Builds the programs and makes the `.msi` |
 | `allmedia.wxs` | What the installer does |
 | `extension.wxs` | The folder of the browser extension in it |
-| `opens/` | Links and files Windows may offer the app for, each a part of its own, none in use yet |
+| `opens/` | The links and files that Windows may offer the app for, each a part of its own |
 | `capabilities.wxs` | The app in "Default apps". It goes in with the first part of `opens/` |
 | `resource.rs` | Puts the icon and the version into the two programs, for their `build.rs` |
 | `sources.py` | Fills in the version, name, id and address of the app and the files of the extension, and adds the parts that are on |
@@ -45,6 +45,8 @@ Start menu: All Media Downloader
 - **Uninstalling leaves the downloads and the data** (`%APPDATA%\AllMediaDownloader`)
   where they are. It takes away the files above, the shortcut, and what the
   installer wrote to the registry.
+- **It puts the app on the list for magnet links, `.torrent` files and its own
+  links**, see [below](#links-and-files).
 - **It has the native host take its entries out of the browsers**, by calling
   `allmedia-native-host uninstall --browser …` for each of the four. That
   removes only what `allmedia-native-host install` has written
@@ -52,6 +54,32 @@ Start menu: All Media Downloader
   installer does not write these entries itself, because it does not know the
   extension's id in Chrome, which is not in the store.
 - **Never change a GUID** in the `.wxs` files after the first release.
+
+## Links and files
+
+`$Opens` in `package.ps1` has the names of the parts of `opens/` that go in: all
+three, as on the other systems. `OPENS` in the environment stands in for it, and
+`none` there leaves all of them out.
+
+- **Magnet links and `.torrent` files.** The app is one to choose, in *Open
+  with* and in *Default apps*. What opened them before goes on doing so, and no
+  key that another program may have is written.
+- **The app's own links**, `allmedia:`, which [the README above
+  this](../README.md#links-and-files) describes. Nobody else has that scheme, so
+  the installer writes the key `Software\Classes\allmedia`, which Windows wants
+  before it starts a program for a scheme
+  ([Microsoft](https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/aa767914(v=vs.85))).
+
+The user chooses the app in *Settings > Apps > Default apps*: search for
+`.torrent` or for `magnet` there, or select All Media Downloader in the list and
+then the type
+([Microsoft](https://support.microsoft.com/windows/apps/change-default-apps-in-windows)).
+No program can do that for them.
+
+A link comes to the app on its command line, between quotes. A page can write a
+quote into its link and put something behind it. So with one of our own links
+the app takes no notice of anything else on the line
+(`apps/allmedia-desktop/src/open_links`).
 
 ## Why WiX
 
@@ -211,22 +239,37 @@ administrator.
    - `uninstall.log` has lines with `WixQuietExec` for the browsers: for Edge
      what was removed, and for each of the other three that there is nothing.
      No window came up for them.
-10. **Links and files**, only when the app takes them. Until then this shows
-    the entries, and a click on one may do nothing useful:
-
-    ```powershell
-    $env:OPENS = 'magnet torrent amd'
-    powershell -ExecutionPolicy Bypass -File packaging\windows\package.ps1
-    ```
-
-    To look at, with another torrent program installed before:
+10. **Links and files.** With another torrent program installed before the app.
+    To look at:
     - that one still opens magnet links and `.torrent` files;
     - *Open with* of a `.torrent` file has the app, and so has
-      *Settings > Apps > Default apps*;
-    - whether a click on `amd://` and `magnet:` offers the app when no other
-      program is there. If not, the scheme needs a key of its own in
-      `Software\Classes`;
-    - all of it is gone after uninstalling.
+      *Settings > Apps > Default apps*, for `.torrent`, `magnet` and `allmedia`.
+      Once it is chosen there, a click on a magnet link in a browser opens the
+      app, also when it is closed or its window is hidden;
+    - whether a click on `magnet:` offers the app when no other program is
+      there. If not, that scheme needs a key of its own in `Software\Classes`,
+      which may be written only if nobody else has it;
+    - the first line shows the window with the link in its field, and nothing in
+      the list. The second does no more than the first, in spite of what is
+      behind the quote:
+
+      ```powershell
+      Start-Process 'allmedia:add?url=https%3A%2F%2Fexample.org%2Fa.zip'
+      Start-Process 'allmedia:add?url=https%3A%2F%2Fexample.org%2Fa.zip" "https://example.org/b.zip'
+      ```
+
+    - all of it is gone after uninstalling, and what was chosen in *Default
+      apps* is asked for again;
+    - with `$env:OPENS = 'none'` before step 4 none of this is in the installer.
+11. **The options.** The app has no console, so in a terminal these print
+    nothing. They do where the output goes on, and Windows PowerShell then also
+    waits for the exit code. The numbers have to be 0 and 2:
+
+    ```powershell
+    $app = "$env:LOCALAPPDATA\Programs\All Media Downloader\allmedia.exe"
+    & $app --version | Out-String; $LASTEXITCODE
+    & $app --nonsense 2>&1 | Out-String; $LASTEXITCODE
+    ```
 
 What does not work belongs on the team's board, with the log.
 
@@ -252,8 +295,9 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
 - two rules of Windows Installer for a user's own folders:
   [ICE38](https://learn.microsoft.com/en-us/windows/win32/msi/ice38) and
   [ICE64](https://learn.microsoft.com/en-us/windows/win32/msi/ice64);
-- the parts of `opens/` are off. With one on, exactly its values are added, and
-  none of them is where another program has its own;
+- the parts of `opens/` that are on are those of the other systems. Each adds
+  exactly its values, none of them where another program has its own, and
+  without them nothing about links or files is left;
 - the `.ico` has its eight sizes, each a PNG of that size and as `make.py`
   draws it;
 - `package.ps1` is plain ASCII without tabs, its brackets and strings have an
@@ -290,14 +334,16 @@ All the rest. Above all:
 - the native host's entries in the real registry;
 - the C runtime inside of the programs (`crt-static`), with everything that is
   written in C and built into them;
-- installing, notifications, upgrading, uninstalling, "Open with" and
-  "Default apps";
+- installing, notifications, upgrading, uninstalling, "Open with",
+  "Default apps", links, and the options in a terminal;
 - signing.
 
 ## What the programs need
 
 `allmedia.exe` opens **no console window** in a release build:
-`apps/allmedia-desktop/src/main.rs` has `windows_subsystem = "windows"`. The
+`apps/allmedia-desktop/src/main.rs` has `windows_subsystem = "windows"`. So it
+has no console to print to either: what `--help` and `--version` answer is seen
+only if it goes to a file or to another program. The exit code is there. The
 native host is a console program on purpose, since the browser talks to it over
 stdin and stdout.
 
