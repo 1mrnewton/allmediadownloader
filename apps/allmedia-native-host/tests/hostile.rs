@@ -8,7 +8,7 @@ use std::{io::Write, process::Stdio};
 
 use allmedia_ipc::MAX_FRAME;
 use serde_json::{Value, json};
-use support::{Folder, Host, assert_failed};
+use support::{Folder, Host, assert_failed, cookies};
 
 /// Sends `bytes` as they are and ends the input. The answers.
 fn answers_to(bytes: &[u8]) -> (Vec<Value>, String) {
@@ -81,6 +81,22 @@ fn links_that_break_a_limit_are_refused() {
     add(json!({"url": format!("https://a.example/s3cr3t{}", "a".repeat(16 * 1024))}));
     add(json!({"url": "a", "headers": [{"name": "Cookie", "value": "s3cr3t\r\nb: c"}]}));
     add(json!({"url": "a", "headers": vec![json!({"name": "Cookie", "value": "s3cr3t"}); 65]}));
+}
+
+#[test]
+fn cookies_that_break_a_limit_are_refused() {
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut message = cookies(5, "");
+        change(&mut message);
+        refused(message.to_string().as_bytes(), Some(5));
+    };
+    refused(cookies(5, "\r\nX: s3cr3t").to_string().as_bytes(), Some(5));
+    with(&|m| m["cookies"][0]["value"] = "s3cr3t".repeat(1000).into());
+    with(&|m| m["cookies"][0]["path"] = "/s3cr3t\n".into());
+    with(&|m| m["cookies"] = vec![m["cookies"][0].clone(); 401].into());
+    with(&|m| m["cookies"] = json!([]));
+    with(&|m| m["site"] = "https://a.example/s3cr3t".into());
+    with(&|m| m["from"] = Value::Null);
 }
 
 #[test]

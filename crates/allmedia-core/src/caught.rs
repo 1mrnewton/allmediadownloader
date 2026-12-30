@@ -18,7 +18,7 @@ mod way;
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use allmedia_engine::SourceRequest;
-use allmedia_extract::{Extraction, types::PlaylistEntry};
+use allmedia_extract::Extraction;
 use allmedia_net::Url;
 use allmedia_store::JobRecord;
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,8 @@ use crate::{
     meta::JobMeta,
     naming::name_from_path,
 };
-pub(crate) use names::PageTitle;
-pub(crate) use way::asked_first;
+pub(crate) use names::{PageTitle, says_nothing};
+pub(crate) use way::{asked_first, has_final_answer};
 
 /// The page a link was caught on ([`crate::AddRequest::page`]). Its `Debug`
 /// output has only the host of it.
@@ -190,8 +190,7 @@ pub(crate) fn follow(meta: &JobMeta, link: SourceRequest) -> SourceRequest {
 /// The job as if it had been added with the link it goes for: what is made of
 /// a list that was found on the page has its links and headers from there.
 pub(crate) fn as_followed<'a>(rec: &'a JobRecord, meta: &JobMeta) -> Cow<'a, JobRecord> {
-    let went_for_page = meta.caught.as_ref().and_then(|c| c.way) == Some(Way::Page);
-    let Some(link) = web_link(&rec.url).filter(|_| went_for_page) else {
+    let Some(link) = web_link(&rec.url).filter(|_| goes_for_page(meta)) else {
         return Cow::Borrowed(rec);
     };
     let followed = follow(meta, link_request(link, &rec.headers));
@@ -230,6 +229,24 @@ pub(crate) fn keep(meta: &mut JobMeta, decided: Decided) -> bool {
         meta.item = decided.item;
     }
     is_new
+}
+
+/// Whether the job goes for its page, where fresh links are found by itself.
+pub(crate) fn goes_for_page(meta: &JobMeta) -> bool {
+    meta.caught.as_ref().and_then(|caught| caught.way) == Some(Way::Page)
+}
+
+/// The page a job was caught on, if it has a link on the web.
+pub(crate) fn page(meta: &JobMeta) -> Option<Url> {
+    meta.caught.as_ref()?.page()
+}
+
+/// The job has a new link, which was caught on `page`. That is the job's page
+/// from now on: the old address may be gone.
+pub(crate) fn moved_to(meta: &mut JobMeta, page: &CaughtPage) {
+    if let (Some(caught), Some(url)) = (&mut meta.caught, web_link(&page.url)) {
+        caught.page = Some(url.into());
+    }
 }
 
 /// The link of the page a job was caught on.
@@ -287,7 +304,7 @@ impl Seen {
             return Ok(found);
         };
         let info = match found {
-            Extraction::Media(info) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+            Extraction::Media(info) => item.find_beside(info),
             Extraction::Playlist(list) => item.find(list.entries, &list.left_out),
             other => return Ok(other),
         };
@@ -303,7 +320,7 @@ impl Seen {
     }
 }
 
-fn web_link(text: &str) -> Option<Url> {
+pub(crate) fn web_link(text: &str) -> Option<Url> {
     let url = Url::parse(text.trim()).ok()?;
     let is_web = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
     is_web.then_some(url)

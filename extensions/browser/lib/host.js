@@ -69,6 +69,8 @@ export class Host {
   ping = () => this.#ask({ type: "ping" });
   show = () => this.#ask({ type: "show" });
   add = (links) => this.#ask({ type: "add", links });
+  /** The login of one site. The app answers once it asks the user about it. */
+  login = ({ site, cookies }) => this.#ask({ type: "cookies", site, cookies });
 
   /**
    * Sends one message, once, to a host of its own, and resolves with its

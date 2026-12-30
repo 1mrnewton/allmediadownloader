@@ -32,12 +32,13 @@ use crate::{
     choice::Offer,
     cookies::Sent,
     failure::{Data, RunFailure, after_a_look},
+    fresh::Judged,
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{Place, part_path, work_path},
     pick::choice_gone,
     ranges::{held, job_ranges, share},
-    saved::Saved,
+    saved::{Home, Saved},
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
     torrents::{
@@ -144,6 +145,9 @@ pub(crate) enum Internal {
     Torrent(Event),
     /// From no run of a job: a server has said something to a look at a link.
     Answered,
+    /// From no run of a job: what links lead to that may be for one that waits
+    /// for a fresh link.
+    Fresh(Judged),
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),
@@ -661,6 +665,7 @@ impl JobTask {
         let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
             return Ok(None);
         };
+        let home = Home::of(&dest);
         let kit = self.media.tools().kit().await;
         let (stop, stopped) = watch::channel(false);
         let plan = again.unwrap_or_else(|| self.plan.clone());
@@ -673,12 +678,7 @@ impl JobTask {
         let shapes: Vec<PartShape> = parts.iter().map(|part| part.shape.clone()).collect();
         let kinds = |part: &Part| part.shape.streams.iter().map(StreamDesc::kind).collect();
         let said: Vec<Vec<StreamKind>> = parts.iter().map(kinds).collect();
-        let mut inputs = Vec::with_capacity(parts.len());
-        // The tracks of one manifest are parts that share it.
-        let mut manifests = Vec::new();
-        for (index, part) in parts.into_iter().enumerate() {
-            inputs.push(self.input(kit, &links, index, part, &mut manifests)?);
-        }
+        let inputs = inputs(self.id, kit, &links, parts)?;
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.connections = Some(self.connections);
@@ -745,7 +745,8 @@ impl JobTask {
         if let Some(why) = why {
             failed = failed.because(why);
         }
-        if !dest_folder_is_there(&work) {
+        // The work folder is beside the file.
+        if !home.is_some_and(|home| home.is_still(&work)) {
             // On a disk that was pulled out, maybe, with all that is in it.
             // The actor keeps the record for when it is back.
             return Err(failed);
@@ -764,66 +765,81 @@ impl JobTask {
         }
         Err(failed)
     }
+}
 
-    /// Part `index` of the download, with its bytes from `links`.
-    fn input(
-        &self,
-        kit: &Kit,
-        links: &Arc<PageLinks>,
-        index: usize,
-        part: Part,
-        manifests: &mut Vec<(Url, Arc<DashStream>)>,
-    ) -> Result<allmedia_assemble::Part, Failure> {
-        let streams = part.shape.streams;
-        if !part.shape.is_stream {
-            let source = PageSource::new(links.clone(), index);
-            return Ok(allmedia_assemble::Part::file(Arc::new(source), streams));
-        }
-        // Works for any track of a manifest: what it gives is the link of the
-        // manifest.
-        let links = links.clone();
-        let refresh = move || -> BoxFuture<'static, Result<StreamRequest, StreamError>> {
-            let links = links.clone();
-            Box::pin(async move {
-                let fresh = links.refresh(index).await.map(stream_request);
-                fresh.map_err(|NoFreshLink| StreamError::Expired {
-                    piece: None,
-                    status: 403,
-                    answer: None,
-                })
-            })
-        };
-        // The pieces of a stream are known by this and by their names, so
-        // that they still count under a link that was signed anew.
-        let what = format!("job {}, format {}", self.id, part.format);
-        if let Some(track) = part.track {
-            let url = part.request.url.clone();
-            let known = manifests.iter().find(|(of, _)| *of == url);
-            let stream = match known {
-                Some((_, stream)) => stream.clone(),
-                None => {
-                    let request = stream_request(part.request).identity(what);
-                    let mut stream =
-                        DashStream::new(kit.net.clone(), request).refresh_with(refresh);
-                    if let Some(manifest) = track.manifest {
-                        stream = stream.with_manifest(manifest);
-                    }
-                    let stream = Arc::new(stream);
-                    manifests.push((url, stream.clone()));
-                    stream
-                }
-            };
-            let track = stream.track(track.id);
-            return Ok(allmedia_assemble::Part::stream(Arc::new(track), streams));
-        }
-        let request = stream_request(part.request).identity(what);
-        let aes = Aes128::new(kit.net.clone(), &request)?;
-        let stream = HlsStream::new(kit.net.clone(), request)
-            .refresh_with(refresh)
-            .with_bandwidth(part.bandwidth)
-            .decrypt_with(Arc::new(aes));
-        Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
+/// The `parts` of job `id` as an assembly takes them, with their bytes from
+/// `links`.
+pub(crate) fn inputs(
+    id: JobId,
+    kit: &Kit,
+    links: &Arc<PageLinks>,
+    parts: Vec<Part>,
+) -> Result<Vec<allmedia_assemble::Part>, Failure> {
+    // The tracks of one manifest are parts that share it.
+    let mut manifests = Vec::new();
+    let parts = parts.into_iter().enumerate();
+    parts
+        .map(|(index, part)| input(id, kit, links, index, part, &mut manifests))
+        .collect()
+}
+
+/// Part `index` of the download, with its bytes from `links`.
+fn input(
+    id: JobId,
+    kit: &Kit,
+    links: &Arc<PageLinks>,
+    index: usize,
+    part: Part,
+    manifests: &mut Vec<(Url, Arc<DashStream>)>,
+) -> Result<allmedia_assemble::Part, Failure> {
+    let streams = part.shape.streams;
+    if !part.shape.is_stream {
+        let source = PageSource::new(links.clone(), index);
+        return Ok(allmedia_assemble::Part::file(Arc::new(source), streams));
     }
+    // Works for any track of a manifest: what it gives is the link of the
+    // manifest.
+    let links = links.clone();
+    let refresh = move || -> BoxFuture<'static, Result<StreamRequest, StreamError>> {
+        let links = links.clone();
+        Box::pin(async move {
+            let fresh = links.refresh(index).await.map(stream_request);
+            fresh.map_err(|NoFreshLink| StreamError::Expired {
+                piece: None,
+                status: 403,
+                answer: None,
+            })
+        })
+    };
+    // The pieces of a stream are known by this and by their names, so
+    // that they still count under a link that was signed anew.
+    let what = format!("job {id}, format {}", part.format);
+    if let Some(track) = part.track {
+        let url = part.request.url.clone();
+        let known = manifests.iter().find(|(of, _)| *of == url);
+        let stream = match known {
+            Some((_, stream)) => stream.clone(),
+            None => {
+                let request = stream_request(part.request).identity(what);
+                let mut stream = DashStream::new(kit.net.clone(), request).refresh_with(refresh);
+                if let Some(manifest) = track.manifest {
+                    stream = stream.with_manifest(manifest);
+                }
+                let stream = Arc::new(stream);
+                manifests.push((url, stream.clone()));
+                stream
+            }
+        };
+        let track = stream.track(track.id);
+        return Ok(allmedia_assemble::Part::stream(Arc::new(track), streams));
+    }
+    let request = stream_request(part.request).identity(what);
+    let aes = Aes128::new(kit.net.clone(), &request)?;
+    let stream = HlsStream::new(kit.net.clone(), request)
+        .refresh_with(refresh)
+        .with_bandwidth(part.bandwidth)
+        .decrypt_with(Arc::new(aes));
+    Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
 }
 
 /// The state to go on from, unless `part` doesn't hold what it says any more.
@@ -848,11 +864,6 @@ async fn kept_in(part: PathBuf, state: ResumeState) -> Option<ResumeState> {
 /// The error is the mark it is known by.
 fn not_protected(file: &Path) -> Result<(), String> {
     allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
-}
-
-/// Whether the folder is there that `work` was made in.
-fn dest_folder_is_there(work: &Path) -> bool {
-    work.parent().is_some_and(Path::is_dir)
 }
 
 /// Whether a tool that knows more formats could do something with the part

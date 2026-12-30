@@ -104,6 +104,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Submit;
 
+/// What the user has done with the clipboard here, with the text: what is
+/// offered of copied links goes by it.
+pub(crate) enum Clip {
+    /// Copied or cut out of the field.
+    Copied(String),
+    Pasted(String),
+}
+
 /// The text and the selection at one time.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Moment {
@@ -180,6 +188,7 @@ pub(crate) struct TextInput {
 }
 
 impl EventEmitter<Submit> for TextInput {}
+impl EventEmitter<Clip> for TextInput {}
 
 impl TextInput {
     pub(crate) fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
@@ -398,14 +407,15 @@ impl TextInput {
             let line = text.trim().replace(['\n', '\r'], " ");
             let range = self.selected_range.clone();
             self.replace(&range, &line, Edit::Whole, cx);
+            cx.emit(Clip::Pasted(line));
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            let text = self.content[self.selected_range.clone()].to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            cx.emit(Clip::Copied(text));
         }
     }
 

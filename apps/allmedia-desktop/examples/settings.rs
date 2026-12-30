@@ -9,7 +9,10 @@
 //! and presses two keys there.
 //!
 //! Two changes are refused, to see what that looks like: a folder outside the
-//! home folder, and a command with "missing" in it.
+//! home folder, and a command with "missing" in it. Cookies that are imported
+//! are kept in memory for as long as the window is open. The browsers are
+//! those of a folder that stands in for the computer, and what is set up is
+//! written there.
 //!
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme it starts with.
 //! `ALLMEDIA_WINDOW=min` opens the smallest window.
@@ -17,7 +20,7 @@
 use std::time::Duration;
 
 use allmedia_core::{
-    Settings,
+    Core, CoreConfig, Settings,
     settings::{Change, ThemeChoice as Chosen},
 };
 use gpui::{
@@ -27,6 +30,12 @@ use gpui::{
 
 #[path = "../src/assets.rs"]
 mod assets;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/browsers/mod.rs"]
+mod browsers;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/cookies/mod.rs"]
+mod cookies;
 #[path = "../src/fonts.rs"]
 mod fonts;
 #[allow(dead_code)]
@@ -50,7 +59,8 @@ mod theme;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
-use samples::{STATES, Sample, found, not_ffmpeg};
+use cookies::Cookies;
+use samples::{STATES, Sample, found, made_up, not_ffmpeg, some_browsers};
 use settings::{
     Facts, Options, Row, SettingsEvent, SettingsView, system_picker, view::Update, window_options,
 };
@@ -64,11 +74,12 @@ const STEP: Duration = Duration::from_millis(120);
 const KEY_PAUSE: Duration = Duration::from_millis(120);
 
 /// A section on the command line, by one of its rows.
-const SECTIONS: [(&str, Row); 7] = [
+const SECTIONS: [(&str, Row); 8] = [
     ("general", Row::Theme),
     ("downloads", Row::SaveTo),
     ("speed", Row::LimitDownload),
     ("media", Row::AskQuality),
+    ("browser", Row::Extension),
     ("schedule", Row::Scheduled),
     ("categories", Row::Categories),
     ("about", Row::Version),
@@ -249,6 +260,20 @@ fn asked() -> Asked {
     asked
 }
 
+/// A core in memory with made-up cookies for these sites. A file that is
+/// imported goes there, and is gone with the window.
+fn saved_cookies(sites: &[&str], cx: &mut App) -> Option<Entity<Cookies>> {
+    let core = Core::start(CoreConfig::new(std::env::temp_dir()));
+    let core = core.map_err(|e| eprintln!("no cookies: {e}")).ok()?;
+    let executor = cx.background_executor().clone();
+    for site in sites {
+        if let Err(e) = executor.block(core.import_cookies(made_up(site), *site)) {
+            eprintln!("no cookies for {site}: {e}");
+        }
+    }
+    Some(cx.new(|cx| Cookies::new(core, cx)))
+}
+
 fn press(keys: Vec<Keystroke>, window: WindowHandle<SettingsView>, cx: &mut App) {
     cx.spawn(async move |cx| {
         for key in keys {
@@ -297,6 +322,8 @@ fn main() {
                     font,
                     downloads: paths::Paths::detect().downloads,
                     hidden: sample.hidden,
+                    browsers: Some(some_browsers()),
+                    cookies: saved_cookies(sample.sites, cx),
                     pick_path: system_picker(),
                 };
                 let view = cx.new(|cx| {

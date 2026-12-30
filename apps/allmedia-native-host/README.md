@@ -13,7 +13,7 @@ Each message is a length of 32 bits in the machine's byte order, then that
 many bytes of JSON in UTF-8.
 
 From the extension; of a link only `url` is required, and `from` is optional in
-all three:
+the first three:
 
 ```text
 {"v":1,"id":7,"type":"ping","from":{"browser":"edge","version":"0.1.0"}}
@@ -21,6 +21,10 @@ all three:
 {"v":1,"id":9,"type":"add","links":[{"url":"https://…","kind":"caught",
  "page_url":"https://…","page_title":"…","file_name":"…",
  "headers":[{"name":"Referer","value":"…"}]}],
+ "from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":10,"type":"cookies","site":"www.example.com","cookies":[{"name":"…",
+ "value":"…","domain":".example.com","hostOnly":false,"path":"/","secure":true,
+ "httpOnly":true,"session":false,"expirationDate":1999999999.5}],
  "from":{"browser":"edge","version":"0.1.0"}}
 ```
 
@@ -37,10 +41,10 @@ To the extension:
 
 | `error` | What happened | Did the app get it? |
 |---|---|---|
-| `not_running` | The app does not run and could not be started, was not ready after 15 seconds, hangs, or can't be reached | No |
+| `not_running` | The app does not run and could not be started, or must not be for this message, was not ready after 15 seconds, hangs, or can't be reached | No |
 | `refused` | The app said no; `message` has its reason | Yes, and did not take it |
-| `bad_request` | Not a message of this contract, another `v`, or not one link within the limits of `allmedia-ipc` | No |
-| `version` | The running app is of a build that this one can't talk to | No |
+| `bad_request` | Not a message of this contract, another `v`, or not one link within the limits of `allmedia-ipc`, or a cookie that breaks them | No |
+| `version` | The running app is of a build that this one can't talk to, or that does not know this message | No |
 | `unknown_outcome` | The request was sent and no answer came | Nobody knows. It is never sent again |
 
 - `id` is a whole number. Every message with a readable one gets exactly one
@@ -51,6 +55,13 @@ To the extension:
 - Fields that are not known are ignored. An optional field may be `null`.
 - `ping` never starts the app. If the app runs and can't be used, a ping gets
   a failure (`version`, `not_running`) and not `"running":true`.
+- `cookies` hands over the login of one site, because the user has clicked for
+  it. `site` is the host of the page, and a cookie has the fields of the
+  browsers' `cookies` interface: those above are required but for
+  `expirationDate`, and `partitionKey` goes on as well. All of them are taken or
+  none. The app says yes once it asks the user whether to keep them; what the
+  user says is not told. It never starts the app, and needs a `from`. This
+  program passes them on and keeps nothing.
 - `add` and `show` start the app if it does not run and wait up to 15 seconds
   for it to listen. A running app has 15 seconds to answer.
 - From the browser at most 1 MiB is taken (`allmedia_ipc::MAX_FRAME`). A
@@ -64,10 +75,10 @@ To the extension:
   `download`. The extension's README has what each means. Any other word, and
   anything that is no word, counts as no kind: then the app goes by what else
   it knows of the link, as it did before there were kinds.
-- `from` says which browser the extension runs in (`chrome`, `edge`, `firefox`
-  or `other`) and the extension's own version: digits and dots, at most 32 of
-  them. The app keeps it with the time. One that is anything else is dropped
-  whole, and never costs the message. It goes on with a ping as well, if the
+- `from` says which browser the extension runs in (`chrome`, `edge`, `chromium`,
+  `firefox` or `other`) and the extension's own version: digits and dots, at
+  most 32 of them. The app keeps it with the time. One that is anything else is
+  dropped whole, and never costs the message. It goes on with a ping as well, if the
   app runs.
 - `left_out` has the links that the app did not take while it took the others,
   each by its place in the message, the first being 1, and why. Sending the
@@ -85,7 +96,7 @@ To the extension:
   than 32 KiB in its value. If no link is left, that is a `bad_request` too.
 
 Stdout has nothing but these messages. Errors go to stderr, one line each,
-without a link, title or header in them. The program ends with code 0 when
+without a link, title, header or cookie in them. The program ends with code 0 when
 its input ends.
 
 ## Where the app is
@@ -115,9 +126,15 @@ allmedia-native-host uninstall --browser firefox
 
 `<browser>` is `chrome`, `edge`, `chromium` or `firefox`. `manifest` prints
 the file, `install` writes it for the current user, and `uninstall` removes
-it if it names this host. `--host-path` is the program to start, if not this
-one. `--root` replaces the home folder; tests always use it. `uninstall` takes
-`--id` as well and does not look at it.
+it. A file in its place that does not name this host is somebody else's: both
+leave it as it is and fail. `--host-path` is the program to start, if not this
+one. `--root` replaces the home folder, and on Windows the registry too; tests
+always use it. `uninstall` takes `--id` as well and does not look at it.
+
+The exit code is 0 when that is done. It is 3 when an entry of another program
+is in the way, whose path is then on stdout, and 1 for anything else. Both come
+with a line on stderr that says why. The app's settings start the program with
+these commands and go by that code.
 
 | | macOS, under `~/Library/Application Support/` | Linux, under `~/` |
 |---|---|---|
@@ -126,10 +143,32 @@ one. `--root` replaces the home folder; tests always use it. `uninstall` takes
 | Chromium | `Chromium/NativeMessagingHosts/` | `.config/chromium/NativeMessagingHosts/` |
 | Firefox | `Mozilla/NativeMessagingHosts/` | `.mozilla/native-messaging-hosts/` |
 
-On Windows the manifest can be anywhere and a registry key points to it.
-`install` and `uninstall` print that key there and fail; it is up to the
-installer. A browser whose profile was moved (`--user-data-dir`, or
-`XDG_CONFIG_HOME` on Linux) may look elsewhere.
+A browser whose profile was moved (`--user-data-dir`, or `XDG_CONFIG_HOME` on
+Linux) may look elsewhere.
+
+On Windows the manifest can be anywhere, and the browser finds it by the
+default value of a key of the user, under `HKEY_CURRENT_USER\SOFTWARE\`:
+
+| | Key |
+|---|---|
+| Chrome | `Google\Chrome\NativeMessagingHosts\app.allmedia.host` |
+| Edge | `Microsoft\Edge\NativeMessagingHosts\app.allmedia.host` |
+| Chromium | `Chromium\NativeMessagingHosts\app.allmedia.host` |
+| Firefox | `Mozilla\NativeMessagingHosts\app.allmedia.host` |
+
+- `install` writes the manifest to
+  `AllMediaDownloader\NativeMessagingHosts\<Browser>\app.allmedia.host.json` in
+  the user's local app data (`%LOCALAPPDATA%`), and its path to the key.
+- A key that leads to any other file is somebody else's. `install` and
+  `uninstall` leave it as it is and fail with an error that names it. So they
+  do with a file of somebody else in the place of the manifest.
+- `uninstall` removes the file, the key, and of the folders above the file
+  those that are empty then. The keys above its own stay.
+- With `--root <folder>` the file `<folder>\HKEY_CURRENT_USER\SOFTWARE\…` stands
+  in for a key and has its value in it, and `<folder>\AppData\Local` is the
+  local app data.
+- The path of this program is written without the `\\?\` in front that Windows
+  sometimes gives it, because other programs read it.
 
 ## Sources
 
@@ -157,6 +196,8 @@ manifest before it starts the program.
   never been run.
 - On Linux: the places of the manifests, and browsers in a sandbox (Snap,
   Flatpak).
+- On Windows: `install` and `uninstall` with the real registry. The rest of
+  them is tested with the stand-in of `--root`, on macOS.
 - On Windows: that the pipes carry the bytes unchanged, that the app outlives
   the browser's job, and that `ALLMEDIA_APP` may be a `.cmd` file as the tests
   have it. The app may also inherit the browser's pipe handles there: the

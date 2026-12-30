@@ -10,47 +10,78 @@ use std::{
 
 use tracing::warn;
 
-use super::tools::{Step, Tools};
+use super::{
+    InstallError,
+    tools::{Step, Tools},
+};
 use crate::{Error, folder::failed};
 
-/// How the names of what is beside an app end: the new one until it has the
-/// place, and the old one from then on. A name that ends like this is no app
-/// to macOS, and the dot in front hides it.
+/// What is in the names beside an app: of the new one until it has the place,
+/// and of the old one from then on. A name that ends like this is no app to
+/// macOS, and the dot in front hides it.
 const NEW: &str = "update-new";
 const OLD: &str = "update-old";
 
+/// How many of each there can be, should they all be impossible to delete.
+const MOST: u32 = 99;
+
 /// Where the new one is made: beside `path`, because only what is on the same
-/// disk can be renamed.
-pub(super) fn new_beside(path: &Path) -> PathBuf {
-    beside(path, NEW)
+/// disk can be renamed. Nothing is there.
+pub(super) fn new_beside(path: &Path) -> Result<PathBuf, Error> {
+    free_beside(path, NEW)
 }
 
-fn beside(path: &Path, end: &str) -> PathBuf {
-    let mut name = OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
-    name.push(".");
-    name.push(end);
-    path.with_file_name(name)
+/// All names beside `path` that end like this: `-2` and so on are for when
+/// one before could not be deleted.
+fn beside(path: &Path, end: &str) -> impl Iterator<Item = PathBuf> {
+    let mut first = OsString::from(".");
+    first.push(path.file_name().unwrap_or_default());
+    first.push(".");
+    first.push(end);
+    (1..=MOST).map(move |number| {
+        let mut name = first.clone();
+        if number > 1 {
+            name.push(format!("-{number}"));
+        }
+        path.with_file_name(name)
+    })
 }
 
-/// Removes what an install left beside `path`: the version before, or a copy
-/// that was never finished.
-pub(super) fn tidy(path: &Path) -> Result<(), Error> {
+/// The first of them under which nothing is.
+fn free_beside(path: &Path, end: &str) -> Result<PathBuf, Error> {
+    let is_free = |path: &PathBuf| {
+        let about = path.symlink_metadata();
+        about.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    let free = beside(path, end).find(is_free);
+    free.ok_or_else(|| failed(path)(io::ErrorKind::AlreadyExists.into()))
+}
+
+/// Removes what installs left beside `path`: the version before, or a copy
+/// that was never finished. What can't be removed keeps nothing else from it,
+/// and is the error.
+pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
     if !path.exists() {
         // Cut off in the middle of `swap_in_two`: what is beside it is all
         // there is of the app.
         warn!(path = %path.display(), "the app is not at its place");
         return Ok(());
     }
-    remove(&beside(path, NEW))?;
-    remove(&beside(path, OLD))
+    let all = [NEW, OLD].into_iter().flat_map(|end| beside(path, end));
+    let removed: Vec<_> = all.map(|path| tools.remove(&path)).collect();
+    removed.into_iter().collect()
 }
 
 /// Deletes a file or a folder with all that is in it, if it is there. A link
 /// is deleted, and what it leads to is not.
 pub(super) fn remove(path: &Path) -> Result<(), Error> {
     let removed = match path.symlink_metadata() {
-        Ok(about) if about.is_dir() => fs::remove_dir_all(path),
+        Ok(about) if about.is_dir() => fs::remove_dir_all(path).or_else(|_| {
+            // Nothing can be deleted out of a folder that may not be changed,
+            // and an app can have such folders.
+            allow_changes(path);
+            fs::remove_dir_all(path)
+        }),
         Ok(_) => fs::remove_file(path),
         Err(e) => Err(e),
     };
@@ -60,23 +91,52 @@ pub(super) fn remove(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Puts the folder `new_beside(path)` at `path`, and what was there aside.
-pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
-    let (new, old) = (beside(path, NEW), beside(path, OLD));
-    match tools.exchange(&new, path) {
+/// Gives this user all rights to a folder and to those in it, as far as that
+/// is possible. Goes after no link.
+#[cfg(unix)]
+fn allow_changes(folder: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(about) = folder.symlink_metadata() else {
+        return;
+    };
+    if !about.is_dir() {
+        return;
+    }
+    let mode = about.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(folder, PermissionsExt::from_mode(mode | 0o700));
+    }
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        allow_changes(&entry.path());
+    }
+}
+
+/// Windows has its installer for this.
+#[cfg(not(unix))]
+fn allow_changes(_: &Path) {}
+
+/// Puts the folder `new`, which is beside `path`, at `path`, and what was there
+/// aside.
+///
+/// If it fails, the old app is at its place, but for one case:
+/// [`InstallError::NotPutBack`].
+pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), InstallError> {
+    let old = free_beside(path, OLD)?;
+    match tools.exchange(new, path) {
         // Never a moment without an app at its place.
         Ok(()) => {
             tools.reached(Step::Swapped);
-            if let Err(e) = fs::rename(&new, &old) {
+            if let Err(e) = fs::rename(new, &old) {
                 // It is deleted under this name, too.
                 warn!(path = %new.display(), error = %e, "the old version keeps this name");
             }
         }
         Err(e) if is_unknown(&e) => {
-            swap_in_two(path, &new, &old)?;
+            swap_in_two(tools, path, new, &old)?;
             tools.reached(Step::Swapped);
         }
-        Err(e) => return Err(failed(path)(e)),
+        Err(e) => return Err(failed(path)(e).into()),
     }
     tools.reached(Step::PutAside);
     if let Some(folder) = path.parent() {
@@ -89,14 +149,24 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
 /// For disks that can't exchange two names, such as those of a Mac before
 /// APFS. If the process ends between the two renames, the app is not at its
 /// place. Both versions are complete beside it then, and nothing deletes them.
-fn swap_in_two(path: &Path, new: &Path, old: &Path) -> Result<(), Error> {
+fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), InstallError> {
     fs::rename(path, old).map_err(failed(path))?;
-    fs::rename(new, path).map_err(|e| {
-        if let Err(e) = fs::rename(old, path) {
-            warn!(path = %old.display(), error = %e, "the app could not be put back");
+    tools.reached(Step::Between);
+    let Err(why) = fs::rename(new, path) else {
+        return Ok(());
+    };
+    match fs::rename(old, path) {
+        Ok(()) => Err(failed(path)(why).into()),
+        Err(source) => {
+            warn!(path = %path.display(), error = %why, "the new app could not be put in place");
+            Err(InstallError::NotPutBack {
+                app: path.to_owned(),
+                old: old.to_owned(),
+                new: new.to_owned(),
+                source,
+            })
         }
-        failed(path)(e)
-    })
+    }
 }
 
 /// Whether the system or the disk does not know how to exchange two names.

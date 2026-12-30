@@ -139,6 +139,17 @@ impl<'a> Session<'a> {
         self.unsaved.as_deref()
     }
 
+    /// Whether one of these jobs has something in a folder that is away still,
+    /// so that a try would come to nothing. The core knows its folders again.
+    pub(crate) async fn is_away(&self, jobs: &[JobView]) -> Answer<bool> {
+        for job in jobs {
+            if self.core.waits_for_folder(job.id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Takes a job off the core's list, and says whether that worked.
     pub(crate) async fn forget(&self, id: JobId) -> bool {
         !self.stopped && self.core.remove(id, false).await.is_ok()

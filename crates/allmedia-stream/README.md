@@ -236,6 +236,14 @@ at the same quality. The text is never sent; an empty one counts as none.
 
 A state file with another version in its first line counts as no state file.
 
+**A link from somewhere else.** A fetch does not look into the pieces it has.
+Before that text is given for a link that nobody can vouch for, `holds` (and
+`dash::holds`) tells whether it leads to the stream in the folder: all pieces
+there have to be in the new playlist, at the same places, and the ends of two of
+them, up to 64 KiB each, have to be the same bytes at the server. A piece under
+AES-128 is decrypted for that. It asks for the playlist and those two pieces, and
+changes nothing on disk.
+
 `FetchOptions::cancel` stops a fetch within moments, also in the middle of a
 piece. It ends with `StreamError::Cancelled` once all its disk work has
 ended: the folder then holds the recorded pieces, the beginnings described

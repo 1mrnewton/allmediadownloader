@@ -39,7 +39,8 @@ const MAX_DEPTH: usize = 4;
 pub struct Payload {
     app: AppRange,
     patches: Arc<PatchSet>,
-    len: usize,
+    /// Extractor and name of each value, as in the file.
+    names: Vec<(String, String)>,
 }
 
 impl Payload {
@@ -52,18 +53,18 @@ impl Payload {
     pub fn parse(json: &[u8]) -> Result<Self, BadPayload> {
         let file: File = serde_json::from_slice(json).map_err(|e| bad(e.to_string()))?;
         let mut patches = PatchSet::new();
-        let mut len = 0;
+        let mut names = Vec::new();
         for (extractor, values) in file.patches.0 {
             for (name, Strict(value)) in values.0 {
                 check(&value, 0).map_err(|what| bad(format!("{extractor}.{name} {what}")))?;
                 patches.set(&extractor, &name, value);
-                len += 1;
+                names.push((extractor.clone(), name));
             }
         }
         Ok(Self {
             app: file.app,
             patches: Arc::new(patches),
-            len,
+            names,
         })
     }
 
@@ -77,15 +78,22 @@ impl Payload {
         &self.patches
     }
 
+    /// The id of the extractor and the name of each value, in the order of the
+    /// file. Whether an extractor reads such a value is not known here.
+    pub fn names(&self) -> impl Iterator<Item = (&str, &str)> {
+        let names = self.names.iter();
+        names.map(|(extractor, name)| (extractor.as_str(), name.as_str()))
+    }
+
     /// How many values there are, of all extractors.
     pub fn len(&self) -> usize {
-        self.len
+        self.names.len()
     }
 
     /// Whether there is no value at all. Such a file is valid: it takes back
     /// all that an earlier one said.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.names.is_empty()
     }
 }
 
@@ -287,6 +295,15 @@ mod tests {
         assert_eq!(patches.get("x", "on"), Some(&json!(true)));
         let domains = patches.get("streaming", "domains");
         assert_eq!(domains, Some(&json!(["a.example", "b.example"])));
+    }
+
+    #[test]
+    fn the_names_come_in_the_order_of_the_file() {
+        let json = r#"{"patches": {"x": {"b": 1, "a": 2}, "none": {}, "c": {"a": 3}}}"#;
+        let payload = Payload::parse(json.as_bytes()).unwrap();
+        let names: Vec<_> = payload.names().collect();
+        assert_eq!(names, [("x", "b"), ("x", "a"), ("c", "a")]);
+        assert_eq!(payload.len(), 3);
     }
 
     #[test]

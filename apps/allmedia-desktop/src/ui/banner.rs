@@ -7,6 +7,7 @@ use gpui::{
 
 use super::{
     button::{Button, ButtonSize, IconButton},
+    fitted::Fitted,
     focus::ClickHandler,
     icon,
     tooltip::cut_text,
@@ -40,11 +41,19 @@ impl BannerKind {
     }
 }
 
+/// What it says, on one line.
+enum Line {
+    /// Cut at its end.
+    Text(SharedString),
+    /// It has a way of its own to be short.
+    Fitted(Box<Fitted>),
+}
+
 #[derive(IntoElement)]
 pub(crate) struct Banner {
     id: ElementId,
     kind: BannerKind,
-    text: SharedString,
+    line: Line,
     buttons: Vec<Button>,
     on_close: Option<ClickHandler>,
 }
@@ -55,10 +64,19 @@ impl Banner {
         kind: BannerKind,
         text: impl Into<SharedString>,
     ) -> Self {
+        Self::with(id.into(), kind, Line::Text(text.into()))
+    }
+
+    /// One whose line shortens itself, as that with a path in it.
+    pub(crate) fn fitted(id: impl Into<ElementId>, kind: BannerKind, line: Fitted) -> Self {
+        Self::with(id.into(), kind, Line::Fitted(Box::new(line)))
+    }
+
+    fn with(id: ElementId, kind: BannerKind, line: Line) -> Self {
         Self {
-            id: id.into(),
+            id,
             kind,
-            text: text.into(),
+            line,
             buttons: Vec::new(),
             on_close: None,
         }
@@ -71,7 +89,6 @@ impl Banner {
     }
 
     /// Makes it one that can be closed.
-    #[allow(dead_code)] // Drawn as §5.14 has it. No banner can be dismissed yet.
     pub(crate) fn on_close(
         mut self,
         close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -99,10 +116,13 @@ impl RenderOnce for Banner {
             .border_color(t.border_hairline)
             .child(icon(self.kind.icon(), ink))
             .child(
-                cut_text("text", self.text, 1)
-                    .flex_1()
-                    .text(TEXT_MD)
-                    .text_color(t.text_primary),
+                match self.line {
+                    Line::Text(text) => cut_text("text", text, 1),
+                    Line::Fitted(line) => div().id("line").min_w_0().child(*line),
+                }
+                .flex_1()
+                .text(TEXT_MD)
+                .text_color(t.text_primary),
             )
             .children(self.buttons)
             .children(self.on_close.map(|close| {

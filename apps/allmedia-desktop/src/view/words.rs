@@ -4,21 +4,17 @@
 
 use std::{borrow::Cow, path::PathBuf};
 
-use allmedia_core::{CoreError, TorrentProblem};
+use allmedia_core::{CoreError, FailureKind, TorrentProblem};
 
 use super::{
     files,
     model::{Question, looks_like_link},
+    quality::in_words,
 };
-use crate::{format, refused};
-
-/// The file manager has a name of its own on each system.
-pub(super) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
-    "Show in Finder"
-} else if cfg!(windows) {
-    "Show in Explorer"
-} else {
-    "Show in folder"
+pub(super) use crate::paths::SHOW_IN_FOLDER;
+use crate::{
+    clipboard::{Offered, Shown},
+    format, refused,
 };
 
 /// The keys as tooltips and menus write them, in the system's own symbols.
@@ -231,6 +227,28 @@ pub(super) fn waiting(count: usize) -> String {
     }
 }
 
+/// The banner over the list while there is something to download on the
+/// clipboard.
+pub(super) fn copied(offered: &Offered) -> String {
+    let Offered { count, first } = offered;
+    let name = match first {
+        Shown::Link(name) | Shown::Magnet(Some(name)) => Some(name),
+        Shown::Magnet(None) => None,
+    };
+    let asked = match (count, first) {
+        (1, Shown::Link(_)) => "Download the link you copied?".to_owned(),
+        (1, Shown::Magnet(_)) => "Download the magnet link you copied?".to_owned(),
+        _ => format!("Download the {} links you copied?", format::count(*count)),
+    };
+    match name {
+        Some(name) if *count > 1 => {
+            format!("{asked} {name} and {} more", format::count(count - 1))
+        }
+        Some(name) => format!("{asked} {name}"),
+        None => asked,
+    }
+}
+
 /// The banner over the list while there is no network.
 pub(super) const NO_NETWORK: &str = "No internet connection. Downloads resume when it’s back.";
 
@@ -278,9 +296,14 @@ pub(super) fn stay_in_folder(count: usize) -> String {
     }
 }
 
-/// The banner over the list while the folder can't be written to.
+/// The banner over the list while a folder can't be written to: what stands
+/// before and after its path.
+pub(super) const FOLDER_BLOCKED: (&str, &str) = ("Can’t write to ", ".");
+
+/// The same as one text.
 pub(super) fn folder_blocked(folder: &str) -> String {
-    format!("Can’t write to {}.", format::middle(folder))
+    let (before, after) = FOLDER_BLOCKED;
+    format!("{before}{}{after}", format::middle(folder))
 }
 
 /// The name of the download of `link` as it may be shown. The core names a
@@ -398,6 +421,42 @@ pub(crate) fn error_text(error: &CoreError) -> String {
     }
 }
 
+/// Why no page was opened to get another link on.
+pub(super) fn no_link_error(error: &CoreError) -> String {
+    match error {
+        // It has moved on since the button was drawn.
+        CoreError::NotAllowed(_) => "This download doesn’t need a fresh link any more.".to_owned(),
+        error => error_text(error),
+    }
+}
+
+/// Why a download can't go on with this `link`, which the user has for it.
+pub(super) fn link_error(error: &CoreError, link: &str) -> String {
+    match error {
+        CoreError::AnotherFile {
+            found: Some(found),
+            wanted: Some(wanted),
+        } if found != wanted => {
+            let [found, wanted] = [found, wanted].map(|bytes| format::size(*bytes));
+            if found == wanted {
+                return format!(
+                    "This link leads to another file of about the same size ({found})."
+                );
+            }
+            format!("This link leads to another file: {found} instead of {wanted}.")
+        }
+        CoreError::AnotherFile { .. } => {
+            "This link leads to another file, or its server doesn’t say enough to tell.".to_owned()
+        }
+        CoreError::NotAllowed(_) => "This download can’t go on with this link.".to_owned(),
+        CoreError::Failed(why) if why.kind == FailureKind::LinkExpired => {
+            "This link has expired as well.".to_owned()
+        }
+        CoreError::Failed(why) => in_words(why, link),
+        error => error_text(error),
+    }
+}
+
 /// The error does not say which host it was, so the sentence can't either.
 fn net_text(status: Option<u16>) -> String {
     match status {
@@ -458,6 +517,23 @@ mod tests {
         for word in ["invalid", "unexpected", "went wrong", "please", "error"] {
             assert!(!lower.contains(word), "{text}");
         }
+    }
+
+    #[test]
+    fn a_link_that_does_not_fit_is_refused_with_both_sizes() {
+        let another = |found, wanted| link_error(&CoreError::AnotherFile { found, wanted }, "");
+        let mb = |tenths: u64| Some(tenths * (1 << 20) / 10);
+        assert_eq!(
+            another(mb(124), mb(5840)),
+            "This link leads to another file: 12.4 MB instead of 584 MB."
+        );
+        assert_eq!(
+            another(Some(5 << 20), Some((5 << 20) + 1)),
+            "This link leads to another file of about the same size (5.00 MB)."
+        );
+        let unclear = "This link leads to another file, or its server doesn’t say enough to tell.";
+        assert_eq!(another(mb(1), mb(1)), unclear);
+        assert_eq!(another(None, mb(1)), unclear);
     }
 
     #[test]

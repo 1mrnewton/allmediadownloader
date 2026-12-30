@@ -14,6 +14,8 @@
 //!   where the result goes, and a work folder for everything until then.
 //! - [`Assembler::check`] asks the media backends whether they can do it,
 //!   before anything is downloaded. [`Assembler::start`] does it.
+//! - [`Assembler::holds`] tells whether parts with links from somewhere else
+//!   are the ones that a work folder has.
 //! - An [`AssemblyHandle`] and its [`AssemblyControl`] give the
 //!   [`Progress`], pause it, and give the [`ResumeRecord`] to carry on from.
 //!
@@ -35,6 +37,7 @@ mod plan;
 mod progress;
 mod record;
 mod room;
+mod same;
 mod shared;
 mod stream;
 mod throttle;
@@ -47,6 +50,7 @@ pub use error::{AssembleError, PartError};
 pub use folder::{discard, placed};
 pub use progress::{Phase, Progress};
 pub use record::{ResumeRecord, recover};
+pub use same::InWork;
 pub use stream::{HlsStream, StreamFetch};
 
 /// The example in the README is compiled with the doc tests.

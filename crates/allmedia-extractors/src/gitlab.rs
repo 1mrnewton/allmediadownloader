@@ -7,7 +7,10 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::github::{file_link, is_export, release_title, url_with};
+use crate::{
+    github::{file_link, is_export, release_title, url_with},
+    names::gitlab as name,
+};
 
 const ID: &str = "gitlab";
 
@@ -268,6 +271,10 @@ impl Extractor for GitLab {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::Page(_)))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,
@@ -277,7 +284,7 @@ impl Extractor for GitLab {
             let (project, tag) = match classify(url) {
                 Some(Link::File(name)) => {
                     // The link gives a name whether or not there is a file.
-                    let link = file_link(cx, ID, url)?;
+                    let link = file_link(cx, ID, name::web_base, url)?;
                     let head = probe_file(cx, &link).await.map_err(refusal)?;
                     // Not `is_page`: a job can keep a web page as its file.
                     if head.url.path() == SIGN_IN {
@@ -289,7 +296,7 @@ impl Extractor for GitLab {
                 }
                 Some(Link::Page(what)) => return Err(ExtractError::NotSupported(what)),
                 Some(Link::Unnamed) => {
-                    let link = file_link(cx, ID, url)?;
+                    let link = file_link(cx, ID, name::web_base, url)?;
                     let head = probe(cx, &link).await.map_err(refusal)?;
                     // A project closed to visitors sends them to its sign-in page.
                     if head.is_page {
@@ -305,7 +312,7 @@ impl Extractor for GitLab {
                 Some(Link::Release { project, tag }) => (project, tag),
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
-            let base = cx.patches().str(ID, "api_base", API_BASE);
+            let base = cx.patches().str(ID, name::api_base, API_BASE);
             let mut path = vec!["projects", &project, "releases"];
             match &tag {
                 Tag::Named(tag) => path.push(tag),

@@ -10,7 +10,7 @@ use allmedia_extract::{
 };
 use serde_json::{Value, json};
 
-use crate::{items, streams};
+use crate::{items, names::pinterest as name, streams};
 
 const ID: &str = "pinterest";
 
@@ -193,6 +193,13 @@ impl Extractor for Pinterest {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(
+            classify(url),
+            Some(Link::Veiled | Link::Profile | Link::Board | Link::Ideas)
+        )
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,
@@ -213,7 +220,7 @@ impl Extractor for Pinterest {
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
             let request = pin_request(&id, cx.patches())?;
-            let headers = [(HANDLER_HEADER, cx.patches().str(ID, "handler", HANDLER))];
+            let headers = [(HANDLER_HEADER, cx.patches().str(ID, name::handler, HANDLER))];
             let reply: Value = cx.get_json(ID, &request, &headers).await.map_err(explain)?;
             streams::open(cx, from_reply(&reply, &id)?).await
         })
@@ -237,10 +244,12 @@ fn behind_short_link(target: &Url) -> Result<String, ExtractError> {
 }
 
 fn pin_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
-    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let base = patches
+        .str(ID, name::api_base, API_BASE)
+        .trim_end_matches('/');
     let mut url = Url::parse(&format!("{base}/resource/PinResource/get/"))
         .map_err(|e| ExtractError::parse(ID, format!("api_base: {e}")))?;
-    let field_set = patches.str(ID, "field_set", FIELD_SET);
+    let field_set = patches.str(ID, name::field_set, FIELD_SET);
     let data = json!({ "options": { "field_set_key": field_set, "id": id } });
     url.query_pairs_mut().append_pair("data", &data.to_string());
     Ok(url)

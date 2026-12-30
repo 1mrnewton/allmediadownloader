@@ -16,8 +16,8 @@ use std::{
 };
 
 use allmedia_stream::{
-    Cancel, Container, FetchOptions, Fetched, Limits, PieceError, PieceId, Progress, ProgressFn,
-    Resolution, StreamError, StreamRequest,
+    Cancel, Container, FetchOptions, Fetched, Held, Limits, PieceError, PieceId, Progress,
+    ProgressFn, Resolution, StreamError, StreamRequest,
     dash::{self, TrackKind},
 };
 use support::{Reply, Request, Server, folder, mp4_box, net};
@@ -538,9 +538,14 @@ async fn a_fetch_that_was_stopped_carries_on_also_with_new_links() {
     let whole = [init, segments.concat()].concat();
     let request = StreamRequest::new(server.url(MANIFEST));
     for (name, request, again) in [
-        ("dash-resume-signed", request.clone().identity("job 7"), 4),
+        // One more can be complete before the fetch hears that it is to stop.
+        (
+            "dash-resume-signed",
+            request.clone().identity("job 7"),
+            3..=4,
+        ),
         // Without a word on what the stream is, other links are other pieces.
-        ("dash-resume-plain", request, 9),
+        ("dash-resume-plain", request, 9..=9),
     ] {
         let folder = folder(name);
         let stopped = dash::fetch(&net(), &request, "v", &folder, &stop_after(5)).await;
@@ -550,8 +555,9 @@ async fn a_fetch_that_was_stopped_carries_on_also_with_new_links() {
         let fetched = dash::fetch(&net(), &request, "v", &folder, &options()).await;
         assert_eq!(joined(&fetched.unwrap()), whole);
         let asked = server.targets();
-        assert_eq!(asked.len(), 1 + again, "{asked:?}");
-        if again == 4 {
+        // The manifest, and the pieces.
+        assert!(again.contains(&(asked.len() - 1)), "{asked:?}");
+        if again.end() == &4 {
             assert!(!asked.iter().any(|target| target.contains("init.mp4")
                 || target.contains("s-1.m4s")
                 || target.contains("s-4.m4s")));
@@ -574,8 +580,57 @@ async fn a_stopped_fetch_with_the_same_links_carries_on_without_an_identity() {
         joined(&fetched),
         [&media.init[..], &media.segments.concat()].concat()
     );
-    // The manifest, the index, and the three segments that were missing.
-    assert_eq!(server.requests().len(), 5);
+    // The manifest, the index, and the three segments that were missing. One
+    // more can be complete before the fetch hears that it is to stop.
+    let asked = server.requests().len();
+    assert!((4..=5).contains(&asked), "{asked} requests");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[tokio::test]
+async fn another_film_with_the_same_names_is_told_by_its_bytes() {
+    let (init, segments) = media(9, 5);
+    let (_, mut others) = media(60, 5);
+    // It begins like the first one.
+    others[..2].clone_from_slice(&segments[..2]);
+    let mut files = numbered("/v/", &init, &segments);
+    files.extend(numbered("/moved/", &init, &segments));
+    files.extend(numbered("/other/", &init, &others));
+    let server = Server::start(move |request| {
+        let manifest = one(20, BY_NUMBER);
+        match files.get(request.path()) {
+            Some(file) => Reply::file(request, file),
+            None => Reply::ok(manifest).header("Content-Type", "application/dash+xml"),
+        }
+    })
+    .await;
+    let folder = folder("dash-holds");
+    let request = |place: &str| {
+        let link = server.url(&format!("/{place}/manifest.mpd"));
+        StreamRequest::new(link).identity("job 7")
+    };
+    let options = options();
+    let fetched = dash::fetch(&net(), &request("v"), "v", &folder, &options).await;
+    let segments_there = fetched.unwrap().segments;
+    assert_eq!(segments_there.len(), 5);
+    for (place, held) in [
+        ("moved", Held::Same { pieces: 6 }),
+        ("other", Held::Another),
+    ] {
+        let (net, request) = (net(), request(place));
+        let read = dash::DashManifest::read(&net, &request, &options.limits).await;
+        let found = dash::holds(&net, &request, &read.unwrap(), "v", &folder, &options).await;
+        assert_eq!(found.unwrap(), held, "{place}");
+    }
+
+    // What both films begin with is not a film.
+    for segment in &segments_there {
+        std::fs::remove_file(segment).unwrap();
+    }
+    let (net, other) = (net(), request("other"));
+    let read = dash::DashManifest::read(&net, &other, &options.limits).await;
+    let found = dash::holds(&net, &other, &read.unwrap(), "v", &folder, &options).await;
+    assert_eq!(found.unwrap(), Held::Nothing);
     std::fs::remove_dir_all(folder).unwrap();
 }
 

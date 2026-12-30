@@ -11,7 +11,11 @@
 //!   is synced now and then ([`DownloadOptions::sync_every`]), and a resume
 //!   goes on from the last time. A disk that is pulled out, a full one or a
 //!   power cut costs a few seconds of the download, and never leaves holes in
-//!   it. A slow one costs nothing.
+//!   it. A slow one costs nothing. A partial file that is deleted under the
+//!   download is noticed as often, and ends it.
+//! - **Two ways to stop**: [`pause`](DownloadHandle::pause) saves what there
+//!   is, and [`cancel`](DownloadHandle::cancel), for a download that is
+//!   removed, waits for no disk.
 //! - **Link refresh**: downloads come from a [`Source`]. When a signed link
 //!   expires mid-download (401/403/410), the source is asked for a new one and
 //!   the same file continues.
@@ -28,7 +32,8 @@
 //! - **Files stay whole**: a finished download never replaces what is at its
 //!   place by then, but takes the next free name
 //!   ([`DownloadOptions::replace`]). [`reserve`] keeps two downloads,
-//!   also of two processes, from writing into one partial file.
+//!   also of two processes, from choosing one partial file, and a lock keeps
+//!   them from writing into it ([`EngineError::PartialInUse`]).
 //! - **Room on the disk** is checked as soon as the size is known, before
 //!   anything is written ([`EngineError::DiskFull`]). A resumed download
 //!   needs room only for what is missing. [`free_space`] tells how much
@@ -81,10 +86,12 @@ mod probe;
 mod progress;
 mod rate;
 mod room;
+mod same;
 mod segments;
 mod source;
 mod synced;
 mod traffic;
+mod watch;
 
 pub use download::{
     DownloadControl, DownloadHandle, DownloadOptions, DownloadRequest, Engine, FileCheck, Outcome,
@@ -98,5 +105,6 @@ pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};
 pub use progress::{Progress, SpeedMeter};
 pub use rate::{RateLimiter, RateShare};
 pub use room::{allocated, free_space};
+pub use same::SameFile;
 pub use segments::{RangeProgress, Segment, SegmentIdx, SegmentTable};
 pub use source::{BoxFuture, Source, SourceRequest, UrlSource};

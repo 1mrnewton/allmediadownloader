@@ -46,7 +46,7 @@ impl MainView {
         if area != Area::Rows {
             self.want_pictures(0..0, window, cx);
             let t = Theme::of(cx);
-            let nothing = self.render_no_rows(area, window, &t);
+            let nothing = self.render_no_rows(area, &t);
             return place
                 .children(nothing.map(|nothing| nothing.opacity(under)))
                 .children(target);

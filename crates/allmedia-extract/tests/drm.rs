@@ -2,7 +2,7 @@
 
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Extractor, Generic, Url,
-    types::{LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    types::{LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -316,7 +316,7 @@ async fn protected_videos_among_others() {
         <video title="The film"><source src="/film.m3u8"><source src="/film.mpd"></video>"#;
 
     // One protected, one free: the free one, under its own name, and not a
-    // list of one that says what is missing.
+    // list of one. It says what is missing.
     let trailer = r#"<video title="Trailer" src="/trailer.m3u8"></video>"#;
     let server = site(&format!("{film}{trailer}"), pages()).await;
     let info = extract(&cx(), &server, "/watch").await.expect("free");
@@ -325,6 +325,14 @@ async fn protected_videos_among_others() {
     assert_eq!(urls, ["/trailer.m3u8"]);
     let referer = info.http_headers.get("Referer").map(String::as_str);
     assert_eq!(referer, Some(format!("{}/watch", server.base).as_str()));
+    let words = ExtractError::Drm.to_string();
+    let film_is_gone = LeftOut::new("/film.m3u8", 0, LeftOutReason::Protected, words);
+    assert_eq!(info.left_out, [film_is_gone]);
+    // What is no video isn't missing.
+    let junk = "<video src=/junk.m3u8></video>";
+    let server = site(&format!("{junk}{trailer}"), pages()).await;
+    let info = extract(&cx(), &server, "/watch").await.expect("free");
+    assert_eq!((&*info.title, &*info.left_out), ("Trailer", &[][..]));
 
     // Those that stay keep their numbers.
     let server = site(

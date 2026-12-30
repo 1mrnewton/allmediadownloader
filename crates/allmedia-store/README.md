@@ -36,6 +36,9 @@ Links hold logins and tokens, and saved headers hold cookies. On Unix:
 - A disk that knows no rights (FAT, some network drives) gets a line in the
   log, and the store opens all the same.
 
+The module `private` has what that takes, for whoever keeps something beside
+the database: the core does so with its folder of torrents.
+
 On Windows there is nothing to do: the files have the rights of their folder,
 and the folders of a user's profile are closed to other users.
 
@@ -47,7 +50,7 @@ Nothing is encrypted. Programs that run as the same user can read all of it.
 |---|---|
 | `InUse` | Another store has it. It is free again when that one is closed |
 | `NotADatabase` | Something else has its name, or its start is damaged |
-| `Damaged` | A part of it is missing or makes no sense |
+| `Damaged` | A part of it is missing or makes no sense, or it lacks our tables or columns |
 | `TooNew` | A newer version of the app made it, and can still use it |
 | `Io` | The folder or a file can't be made |
 | `Sqlite` | Anything else that SQLite says |

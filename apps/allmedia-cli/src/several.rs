@@ -23,8 +23,8 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     dest::{Dest, options_key},
-    failure::{self, Failed, Left},
-    get::{Command, End, downloading, folder_is_gone, no_sound, of_total, started_over},
+    failure::{self, COMES_BACK, Failed, Left},
+    get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
     items::Items,
     log,
     session::{Answer, Next, Session},
@@ -69,7 +69,32 @@ impl Row {
     /// Something was written for it, in this run or an earlier one. The
     /// folder to save into was there then.
     fn has_begun(&self) -> bool {
-        self.told || self.had_data || self.job.state == JobState::Completed
+        self.told || self.had_data || self.job.dest.is_some()
+    }
+
+    /// There is something of it that the next run can use, or was when
+    /// `folder` could last be seen.
+    fn has_some(&self, folder: &Path) -> bool {
+        let has_saved = || failure::saved(&self.job) > 0;
+        self.job.state == JobState::Completed
+            || (has_saved() && Left::of(&self.job, folder) != Left::Nothing)
+    }
+
+    /// The same, and it is in the `folder` that was there and is gone, whether
+    /// or not there is another one by now.
+    fn is_in_gone(&self, folder: &Path) -> bool {
+        match self.job.state {
+            JobState::Completed => self.is_missing(folder),
+            _ => self.has_some(folder) && Left::of(&self.job, folder) == Left::Away,
+        }
+    }
+
+    /// What it left in `folder` was there at its end, and isn't any more.
+    fn is_missing(&self, folder: &Path) -> bool {
+        match self.job.state {
+            JobState::Completed => self.job.dest.as_deref().is_some_and(is_gone),
+            _ => self.job.downloaded > 0 && Left::of(&self.job, folder) == Left::Nothing,
+        }
     }
 }
 
@@ -135,16 +160,17 @@ impl<'a, 'f> Several<'a, 'f> {
     /// command ends if that is out of reach.
     async fn load(&mut self) -> Answer<Option<End>> {
         let jobs = self.session.core.list().await?;
-        let note = std::fs::read_to_string(self.command.record.note(NOTE));
+        let Command { dest, record, .. } = self.command;
+        // Before anything is forgotten.
+        if let Some(stop) = still_away(self.session, &jobs, dest, record).await? {
+            return Ok(Some(End::Kept(Err(stop))));
+        }
+        let note = std::fs::read_to_string(record.note(NOTE));
         let note = note.ok().and_then(|note| Note::read(&note));
         let Some(note) = note else {
             self.forget(jobs.iter().map(|job| job.id)).await?;
             return Ok(None);
         };
-        // Before anything is forgotten.
-        if let Some(stop) = failure::finished_away(&jobs, self.command.dest.folder()) {
-            return Ok(Some(End::Kept(Err(stop))));
-        }
         let options = Options::of(self.command);
         let had_progress = jobs.iter().any(|job| failure::saved(job) > 0);
         if note.options.format != options.format {
@@ -158,7 +184,7 @@ impl<'a, 'f> Several<'a, 'f> {
             return Ok(None);
         }
         let same_headers = note.options.headers == options.headers;
-        let items = items_of(&note.rows, &jobs);
+        let items = items_of(&note.rows, note.count, &jobs);
         // What came of an item that was itself a list belongs together: to
         // get one of its files again, the whole of it has to be chosen again.
         let mut gone = HashSet::new();
@@ -229,12 +255,6 @@ impl<'a, 'f> Several<'a, 'f> {
         if let Err(e) = self.command.dest.check_free() {
             return Ok(Some(self.end(Err(Stop::failed(e)))));
         }
-        // If this run ends before the choice is made, the job for the list
-        // stays in the database. The next run must not take it for an item
-        // that the note names and that has no job any more.
-        if let Err(e) = self.save() {
-            return Ok(Some(self.end(Err(e))));
-        }
         let mut request = self.command.request();
         request.ask = Ask::Always;
         let root = self.session.core.add(request).await?;
@@ -264,15 +284,23 @@ impl<'a, 'f> Several<'a, 'f> {
                 Next::Event(_) => {}
             }
         }
-        let count = match self.session.core.choices(root).await? {
-            Inspection::Playlist(list) => list.entries.len(),
+        let (count, left_out) = match self.session.core.choices(root).await? {
+            Inspection::Playlist(list) => (list.entries.len(), ui::left_out(&list.left_out)),
             _ => return self.only(job).await,
         };
+        if let Some(missing) = left_out {
+            self.session.say(format_args!("{missing}."));
+        }
         // Says what is wrong with the numbers, if something is.
         if let Err(why) = self.items.numbers(count) {
             return self.refuse(root, why).await;
         }
         self.counted(count).await?;
+        // If this run ends before it can write down which jobs come of the
+        // choice, the next one goes by their places in a list of this length.
+        if let Err(e) = self.save() {
+            return Ok(Some(self.end(Err(e))));
+        }
         let missing = self.missing().unwrap_or_default();
         let choice = Choice::Items {
             items: missing.iter().map(|item| item - 1).collect(),
@@ -282,13 +310,17 @@ impl<'a, 'f> Several<'a, 'f> {
         match self.session.core.choose(root, choice).await {
             Ok(()) => {}
             Err(CoreError::InvalidItems(why)) => return self.refuse(root, why).await,
+            Err(e @ CoreError::TooManyItems { .. }) => {
+                self.forget([root]).await?;
+                return Ok(Some(self.end(Err(e.into()))));
+            }
             Err(e) => return Err(e),
         }
         self.list = Some(root);
         let known: HashSet<JobId> = self.rows.iter().map(|row| row.job.id).collect();
         let mut jobs = self.session.core.list().await?;
         jobs.retain(|job| job.id != root && !known.contains(&job.id));
-        let items = first_items_of(&missing, count, &jobs);
+        let items = items_of(&[], count, &jobs);
         let new = items.into_iter().zip(jobs);
         self.rows
             .extend(new.filter_map(|(item, job)| Some(Row::new(item?, job))));
@@ -297,6 +329,9 @@ impl<'a, 'f> Several<'a, 'f> {
 
     /// Goes on with a link that holds one file, or one video, and no list.
     async fn only(&mut self, job: JobView) -> Answer<Option<End>> {
+        if let Some(missing) = ui::left_out(&job.details.left_out) {
+            self.session.say(format_args!("{missing}."));
+        }
         if let Err(why) = self.items.numbers(1) {
             return self.refuse(job.id, why).await;
         }
@@ -405,7 +440,7 @@ impl<'a, 'f> Several<'a, 'f> {
     async fn sync(&mut self) -> Answer<()> {
         let jobs = self.session.core.list().await?;
         let old: Vec<_> = self.rows.iter().map(|row| (row.item, row.job.id)).collect();
-        let items = items_of(&old, &jobs);
+        let items = items_of(&old, self.count, &jobs);
         let rows = std::mem::take(&mut self.rows).into_iter();
         let mut rows: HashMap<JobId, Row> = rows.map(|row| (row.job.id, row)).collect();
         for (job, item) in jobs.into_iter().zip(items) {
@@ -422,8 +457,8 @@ impl<'a, 'f> Several<'a, 'f> {
             }
         }
         if !self.rows.iter().map(|row| (row.item, row.job.id)).eq(old) {
-            // The next run can do without: it takes what it doesn't know for
-            // a part of the item that was in this place.
+            // The next run can do without: the core tells it of which items
+            // they are.
             let _ = self.save();
         }
         Ok(())
@@ -525,15 +560,16 @@ impl<'a, 'f> Several<'a, 'f> {
         let has_begun = rows.iter().any(Row::has_begun);
         let mut waiting = Vec::new();
         let mut keep = false;
+        // Their files are in a folder that was away, if only partial ones of
+        // no use. The next run looks for them.
+        let has_files = (rows.iter()).any(|row| row.job.details.out_of_reach.is_some());
         for row in &rows {
             let item = row.item;
             if row.job.state.is_terminal() {
                 keep |= self.say_end(row).keep;
             // The core hasn't said what became of one that is still running
             // here. The record has it, for the next run.
-            } else if is_running(&row.job.state)
-                || Left::of(&row.job, self.command.dest.folder()) != Left::Nothing
-            {
+            } else if is_running(&row.job.state) || row.has_some(self.command.dest.folder()) {
                 keep = true;
                 let of_total = of_total(&row.job);
                 self.session
@@ -551,24 +587,29 @@ impl<'a, 'f> Several<'a, 'f> {
             self.session.say(format_args!("Not begun: {waiting}"));
         }
         let folder = self.command.dest.folder();
-        let is_folder_gone = has_begun && !folder.is_dir();
-        let shown = folder.display();
+        let is_folder_gone = is_folder_gone(&rows, folder);
+        let has_some = rows.iter().any(|row| row.is_in_gone(folder));
         let next = match self.session.unsaved() {
             _ if !keep && !has_begun => "Cancelled before anything was downloaded.".to_owned(),
-            _ if !keep && is_folder_gone => folder_is_gone(folder),
+            _ if is_folder_gone && !has_some => {
+                format!("Stopped. {}", folder_went_away(&rows, folder))
+            }
             _ if !keep => "Stopped. Nothing could be kept, so the next run starts over.".to_owned(),
             Some(why) => {
                 let gone = match is_folder_gone {
-                    true => format!("The folder {shown} is gone. "),
+                    true => format!("The {}. ", failure::gone(folder)),
                     false => String::new(),
                 };
                 format!("{gone}The progress couldn't be saved: {why}. The next run may start over.")
             }
-            None if is_folder_gone => format!("Stopped. {}", folder_may_come_back(folder)),
-            None => "Paused. Run the same command again to go on from here.".to_owned(),
+            None if is_folder_gone => format!("Stopped. {}", folder_went_away(&rows, folder)),
+            None => {
+                let next = "Paused. Run the same command again to go on from here.";
+                format!("{next}{}", if_missing(&rows, folder))
+            }
         };
         self.session.say(next);
-        Ok(End::new(keep, Err(Stop::Interrupted)))
+        Ok(End::new(keep || has_files, Err(Stop::Interrupted)))
     }
 
     /// All are at their end: one line for each, and what that means for the
@@ -577,10 +618,12 @@ impl<'a, 'f> Several<'a, 'f> {
         self.sort();
         let all = self.items_where(|_| true).len();
         let rows = std::mem::take(&mut self.rows);
+        let folder = self.command.dest.folder();
         // Failures that leave nothing behind, and nothing else.
         let mut is_useless = true;
         for row in &rows {
-            is_useless &= self.explain(row).is_some_and(|failed| !failed.keep);
+            let is_kept = self.explain(row).is_none_or(|failed| failed.keep);
+            is_useless &= !is_kept && !row.is_missing(folder);
         }
         if is_useless {
             // After Ctrl-C the core has stopped and can't take the partial
@@ -614,11 +657,12 @@ impl<'a, 'f> Several<'a, 'f> {
                 "The progress couldn't be saved: {why}. The next run may start over."
             ));
         } else if !is_useless {
-            let folder = self.command.dest.folder();
-            let was_there = rows.iter().any(Row::has_begun);
-            stop = stop.with_next(match was_there && !folder.is_dir() {
-                true => folder_may_come_back(folder),
-                false => "The same command tries again what failed, and only that.".to_owned(),
+            stop = stop.with_next(match is_folder_gone(&rows, folder) {
+                true => folder_went_away(&rows, folder),
+                false => {
+                    let next = "The same command tries again what failed, and only that.";
+                    format!("{next}{}", if_missing(&rows, folder))
+                }
             });
         }
         End::new(!is_useless, Err(stop))
@@ -738,13 +782,60 @@ fn is_gone(file: &Path) -> bool {
     found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
-/// What to say when the folder went away, and files that are complete, or
-/// enough of one, with it.
-fn folder_may_come_back(folder: &Path) -> String {
-    format!(
-        "The folder {} is gone. If it comes back, the same command goes on with what is in it.",
-        folder.display()
-    )
+/// Whether what the `rows` have written is not where it was. The next of them
+/// can have made the `folder` again.
+fn is_folder_gone(rows: &[Row], folder: &Path) -> bool {
+    match folder.is_dir() {
+        false => rows.iter().any(Row::has_begun),
+        true => (rows.iter()).any(|row| Left::of(&row.job, folder) == Left::Away),
+    }
+}
+
+/// What to say behind the last words when there is a `folder`, and something
+/// of the `rows` is not in it any more. It can have been taken away, or be on
+/// a disk that went away between two downloads and has left the folder.
+fn if_missing(rows: &[Row], folder: &Path) -> String {
+    match rows.iter().any(|row| row.is_missing(folder)) {
+        false => String::new(),
+        true => format!(
+            " If the folder {} was on a disk that is not connected now, connect that first.",
+            folder.display()
+        ),
+    }
+}
+
+/// The last words when the folder went away. Only for what is in that one can
+/// they promise anything.
+fn folder_went_away(rows: &[Row], folder: &Path) -> String {
+    let gone = failure::gone(folder);
+    let others = start_over_then(rows, folder);
+    match rows.iter().any(|row| row.is_in_gone(folder)) {
+        true => format!(
+            "The {gone}. {COMES_BACK}, and the same command goes on with what is in it.{others}"
+        ),
+        false if others.is_empty() => failure::away_with_nothing(folder),
+        false => format!(
+            "The {gone}. If it was on a disk, connect that first, and the same command starts \
+             over.{others}"
+        ),
+    }
+}
+
+/// What becomes of the items that were saved in the `folder` that is there now
+/// when the one they were to go to is back in its place: the next run finds
+/// nothing of them there. Goes behind words that say to bring that back.
+fn start_over_then(rows: &[Row], folder: &Path) -> String {
+    let is_here = |row: &&Row| row.has_some(folder) && !row.is_in_gone(folder);
+    let mut items: Vec<_> = rows.iter().filter(is_here).map(|row| row.item).collect();
+    items.dedup();
+    let n = items.len();
+    let items = Items::from_numbers(items);
+    let (start, them) = match n {
+        0 => return String::new(),
+        1 => (format!("Item {items} starts"), "it"),
+        _ => (format!("Items {items} start"), "them"),
+    };
+    format!(" {start} over then: what was saved of {them} is in the folder that is there now.")
 }
 
 fn items_in_words(n: usize) -> String {
@@ -821,62 +912,26 @@ impl Note {
     }
 }
 
-/// The item of each of `jobs`, which are in the core's order. `known`: what
-/// is known of them so far, in the same order. `None`: it is of no item.
+/// The item of each of `jobs` in the user's list of `count`. `known`: the jobs
+/// whose items are known. `None`: it is of no item, as the job for the list
+/// itself.
 ///
-/// A job that isn't known came in the place of one that is gone: of an item
-/// that is a list itself.
-fn items_of(known: &[(usize, JobId)], jobs: &[JobView]) -> Vec<Option<usize>> {
-    let place = |job: &JobView| known.iter().position(|(_, id)| *id == job.id);
-    let items: Vec<_> = known.iter().map(|(item, _)| *item).collect();
-    fill(&items, jobs, &jobs.iter().map(place).collect::<Vec<_>>())
-}
-
-/// The item of each of `jobs`, which the core has just made of the items
-/// `chosen` from a list of `count`. One of them may have turned out to be a
-/// list by now.
-fn first_items_of(chosen: &[usize], count: usize, jobs: &[JobView]) -> Vec<Option<usize>> {
-    let place = |job: &JobView| {
+/// The core tells at which place of that list a job began, however many lists
+/// further down it is from.
+fn items_of(known: &[(usize, JobId)], count: usize, jobs: &[JobView]) -> Vec<Option<usize>> {
+    let known: HashMap<JobId, usize> = known.iter().map(|(item, id)| (*id, *item)).collect();
+    let item = |job: &JobView| {
+        if let Some(item) = known.get(&job.id) {
+            return Some(*item);
+        }
         let place = job.details.playlist.as_ref()?;
-        let item = place.index + 1;
-        (place.count == count).then_some(())?;
-        chosen.iter().position(|chosen| *chosen == item)
-    };
-    let places = match jobs.len() == chosen.len() {
-        true => vec![None; jobs.len()],
-        false => jobs.iter().map(place).collect(),
-    };
-    fill(chosen, jobs, &places)
-}
-
-/// `places`: which of `items` a job belongs to, where that is known. The jobs
-/// between two of those share what is between them in `items`.
-fn fill(items: &[usize], jobs: &[JobView], places: &[Option<usize>]) -> Vec<Option<usize>> {
-    let mut out = Vec::with_capacity(jobs.len());
-    // The first of the items that nothing has been found for.
-    let mut from = 0;
-    while out.len() < jobs.len() {
-        let at = out.len();
-        if let Some(place) = places[at] {
-            out.push(items.get(place).copied());
-            from = place + 1;
-            continue;
+        match count {
+            // It may have been no list when it was chosen, and be one now.
+            1 => Some(1),
+            _ => Some(place.path.first()? + 1),
         }
-        let rest = &places[at..];
-        let len = rest.iter().take_while(|place| place.is_none()).count();
-        let to = rest.get(len).copied().flatten().unwrap_or(items.len());
-        let open = items.get(from..to).unwrap_or_default();
-        let index = |job: &JobView| job.details.playlist.as_ref().map(|place| place.index);
-        let mut n = 0;
-        for (i, job) in jobs[at..at + len].iter().enumerate() {
-            // One job for each, or the next list begins.
-            if i > 0 && (len == open.len() || index(job) <= index(&jobs[at + i - 1])) {
-                n = (n + 1).min(open.len().saturating_sub(1));
-            }
-            out.push(open.get(n).copied());
-        }
-    }
-    out
+    };
+    jobs.iter().map(item).collect()
 }
 
 #[cfg(test)]
@@ -887,12 +942,17 @@ mod tests {
 
     use super::*;
 
-    /// A job for the item with this index in a list of `count`.
-    fn job(index: usize, count: usize) -> JobView {
-        let mut place = PlaylistPlace::default();
-        (place.index, place.count) = (index, count);
+    /// A job for what is at this place: in the user's list, in the list that
+    /// is there, and so on.
+    fn job(path: &[usize]) -> JobView {
         let mut details = JobDetails::default();
-        details.playlist = Some(place);
+        if let Some(index) = path.last() {
+            let mut place = PlaylistPlace::default();
+            (place.path, place.index) = (path.to_owned(), *index);
+            // Of no use: every list here has as many.
+            place.count = 3;
+            details.playlist = Some(place);
+        }
         JobView {
             id: JobId::new(),
             url: String::new(),
@@ -907,47 +967,36 @@ mod tests {
     }
 
     #[test]
-    fn the_first_jobs_are_the_chosen_items_in_their_order() {
-        let jobs = [job(1, 5), job(3, 5), job(4, 5)];
-        let of = |jobs: &[JobView]| first_items_of(&[2, 4, 5], 5, jobs);
-        assert_eq!(of(&jobs), [Some(2), Some(4), Some(5)]);
-        // The second was a list of three, and that was seen at once.
-        let [first, _, last] = jobs;
-        let jobs = [first, job(0, 3), job(1, 3), job(2, 3), last];
-        assert_eq!(of(&jobs), [Some(2), Some(4), Some(4), Some(4), Some(5)]);
+    fn the_first_jobs_are_the_chosen_items() {
+        let jobs = [job(&[1]), job(&[3]), job(&[4])];
+        assert_eq!(items_of(&[], 5, &jobs), [2, 4, 5].map(Some));
+        // The second was a list, and that was seen at once. It has as many
+        // items as the one it is in.
+        let jobs = [job(&[1, 0]), job(&[1, 1]), job(&[1, 2]), job(&[2])];
+        assert_eq!(items_of(&[], 3, &jobs), [2, 2, 2, 3].map(Some));
     }
 
     #[test]
     fn what_comes_of_an_item_counts_as_that_item() {
-        let jobs: Vec<_> = [(0, 9), (1, 9), (2, 9), (3, 9)]
-            .map(|(i, n)| job(i, n))
-            .into();
-        let known: Vec<_> = [1, 2, 3, 4]
-            .into_iter()
-            .zip(jobs.iter().map(|j| j.id))
-            .collect();
-        assert_eq!(items_of(&known, &jobs), [1, 2, 3, 4].map(Some));
-        let [one, _, _, four] = <[JobView; 4]>::try_from(jobs).unwrap();
-        // Two lists in a row, in the places of the second and the third.
-        let jobs = [
-            one,
-            job(0, 2),
-            job(1, 2),
-            job(0, 3),
-            job(1, 3),
-            job(2, 3),
-            four,
-        ];
-        assert_eq!(items_of(&known, &jobs), [1, 2, 2, 3, 3, 3, 4].map(Some));
-        // One each.
-        let [one, a, _, b, .., four] = jobs;
-        let jobs = [one, a, b, four, job(0, 1)];
-        // The last one came from nowhere, and nobody has asked for it.
+        let jobs = [job(&[0]), job(&[1]), job(&[2])];
+        let known = [(1, jobs[0].id), (2, jobs[1].id), (3, jobs[2].id)];
+        assert_eq!(items_of(&known, 3, &jobs), [1, 2, 3].map(Some));
+        let [one, ..] = jobs;
+        // The job for a list is of no item.
+        let jobs = [one, job(&[]), job(&[1, 2, 0]), job(&[1, 2, 1]), job(&[2])];
         assert_eq!(
-            items_of(&known, &jobs),
-            [Some(1), Some(2), Some(3), Some(4), None]
+            items_of(&known, 3, &jobs),
+            [Some(1), None, Some(2), Some(2), Some(3)]
         );
-        assert_eq!(items_of(&[], &jobs), [None; 5]);
+    }
+
+    #[test]
+    fn what_was_no_list_is_one_item_also_when_it_becomes_one() {
+        let alone = job(&[]);
+        let known = [(1, alone.id)];
+        assert_eq!(items_of(&known, 1, &[alone]), [Some(1)]);
+        let jobs = [job(&[0]), job(&[1]), job(&[])];
+        assert_eq!(items_of(&known, 1, &jobs), [Some(1), Some(1), None]);
     }
 
     #[test]

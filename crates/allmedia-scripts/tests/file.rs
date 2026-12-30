@@ -4,7 +4,7 @@
 
 mod support;
 
-use allmedia_extract::Extractor;
+use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry, Url};
 use allmedia_scripts::{Error, Limits, Payload, Refusal, Scripts, extractors, with_scripts};
 use allmedia_signed::Kind;
 use serde_json::{Value, json};
@@ -156,6 +156,53 @@ fn links_of_other_extractors_are_not_taken() {
     let registry = with_scripts(&scripts, app(), &builtin, Limits::default());
     let found = registry.find(&url("https://films.example/1")).unwrap();
     assert_eq!(found.id(), "streaming");
+}
+
+/// A script in front of the built-in extractor of a site changes nothing about
+/// the pages from which nothing is ever downloaded.
+#[test]
+fn a_script_refuses_what_the_built_in_extractor_does() {
+    struct Site;
+    impl Extractor for Site {
+        fn id(&self) -> &'static str {
+            "site"
+        }
+
+        fn matches(&self, url: &Url) -> bool {
+            url.host_str() == Some("a.example")
+        }
+
+        fn refuses(&self, url: &Url) -> bool {
+            url.path().starts_with("/users/")
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            _: &'a Url,
+        ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+            unreachable!("nobody asks for what is there")
+        }
+    }
+    let mut builtin = Registry::new();
+    builtin.add(Site);
+    let scripts = open(&json!({"scripts": [{
+        "id": "site",
+        "links": ["a.example", "new.example"],
+        "requests": [],
+        "source": SOURCE,
+    }]}));
+    let registry = with_scripts(&scripts, app(), &builtin, Limits::default());
+    assert_eq!(registry.ids(), ["site", "site"]);
+    for (link, refused) in [
+        ("https://a.example/users/ama", true),
+        ("https://a.example/watch/1", false),
+        // The built-in one doesn't know this host.
+        ("https://new.example/users/ama", false),
+    ] {
+        let site = registry.site_for(&url(link)).unwrap();
+        assert_eq!(site.refuses(&url(link)), refused, "{link}");
+    }
 }
 
 /// The largest source a file may have can be loaded in the sandbox.

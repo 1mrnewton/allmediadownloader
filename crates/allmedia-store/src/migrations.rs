@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::StoreError;
+use crate::{COLUMNS, StoreError};
 
 const MIGRATIONS: &[&str] = &[
     // 1: jobs and settings
@@ -58,6 +58,19 @@ pub(crate) fn run(conn: &mut Connection, path: &Path) -> Result<(), StoreError> 
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
+    look(conn)?;
+    Ok(())
+}
+
+/// Fails if something is missing that the version stands for. Without this
+/// the database would open, and nothing could be read from it. Nothing is
+/// run here: SQLite knows the names in a statement as soon as it reads it.
+fn look(conn: &Connection) -> rusqlite::Result<()> {
+    conn.prepare(&format!("SELECT {COLUMNS} FROM jobs"))?;
+    conn.prepare(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )?;
     Ok(())
 }
 
@@ -74,6 +87,14 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn a_job_is_read_with_all_its_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, Path::new("")).unwrap();
+        let all = conn.prepare("SELECT * FROM jobs").unwrap();
+        assert_eq!(all.column_names().collect::<Vec<_>>().join(", "), COLUMNS);
     }
 
     #[test]

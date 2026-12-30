@@ -5,7 +5,7 @@
 //! from then on the new one. What a process that was cut off leaves over is
 //! beside it, and [`Updates::clean_after`] removes it.
 
-mod bundle;
+pub(crate) mod bundle;
 mod error;
 pub(crate) mod image;
 mod place;
@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
 };
 
-use tracing::info;
+use tracing::{info, warn};
 
 pub use error::InstallError;
 pub use running::{AppImage, Running};
@@ -109,7 +109,8 @@ impl Install {
     ///
     /// Before this, the caller has paused what is running and saved
     /// everything: on Windows it starts the installer, which wants the app to
-    /// end. After an error the old app is still at its place, and may go on.
+    /// end. After an error the old app is still at its place, and may go on;
+    /// only after [`InstallError::NotPutBack`] it is somewhere else.
     ///
     /// If the future is dropped, the work is still brought to its end.
     /// [`Error::Busy`] while a download into the folder is going on.
@@ -132,11 +133,11 @@ impl Install {
         }
         let program = match &self.place {
             Place::Bundle(app) => {
-                tidy(&*self.tools, folder.path(), Some(app))?;
+                self.make_room(folder.path(), app)?;
                 Some(self.replace_bundle(&file, folder.path(), app)?)
             }
             Place::AppImage(app) => {
-                tidy(&*self.tools, folder.path(), Some(app))?;
+                self.make_room(folder.path(), app)?;
                 self.replace_appimage(&file, app)?;
                 Some(app.clone())
             }
@@ -152,6 +153,17 @@ impl Install {
         })
     }
 
+    /// Removes what an install before this one left over. An image that is
+    /// still attached is in the way of the next one. What can't be deleted
+    /// beside `app` is not: the new one gets another name.
+    fn make_room(&self, folder: &Path, app: &Path) -> Result<(), Error> {
+        image::tidy(&*self.tools, folder)?;
+        if let Err(e) = place::tidy(&*self.tools, app) {
+            warn!(error = %e, "what an update left over can't be deleted");
+        }
+        Ok(())
+    }
+
     /// Returns the program of the new app.
     fn replace_bundle(
         &self,
@@ -161,8 +173,9 @@ impl Install {
     ) -> Result<PathBuf, InstallError> {
         let tools = &*self.tools;
         let ours = About::read(app)?;
+        self.is_no_step_back(&ours)?;
         let team = bundle::team_of(tools, app)?;
-        let new = place::new_beside(app);
+        let new = place::new_beside(app)?;
         let work = || {
             let image = Image::attach(tools, file, folder)?;
             tools.reached(Step::Attached);
@@ -179,12 +192,33 @@ impl Install {
             let about = self.check(&new, &ours, team.as_deref())?;
             place::sync_all(&new).map_err(failed(&new))?;
             tools.reached(Step::CopyChecked);
-            place::swap(tools, app)?;
+            // All this took some seconds, in which the user can have put
+            // another app there.
+            self.is_no_step_back(&About::read(app)?)?;
+            place::swap(tools, app, &new)?;
             Ok(about.program(app))
         };
         work().inspect_err(|_| {
-            let _ = place::remove(&new);
+            // Without an app at its place, the copy is one of the two that are
+            // left.
+            if app.symlink_metadata().is_ok() {
+                let _ = tools.remove(&new);
+            }
         })
+    }
+
+    /// Whether the app at the place, `ours`, is no newer than the update. It
+    /// need not be the version that is running: the user can have put a newer
+    /// one there and not started it yet.
+    fn is_no_step_back(&self, ours: &About) -> Result<(), InstallError> {
+        // As in `check`: one with the same number can be a test version of it.
+        match ours.version > self.ready.version.without_pre() {
+            true => Err(InstallError::NewerInstalled {
+                found: self.ready.version.clone(),
+                installed: ours.version.clone(),
+            }),
+            false => Ok(()),
+        }
     }
 
     /// Whether the app at `path` is the one to take the place of `ours`.
@@ -214,7 +248,7 @@ impl Install {
 
     fn replace_appimage(&self, file: &Path, app: &Path) -> Result<(), InstallError> {
         let tools = &*self.tools;
-        let new = place::new_beside(app);
+        let new = place::new_beside(app)?;
         let copy = || -> io::Result<()> {
             let mut options = File::options();
             options.write(true).create_new(true);
@@ -236,7 +270,7 @@ impl Install {
             Ok(())
         };
         work().inspect_err(|_| {
-            let _ = place::remove(&new);
+            let _ = tools.remove(&new);
         })
     }
 
@@ -303,7 +337,7 @@ impl Updates {
 /// downloads and beside `app`. The caller holds the lock on the downloads.
 fn tidy(tools: &dyn Tools, folder: &Path, app: Option<&Path>) -> Result<(), Error> {
     image::tidy(tools, folder)?;
-    app.map_or(Ok(()), place::tidy)
+    app.map_or(Ok(()), |app| place::tidy(tools, app))
 }
 
 /// Gives `new` the rights that `old` has, and that of its user to run it.

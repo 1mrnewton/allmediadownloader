@@ -7,7 +7,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::gitlab::probe_file;
+use crate::{gitlab::probe_file, names::github as name};
 
 const ID: &str = "github";
 
@@ -175,14 +175,16 @@ fn archive_name(repo: &str, file: &str) -> Option<String> {
 }
 
 /// Where to ask for the file behind `url`: the link as it is, unless the
-/// patch set names a server that stands in for the site (`web_base`). Headers
-/// that came with a link only go to its own origin, so a `www.` stays too.
+/// patch set names a server that stands in for the site, as the value `name`
+/// (`web_base`). Headers that came with a link only go to its own origin, so a
+/// `www.` stays too.
 pub(crate) fn file_link(
     cx: &ExtractCx,
     extractor: &'static str,
+    name: &str,
     url: &Url,
 ) -> Result<Url, ExtractError> {
-    let base = cx.patches().get(extractor, "web_base");
+    let base = cx.patches().get(extractor, name);
     let Some(base) = base.and_then(Value::as_str) else {
         return Ok(url.clone());
     };
@@ -217,6 +219,10 @@ impl Extractor for GitHub {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::Page(_)))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,
@@ -226,7 +232,7 @@ impl Extractor for GitHub {
             let release = match classify(url) {
                 Some(Link::File(name)) => {
                     // The link gives a name whether or not there is a file.
-                    let link = file_link(cx, ID, url)?;
+                    let link = file_link(cx, ID, name::web_base, url)?;
                     let head = probe_file(cx, &link).await.map_err(file_refusal)?;
                     let mut file = FileInfo::new(ID, name, url.clone(), url.clone());
                     file.size = head.size;
@@ -236,7 +242,7 @@ impl Extractor for GitHub {
                     // GitHub makes the archive before it sends the first byte
                     // of it: half a minute for a large project. The headers
                     // alone come at once, and name no size either way.
-                    let link = file_link(cx, ID, url)?;
+                    let link = file_link(cx, ID, name::web_base, url)?;
                     cx.head(&link, &[]).await.map_err(file_refusal)?;
                     let file = FileInfo::new(ID, name, url.clone(), url.clone());
                     return Ok(Extraction::File(Box::new(file)));
@@ -245,7 +251,7 @@ impl Extractor for GitHub {
                 Some(Link::Release(release)) => release,
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
-            let base = cx.patches().str(ID, "api_base", API_BASE);
+            let base = cx.patches().str(ID, name::api_base, API_BASE);
             let mut path = vec!["repos", &release.owner, &release.repo, "releases"];
             match &release.tag {
                 Some(tag) => path.extend(["tags", tag.as_str()]),
@@ -256,7 +262,7 @@ impl Extractor for GitHub {
                 ("Accept", "application/vnd.github+json"),
                 (
                     "X-GitHub-Api-Version",
-                    cx.patches().str(ID, "api_version", API_VERSION),
+                    cx.patches().str(ID, name::api_version, API_VERSION),
                 ),
             ];
             let reply: Value = cx.get_json(ID, &api, &headers).await.map_err(refusal)?;

@@ -179,6 +179,60 @@ async fn a_plain_file_gets_all_of_them() {
     core.shutdown().await.unwrap();
 }
 
+/// A site that lets nobody at its files who did not come through its link: the
+/// redirect sets a cookie, and the file is refused without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_media_file_behind_a_redirect_that_sets_a_cookie() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let clip = server.add_file("/files/clip.mp4", 3000 * KIB, "\"c\"");
+    server.set_header("/files/clip.mp4", "Content-Type", "video/mp4");
+    server.require_cookie("/files/clip.mp4", "pass=1");
+    let link = server.redirect("/get", "/files/clip.mp4");
+    server.set_header("/get", "Set-Cookie", "pass=1; Path=/; HttpOnly");
+    let dir = temp_dir("headers-pass");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+
+    let looked = core.inspect(link.as_str()).await.unwrap();
+    let Inspection::Media { info, .. } = looked else {
+        panic!("no media: {looked:?}");
+    };
+    // What it is called and how large it is: known from the file itself.
+    assert_eq!(info.title, "clip");
+    assert_eq!(info.formats[0].filesize, Some(clip.len() as u64));
+    assert_eq!(info.formats[0].ext, "mp4");
+
+    // Stopped on the way, so that a second run finds the way by itself.
+    let gate = server.hold("/files/clip.mp4", 32 * KIB as u64);
+    let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+    wait_for(&core, id, "some of it", |j| j.downloaded > 0).await;
+    core.pause(id).await.unwrap();
+    wait_for(&core, id, "pause", is(JobState::Paused)).await;
+    gate.open();
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "clip.mp4");
+    assert!(std::fs::read(done.dest.unwrap()).unwrap() == *clip);
+    core.shutdown().await.unwrap();
+}
+
+/// The user name and the password in a link are for every request for the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_media_file_behind_a_link_with_a_login() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let clip = server.add_file("/clip.mp4", 300 * KIB, "\"c\"");
+    server.set_header("/clip.mp4", "Content-Type", "video/mp4");
+    let mut link = server.require_basic_auth("/clip.mp4", "user", "word");
+    link.set_username("user").unwrap();
+    link.set_password(Some("word")).unwrap();
+    let dir = temp_dir("headers-login");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+    let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "clip.mp4");
+    assert!(std::fs::read(done.dest.unwrap()).unwrap() == *clip);
+    core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_look_without_a_download_uses_them_too() {
     let file = serve(ServerConfig::new(64 * KIB)).await;

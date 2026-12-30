@@ -8,7 +8,7 @@ use allmedia_extract::{types::MediaInfo, util::name_from_url};
 use allmedia_net::Url;
 
 use super::HIDDEN;
-use crate::naming::{name_from_path, stem_from_title};
+use crate::naming::{name_from_path, name_from_title, stem_from_title};
 
 /// Words that say what kind of thing a link leads to, and not what it is.
 const WORDS: &[&str] = &[
@@ -121,11 +121,15 @@ impl PageTitle {
         if !says_nothing(name) {
             return None;
         }
-        let stem = self.stem()?;
-        Some(match split(name).1 {
-            Some(ext) => format!("{stem}.{ext}"),
-            None => stem,
-        })
+        self.with_ending(split(name).1)
+    }
+
+    /// The title as a filename that ends in `ext`.
+    fn with_ending(&self, ext: Option<&str>) -> Option<String> {
+        match ext {
+            Some(ext) => name_from_title(&self.0, ext),
+            None => self.stem(),
+        }
     }
 }
 
@@ -146,15 +150,12 @@ pub(super) fn likely(title: Option<&PageTitle>, end: Option<&str>) -> Option<Str
     });
     let ext = if is_stream { Some("mp4") } else { ext };
     let titles = title.filter(|_| end.is_none_or(says_nothing));
-    let titles = titles.and_then(PageTitle::stem);
-    let stem = titles.unwrap_or_else(|| stem.to_owned());
-    if stem.is_empty() {
-        return None;
-    }
-    Some(match ext {
-        Some(ext) => format!("{stem}.{ext}"),
-        None => stem,
-    })
+    let own = || match ext {
+        _ if stem.is_empty() => None,
+        Some(ext) => Some(format!("{stem}.{ext}")),
+        None => Some(stem.to_owned()),
+    };
+    titles.and_then(|title| title.with_ending(ext)).or_else(own)
 }
 
 /// Whether the end of `link` says nothing about what it leads to.
@@ -170,7 +171,7 @@ fn is_host(title: &str, link: &Url) -> bool {
 
 /// Whether nobody would know a file by this name: it is made of words that
 /// any stream has, of numbers, or is a hash.
-fn says_nothing(name: &str) -> bool {
+pub(crate) fn says_nothing(name: &str) -> bool {
     let (stem, _) = split(name);
     if is_hash(stem) {
         return true;
@@ -290,6 +291,9 @@ mod tests {
         assert_eq!(instead("videoplayback"), is("A talk_ part 1_2"));
         assert_eq!(instead("lecture.mp4"), None);
         assert_eq!(PageTitle::new("...").instead_of("video.mp4"), None);
+        // One that has the ending already.
+        let title = PageTitle::new("talk.MP4");
+        assert_eq!(title.instead_of("video.mp4"), is("talk.mp4"));
     }
 
     #[test]

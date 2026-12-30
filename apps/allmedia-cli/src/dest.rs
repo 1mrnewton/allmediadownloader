@@ -252,6 +252,9 @@ const LONGEST: usize = 255;
 /// the download is complete: until then the core uses a shorter one. The disk
 /// is asked, as it knows best. That needs a folder on it, so the names of
 /// folders that don't exist yet are looked for in the one that does.
+///
+/// Windows says nothing about a `:`. It would write to a hidden part of the
+/// file whose name is before it, which can't become a file in the end.
 fn check_names(path: &Path) -> Result<(), String> {
     let Some(there) = path.ancestors().find(|p| p.is_dir()) else {
         return Ok(());
@@ -259,6 +262,7 @@ fn check_names(path: &Path) -> Result<(), String> {
     for name in path.strip_prefix(there).unwrap_or(Path::new("")) {
         match there.join(name).symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::InvalidFilename => {}
+            _ if cfg!(windows) && name.as_encoded_bytes().contains(&b':') => {}
             _ => continue,
         }
         let (n, unit) = length(name);
@@ -417,6 +421,21 @@ mod tests {
             let (n, _) = length(OsStr::new("é"));
             assert!(check(dir.join("é".repeat(255 / n))).is_ok());
             assert!(check(dir.join("é".repeat(255 / n + 1))).is_err());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_windows_does_not_take_is_refused() {
+        with_dir("signs", |dir| {
+            // One letter before the colon would be a disk, and `join` would
+            // leave `dir` for it.
+            for name in ["Part 1: b.mp4", "a?.mp4"] {
+                for path in [dir.join(name), dir.join(name).join("c.mp4")] {
+                    let refused = Dest::new(&output(path, false), dir).map(|_| ());
+                    assert!(refused.unwrap_err().contains(name));
+                }
+            }
         });
     }
 

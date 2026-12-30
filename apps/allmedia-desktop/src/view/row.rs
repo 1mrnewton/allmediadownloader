@@ -10,7 +10,9 @@ use gpui::{
 };
 
 use super::{
-    MainView, keys,
+    MainView,
+    failures::Said,
+    keys,
     model::{Action, Bar, Columns, Row, SEPARATOR, Tone},
     words::key,
 };
@@ -265,6 +267,8 @@ impl MainView {
     }
 
     /// Retry, "Settings…" while the download needs ffmpeg and there is none,
+    /// "Import cookies…" while it needs a login and there is no new one, "Get
+    /// a fresh link" while its page can be opened for one,
     /// "Choose…" while it waits for its quality or its files, or "Show it" if
     /// its torrent is in another row.
     fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
@@ -282,6 +286,10 @@ impl MainView {
                 let settings = Button::new("needs-ffmpeg", "Settings…");
                 ("settings", settings)
             }
+            Some(Action::ImportCookies) if !row.has_new_login(&self.surroundings()) => {
+                ("cookies", Button::new("cookies", "Import cookies…"))
+            }
+            Some(Action::FreshLink) => ("link", Button::new("link", "Get a fresh link")),
             _ => ("retry", Button::new("retry", "Retry")),
         };
         let button = button
@@ -297,6 +305,10 @@ impl MainView {
                 }
                 match name {
                     "choose" => return this.choose_quality(&[id], window, cx),
+                    "cookies" => return this.import_cookies(&[id], window, cx),
+                    // One page for a double click.
+                    "link" if click.click_count() < 2 => return this.get_fresh_link(&[id], cx),
+                    "link" => return,
                     "settings" => {
                         return settings_window::open(Some(settings::Row::Ffmpeg), cx);
                     }
@@ -415,17 +427,21 @@ impl MainView {
             ui::mark(state.mark(), color).into_any_element()
         };
         let around = self.surroundings();
-        let failure = row.failure_message(&around);
+        let failure = row.failure(&around);
+        let whole = failure.as_ref().map(Said::whole);
         // The facts have a tooltip when they are cut. A failure always has
         // one, on all of the line: also where only a hint of it stands there.
-        let facts = match row.hint(&around).as_ref().or(failure.as_ref()) {
-            Some(text) => Some(
+        let facts = match row.hint(&around).map(Said::Text).or(failure) {
+            Some(Said::Text(text)) => Some(
                 div()
                     .id("failure")
                     .debug_selector(|| format!("hint {text}"))
                     .one_line()
                     .child(format!("{SEPARATOR}{text}")),
             ),
+            Some(Said::Folder(said)) => {
+                Some(div().id("failure").child(said.line("hint", SEPARATOR)))
+            }
             None => Some(row.facts().join(SEPARATOR))
                 .filter(|facts| !facts.is_empty())
                 .map(|facts| {
@@ -466,7 +482,7 @@ impl MainView {
                             .child(state.word()),
                     )
                     .children(facts)
-                    .when_some(failure, |line, failure| line.tip(failure)),
+                    .when_some(whole, |line, whole| line.tip(whole)),
             )
     }
 }
@@ -478,9 +494,13 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
     let button = match action {
         Action::Pause | Action::Resume => button.shortcut(key::TOGGLE),
         Action::Reveal => button.shortcut(key::REVEAL),
-        Action::StartNow | Action::Retry | Action::Settings | Action::Choose | Action::Cancel => {
-            button
-        }
+        Action::StartNow
+        | Action::Retry
+        | Action::Settings
+        | Action::ImportCookies
+        | Action::FreshLink
+        | Action::Choose
+        | Action::Cancel => button,
     };
     button.on_press(
         cx.listener(move |this: &mut MainView, click: &ClickEvent, window, cx| {
@@ -498,6 +518,8 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
                 }
                 Action::Reveal => this.reveal(id, cx),
                 Action::Choose => this.choose_quality(&[id], window, cx),
+                Action::ImportCookies => this.import_cookies(&[id], window, cx),
+                Action::FreshLink => this.get_fresh_link(&[id], cx),
                 Action::Cancel => this.press_remove(id, click, window, cx),
             }
         }),

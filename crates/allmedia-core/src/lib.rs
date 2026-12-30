@@ -116,6 +116,7 @@
 //! given enough ([`settings::Values::seed_ratio`],
 //! [`settings::Values::seed_time`]). [`JobDetails::torrent`] says how it is
 //! doing, and [`CoreHandle::torrent`] tells everything about one.
+//! [`CoreHandle::set_torrent_limits`] gives one torrent limits of its own.
 //!
 //! All of them share one session, which has one port and starts with the
 //! first torrent ([`CoreConfig::torrents`]).
@@ -128,6 +129,15 @@
 //! a download that failed for a login ([`FailureKind::SignInNeeded`]) can then
 //! be resumed. If it fails like that again, [`FailureFacts::cookies_sent`] says
 //! that they were sent. The core never opens a browser's own cookies.
+//!
+//! ## Links that have expired
+//!
+//! When a server refuses the link of a job, a fresh one is looked for on the
+//! page of its site. A link that only the browser can get
+//! ([`JobDetails::fresh_link`]) is asked for with
+//! [`CoreHandle::wait_for_fresh_link`]: the next link that is added from the
+//! job's page and leads to the same file is the job's, which goes on with it.
+//! [`CoreHandle::use_link`] takes one that the user has already.
 //!
 //! ## Settings
 //!
@@ -170,7 +180,8 @@
 //!   of the time ([`settings::slower`]).
 //! - **The categories.** A download without a folder of its own goes to that
 //!   of its category ([`AddRequest::dir`]). A file stays where it is when the
-//!   rules change.
+//!   rules change. [`CoreHandle::goes_to`] says which folder it is before the
+//!   user chooses what to download.
 //! - **After each download** the core runs the user's command
 //!   ([`settings::read_command`]) with the path of the file as the last
 //!   argument, and sends [`CoreEvent::Finished`].
@@ -201,6 +212,8 @@ mod choice;
 mod cookies;
 mod error;
 mod failure;
+mod fresh;
+mod link_kind;
 mod list;
 mod live;
 mod media;
@@ -241,6 +254,7 @@ pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
 pub use allmedia_store::{JobId, JobState, local_offset};
 pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
+pub use allmedia_torrent::session::PeerSource as TorrentPeerSource;
 pub use caught::CaughtPage;
 pub use cookies::{
     CookiePlace, CookieReason, CookieSite, CookieSource, CookiesError, CookiesFile, CookiesFrom,
@@ -250,6 +264,9 @@ pub use error::CoreError;
 pub use failure::{
     DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem, Unreached,
 };
+use fresh::Adds;
+pub use fresh::{Added, FreshLink};
+pub use link_kind::LinkKind;
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
@@ -257,15 +274,15 @@ pub use preferences::selector_for;
 pub use ranges::JobRange;
 pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
 use source::raised;
-pub use timetable::{Clock, SystemClock};
+pub use timetable::{Clock, SystemClock, category_folder};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, mpsc, oneshot, watch},
 };
 pub use torrents::{
-    FilePriority, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig, TorrentDetails,
-    TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo, TorrentPeer,
-    TorrentStage, TorrentTracker, TorrentTrouble,
+    FilePriority, LimitsInForce, SeedLimit, SeedingEnd, TorrentCondition, TorrentConfig,
+    TorrentDetails, TorrentEntry, TorrentFacts, TorrentFile, TorrentFileState, TorrentInfo,
+    TorrentLimits, TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
 use torrents::{TorrentCommand, asked::Adding};
 
@@ -284,6 +301,10 @@ pub struct CoreConfig {
     /// neither [`CoreConfig::save_to`] nor the settings name another one.
     pub download_dir: PathBuf,
     /// The folder for new downloads, instead of [`settings::Values::save_to`].
+    /// It counts for the categories too: see [`category_folder`]. And for the
+    /// downloads of earlier runs that have not begun, unless the user has named
+    /// a folder for them; they go back to their own if they don't begin in
+    /// this run either.
     pub save_to: Option<PathBuf>,
     /// Downloads running at the same time; the rest wait in the queue.
     /// Instead of [`settings::Values::downloads_at_once`].
@@ -541,6 +562,10 @@ pub struct Batch {
     /// One for each request, in their order: the job, or why this one was
     /// not added.
     pub jobs: Vec<Result<JobId, CoreError>>,
+    /// Those of them that were there already and waited for the link
+    /// ([`CoreHandle::wait_for_fresh_link`]). They go on with it, and keep
+    /// what [`JobDetails::batch`] says.
+    pub go_on: Vec<JobId>,
 }
 
 /// What [`CoreHandle::remove`] has done beside taking the job off the list.
@@ -605,10 +630,26 @@ pub enum Choice {
         /// meanwhile. This is slower, and less good for the others who
         /// download it.
         sequential: bool,
-        /// When it stops sending. `None` leaves it at the settings, now and
-        /// when these change.
+        /// When it stops sending, as [`TorrentLimits::seeding`]. `None` leaves
+        /// that as it is: at the settings, if nobody has said otherwise.
         seed_limit: Option<SeedLimit>,
     },
+}
+
+/// Where the files of a choice go ([`CoreHandle::goes_to`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GoesTo {
+    /// All of them go to this folder.
+    Folder(PathBuf),
+    /// Each goes to the folder of its category, and these are several, or it
+    /// is not known yet what the file will be. This is the download folder
+    /// that they are sorted in.
+    Sorted(PathBuf),
+    /// To several folders, and not because of their categories alone: some of
+    /// the jobs were given a folder of their own, or were added while the
+    /// download folder was another one.
+    Several,
 }
 
 impl AddRequest {
@@ -690,6 +731,12 @@ pub struct JobDetails {
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
     pub format: Option<String>,
+    /// The other videos on the page that could not be had, and why: the job
+    /// is the only one that is left. On the page of a protected film it can be
+    /// the trailer, so this belongs beside the title. As the page was when it
+    /// was last read. Empty for an item of a list: what is missing there is in
+    /// [`Playlist::left_out`], which was seen when the items were chosen.
+    pub left_out: Vec<LeftOut>,
     /// What kind of failure [`JobState::Failed`] is. Cleared when the job
     /// is tried again.
     pub failure: Option<FailureKind>,
@@ -711,19 +758,39 @@ pub struct JobDetails {
     /// [`CoreHandle::resume`] has its server looked at right away.
     pub waits_for_network: bool,
     /// What was saved of the download, in bytes, if the folder it is in was
-    /// not there when the last try ended. [`JobView::downloaded`] is 0 then.
+    /// not there when the last try ended, or its disk was not and has left an
+    /// empty one. [`JobView::downloaded`] is 0 then. 0 here: nothing had been
+    /// saved, and all that is there is a partial file that nobody can use. The
+    /// next try takes its place, so nothing of the job is left lying about.
     ///
     /// Nobody can tell whether the folder was deleted, or is on a disk that
-    /// is not connected. If it comes back with what was in it, the next try
-    /// goes on from there; if not, that starts over. So this is no progress
-    /// to promise, and no job to throw away as one that has nothing.
+    /// is not connected. When it is back, the next try goes on from what was
+    /// in it. Until then every try fails with [`DiskProblem::Away`], and to
+    /// start over the job has to be removed and its link added again. Only
+    /// where nothing had been saved and the disk is known to be there it
+    /// starts over by itself. So this is no progress to promise, and no job
+    /// to throw away as one that has nothing.
     pub out_of_reach: Option<u64>,
+    /// The job has failed because its link has expired or is refused, or is
+    /// paused since, and can go on with another one that somebody gets for it.
+    /// `None` for one that needs none, and where fresh links are found by
+    /// looking at the job's page again.
+    pub fresh_link: Option<FreshLink>,
     /// Which of the [`JobView::downloaded`] bytes are on disk, as they were
     /// last saved; they add up to that number. For a job that is not
     /// running: one that runs tells it anew with each
     /// [`JobProgress::ranges`]. `None` for a stream, whose size is not known
     /// before its end, for a job that has not begun, and for a complete one.
     pub ranges: Option<Arc<[JobRange]>>,
+    /// [`JobView::total`] is worked out, and not known: that of a stream is
+    /// until all of it is there. As the last try has found it, so `false` for
+    /// a job that has not begun.
+    pub total_is_estimate: bool,
+    /// The bytes that are still to be written before the file is there, as of
+    /// what was last saved. For a download that is put together from parts it
+    /// is what is missing of them and all that is made of them, for they stay
+    /// until the end. `None`: not known, or nothing.
+    pub to_write: Option<u64>,
     /// The job's place among the queued jobs, 1 for the next to start.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
@@ -852,8 +919,9 @@ pub enum CoreEvent {
 }
 
 pub(crate) enum Command {
-    Add(Box<Adding>, oneshot::Sender<Result<JobId, CoreError>>),
-    AddMany(Vec<Adding>, oneshot::Sender<Batch>),
+    Add(Adds),
+    WaitForFreshLink(JobId, oneshot::Sender<Result<String, CoreError>>),
+    UseLink(JobId, String, oneshot::Sender<Result<(), CoreError>>),
     Pause(JobId, oneshot::Sender<Result<(), CoreError>>),
     Resume(JobId, oneshot::Sender<Result<(), CoreError>>),
     StartNow(JobId, oneshot::Sender<Result<(), CoreError>>),
@@ -881,7 +949,12 @@ pub(crate) enum Command {
         oneshot::Sender<Result<Offers, CoreError>>,
     ),
     Choose(JobId, Choice, oneshot::Sender<Result<(), CoreError>>),
+    GoesTo(
+        Vec<(JobId, Choice)>,
+        oneshot::Sender<Result<GoesTo, CoreError>>,
+    ),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
+    WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
     Settings(oneshot::Sender<Arc<Settings>>),
     ChangeSetting(Change, oneshot::Sender<Result<(), CoreError>>),
@@ -1035,9 +1108,57 @@ impl CoreHandle {
     /// [`CoreError::SameTorrent`], and a torrent file that can't be read with
     /// [`CoreError::Failed`] ([`TorrentProblem::Unreadable`]).
     pub async fn add(&self, request: AddRequest) -> Result<JobId, CoreError> {
+        Ok(self.add_or_go_on(request).await?.id)
+    }
+
+    /// Like [`CoreHandle::add`], and tells whether the link was for a download
+    /// that waited for it ([`CoreHandle::wait_for_fresh_link`]). That one goes
+    /// on with it then, and no other is added.
+    pub async fn add_or_go_on(&self, request: AddRequest) -> Result<Added, CoreError> {
         let read = self.read(vec![request]).await?.pop();
         let adding = Box::new(read.ok_or(CoreError::Shutdown)?);
-        self.ask(|r| Command::Add(adding, r)).await?
+        self.ask(|r| Command::Add(Adds::One(adding, r))).await?
+    }
+
+    /// Asks for a fresh link for a download whose own has expired or is
+    /// refused ([`JobDetails::fresh_link`]). The answer is the link of the page
+    /// that the old one was caught on. It is for the app to open it in the
+    /// browser, where the user gets the file again.
+    ///
+    /// Until [`FreshLink::is_awaited`] ends, a link that is added and comes
+    /// from that page, whoever adds it, is first compared with the file of this
+    /// job. If it leads to the same one, the job goes on from where it was with
+    /// the new link and its headers. Otherwise it is an ordinary download, and
+    /// the job goes on waiting. So the answer to an `add` can take some seconds
+    /// then.
+    ///
+    /// A file is the same if its server says the same size and the same ETag or
+    /// date. Where it says neither, the name has to be the same, and so have
+    /// some of the bytes that are on disk already. A media has to have the
+    /// job's format. A stream has no size: it is the same if it isn't known to
+    /// be longer or shorter, and has the pieces that are on disk already, some
+    /// of which are compared. If there are none, it has to come from the very
+    /// page that was opened.
+    ///
+    /// [`CoreError::NotAllowed`] for a job that needs none, that finds its
+    /// links by itself, or whose page nobody knows.
+    pub async fn wait_for_fresh_link(&self, id: JobId) -> Result<String, CoreError> {
+        self.ask(|r| Command::WaitForFreshLink(id, r)).await?
+    }
+
+    /// Goes on with a link that the user has for a download whose own has
+    /// expired or is refused. It has to lead to the same file, or to the same
+    /// stream, by what [`CoreHandle::wait_for_fresh_link`] says of both: else
+    /// this fails with [`CoreError::AnotherFile`], and with
+    /// [`CoreError::Failed`] if it leads to nothing. The download is as it was
+    /// then. If nothing of it is on disk that could be compared, a link is taken
+    /// that nothing speaks against.
+    ///
+    /// The headers of the old link go with the new one if it has the same
+    /// origin (scheme, host and port).
+    pub async fn use_link(&self, id: JobId, link: &str) -> Result<(), CoreError> {
+        let link = link.to_owned();
+        self.ask(|r| Command::UseLink(id, link, r)).await?
     }
 
     /// Reads the torrent files among them, without the core.
@@ -1058,7 +1179,7 @@ impl CoreHandle {
     /// from being added: [`Batch::jobs`] says what became of each.
     pub async fn add_many(&self, requests: Vec<AddRequest>) -> Result<Batch, CoreError> {
         let read = self.read(requests).await?;
-        self.ask(|r| Command::AddMany(read, r)).await
+        self.ask(|r| Command::Add(Adds::Many(read, r))).await
     }
 
     /// Pauses a job. A torrent that is complete stops sending, and stays
@@ -1074,9 +1195,10 @@ impl CoreHandle {
     /// A job that waits for a choice is not started by this
     /// ([`CoreError::NotAllowed`]): it needs [`CoreHandle::choose`].
     ///
-    /// A torrent that is complete sends again. If it had reached a limit
+    /// A torrent that is complete sends again. If it has reached a limit
     /// ([`TorrentFacts::seeding_end`]), that one doesn't count for it any
-    /// more.
+    /// more: it is off in [`TorrentLimits::seeding`]. One that is higher than
+    /// what it has sent by now still counts.
     pub async fn resume(&self, id: JobId) -> Result<(), CoreError> {
         self.ask(|r| Command::Resume(id, r)).await?
     }
@@ -1118,7 +1240,11 @@ impl CoreHandle {
     /// is set.
     ///
     /// A download that runs stops first, and what it has written goes after
-    /// this has returned.
+    /// this has returned. For a torrent that does not run, or is complete and
+    /// its files are to be deleted, this waits until they are dealt with:
+    /// before that nobody knows which one stays. That can take a few seconds,
+    /// or longer if a large file has changed and has to be read. The job leaves
+    /// the list at once all the same, and nothing else waits for it.
     pub async fn remove(&self, id: JobId, delete_files: bool) -> Result<Removed, CoreError> {
         self.ask(|reply| Command::Remove {
             id,
@@ -1284,6 +1410,27 @@ impl CoreHandle {
         self.ask(|r| Command::Choose(id, choice, r)).await?
     }
 
+    /// Which folder the files of these jobs go to if this is chosen for them,
+    /// with the user's categories as they are now. The folder of a job that
+    /// waits for a choice ([`JobDetails::folder`]) goes by what its link
+    /// looks like, and a video and its sound alone can belong to two
+    /// categories.
+    ///
+    /// For the time before [`CoreHandle::choose`]: nothing is changed, and no
+    /// server is asked. While [`CoreHandle::offers`] is at work, the answer
+    /// goes by what was known before, so ask again after it. A choice that
+    /// can't be had is answered as one that nothing is known of.
+    ///
+    /// A job that waits for nothing goes to the folder it has, and so does
+    /// one whose folder the user has named ([`AddRequest::dir`],
+    /// [`CoreHandle::set_folder`]).
+    ///
+    /// Only the server knows the name that a file has in the end. Where it
+    /// says that the file is of another kind than the page did, that counts.
+    pub async fn goes_to(&self, choices: Vec<(JobId, Choice)>) -> Result<GoesTo, CoreError> {
+        self.ask(|r| Command::GoesTo(choices, r)).await?
+    }
+
     /// Has the file of a job go to another folder, which is made if it is not
     /// there. Of a list that waits for a choice it is the folder for all of
     /// its items. When this returns, it is saved, and told with
@@ -1303,6 +1450,14 @@ impl CoreHandle {
     pub async fn set_folder(&self, id: JobId, folder: impl Into<PathBuf>) -> Result<(), CoreError> {
         let folder = folder.into();
         self.ask(|r| Command::SetFolder(id, folder, r)).await?
+    }
+
+    /// Whether a try of this job would fail with [`DiskProblem::Away`] now,
+    /// because what it has is in a folder that is gone, or has another one in
+    /// its place. This looks at the disk and asks no server. A complete job
+    /// waits for nothing.
+    pub async fn waits_for_folder(&self, id: JobId) -> Result<bool, CoreError> {
+        self.ask(|r| Command::WaitsForFolder(id, r)).await?
     }
 
     /// Everything about one torrent: its files, how far they are, who is
@@ -1350,6 +1505,28 @@ impl CoreHandle {
             .await?
     }
 
+    /// Gives a torrent limits of its own, or with `None` in their place those
+    /// of the settings again. All three are set. This counts at once, also
+    /// while it runs, and is saved with the job.
+    ///
+    /// A speed limit counts beside the general one, so the smaller of the two
+    /// is what is seen, and what this torrent leaves of the general one is for
+    /// the others. A seeding limit takes the place of the general one. A
+    /// torrent that sends and has reached it ends; one that has ended stays
+    /// so with a higher limit too, until [`CoreHandle::resume`].
+    ///
+    /// [`CoreError::NotAllowed`]: the job is no torrent.
+    /// [`CoreError::InvalidSetting`]: a limit is out of the range that the
+    /// settings have for it. Nothing has changed then.
+    pub async fn set_torrent_limits(
+        &self,
+        id: JobId,
+        limits: TorrentLimits,
+    ) -> Result<(), CoreError> {
+        self.ask(|r| Command::Torrent(TorrentCommand::SetLimits(id, limits, r)))
+            .await?
+    }
+
     /// Ends the sending of a torrent that is complete, for good or until
     /// [`CoreHandle::resume`]. [`CoreError::NotAllowed`] if it isn't complete,
     /// or has ended already.
@@ -1387,10 +1564,10 @@ impl CoreHandle {
     /// - the categories. Downloads that have no file yet go to the folders of
     ///   the new ones; a file that was begun or is complete stays where it is,
     /// - the command after a download, and what is told to the app with
-    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`].
-    /// - the upload limit, and when torrents stop sending, but for those that
-    ///   have a limit of their own. The upload slots are for torrents that
-    ///   start from now on.
+    ///   [`CoreEvent::Finished`] and [`CoreEvent::AllFinished`],
+    /// - the upload limit and the upload slots, for torrents that run too,
+    /// - when torrents stop sending, but for those that have a limit of their
+    ///   own ([`CoreHandle::set_torrent_limits`]).
     ///
     /// The port for torrents and the search for peers without a tracker
     /// ([`settings::Values::find_peers`]) count from the first torrent that
@@ -1453,6 +1630,13 @@ impl CoreHandle {
     /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
         self.ask(Command::ResumeAll).await?
+    }
+
+    /// What `link` leads to, as far as its text tells: at once, and nobody is
+    /// asked for it. `None` if it is no link that can be downloaded, which
+    /// [`CoreHandle::add`] refuses.
+    pub fn link_kind(&self, link: &str) -> Option<LinkKind> {
+        link_kind::of(link, &self.sites)
     }
 
     /// Which repairs for site extractors are in use, and when newer ones were

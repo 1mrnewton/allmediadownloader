@@ -1,12 +1,13 @@
 //! Made-up settings, and what else the window can have to show.
 
-use std::path::PathBuf;
+use std::{env, fs, path::PathBuf};
 
 use allmedia_core::{
-    Settings,
+    CookiesFrom, Settings,
     settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
 };
 
+use crate::browsers::{self, Browsers, Folders, Host, Machine, Setup};
 use crate::settings::{Facts, Ffmpeg, Row, WAITING, ffmpeg::FfmpegState, view::Update};
 
 /// What the window is opened with.
@@ -14,6 +15,8 @@ pub(crate) struct Sample {
     pub(crate) values: Settings,
     pub(crate) facts: Facts,
     pub(crate) hidden: Vec<Row>,
+    /// There are cookies of these.
+    pub(crate) sites: &'static [&'static str],
 }
 
 impl Sample {
@@ -27,6 +30,7 @@ impl Sample {
                 ffmpeg: found("/opt/homebrew/bin/ffmpeg"),
             },
             hidden: Vec::new(),
+            sites: &[],
         }
     }
 
@@ -52,6 +56,66 @@ pub(crate) fn not_ffmpeg() -> Ffmpeg {
     Ffmpeg {
         state: FfmpegState::NotFound,
         problem: Some("The chosen file is not ffmpeg.".into()),
+    }
+}
+
+/// One cookie of a site, as the browser's extension sends it. It has expired
+/// if the name of the site begins with that.
+pub(crate) fn made_up(site: &str) -> CookiesFrom {
+    let until = if site.starts_with("expired") {
+        1000_u64
+    } else {
+        4_102_444_800
+    };
+    let json = format!(
+        r#"[{{"name":"made","value":"up","domain":"{site}","hostOnly":true,"path":"/",
+             "secure":true,"httpOnly":true,"session":false,"expirationDate":{until}}}]"#
+    );
+    CookiesFrom::Extension(json.into_bytes())
+}
+
+/// Three browsers in a folder that stands in for the computer: one that is
+/// connected, one that was heard long ago, and one that is not set up.
+pub(crate) fn some_browsers() -> Setup {
+    let root = env::temp_dir().join("allmedia-settings-example");
+    let places = if cfg!(target_os = "macos") {
+        [
+            "Applications/Google Chrome.app",
+            "Applications/Microsoft Edge.app",
+            "Applications/Firefox.app",
+        ]
+    } else if cfg!(windows) {
+        [
+            "Program Files/Google/Chrome/Application/chrome.exe",
+            "Program Files/Microsoft/Edge/Application/msedge.exe",
+            "Program Files/Mozilla Firefox/firefox.exe",
+        ]
+    } else {
+        [
+            "usr/bin/google-chrome",
+            "usr/bin/microsoft-edge",
+            "usr/bin/firefox",
+        ]
+    };
+    for place in places {
+        if let Err(e) = fs::create_dir_all(root.join(place)) {
+            eprintln!("no {place}: {e}");
+        }
+    }
+    if let Err(e) = fs::write(root.join("browsers"), "firefox 0.1.0 1700000000\n") {
+        eprintln!("nothing was heard: {e}");
+    }
+    let heard = Browsers::of(&root);
+    if let Some(chrome) = allmedia_ipc::Extension::new(allmedia_ipc::Browser::Chrome, "0.1.0") {
+        heard.heard(chrome);
+    }
+    let folders = Folders::here();
+    // The example is in a folder beside the programs.
+    let programs = folders.programs().parent().unwrap_or(folders.programs());
+    Setup {
+        host: Host::beside(programs, Some(&root)),
+        machine: Machine::under(root),
+        ..browsers::Setup::here(heard)
     }
 }
 
@@ -145,6 +209,11 @@ pub(crate) const STATES: &[State] = &[
         ] {
             sample.set(change);
         }
+        sample.sites = &[
+            "archive.example",
+            "expired.example",
+            "recordings-of-the-municipal-orchestra-and-its-many-guests.example",
+        ];
     }),
     ("times", |sample| {
         sample.set(Change::Scheduled(true));

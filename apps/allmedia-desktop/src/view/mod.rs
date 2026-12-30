@@ -22,9 +22,11 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
 
 use crate::{
+    clipboard::{Offered, Watcher},
+    cookies::Cookies,
     crash::{self, CrashDialog, CrashEvent, OpenLink},
     format::Day,
-    input::{Submit, TextInput},
+    input::{Clip, Submit, TextInput},
     instance::add_each,
     paths::{self, SaveFolder},
     refused::Refused,
@@ -38,15 +40,18 @@ use crate::{
 
 mod background;
 mod banners;
+mod blocked;
 mod choosing;
 mod commands;
 mod empty;
 mod failures;
 mod files;
+mod fresh;
 mod header;
 mod history;
 mod keys;
 mod list;
+mod logins;
 mod menu;
 mod menus;
 mod messages;
@@ -111,6 +116,9 @@ pub(crate) struct MainView {
     /// The text of the field that the core is taking as a link. The field is
     /// as good as empty while it holds this.
     adding: Option<String>,
+    /// Watches for copied links if the user wants it, and what it offers.
+    copied: Entity<Watcher>,
+    offered: Option<Offered>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -137,15 +145,19 @@ pub(crate) struct MainView {
     crashed: Option<Crashed>,
     /// The format sheet, and the downloads that wait for one.
     choosing: choosing::Choosing,
+    /// The user's cookies, and the dialog that asks before some are taken.
+    logins: logins::Logins,
+    /// The dialog that takes another link for a download.
+    linking: Option<fresh::Linking>,
+    /// Opens a page in the browser.
+    open_page: OpenLink,
     more_places: menu::MorePlaces,
     /// Those of the rows in sight.
     pictures: Entity<Pictures>,
     #[cfg(test)]
     rows_drawn: std::cell::Cell<usize>,
-    /// Nothing can be saved to the folder: a banner says so. Whoever watches
-    /// it takes the banner away.
-    folder_blocked: bool,
-    folder_watch: Option<Task<()>>,
+    /// The folders for new downloads that one could not be saved to.
+    watched: Vec<blocked::Watched>,
     /// The regions of the window, which are drawn anew only when something
     /// in them changes, and what moves over them on every frame.
     content: Entity<Content>,
@@ -165,8 +177,9 @@ pub(crate) struct MainView {
     list_focus: FocusHandle,
     _events: Task<()>,
     _sampler: Task<()>,
-    /// Enter in the link field, the field's edits, and any change of this view.
-    _subscriptions: [Subscription; 4],
+    /// Enter in the link field, the field's edits, copied links, and any
+    /// change of this view.
+    _subscriptions: [Subscription; 6],
     /// What the window that shows it tells.
     _window: [Subscription; 3],
 }
@@ -200,6 +213,7 @@ impl MainView {
         core: CoreHandle,
         font: &'static str,
         downloads: SaveFolder,
+        cookies: Entity<Cookies>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -210,6 +224,7 @@ impl MainView {
         });
         let (nav_focus, list_focus) = (cx.focus_handle(), cx.focus_handle());
         let pictures = Pictures::new(SLOT, cx);
+        let copied = cx.new(|_| Watcher::new(core.clone()));
         let subscriptions = [
             // One has come.
             cx.observe(&pictures, |_, _, cx| cx.notify()),
@@ -223,12 +238,22 @@ impl MainView {
                 }
                 cx.notify();
             }),
+            cx.subscribe(&input, |this, _, clip: &Clip, cx| {
+                this.copied.update(cx, |copied, cx| match clip {
+                    Clip::Copied(text) => copied.copied_here(text, cx),
+                    Clip::Pasted(text) => copied.pasted_here(text, cx),
+                });
+            }),
+            cx.observe(&copied, |this, copied, cx| {
+                this.offered = copied.read(cx).offered();
+                cx.notify();
+            }),
             cx.observe_self(|this, cx| {
                 this.offers = None;
                 this.refresh_details(cx);
             }),
         ];
-        let heard = background::hear(&nav_focus, &list_focus, window, cx);
+        let heard = background::hear(&copied, &nav_focus, &list_focus, window, cx);
         window.focus(&input.focus_handle(cx));
 
         // Subscribe first, then read: a change racing the list is applied
@@ -287,6 +312,8 @@ impl MainView {
             input,
             not_a_link: None,
             adding: None,
+            copied,
+            offered: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -303,12 +330,14 @@ impl MainView {
             asking: None,
             crashed: None,
             choosing: choosing::Choosing::new(cx),
+            logins: logins::Logins::new(cookies, cx),
+            linking: None,
+            open_page: Rc::new(|page, cx| cx.open_url(page)),
             more_places: menu::MorePlaces::default(),
             pictures,
             #[cfg(test)]
             rows_drawn: std::cell::Cell::default(),
-            folder_blocked: false,
-            folder_watch: None,
+            watched: Vec::new(),
             content: cx.new(|cx| Content::new(&main, cx)),
             motion: cx.new(|_| Motion::new(stage.clone())),
             stage,
@@ -416,6 +445,8 @@ impl MainView {
                 // the time of the list, and there is nothing to ask about it.
                 if job.details.playlist.is_none() {
                     self.note_added(job);
+                    self.copied
+                        .update(cx, |copied, cx| copied.added(&job.url, cx));
                 }
                 Some(job.id)
             }
@@ -451,6 +482,7 @@ impl MainView {
         }
         if let Some(id) = removed {
             self.selection.forget(id);
+            self.logins.seen.forget(id);
         }
         if let Some(id) = done {
             self.end_completion_later(id, cx);
@@ -468,15 +500,18 @@ impl MainView {
             // They offer what the default was then.
             self.choosing.forget_found();
         }
+        self.copied
+            .update(cx, |copied, cx| copied.follow(&self.settings, cx));
         let folder = self.downloads.folder(&self.settings);
-        if self.folder != folder {
+        let is_new = self.folder != folder;
+        if is_new {
             self.folder = folder.to_owned();
             self.folder_name = paths::shown(&self.folder);
-            if self.folder_watch.is_some() {
-                self.watch_folder(cx);
-            }
-            cx.notify();
         }
+        if is_new || before.categories != self.settings.categories {
+            self.follow_folders(cx);
+        }
+        self.ask_where_it_goes(true, cx);
     }
 
     /// A download that has just completed shows it on its bar for the hold
@@ -544,6 +579,13 @@ impl MainView {
             self.add_links(&copied, false, cx);
         } else {
             self.complain(words::NO_COPIED_LINK, cx);
+        }
+    }
+
+    /// Adds what the banner offers, as a link from outside.
+    fn add_copied(&mut self, cx: &mut Context<Self>) {
+        if let Some(links) = self.copied.update(cx, Watcher::take) {
+            self.add_links(&links, false, cx);
         }
     }
 
@@ -688,7 +730,7 @@ impl MainView {
         let mut categories = self.settings.categories.iter();
         let category = categories.find(|one| Some(&one.name) == details.category.as_ref());
         let wanted = match category {
-            Some(category) => category.folder(&self.folder),
+            Some(category) => self.folder_of_category(category),
             None => self.folder.clone(),
         };
         let own = details.folder.clone().filter(|own| *own != wanted)?;
@@ -747,6 +789,8 @@ impl MainView {
 
     fn copy(&mut self, text: String, said: &'static str, cx: &mut Context<Self>) {
         if !text.is_empty() {
+            self.copied
+                .update(cx, |copied, cx| copied.copied_here(&text, cx));
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.say(said, cx);
         }
@@ -820,7 +864,7 @@ impl MainView {
             .flex()
             .flex_col()
             .child(self.render_toolbar(window, cx))
-            .children(self.render_banner(cx))
+            .children(self.render_banner(window, cx))
             .child(self.render_list_header(&t))
             .child(self.render_list(window, cx))
             .children(self.render_details_room(cx))
@@ -864,6 +908,8 @@ impl Render for MainView {
             .children(self.asking.as_ref().map(|asking| asking.dialog.clone()))
             .children(self.choosing.sheet())
             .children(self.choosing.torrent_sheet())
+            .children(self.logins.importer.read(cx).dialog())
+            .children(self.link_dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())

@@ -9,9 +9,10 @@
 use std::path::{Path, PathBuf};
 
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
-use cutlass_isobmff::{Packet, StreamParams};
+use cutlass_isobmff::{Gapless, Packet, StreamParams};
 
 use crate::{
+    audio::raw,
     entry::Look,
     files::{Pieces, Watch},
     heads::Head,
@@ -47,6 +48,9 @@ pub(crate) struct Found {
     /// Everything the input says about it. The number is the input's own.
     pub(crate) params: StreamParams,
     pub(crate) edits: Vec<Cut>,
+    /// What an encoder put before and after the sound, where a note of
+    /// Apple's says so in place of an edit.
+    pub(crate) gapless: Option<Gapless>,
     /// How its picture is shown, if that is not as it is stored.
     pub(crate) look: Option<Look>,
     /// What the output is told about the track.
@@ -145,18 +149,25 @@ pub(crate) fn open<'a>(
             _ => input.take,
         };
         ts::open(pieces, input, take, known, watch.control)?
+    } else if raw::is_one(input) {
+        raw::open(pieces, input, watch.control)?
     } else {
         mp4::open(pieces, input, known, watch.control)?
     };
-    if let Err(reason) = check(input, &opened.tracks) {
+    if let Err(reason) = check(input, opened.tracks.iter().map(|track| track.wrote.kind())) {
         return Err(MediaError::unfit(path, reason, opened.holds).into());
     }
     Ok(opened)
 }
 
-/// What the operation says the input holds has to be there.
-fn check(input: &Input, tracks: &[Found]) -> Result<(), &'static str> {
-    let has = |kind| tracks.iter().any(|track| track.wrote.kind() == kind);
+/// What the operation says the input holds has to be there. `found` is what
+/// kind of track each of those that are copied is.
+pub(crate) fn check(
+    input: &Input,
+    found: impl Iterator<Item = StreamKind>,
+) -> Result<(), &'static str> {
+    let found: Vec<StreamKind> = found.collect();
+    let has = |kind| found.contains(&kind);
     let promised = |kind| input.streams.iter().any(|desc| desc.kind() == kind);
     let sound_only = input.take == Take::FirstAudio;
     if !sound_only && promised(StreamKind::Video) && !has(StreamKind::Video) {
@@ -165,7 +176,7 @@ fn check(input: &Input, tracks: &[Found]) -> Result<(), &'static str> {
     if (sound_only || promised(StreamKind::Audio)) && !has(StreamKind::Audio) {
         return Err("it has no audio track");
     }
-    if tracks.is_empty() {
+    if found.is_empty() {
         return Err("it has no video or audio track");
     }
     Ok(())

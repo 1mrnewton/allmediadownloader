@@ -4,7 +4,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use allmedia_signed::{Kind, PublicKey};
-use allmedia_update::{System, Version};
+use allmedia_update::{OsVersion, System, Version};
 use url::Url;
 
 pub(crate) const USAGE: &str = "\
@@ -16,14 +16,18 @@ USAGE:
     allmedia-sign public <KEYFILE>
         Print the public half of a key and its id.
     allmedia-sign manifest --version <VERSION> --date <DAY> --notes <URL> --base <URL>
-                  [--direct-from <VERSION>] --<SYSTEM> <FILE>...
+                  [--direct-from <VERSION>] [--min-macos <VERSION>]
+                  --<SYSTEM> <FILE>...
         Print the update manifest for these files, with their sizes and
         hashes. A file is published at the base address plus its name. DAY is
         like 2026-12-25. SYSTEM is one or more of macos-aarch64, macos-x86_64,
-        windows-x86_64, linux-x86_64 and linux-aarch64.
+        windows-x86_64, linux-x86_64 and linux-aarch64. With --min-macos, the
+        files for macOS are not offered below that version of it.
     allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
+                  [--strict]
         Check the payload and sign it. KIND is patches, update or scripts. N
-        is higher than in any file of that kind before.
+        is higher than in any file of that kind before. Warns of a value for an
+        extractor that none reads; with --strict, such a file is not signed.
     allmedia-sign verify --public <KEY> <FILE>
         Check a signed file as the app does. KEY is the public half: 64
         hexadecimal digits.
@@ -45,6 +49,8 @@ pub(crate) enum Command {
         key: PathBuf,
         payload: PathBuf,
         out: PathBuf,
+        /// A name that nothing in the app reads is an error.
+        strict: bool,
     },
     Verify {
         public: PublicKey,
@@ -62,6 +68,8 @@ pub(crate) struct Manifest {
     /// Ends with a slash.
     pub(crate) base: Url,
     pub(crate) direct_from: Option<Version>,
+    /// For the files for macOS. There is one at least if this is set.
+    pub(crate) min_macos: Option<OsVersion>,
     pub(crate) files: Vec<(System, PathBuf)>,
 }
 
@@ -73,6 +81,9 @@ const FILES: [(&str, System); 5] = [
     ("--linux-x86_64", System::LinuxX86_64),
     ("--linux-aarch64", System::LinuxAarch64),
 ];
+
+/// The only option that has no value.
+const STRICT: &str = "--strict";
 
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
@@ -89,13 +100,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             "--notes",
             "--base",
             "--direct-from",
+            "--min-macos",
             FILES[0].0,
             FILES[1].0,
             FILES[2].0,
             FILES[3].0,
             FILES[4].0,
         ],
-        Some("sign") => &["--kind", "--serial", "--key", "--out"],
+        Some("sign") => &["--kind", "--serial", "--key", "--out", STRICT],
         Some("verify") => &["--public"],
         _ => return Err("unknown command".into()),
     };
@@ -117,6 +129,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             key: given.option("--key")?.into(),
             payload: given.file("the payload")?,
             out: given.option("--out")?.into(),
+            strict: given.optional(STRICT).is_some(),
         },
         _ => Command::Verify {
             public: public(&given.option("--public")?)?,
@@ -153,7 +166,11 @@ impl Given {
                 if given.options.iter().any(|(seen, _)| *seen == name) {
                     return Err(format!("`{name}` is there twice"));
                 }
-                let value = args.next().ok_or(format!("`{name}` needs a value"))?;
+                let value = match name {
+                    STRICT => Some(OsString::new()),
+                    _ => args.next(),
+                };
+                let value = value.ok_or(format!("`{name}` needs a value"))?;
                 given.options.push((name, value));
             } else if arg.as_encoded_bytes().starts_with(b"-") {
                 return Err("an option this command does not have".into());
@@ -201,6 +218,16 @@ fn manifest(given: &mut Given) -> Result<Manifest, String> {
     if files.is_empty() {
         return Err("there is no file, such as `--macos-aarch64 <FILE>`".into());
     }
+    let min_macos = match given.optional("--min-macos") {
+        Some(text) => {
+            let version = text.to_str().unwrap_or_default().parse();
+            Some(version.map_err(|e| format!("`--min-macos` is {e}"))?)
+        }
+        None => None,
+    };
+    if min_macos.is_some() && !files.iter().any(|(system, _)| is_macos(*system)) {
+        return Err("`--min-macos` is there, and no file for macOS".into());
+    }
     Ok(Manifest {
         version: version("--version", &given.option("--version")?)?,
         date: given
@@ -213,8 +240,13 @@ fn manifest(given: &mut Given) -> Result<Manifest, String> {
             Some(from) => Some(version("--direct-from", &from)?),
             None => None,
         },
+        min_macos,
         files,
     })
+}
+
+pub(crate) fn is_macos(system: System) -> bool {
+    matches!(system, System::MacosAarch64 | System::MacosX86_64)
 }
 
 fn kind(text: &OsString) -> Result<Kind, String> {
@@ -244,18 +276,33 @@ mod tests {
 
     #[test]
     fn commands_are_read_in_any_order() {
-        let sign = Command::Sign {
+        let sign = |strict| Command::Sign {
             kind: Kind::Patches,
             serial: 7,
             key: "k".into(),
             payload: "p.json".into(),
             out: "o".into(),
+            strict,
         };
-        for line in [
-            "sign --kind patches --serial 7 --key k p.json --out o",
-            "sign p.json --out o --key k --serial 7 --kind patches",
+        for (line, strict) in [
+            (
+                "sign --kind patches --serial 7 --key k p.json --out o",
+                false,
+            ),
+            (
+                "sign p.json --out o --key k --serial 7 --kind patches",
+                false,
+            ),
+            (
+                "sign --strict p.json --out o --key k --serial 7 --kind patches",
+                true,
+            ),
+            (
+                "sign --kind patches --serial 7 --key k p.json --out o --strict",
+                true,
+            ),
         ] {
-            assert_eq!(read(line).as_ref(), Ok(&sign), "{line}");
+            assert_eq!(read(line), Ok(sign(strict)), "{line}");
         }
         assert_eq!(
             read("keygen --out k"),
@@ -280,7 +327,7 @@ mod tests {
             panic!("{line}");
         };
         assert_eq!(read.version.to_string(), "0.2.0");
-        assert_eq!(read.direct_from, None);
+        assert_eq!((read.direct_from, read.min_macos), (None, None));
         let files = [
             (System::MacosAarch64, "a.dmg".into()),
             (System::LinuxX86_64, "a.AppImage".into()),
@@ -306,6 +353,15 @@ mod tests {
             &format!("{manifest} --version 1.0.0 --base https://a.example/"),
             &format!("{manifest} --version 1.0.0 --macos-aarch64 f"),
             &format!(
+                "{manifest} --version 1.0.0 --base https://a.example/ --macos-aarch64 f \
+                 --min-macos hunter2"
+            ),
+            // There would be nothing to say it of.
+            &format!(
+                "{manifest} --version 1.0.0 --base https://a.example/ --linux-x86_64 f \
+                 --min-macos 13.3"
+            ),
+            &format!(
                 "{manifest} --version 1.0.0 --base https://a.example/ --macos-aarch64 f hunter2"
             ),
             "hunter2",
@@ -326,6 +382,9 @@ mod tests {
             "sign --kind patches --serial 7 p --out o",
             "sign --kind patches --serial 7 --key k --out o",
             "sign --kind patches --serial 7 --key k p",
+            "sign --kind patches --serial 7 --key k p --out o --strict hunter2",
+            "sign --kind patches --serial 7 --key k p --out o --strict --strict",
+            "verify --strict --public hunter2 f",
             "verify --public hunter2 f",
             "verify f",
         ] {

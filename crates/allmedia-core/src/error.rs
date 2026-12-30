@@ -3,7 +3,7 @@ use std::{error::Error, fmt, path::PathBuf};
 use allmedia_settings::Invalid;
 use allmedia_store::{JobId, StoreError};
 
-use crate::{CookiesError, Failure};
+use crate::{CookiesError, Failure, failure::size};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -38,6 +38,15 @@ pub enum CoreError {
     /// A download can't go to this folder ([`crate::CoreHandle::set_folder`]):
     /// it isn't a whole path.
     InvalidFolder(PathBuf),
+    /// The link that the user has for a download leads to another file, or
+    /// nobody can tell that it is the same
+    /// ([`crate::CoreHandle::use_link`]). The download is as it was.
+    AnotherFile {
+        /// The size of what the link leads to, if its server says.
+        found: Option<u64>,
+        /// The size of the download's file, if it is known.
+        wanted: Option<u64>,
+    },
     NoSuchJob(JobId),
     /// The list has this torrent already, as this job.
     SameTorrent(JobId),
@@ -86,6 +95,21 @@ impl fmt::Display for CoreError {
             Self::InvalidFolder(folder) => {
                 write!(f, "{} isn't a whole path to a folder", folder.display())
             }
+            Self::AnotherFile {
+                found: Some(found),
+                wanted: Some(wanted),
+            } if found != wanted => {
+                let mut sizes = [found, wanted].map(|bytes| size(*bytes, false));
+                if sizes[0] == sizes[1] {
+                    sizes = [found, wanted].map(|bytes| format!("{bytes} bytes"));
+                }
+                let [found, wanted] = sizes;
+                write!(
+                    f,
+                    "this link leads to another file: {found} instead of {wanted}"
+                )
+            }
+            Self::AnotherFile { .. } => f.write_str("this link leads to another file"),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
             Self::SameTorrent(_) => f.write_str("this torrent is in the list already"),
             Self::NotAllowed(why) => f.write_str(why),

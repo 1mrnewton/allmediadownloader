@@ -295,6 +295,16 @@ pub enum DiskProblem {
     NoPermission,
     /// The folder is not there: deleted, or on a disk that isn't connected.
     MissingFolder,
+    /// The download has begun in this folder, and what it left there is out of
+    /// reach ([`crate::JobDetails::out_of_reach`]): the folder is gone, or
+    /// there is another one in its place, as where a disk is not connected.
+    ///
+    /// Nothing was downloaded and nothing touched. The job goes on when the
+    /// folder is back. It doesn't start over by itself, which would leave the
+    /// old file on its disk for good: whoever wants that removes the job and
+    /// adds its link again. [`crate::CoreHandle::waits_for_folder`] tells
+    /// without a try.
+    Away,
     /// Any other, also one from a newer version of the app.
     #[serde(other)]
     Other,
@@ -351,7 +361,7 @@ impl DiskProblem {
     /// in it. And where a disk is not connected, making the folder anew is
     /// refused, because the place for disks belongs to the system.
     pub(crate) fn of_folder(self, folder: &Path) -> Self {
-        if matches!(self, Self::Full { .. }) {
+        if matches!(self, Self::Full { .. } | Self::Away) {
             return self;
         }
         match std::fs::metadata(folder) {
@@ -420,7 +430,7 @@ impl fmt::Display for DiskFull {
 /// A number of bytes for people, in units of 1024 like the rest of the app.
 /// What is to be there is rounded up, and what there is, down: whoever frees
 /// as much as it says has done enough.
-fn size(bytes: u64, up: bool) -> String {
+pub(crate) fn size(bytes: u64, up: bool) -> String {
     // In tenths of a unit.
     let tenths = |unit: u128| {
         let tenths = u128::from(bytes) * 10;
@@ -542,7 +552,7 @@ impl Data {
 ///
 /// Done for all words at one place: links get into them from the errors of
 /// extractors, of the engine, and from what a site itself says.
-fn shorten_links(text: &str) -> String {
+pub(crate) fn shorten_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(colon) = rest.find("://") {
@@ -808,15 +818,21 @@ fn piece_facts(e: &PieceError) -> FailureFacts {
     }
 }
 
+impl From<PartError> for Failure {
+    fn from(e: PartError) -> Self {
+        match e {
+            PartError::File(e) => e.into(),
+            PartError::Stream(e) => e.into(),
+            e => crashed(&e),
+        }
+    }
+}
+
 impl From<AssembleError> for Failure {
     fn from(e: AssembleError) -> Self {
         let kind = match e {
             // What went wrong counts, not in which of the parts.
-            AssembleError::Part { cause, .. } => match *cause {
-                PartError::File(e) => return e.into(),
-                PartError::Stream(e) => return e.into(),
-                e => return crashed(&e),
-            },
+            AssembleError::Part { cause, .. } => return (*cause).into(),
             AssembleError::Finish { ref cause, .. } => {
                 // With the file it is about, which the message leaves out.
                 warn!("putting a download together failed: {cause}");

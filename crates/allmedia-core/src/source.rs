@@ -7,6 +7,7 @@ use std::{
 };
 
 use allmedia_engine::{BoxFuture, EngineError, Source, SourceRequest};
+use allmedia_net::shown;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -148,7 +149,7 @@ impl PageLinks {
         if let Some(request) = self.news(index) {
             return Ok(request);
         }
-        info!(page = %self.link.url, "the download link expired; looking at the page again");
+        info!(page = %shown(&self.link.url), "the download link expired; looking at the page again");
         let looked = self.media.resolve(&self.link, &self.plan, false).await;
         let failure = match looked.download {
             Ok(found) => {
@@ -171,7 +172,7 @@ impl PageLinks {
             Err(_) if looked.refused => EngineError::LinkExpired.into(),
             Err(failure) => failure,
         };
-        warn!(page = %self.link.url, kind = ?failure.kind, "no fresh link: {failure}");
+        warn!(page = %shown(&self.link.url), kind = ?failure.kind, "no fresh link: {failure}");
         *self.failure() = Some(failure);
         Err(NoFreshLink)
     }

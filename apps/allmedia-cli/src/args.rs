@@ -41,6 +41,9 @@ OPTIONS OF GET AND INFO:
     -H, --header <'K: V'>       Extra request header (repeatable)
     -v, --verbose               Show the log while the command runs, in more detail
 
+A value can also be attached to its option: --items=1-3, or -c8. After --
+nothing is an option any more, so a link can begin with a dash.
+
 Without --output or --dir, files are saved in the folder that
 ALLMEDIA_DOWNLOAD_DIR names, else in the current folder.
 
@@ -61,7 +64,7 @@ EXIT CODES:
     130    Stopped with Ctrl-C, so not everything is complete
 
 What happened, and why a download failed, is in the log file. It holds no
-logins, no header values and no queries of links. At 1 MiB it is renamed to
+logins, no header values and no queries of links. At 1 MB it is renamed to
 amd.log.1 and a new one starts; if several commands do that at the same
 moment, all that was in it can be lost. ALLMEDIA_LOG sets how much is written:
 error, warn, info (the default) or debug.";
@@ -138,75 +141,21 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, S
     }
 }
 
-fn parse_info(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
-    let mut out = InfoArgs::default();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            "-v" | "--verbose" => out.verbose = true,
-            "-H" | "--header" => out.headers.push(header(args.next())?),
-            flag if flag.starts_with('-') => return Err(unknown_option(flag)),
-            _ => link(&mut out.url, arg)?,
-        }
-    }
-    if out.url.is_empty() {
-        return Err("`amd info` needs a URL".into());
-    }
-    Ok(Command::Info(out))
+fn parse_info(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let Some(typed) = typed("info", args)? else {
+        return Ok(Command::Help);
+    };
+    Ok(Command::Info(InfoArgs {
+        url: typed.url,
+        headers: typed.headers,
+        verbose: typed.verbose,
+    }))
 }
 
-fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
-    let mut out = GetArgs::default();
-    while let Some(arg) = args.next() {
-        let mut value = |name: &str| args.next().ok_or(format!("`{name}` needs a value"));
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            "--force" => out.force = true,
-            "-v" | "--verbose" => out.verbose = true,
-            "-f" | "--format" => {
-                let v = value(&arg)?;
-                Selector::parse(&v).map_err(|e| {
-                    let at = v.get(..e.at).unwrap_or(&v).chars().count() + 1;
-                    let why = e.message;
-                    format!("invalid format selector `{v}`: {why} (at character {at})")
-                })?;
-                out.format = Some(v);
-            }
-            "-o" | "--output" => match value(&arg)? {
-                v if v.is_empty() => return Err("--output needs the name of a file".into()),
-                v => out.output = Some(v.into()),
-            },
-            "-d" | "--dir" => match value(&arg)? {
-                v if v.is_empty() => return Err("--dir needs the name of a folder".into()),
-                v => out.dir = Some(v.into()),
-            },
-            "--items" => out.items = Some(Items::parse(&value(&arg)?)?),
-            "-c" | "--connections" => {
-                let v = value(&arg)?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|_| format!("`{v}` isn't a number of connections"))?;
-                if !(1..=MAX_CONNECTIONS).contains(&n) {
-                    return Err(format!(
-                        "connections must be between 1 and {MAX_CONNECTIONS}"
-                    ));
-                }
-                out.connections = Some(n);
-            }
-            "-l" | "--limit" => {
-                let v = value(&arg)?;
-                out.limit = Some(parse_rate(&v).ok_or(format!(
-                    "`{v}` isn't a speed like 500K or 2M (at least 1 byte per second)"
-                ))?);
-            }
-            "-H" | "--header" => out.headers.push(header(args.next())?),
-            flag if flag.starts_with('-') => return Err(unknown_option(flag)),
-            _ => link(&mut out.url, arg)?,
-        }
-    }
-    if out.url.is_empty() {
-        return Err("`amd get` needs a URL".into());
-    }
+fn parse_get(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let Some(out) = typed("get", args)? else {
+        return Ok(Command::Help);
+    };
     if out.output.is_some() && out.dir.is_some() {
         return Err("use either --output or --dir, not both".into());
     }
@@ -221,6 +170,205 @@ fn parse_get(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     Ok(Command::Get(out))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Name {
+    Output,
+    Force,
+    Dir,
+    Format,
+    Items,
+    Connections,
+    Limit,
+    Header,
+    Verbose,
+    Help,
+}
+
+/// An option, and all there is to know about it before its value is read.
+#[derive(Debug)]
+struct Known {
+    name: Name,
+    /// With the dash, as everywhere here.
+    short: Option<&'static str>,
+    long: &'static str,
+    /// What its value is. `None`: it takes none.
+    needs: Option<&'static str>,
+    /// It goes with `amd get` only.
+    of_get: bool,
+}
+
+/// The options, in the order of the help.
+const OPTIONS: [Known; 10] = {
+    const fn known(
+        name: Name,
+        short: Option<&'static str>,
+        long: &'static str,
+        needs: Option<&'static str>,
+    ) -> Known {
+        Known {
+            name,
+            short,
+            long,
+            needs,
+            of_get: !matches!(name, Name::Header | Name::Verbose | Name::Help),
+        }
+    }
+    const FILE: Option<&str> = Some("the name of a file");
+    const FOLDER: Option<&str> = Some("the name of a folder");
+    const HEADER: Option<&str> = Some("a value like 'Name: value'");
+    [
+        known(Name::Output, Some("-o"), "--output", FILE),
+        known(Name::Force, None, "--force", None),
+        known(Name::Dir, Some("-d"), "--dir", FOLDER),
+        known(Name::Format, Some("-f"), "--format", Some("a format")),
+        known(Name::Items, None, "--items", Some("the numbers of items")),
+        known(
+            Name::Connections,
+            Some("-c"),
+            "--connections",
+            Some("a number"),
+        ),
+        known(Name::Limit, Some("-l"), "--limit", Some("a speed")),
+        known(Name::Header, Some("-H"), "--header", HEADER),
+        known(Name::Verbose, Some("-v"), "--verbose", None),
+        known(Name::Help, Some("-h"), "--help", None),
+    ]
+};
+
+impl Known {
+    /// The option that is written like this, whichever command it goes with.
+    fn find(written: &str) -> Option<&'static Self> {
+        let is_it = |known: &&Self| known.long == written || known.short == Some(written);
+        OPTIONS.iter().find(is_it)
+    }
+
+    fn goes_with(&self, command: &str) -> bool {
+        command == "get" || !self.of_get
+    }
+}
+
+/// What follows the word `command`. An option can stand anywhere, its value
+/// behind it or attached to it: `--items 1-3`, `--items=1-3`, `-c 8`, `-c8`,
+/// `-c=8`. Behind `--` nothing is an option. `None`: the user wants the help.
+fn typed(command: &str, mut args: impl Iterator<Item = String>) -> Result<Option<GetArgs>, String> {
+    let mut out = GetArgs::default();
+    let mut options_end = false;
+    while let Some(arg) = args.next() {
+        if options_end || !arg.starts_with('-') {
+            link(&mut out.url, arg)?;
+            continue;
+        }
+        if arg == "--" {
+            options_end = true;
+            continue;
+        }
+        let (written, attached) = split(&arg);
+        let known = Known::find(written)
+            // `-output` is no file called `utput`.
+            .filter(|_| !is_long_with_one_dash(&arg))
+            .ok_or_else(|| unknown_option(&arg, command))?;
+        if !known.goes_with(command) {
+            return Err(format!("`{written}` goes only with `amd get`"));
+        }
+        let value = match (known.needs, attached) {
+            (None, None) => String::new(),
+            (None, Some(_)) => return Err(format!("`{written}` takes no value")),
+            (Some(_), Some(value)) => value.to_owned(),
+            (Some(what), None) => match args.next() {
+                Some(next) if is_option(&next) => {
+                    let next = split(&next).0;
+                    return Err(format!(
+                        "`{written}` needs {what}, and `{next}` is an option"
+                    ));
+                }
+                next => next.unwrap_or_default(),
+            },
+        };
+        if let Some(what) = known.needs
+            && value.is_empty()
+        {
+            return Err(format!("`{written}` needs {what}"));
+        }
+        match known.name {
+            Name::Output => out.output = Some(value.into()),
+            Name::Force => out.force = true,
+            Name::Dir => out.dir = Some(value.into()),
+            Name::Format => out.format = Some(selector(value)?),
+            Name::Items => out.items = Some(Items::parse(&value)?),
+            Name::Connections => out.connections = Some(connections(&value)?),
+            Name::Limit => {
+                out.limit = Some(parse_rate(&value).ok_or(format!(
+                    "`{value}` isn't a speed like 500K or 2M (at least 1 byte per second)"
+                ))?);
+            }
+            Name::Header => out.headers.push(header(&value)?),
+            Name::Verbose => out.verbose = true,
+            Name::Help => return Ok(None),
+        }
+    }
+    if out.url.is_empty() {
+        return Err(format!("`amd {command}` needs a URL"));
+    }
+    Ok(Some(out))
+}
+
+/// An option as it is written, and what is attached to it.
+fn split(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--") {
+        return match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+    }
+    match arg.char_indices().nth(2) {
+        Some((end, _)) => {
+            let (name, value) = arg.split_at(end);
+            (name, Some(value.strip_prefix('=').unwrap_or(value)))
+        }
+        None => (arg, None),
+    }
+}
+
+/// Whether this can only be meant as an option, where a value belongs. A name
+/// may begin with a dash: `-o -v2.zip`.
+fn is_option(arg: &str) -> bool {
+    let written = match arg.starts_with("--") {
+        true => split(arg).0,
+        false => arg,
+    };
+    written == "--" || Known::find(written).is_some()
+}
+
+fn is_long_with_one_dash(arg: &str) -> bool {
+    let written = arg.split_once('=').map_or(arg, |(name, _)| name);
+    !arg.starts_with("--") && written.len() > 2 && Known::find(&format!("-{written}")).is_some()
+}
+
+fn selector(text: String) -> Result<String, String> {
+    match Selector::parse(&text) {
+        Ok(_) => Ok(text),
+        Err(e) => {
+            let at = text.get(..e.at).unwrap_or(&text).chars().count() + 1;
+            let why = e.message;
+            Err(format!(
+                "invalid format selector `{text}`: {why} (at character {at})"
+            ))
+        }
+    }
+}
+
+fn connections(text: &str) -> Result<usize, String> {
+    let n: usize = text
+        .parse()
+        .map_err(|_| format!("`{text}` isn't a number of connections"))?;
+    if !(1..=MAX_CONNECTIONS).contains(&n) {
+        return Err(format!(
+            "connections must be between 1 and {MAX_CONNECTIONS}"
+        ));
+    }
+    Ok(n)
+}
+
 /// Takes `arg`, which belongs to no option, as the link.
 fn link(url: &mut String, arg: String) -> Result<(), String> {
     if !url.is_empty() {
@@ -233,25 +381,69 @@ fn link(url: &mut String, arg: String) -> Result<(), String> {
 }
 
 /// Names the option without what may be attached to it, as in
-/// `--header=Cookie: ...` or `-HCookie: ...`.
-fn unknown_option(flag: &str) -> String {
-    let long = flag.starts_with("--");
-    let end = if long {
-        flag.find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+/// `--cookie=...` or `-bCookie: ...`, and the one that was meant, maybe.
+fn unknown_option(arg: &str, command: &str) -> String {
+    let end = if arg.starts_with("--") || is_long_with_one_dash(arg) {
+        arg.find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
     } else {
-        flag.char_indices().nth(2).map(|(at, _)| at)
+        arg.char_indices().nth(2).map(|(at, _)| at)
     };
-    let name = &flag[..end.unwrap_or(flag.len())];
-    if end.is_some() && matches!(name, "--header" | "-H") {
-        return format!("`{name}` needs a space before its value");
+    let written = &arg[..end.unwrap_or(arg.len())];
+    // `--header:Cookie`, say.
+    if Known::find(written).is_some() {
+        return format!("`{written}` needs a space or `=` before its value");
     }
-    format!("unknown option `{name}`")
+    match nearest(written, command) {
+        Some(known) => format!("unknown option `{written}`; did you mean `{known}`?"),
+        None => format!("unknown option `{written}`"),
+    }
+}
+
+/// The option of this command that looks most like what was typed. `None`:
+/// none does.
+fn nearest(written: &str, command: &str) -> Option<&'static str> {
+    let of_command = || OPTIONS.iter().filter(|known| known.goes_with(command));
+    let name = written.trim_start_matches('-');
+    if name.chars().count() == 1 {
+        let short = of_command().filter_map(|known| known.short);
+        let mut long = of_command().map(|known| known.long);
+        return short
+            .into_iter()
+            .find(|short| short.eq_ignore_ascii_case(written))
+            .or_else(|| long.find(|long| long[2..].starts_with(name)));
+    }
+    let by_likeness = of_command().map(|known| {
+        let long = &known.long[2..];
+        let steps = match long.starts_with(name) {
+            true => 0,
+            false => steps_between(name, long),
+        };
+        (steps, known.long)
+    });
+    let (steps, long) = by_likeness.min_by_key(|(steps, _)| *steps)?;
+    // More than that, and it is another word.
+    (steps <= 2 && steps * 2 < name.len()).then_some(long)
+}
+
+/// How many letters have to be put in, left out or replaced to make one of
+/// the other.
+fn steps_between(one: &str, other: &str) -> usize {
+    // For the letters of `one` so far, and the first so many of `other`.
+    let mut row: Vec<usize> = (0..=other.len()).collect();
+    for (n, a) in one.bytes().enumerate() {
+        let mut before = std::mem::replace(&mut row[0], n + 1);
+        for (at, b) in other.bytes().enumerate() {
+            let replaced = before + usize::from(a != b);
+            before = row[at + 1];
+            row[at + 1] = replaced.min(before + 1).min(row[at] + 1);
+        }
+    }
+    row[other.len()]
 }
 
 /// Reads the value of `-H`, and refuses one that HTTP has no way to send
 /// (RFC 9110, sections 5.1 and 5.5), which is a typing mistake.
-fn header(value: Option<String>) -> Result<(String, String), String> {
-    let text = value.ok_or("`-H` needs a value")?;
+fn header(text: &str) -> Result<(String, String), String> {
     let in_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     let (name, value) = text
         .split_once(':')
@@ -377,10 +569,15 @@ mod tests {
             &["get", "u", "-H", "Cookie: t0psecret\n"],
             &["get", "u", "-H", "Cookie: s=t0p\u{7}t0psecret"],
             // Written as other tools want it.
-            &["get", "u", "--header=Cookie: s=t0psecret"],
-            &["info", "u", "-HCookie: s=t0psecret"],
+            &["get", "u", "--header:Cookie: s=t0psecret"],
+            &["info", "u", "-HCookie s=t0psecret"],
+            &["info", "u", "--header=Authorization t0psecret"],
+            &["get", "u", "-header=Cookie: s=t0psecret"],
             &["get", "u", "--cookie=t0psecret"],
             &["get", "u", "-bt0psecret"],
+            &["get", "u", "--verbose=t0psecret"],
+            &["get", "u", "-vt0psecret"],
+            &["get", "u", "-o", "--header=Cookie: t0psecret"],
             // The command forgotten.
             &["https://a:t0psecret@x.test/"],
             &["s=t0psecret"],
@@ -392,12 +589,182 @@ mod tests {
                 assert_eq!(args[3], "Cookie: t0psecret\n");
             }
         }
-        let e = p(&["get", "u", "--header=Cookie: a"]).unwrap_err();
-        assert_eq!(e, "`--header` needs a space before its value");
-        let e = p(&["get", "u", "--cookie=a"]).unwrap_err();
-        assert_eq!(e, "unknown option `--cookie`");
-        assert_eq!(p(&["info", "-xé"]), Err("unknown option `-x`".into()));
-        assert_eq!(p(&["info", "-é"]), Err("unknown option `-é`".into()));
+    }
+
+    #[test]
+    fn options_are_taken_as_people_write_them() {
+        let get = |args: &[&str]| match p(&[&["get"], args].concat()) {
+            Ok(Command::Get(args)) => args,
+            other => panic!("{args:?}: {other:?}"),
+        };
+        let plain = || GetArgs {
+            url: "u".into(),
+            ..GetArgs::default()
+        };
+        let output = |name: &str| GetArgs {
+            output: Some(name.into()),
+            ..plain()
+        };
+        let items = |text: &str| GetArgs {
+            items: Some(Items::parse(text).unwrap()),
+            ..plain()
+        };
+        let connections = |n| GetArgs {
+            connections: Some(n),
+            ..plain()
+        };
+        let referer = || GetArgs {
+            headers: vec![("Referer".into(), "https://x.test/?a=b".into())],
+            ..plain()
+        };
+        for (args, want) in [
+            (&["u", "--output", "file"][..], output("file")),
+            (&["u", "--output=file"], output("file")),
+            (&["--output=file", "u"], output("file")),
+            (&["u", "-o", "file"], output("file")),
+            (&["u", "-ofile"], output("file")),
+            (&["u", "-o=file"], output("file")),
+            // Only the first `=` is not part of the value.
+            (&["u", "--output=a=b"], output("a=b")),
+            (&["u", "-o==b"], output("=b")),
+            // Names may begin with a dash, and look like an option.
+            (&["u", "-o", "-v2.zip"], output("-v2.zip")),
+            (&["u", "--output=--force"], output("--force")),
+            (&["u", "-o--force"], output("--force")),
+            (&["u", "-oé"], output("é")),
+            (&["u", "--items", "1-3"], items("1-3")),
+            (&["u", "--items=1-3"], items("1-3")),
+            (&["u", "-c", "8"], connections(8)),
+            (&["u", "-c8"], connections(8)),
+            (&["u", "-c=8"], connections(8)),
+            (&["u", "--connections=8"], connections(8)),
+            (&["u", "-HReferer: https://x.test/?a=b"], referer()),
+            (&["u", "--header=Referer: https://x.test/?a=b"], referer()),
+            // Behind `--` nothing is an option.
+            (&["--", "u"], plain()),
+            (&["-c8", "--", "u"], connections(8)),
+            (&["u", "--"], plain()),
+        ] {
+            assert_eq!(get(args), want, "{args:?}");
+        }
+        assert_eq!(get(&["--", "-u"]).url, "-u");
+        assert_eq!(get(&["--", "--force"]).url, "--force");
+        assert_eq!(get(&["--", "--"]).url, "--");
+        assert_eq!(get(&["u", "-l2M"]).limit, Some(2 << 20));
+        assert_eq!(
+            get(&["u", "-f=b[res<=?720]"]).format.unwrap(),
+            "b[res<=?720]"
+        );
+        assert_eq!(get(&["u", "-d/tmp"]).dir, Some("/tmp".into()));
+        let Ok(Command::Info(info)) = p(&["info", "-HX: y", "--", "-u"]) else {
+            panic!()
+        };
+        assert_eq!(info.url, "-u");
+        assert_eq!(info.headers, [("X".into(), "y".into())]);
+    }
+
+    #[test]
+    fn an_option_says_what_it_needs() {
+        for (args, want) in [
+            (
+                &["get", "u", "--output"][..],
+                "`--output` needs the name of a file",
+            ),
+            (
+                &["get", "u", "--output="],
+                "`--output` needs the name of a file",
+            ),
+            (
+                &["get", "u", "--output", ""],
+                "`--output` needs the name of a file",
+            ),
+            (&["get", "u", "-o"], "`-o` needs the name of a file"),
+            (&["get", "u", "-o="], "`-o` needs the name of a file"),
+            (
+                &["get", "u", "--dir="],
+                "`--dir` needs the name of a folder",
+            ),
+            (
+                &["get", "u", "--items="],
+                "`--items` needs the numbers of items",
+            ),
+            (&["get", "u", "-c"], "`-c` needs a number"),
+            (&["get", "u", "--limit="], "`--limit` needs a speed"),
+            (&["get", "u", "-f", ""], "`-f` needs a format"),
+            (
+                &["info", "u", "-H"],
+                "`-H` needs a value like 'Name: value'",
+            ),
+            (
+                &["get", "u", "-o", "--force"],
+                "`-o` needs the name of a file, and `--force` is an option",
+            ),
+            (
+                &["get", "u", "-d", "--items=1"],
+                "`-d` needs the name of a folder, and `--items` is an option",
+            ),
+            (
+                &["get", "-o", "--", "u"],
+                "`-o` needs the name of a file, and `--` is an option",
+            ),
+            (&["get", "u", "--force=yes"], "`--force` takes no value"),
+            (&["get", "u", "-vv"], "`-v` takes no value"),
+            (
+                &["info", "u", "--items=1"],
+                "`--items` goes only with `amd get`",
+            ),
+            (&["info", "u", "-ofile"], "`-o` goes only with `amd get`"),
+            (&["get", "--"], "`amd get` needs a URL"),
+            (&["info", "--"], "`amd info` needs a URL"),
+        ] {
+            assert_eq!(p(args), Err(want.into()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_option_names_the_nearest() {
+        for (typed, near) in [
+            ("--ouput", "--output"),
+            ("--outptu=x", "--output"),
+            ("--out", "--output"),
+            ("--Output", "--output"),
+            ("--item=1-3", "--items"),
+            ("--itmes", "--items"),
+            ("--limti", "--limit"),
+            ("--dri", ""),
+            ("--dirr", "--dir"),
+            ("--connection", "--connections"),
+            ("--headers", "--header"),
+            // It would be a file called `utput`.
+            ("-output", "--output"),
+            ("-items=1-3", "--items"),
+            ("-O", "-o"),
+            ("-Cx", "-c"),
+            ("-i", "--items"),
+            ("-x", ""),
+            ("-é", ""),
+            ("-", ""),
+            ("--cookie", ""),
+            ("--bogus", ""),
+            ("--é", ""),
+            ("---", ""),
+        ] {
+            let error = p(&["get", "u", typed]).unwrap_err();
+            let written = match typed {
+                "--é" => "--",
+                "-Cx" => "-C",
+                _ => typed.split('=').next().unwrap(),
+            };
+            let want = match near {
+                "" => format!("unknown option `{written}`"),
+                near => format!("unknown option `{written}`; did you mean `{near}`?"),
+            };
+            assert_eq!(error, want, "{typed}");
+        }
+        let error = p(&["info", "u", "--itens"]).unwrap_err();
+        assert_eq!(error, "unknown option `--itens`", "it is none of `info`");
+        let error = p(&["get", "u", "--header:Cookie: a"]).unwrap_err();
+        assert_eq!(error, "`--header` needs a space or `=` before its value");
     }
 
     #[test]
@@ -414,8 +781,9 @@ mod tests {
         assert_eq!(parse_rate("1K"), Some(1024));
         assert!(USAGE.contains(": 1,3-5 for example, or all."));
 
-        // The options it lists are the ones there are, and each goes with the
-        // command and the kind of value that it says.
+        // The options it lists are the ones there are, but for the one that
+        // shows it, and each goes with the command and the kind of value that
+        // it says.
         let (get, both) = USAGE.split_once("OPTIONS OF GET AND INFO:").unwrap();
         let (_, get) = get.split_once("GET OPTIONS:").unwrap();
         let (both, _) = both.split_once("Without --output").unwrap();
@@ -434,9 +802,15 @@ mod tests {
             options.iter().map(|(name, _)| name.clone()).collect()
         };
         let (get, both) = (options(get), options(both));
-        let of_get = "-o --output --force -d --dir -f --format --items -c --connections -l --limit";
-        assert_eq!(names(&get).join(" "), of_get);
-        assert_eq!(names(&both).join(" "), "-H --header -v --verbose");
+        let known = |of_get| -> Vec<&str> {
+            let is_listed = |known: &&Known| known.of_get == of_get && known.name != Name::Help;
+            let known = OPTIONS.iter().filter(is_listed);
+            known
+                .flat_map(|known| known.short.into_iter().chain([known.long]))
+                .collect()
+        };
+        assert_eq!(names(&get), known(true));
+        assert_eq!(names(&both), known(false));
         for (command, name, takes_value) in get
             .iter()
             .map(|(name, takes_value)| ("get", name, takes_value))

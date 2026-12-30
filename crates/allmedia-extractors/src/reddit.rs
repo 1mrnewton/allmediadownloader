@@ -11,7 +11,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::{items, streams};
+use crate::{items, names::reddit as name, streams};
 
 const ID: &str = "reddit";
 
@@ -116,6 +116,10 @@ impl Extractor for Reddit {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::Listing))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,
@@ -165,7 +169,7 @@ async fn read_post(
     // The embed page insists on a community, but finds the post by its id
     // whichever is named.
     let community = community.unwrap_or("r/reddit");
-    let base = cx.patches().str(ID, "embed_base", EMBED_BASE);
+    let base = cx.patches().str(ID, name::embed_base, EMBED_BASE);
     let embed = address(&format!("{base}/{community}/comments/{id}/"))?;
     // Without any reply, asking elsewhere would not help.
     let reply = fetch(cx, &embed).await?;
@@ -179,8 +183,8 @@ async fn read_post(
         Some(e) => e,
     };
 
-    let base = cx.patches().str(ID, "web_base", WEB_BASE);
-    let suffix = cx.patches().str(ID, "json_suffix", JSON_SUFFIX);
+    let base = cx.patches().str(ID, name::web_base, WEB_BASE);
+    let suffix = cx.patches().str(ID, name::json_suffix, JSON_SUFFIX);
     let json = address(&format!("{base}/comments/{id}/{suffix}"))?;
     let reply = fetch(cx, &json).await?;
     match reply.refused {
@@ -206,7 +210,7 @@ async fn read_post(
 /// which post it is, the video's manifests are still there, with all its
 /// qualities and its sound.
 async fn video(cx: &ExtractCx, id: &str, link: &Url) -> Result<Extraction, ExtractError> {
-    let base = cx.patches().str(ID, "web_base", WEB_BASE);
+    let base = cx.patches().str(ID, name::web_base, WEB_BASE);
     let lookup = address(&format!("{base}/video/{id}"))?;
     // Without a reply there may still be one for the manifests.
     if let Ok(response) = cx.get_any(&lookup, &headers(cx)).await {
@@ -299,7 +303,7 @@ async fn share(cx: &ExtractCx, url: &Url) -> Result<Extraction, ExtractError> {
 
 /// What the address a redirect led to stands for.
 fn landed(url: &Url, patches: &PatchSet) -> Option<Link> {
-    let base = patches.str(ID, "web_base", WEB_BASE);
+    let base = patches.str(ID, name::web_base, WEB_BASE);
     match url.as_str().strip_prefix(base) {
         // On Reddit's own pages, wherever the patch set says they are.
         Some(path) if path.starts_with('/') => {
@@ -352,7 +356,7 @@ async fn fetch(cx: &ExtractCx, url: &Url) -> Result<Reply, ExtractError> {
 }
 
 fn headers(cx: &ExtractCx) -> Vec<(&str, &str)> {
-    match cx.patches().str(ID, "user_agent", USER_AGENT) {
+    match cx.patches().str(ID, name::user_agent, USER_AGENT) {
         "" => Vec::new(),
         agent => vec![("User-Agent", agent)],
     }
@@ -370,7 +374,7 @@ fn refusal(e: ExtractError, body: &str, patches: &PatchSet) -> ExtractError {
         return why;
     }
     match e.http_status() {
-        Some(403) if body.contains(patches.str(ID, "blocked_text", BLOCKED_TEXT)) => {
+        Some(403) if body.contains(patches.str(ID, name::blocked_text, BLOCKED_TEXT)) => {
             ExtractError::Refused("Reddit doesn't answer requests from this network".into())
         }
         Some(401 | 403) => ExtractError::LoginRequired,
@@ -499,7 +503,7 @@ fn hosted_video_id(url: &Url) -> Option<String> {
 /// encodings, or HLS a bigger one than DASH, so HLS comes first and the other
 /// is only for a video without it.
 fn manifests(video_id: &str, kind: FormatKind, patches: &PatchSet) -> Vec<Format> {
-    let base = patches.str(ID, "video_base", VIDEO_BASE);
+    let base = patches.str(ID, name::video_base, VIDEO_BASE);
     let link = |file: &str| Url::parse(&format!("{base}/{video_id}/{file}")).ok();
     manifest_formats(link("HLSPlaylist.m3u8"), link("DASHPlaylist.mpd"), kind)
 }
@@ -638,7 +642,7 @@ fn carousel_pictures(page: &str, patches: &PatchSet) -> Vec<PlaylistEntry> {
     let end = page[start..]
         .find("</gallery-carousel")
         .map_or(page.len(), |len| start + len);
-    let base = patches.str(ID, "image_base", IMAGE_BASE);
+    let base = patches.str(ID, name::image_base, IMAGE_BASE);
     let mut out = Vec::new();
     for tag in html::tags(&page[start..end], "img") {
         let original = tag
@@ -812,7 +816,7 @@ fn item(post: &Post, id: &str, item: &Value, patches: &PatchSet) -> Option<Playl
         Some("image/webp") => Some("webp"),
         _ => None,
     };
-    let base = patches.str(ID, "image_base", IMAGE_BASE);
+    let base = patches.str(ID, name::image_base, IMAGE_BASE);
     ext.and_then(|ext| Url::parse(&format!("{base}/{id}.{ext}")).ok())
         .or_else(|| link(&item["s"]["gif"]))
         .or_else(|| link(&item["s"]["u"]))

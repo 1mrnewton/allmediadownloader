@@ -1,8 +1,8 @@
 # Packaging
 
 What turns a release build into something people can install. macOS is built
-and tried. The packages for Linux are built, and not tried there yet. Windows
-has a list of what it will need.
+and tried. The packages for Linux are built, and not tried there yet. The
+installer for Windows is written, and not built yet.
 
 | File | What it is |
 |---|---|
@@ -18,6 +18,10 @@ has a list of what it will need.
 | `linux/deb.py` | Puts a folder into a `.deb` |
 | `linux/app.desktop`, `linux/AppRun`, `linux/firefox.json` | The app in the menu, the start of the AppImage, and the native host's manifest for Firefox |
 | `linux/icon/` | The icon: a drawing, five more for small sizes, and the PNGs made from them |
+| `windows/` | The installer for Windows. [Its README](windows/README.md) has a list of its own |
+| `check-systems.sh` | Checks the code for Windows and Linux on another system |
+| `extension.py` | Puts the browser extension into each of the packages |
+| `test_extension.py` | Its tests: `python3 packaging/test_extension.py` |
 | `licences.py` | Writes the licences of everything in the shipped programs |
 | `test_licences.py` | Its tests: `python3 packaging/test_licences.py` |
 
@@ -52,6 +56,7 @@ Contents/MacOS/allmedia                the app
 Contents/MacOS/allmedia-native-host    started by the browser, finds the app beside it
 Contents/Resources/AllMedia.icns
 Contents/Resources/Licences.txt
+Contents/Resources/browser-extension/  the extension, see below
 ```
 
 - **`amd` is not in it.** Nothing in the app offers the command line tool, and
@@ -68,6 +73,16 @@ Contents/Resources/Licences.txt
   yet. When it can, the name of the part goes into `OPENS` in `package.sh`.
 - **`LSMultipleInstancesProhibited` is not set.** The app finds a running one
   by itself and hands its links over.
+
+### The extension
+
+As long as the extension is in no store, the user shows its folder to the
+browser, and "Set up…" in the settings says how. So every package has that
+folder beside the app: `browser-extension/chromium` for Chrome, Edge and
+Chromium, and `browser-extension/firefox`, whose manifest has other keys.
+`extension.py` writes both. The app looks for them in
+`apps/allmedia-desktop/src/browsers/folder.rs`, and in a build from cargo it
+takes the folder of the repository.
 
 ### The icon
 
@@ -171,22 +186,22 @@ works with it, without an entitlement.
 
 `stapler` changes the image. A checksum for the self-update is made after it.
 
+## The code for Windows and Linux, on a Mac
+
+```sh
+packaging/check-systems.sh
+```
+
+For each crate and app it says whether it compiles for Windows and Linux, with
+its tests and without a warning, and whether the icon and the version get into a
+program for Windows. It starts nothing there, so it finds a slip in code that a
+Mac never compiles, and no fault in what that code does. It is not a part of CI.
+What it needs and leaves out is written at its top.
+
 ## Windows
 
-Nothing is built. It will need:
-
-- an installer for one user, without administrator rights, that puts
-  `allmedia.exe` and `allmedia-native-host.exe` in one folder: the host looks
-  for the app beside itself;
-- a registry key for each browser with the path of the native host's manifest
-  (`allmedia-native-host manifest` writes the text and names the key), and an
-  uninstaller that takes them out again;
-- `magnet:`, `.torrent` and `amd://` in the registry, when the app takes them;
-- an `.ico` from the mark on a full square, radius 8 at 256 px (DESIGN 6.5),
-  built into the program with the version;
-- the `.pdb` of each release, kept as the `.dSYM` is here;
-- `licences.py --target x86_64-pc-windows-msvc`;
-- a signature on both programs and on the installer (SignPath).
+[`windows/README.md`](windows/README.md) has what the installer does, what was
+checked of it on a Mac, and the steps to make and try it on Windows.
 
 ## Linux
 
@@ -226,6 +241,7 @@ packaging/linux/package.sh target/stand-ins x86_64
 ```text
 /usr/lib/allmediadownloader/allmedia              the app
 /usr/lib/allmediadownloader/allmedia-native-host  started by the browser, finds the app beside it
+/usr/lib/allmediadownloader/browser-extension/    the extension, as on macOS
 /usr/bin/allmedia                                 a link to the app
 /usr/share/applications/<id>.desktop
 /usr/share/icons/hicolor/…/apps/<id>.png, .svg
@@ -295,15 +311,16 @@ extension is in the store, its id goes into a file in
 `/etc/opt/chrome/native-messaging-hosts`,
 `/etc/chromium/native-messaging-hosts` and
 `/etc/opt/edge/native-messaging-hosts`. Until then the host writes it for one
-user:
+user, when the settings of the app tell it to ("Set up…") or by hand:
 
 ```sh
 /usr/lib/allmediadownloader/allmedia-native-host install --browser chrome --id <extension id>
 ```
 
 **An AppImage** lies in another folder each time it runs, and a manifest needs
-a path that stays. So a link to the AppImage with the name of the host is the
-host:
+a path that stays. The same goes for the folder of the extension, so "Set up…"
+says that it can't be done from there. For the host there is a way by hand: a
+link to the AppImage with its name is the host:
 
 ```sh
 ln -s ~/Apps/AllMediaDownloader-….AppImage ~/.local/bin/allmedia-native-host
@@ -334,6 +351,7 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
 
    ```sh
    python3 packaging/test_licences.py
+   python3 packaging/test_extension.py
    python3 packaging/linux/test.py
    ```
 

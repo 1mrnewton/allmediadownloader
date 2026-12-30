@@ -471,6 +471,7 @@ mod tests {
         let mut track = Track::new(Found {
             params: StreamParams::video(CodecId::H264, Timescale(1000), 64, 48),
             edits: vec![],
+            gapless: None,
             look: None,
             wrote: StreamDesc::video(VideoCodec::H264),
         });

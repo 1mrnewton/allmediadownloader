@@ -105,15 +105,22 @@ fn a_manifest_is_installed_and_removed() {
 
 #[cfg(unix)]
 #[test]
-fn a_file_that_names_another_host_is_not_removed() {
+fn a_file_that_names_another_host_is_kept_and_named() {
     let home = Folder::new();
     let folder = folder_of("chrome", home.path());
     fs::create_dir_all(&folder).unwrap();
-    for text in [r#"{"name":"com.example.other"}"#, "not a manifest"] {
-        fs::write(folder.join(FILE), text).unwrap();
-        let output = run("uninstall", home.path(), &["--browser", "chrome"]);
-        assert!(!output.status.success());
-        assert_eq!(fs::read_to_string(folder.join(FILE)).unwrap(), text);
+    let place = folder.join(FILE);
+    let options = ["--browser", "chrome", "--id", "abc"];
+    for text in [r#"{"name":"com.example.other"}"#, "not a manifest", ""] {
+        fs::write(&place, text).unwrap();
+        for command in ["install", "uninstall"] {
+            let output = run(command, home.path(), &options);
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert_eq!(output.stdout, format!("{}\n", place.display()).as_bytes());
+            assert!(!output.stderr.is_empty());
+            assert_eq!(fs::read_to_string(&place).unwrap(), text);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
     }
 }
 
@@ -155,22 +162,66 @@ fn a_command_that_can_not_work_is_an_error_and_writes_nothing() {
         ("uninstall", &["--id", "abc"]),
     ] {
         let output = run(command, home.path(), options);
-        assert!(!output.status.success(), "{command} {options:?}");
+        assert_eq!(output.status.code(), Some(1), "{command} {options:?}");
         assert!(output.stdout.is_empty() && !output.stderr.is_empty());
     }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
+/// With `--root` a file stands in for each key of the registry.
 #[cfg(windows)]
 #[test]
-fn windows_is_told_the_registry_key() {
-    let home = Folder::new();
-    let output = run(
-        "install",
-        home.path(),
-        &["--browser", "chrome", "--id", "abc"],
-    );
-    assert!(!output.status.success());
-    let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains(r"Google\Chrome\NativeMessagingHosts\app.allmedia.host"));
+fn a_manifest_is_installed_and_removed_with_its_key() {
+    for (browser, vendor, id) in [
+        ("chrome", r"Google\Chrome", "abc"),
+        ("edge", r"Microsoft\Edge", "abc"),
+        ("chromium", "Chromium", "abc"),
+        ("firefox", "Mozilla", "amd@example.org"),
+    ] {
+        let home = Folder::new();
+        let key = home.path().join(format!(
+            r"HKEY_CURRENT_USER\SOFTWARE\{vendor}\NativeMessagingHosts\app.allmedia.host"
+        ));
+        let options = ["--browser", browser, "--id", id];
+        // Twice: an update writes it again.
+        for _ in 0..2 {
+            let output = run("install", home.path(), &options);
+            assert!(output.status.success(), "{output:?}");
+        }
+        let place = fs::read_to_string(&key).unwrap();
+        assert!(Path::new(&place).starts_with(home.path().join(r"AppData\Local")));
+        let manifest: Value = serde_json::from_slice(&fs::read(&place).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "app.allmedia.host");
+        let path = manifest["path"].as_str().unwrap();
+        assert!(!path.starts_with(r"\\?\"), "{path}");
+        assert_eq!(
+            Path::new(path).canonicalize().unwrap(),
+            Path::new(HOST).canonicalize().unwrap()
+        );
+
+        // The second time there is nothing to do.
+        for _ in 0..2 {
+            let output = run("uninstall", home.path(), &options);
+            assert!(output.status.success(), "{output:?}");
+            assert!(!key.exists() && !Path::new(&place).exists());
+        }
+
+        // The key of somebody else stays, and the error names it.
+        let other = r"C:\Other\host.json";
+        fs::write(&key, other).unwrap();
+        for command in ["install", "uninstall"] {
+            let output = run(command, home.path(), &options);
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert_eq!(output.stdout, format!("{other}\n").as_bytes());
+            let text = String::from_utf8(output.stderr).unwrap();
+            assert!(text.contains(vendor) && text.contains(other), "{text}");
+            assert_eq!(fs::read_to_string(&key).unwrap(), other);
+        }
+        assert_eq!(
+            fs::read_dir(home.path().join(r"AppData\Local"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }

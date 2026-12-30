@@ -230,9 +230,8 @@ impl Folder {
     fn write(&self, path: &Path, picture: &[u8]) -> io::Result<()> {
         let mut options = File::options();
         options.write(true).create_new(true);
-        // The picture says what somebody downloads.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
         let create = || options.open(path);
         let mut file = match create() {
             // The user has emptied the caches of the app while it runs.
@@ -294,6 +293,8 @@ impl Folder {
                 Ok(about) if about.is_file() => about,
                 _ => continue,
             };
+            #[cfg(unix)]
+            close_to_others(&self.path.join(&name), &about);
             // A clock that was wrong once must not keep a file for ever.
             let noted = about.modified().map_or(now, |time| time.min(now));
             let used = match known.get(&named.key) {
@@ -400,6 +401,24 @@ impl Folder {
     fn files(&self) -> MutexGuard<'_, Files> {
         // Nothing in here is left half done by a panic that matters.
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Read and write for the file's owner. A picture says what somebody
+/// downloads.
+#[cfg(unix)]
+const OWNER_ONLY: u32 = 0o600;
+
+/// For a picture of a version of the app that let others see it. If it cannot
+/// be done, it is still a picture.
+#[cfg(unix)]
+fn close_to_others(path: &Path, about: &fs::Metadata) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if about.permissions().mode() & 0o077 != 0
+        && let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(OWNER_ONLY))
+    {
+        debug!(error = %e, "can't close a picture to others");
     }
 }
 
@@ -677,6 +696,27 @@ mod tests {
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         put(&open(&temp, PLENTY, at(3)), 2, at(4));
         assert_eq!(mode(temp.path()), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_that_others_could_see_is_closed_to_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let open_to_all = |path: &Path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        let temp = TempFolder::new("older");
+        let path = put(&open(&temp, PLENTY, at(0)), 1, at(1)).path;
+        let other = temp.path().join("holiday.png");
+        fs::write(&other, PNG).unwrap();
+        open_to_all(&path);
+        open_to_all(&other);
+        let folder = open(&temp, PLENTY, at(2));
+        assert_eq!((mode(&path), mode(&other)), (0o600, 0o644));
+        assert_eq!(folder.find(&key(1), at(3)).unwrap().path, path);
+        assert_eq!(folder.files().latest, Some(at(3)), "that is no use of it");
     }
 
     #[cfg(unix)]

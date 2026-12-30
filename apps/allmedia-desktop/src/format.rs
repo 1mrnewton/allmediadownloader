@@ -154,7 +154,12 @@ pub(crate) struct Day(i64);
 impl Day {
     /// `None` if the system can't say what time it is here.
     pub(crate) fn today() -> Option<Self> {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Self::of(SystemTime::now())
+    }
+
+    /// The day of a moment. `None` as above.
+    pub(crate) fn of(moment: SystemTime) -> Option<Self> {
+        let since = moment.duration_since(UNIX_EPOCH).ok()?;
         let (day, _) = local(i64::try_from(since.as_secs()).ok()?)?;
         Some(day)
     }
@@ -325,6 +330,20 @@ pub(crate) fn cut_to(name: &str, room: usize) -> String {
     format!("{}{LEFT_OUT}", start.trim_end())
 }
 
+/// The same for a name whose end says whose it is, as that of a host does:
+/// its middle is left out.
+pub(crate) fn ends(name: &str, room: usize) -> String {
+    let count = name.chars().count();
+    if count <= room {
+        return name.to_owned();
+    }
+    let head = room / 3;
+    let tail = room.saturating_sub(head + 1);
+    let start: String = name.chars().take(head).collect();
+    let end: String = name.chars().skip(count - tail).collect();
+    format!("{start}{LEFT_OUT}{end}")
+}
+
 /// Whether this is a magnet link. Its scheme can be in capitals, as that of
 /// any link.
 pub(crate) fn is_magnet(text: &str) -> bool {
@@ -449,6 +468,16 @@ mod tests {
         assert_eq!(super::time_of_day(0), "00:00:00");
         assert_eq!(super::time_of_day(14 * 3600 + 2 * 60 + 31), "14:02:31");
         assert_eq!(super::time_of_day(86_399), "23:59:59");
+    }
+
+    #[test]
+    fn the_end_of_a_host_is_never_cut() {
+        assert_eq!(super::ends("example.com", 11), "example.com");
+        assert_eq!(super::ends("examples.com", 11), "exa…les.com");
+        let long = format!("{}.cdn.example.com", "a".repeat(200));
+        let cut = super::ends(&long, 28);
+        assert_eq!(cut.chars().count(), 28);
+        assert!(cut.ends_with(".cdn.example.com"), "{cut}");
     }
 
     #[test]

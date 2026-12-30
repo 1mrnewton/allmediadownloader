@@ -8,8 +8,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Settings,
-    settings::{Change, Field as Setting, Limit, read_command},
+    Settings, category_folder,
+    settings::{Category, Change, Field as Setting, Limit, read_command},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
@@ -20,7 +20,9 @@ use gpui::{
 
 use super::{
     category_table::CategoryTable,
+    cookie_table::CookieTable,
     dialog::CategoryDialog,
+    extension::ExtensionRow,
     ffmpeg::Ffmpeg,
     licences::Licences,
     parts::ReturnHeld,
@@ -30,6 +32,8 @@ use super::{
     words::{Choices, LANGUAGES},
 };
 use crate::{
+    browsers::{self, Panel},
+    cookies::Cookies,
     paths::SaveFolder,
     theme::{
         BORDER, FeaturesExt, NAV_ITEM_H, NAV_MARKER, NUMBER_FIELD_W, R_BAR, R_MD, Ring,
@@ -72,8 +76,8 @@ struct Section {
 }
 
 /// The sections in their order. One more is one more entry here, and what
-/// draws its rows in `rows.rs`. Still to come are Browser, after Media, and
-/// Torrents, after that: see `waiting.rs`.
+/// draws its rows in `rows.rs`. Still to come is Torrents, after Browser: see
+/// `waiting.rs`.
 const SECTIONS: &[Section] = &[
     Section {
         name: "General",
@@ -104,6 +108,11 @@ const SECTIONS: &[Section] = &[
             &[Row::AskQuality, Row::DefaultQuality, Row::Subtitles],
             &[Row::Ffmpeg],
         ],
+    },
+    Section {
+        name: "Browser",
+        icon: "link",
+        groups: &[&[Row::Extension], &[Row::Cookies]],
     },
     Section {
         name: "Schedule",
@@ -182,6 +191,8 @@ pub(crate) enum SettingsEvent {
 pub(crate) enum PathKind {
     Folder,
     Program,
+    /// A `cookies.txt`.
+    Cookies,
 }
 
 /// The change to this download folder. The system's own is not written down, so
@@ -214,6 +225,10 @@ pub(crate) struct Options {
     /// Rows whose setting nobody acts on yet. A section without a row left is
     /// not in the nav.
     pub(crate) hidden: Vec<Row>,
+    /// The browsers and their extension. Without it there is no row of them.
+    pub(crate) browsers: Option<browsers::Setup>,
+    /// The saved cookies. Without them there is no table of them.
+    pub(crate) cookies: Option<Entity<Cookies>>,
     pub(crate) pick_path: PickPath,
 }
 
@@ -222,6 +237,7 @@ pub(super) enum Over {
     Category(Entity<CategoryDialog>),
     Question(Entity<Dialog>),
     Licences(Entity<Licences>),
+    Browser(Entity<Panel>),
 }
 
 impl Over {
@@ -230,6 +246,7 @@ impl Over {
             Self::Category(dialog) => dialog.clone().into_any_element(),
             Self::Question(dialog) => dialog.clone().into_any_element(),
             Self::Licences(licences) => licences.clone().into_any_element(),
+            Self::Browser(panel) => panel.clone().into_any_element(),
         }
     }
 }
@@ -256,6 +273,8 @@ pub(crate) struct SettingsView {
     selects: HashMap<Row, (Entity<Select>, Subscription)>,
     pub(super) schedule: Schedule,
     pub(super) categories: CategoryTable,
+    pub(super) extension: Option<ExtensionRow>,
+    pub(super) cookies: Option<CookieTable>,
     pub(super) is_picking: bool,
     /// The line that installs ffmpeg has just been copied.
     pub(super) is_line_copied: bool,
@@ -331,6 +350,10 @@ impl SettingsView {
             selects: HashMap::new(),
             schedule: Schedule::new(cx),
             categories: CategoryTable::new(cx),
+            extension: options.browsers.map(|setup| ExtensionRow::new(setup, cx)),
+            cookies: options
+                .cookies
+                .map(|saved| CookieTable::new(saved, window, cx)),
             is_picking: false,
             is_line_copied: false,
             return_held: ReturnHeld::default(),
@@ -460,6 +483,11 @@ impl SettingsView {
     /// The download folder.
     pub(crate) fn save_to(&self) -> &Path {
         self.downloads.folder(&self.values)
+    }
+
+    /// Where the files of a category go in this run.
+    pub(super) fn folder_of(&self, category: &Category) -> PathBuf {
+        category_folder(category, self.save_to(), self.downloads.given.as_deref())
     }
 
     /// Whether the environment names the download folder. What is chosen here
@@ -788,7 +816,8 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_picking {
+        let other = self.cookies.as_ref();
+        if self.is_picking || other.is_some_and(|cookies| cookies.is_picking(cx)) {
             return;
         }
         self.is_picking = true;
@@ -815,7 +844,12 @@ impl SettingsView {
     pub(super) fn is_shown(&self, row: Row) -> bool {
         // Where the system updates the app, there is nothing to look for.
         let is_moot = row == Row::CheckUpdates && self.facts.update == Update::BySystem;
-        !is_moot && !self.hidden.contains(&row)
+        let is_there = match row {
+            Row::Extension => self.extension.is_some(),
+            Row::Cookies => self.cookies.is_some(),
+            _ => true,
+        };
+        !is_moot && is_there && !self.hidden.contains(&row)
     }
 
     fn shown_sections(&self) -> impl Iterator<Item = usize> {
@@ -1085,6 +1119,18 @@ impl SettingsView {
         self.shown_sections().map(|ix| SECTIONS[ix].name).collect()
     }
 
+    /// Says under a row why what the user wanted of it can't be.
+    pub(super) fn set_refusal(&mut self, row: Row, why: SharedString, cx: &mut Context<Self>) {
+        self.refused.insert(row, why);
+        cx.notify();
+    }
+
+    pub(super) fn clear_refusal(&mut self, row: Row, cx: &mut Context<Self>) {
+        if self.refused.remove(&row).is_some() {
+            cx.notify();
+        }
+    }
+
     /// Why the last change of a row was refused.
     pub(super) fn refusal(&self, row: Row) -> Option<SharedString> {
         self.refused.get(&row).cloned()
@@ -1116,5 +1162,6 @@ impl Render for SettingsView {
             .child(nav)
             .child(content)
             .children(self.over.as_ref().map(|(over, _)| over.view()))
+            .children(self.cookies.as_ref().and_then(|table| table.dialog(cx)))
     }
 }

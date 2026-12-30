@@ -11,6 +11,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+# Which values the extractors read, so that a misspelled one is noticed.
+allmedia-extractors.workspace = true
 # With `allmedia-update`, these read a payload as the app will, before it is
 # signed.
 allmedia-patches = { path = "../../crates/allmedia-patches" }

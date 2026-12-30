@@ -19,7 +19,7 @@ const SAYS_NOTHING: [&str; 3] = ["file", "view", "download"];
 
 /// What may be shown of a link: not its login, nor what comes after its `?` or
 /// `#`. They may be a key, and not for everybody's eyes.
-pub(super) fn bare(link: &Url) -> String {
+pub(crate) fn bare(link: &Url) -> String {
     let mut link = link.clone();
     // These fail for a link that can't have a login.
     let _ = link.set_username("");
@@ -40,7 +40,7 @@ pub(super) fn bare(link: &Url) -> String {
 /// The same for a text that may be a link: any other is shown as it is, and a
 /// `#` or an `@` in it is no more than that. `None` when nothing is left of it
 /// that can be read.
-pub(super) fn bare_text(text: &str) -> Option<SharedString> {
+pub(crate) fn bare_text(text: &str) -> Option<SharedString> {
     let Some(link) = as_link(text) else {
         return plain(text);
     };

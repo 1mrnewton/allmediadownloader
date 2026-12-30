@@ -10,7 +10,7 @@ use std::{fs, future::pending};
 use allmedia_net::{Net, NetConfig, Url};
 use allmedia_signed::PublicKey;
 use allmedia_testkit::{ServerConfig, body, body_salted, serve};
-use allmedia_update::{Check, Config, System, Updates};
+use allmedia_update::{Check, Config, OsVersion, System, Unfit, Updates};
 use support::Folder;
 
 const NOTES: &str = "--notes https://files.example/0.2.0.html";
@@ -22,7 +22,13 @@ fn app(folder: &Folder, source: &Url, key: PublicKey, system: System) -> Updates
     config.sources = vec![source.clone()];
     config.keys = vec![key];
     config.system = Some(system);
+    // Known of a Mac only.
+    config.os = system.name().starts_with("macos").then(|| os("14.1"));
     Updates::new(config)
+}
+
+fn os(text: &str) -> OsVersion {
+    text.parse().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -37,7 +43,7 @@ async fn a_manifest_for_two_files_is_signed_and_the_app_takes_it() {
     let base = server.url_for("/v0.2.0/");
     let line = format!(
         "manifest --version 0.2.0 --date 2026-12-25 {NOTES} --direct-from 0.1.0 \
-         --base {base} --windows-x86_64 AMD.msi --macos-aarch64"
+         --min-macos 13.3 --base {base} --windows-x86_64 AMD.msi --macos-aarch64"
     );
     let args = line.split_whitespace().chain(["AMD 0.2.0.dmg"]);
     let (done, json) = folder.run_args(args);
@@ -47,7 +53,7 @@ async fn a_manifest_for_two_files_is_signed_and_the_app_takes_it() {
     let said = folder.succeeds(
         "sign --kind update --serial 2026122501 --key test.key update.json --out update.signed",
     );
-    let what = "version 0.2.0 for macos-aarch64, windows-x86_64 (for tests only";
+    let what = "version 0.2.0 for macos-aarch64 from 13.3, windows-x86_64 (for tests only";
     assert!(said.contains(what), "{said}");
     let said = folder.succeeds(&format!("verify --public {key} update.signed"));
     assert!(said.contains("update, number 2026122501"), "{said}");
@@ -72,7 +78,10 @@ async fn a_manifest_for_two_files_is_signed_and_the_app_takes_it() {
     }
     let linux = app(&folder, &source, key, System::LinuxX86_64);
     let check = linux.check().await.unwrap();
-    assert!(matches!(check, Check::NotForThisSystem(_)), "{check:?}");
+    assert!(
+        matches!(check, Check::NotForThisSystem(_, Unfit::NoFile)),
+        "{check:?}"
+    );
 }
 
 #[test]
@@ -87,6 +96,7 @@ fn what_would_make_a_bad_manifest_is_refused() {
     );
     let json = folder.succeeds(&good);
     assert!(json.contains("https://files.example/v/a.dmg"), "{json}");
+    assert!(!json.contains("min_os"), "{json}");
     // `printf abc | shasum -a 256`
     let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     assert!(json.contains(sum), "{json}");
@@ -114,9 +124,13 @@ fn what_would_make_a_bad_manifest_is_refused() {
 
     // The app would leave this out in silence; a slip of the pen is not signed.
     let slip = json.replace("\"date\"", "\"direct_form\": \"0.1.0\", \"date\"");
+    // And this one it would offer to nobody.
+    let nobody = json.replace("\"size\"", "\"min_os\": \"10.0\", \"size\"");
+    let nobody = nobody.replace("macos-aarch64", "windows-x86_64");
     let sign = "sign --kind update --serial 1 --key test.key update.json --out update.signed";
     for (json, word) in [
         (slip, "direct_form"),
+        (nobody, "min_os"),
         (json.replace("sha256", "sha"), "sha256"),
     ] {
         fs::write(folder.0.join("update.json"), json).unwrap();

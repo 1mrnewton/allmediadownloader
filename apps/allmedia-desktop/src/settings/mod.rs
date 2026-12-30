@@ -9,11 +9,13 @@
 //! `cargo run -p allmedia-desktop --example settings` shows it.
 
 mod category_table;
+mod cookie_table;
 mod dialog;
+mod extension;
 pub(crate) mod ffmpeg;
 mod licences;
 pub(crate) mod overlay;
-mod parts;
+pub(crate) mod parts;
 mod pick;
 mod reveal;
 mod rows;
@@ -29,6 +31,7 @@ mod words;
 pub(crate) use waiting::NOT_BUILT;
 pub(crate) use {
     ffmpeg::Ffmpeg,
+    parts::note,
     values::{ChangeId, Row},
     view::{
         Facts, Options, PathKind, PickPath, SettingsEvent, SettingsView, save_to, system_picker,

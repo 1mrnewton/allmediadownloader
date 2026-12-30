@@ -1,10 +1,10 @@
 //! The settings window in the app: over a real core, with the main window
 //! beside it, and again after the app has been started anew.
 
-use std::{cell::RefCell, fs, path::Path, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, fs, rc::Rc, sync::Arc};
 
 use allmedia_core::{
-    Format, FormatKind, Settings,
+    GoesTo, Settings,
     settings::{
         AskQuality, Change, Field, Limit, OnClose, Quality, Slot, ThemeChoice as Theming, Time,
     },
@@ -12,19 +12,22 @@ use allmedia_core::{
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
 use tokio::sync::oneshot;
 
-use super::{
-    super::{needs::tests::only, *},
-    choosing::{Site, format},
-    *,
-};
+#[cfg(unix)]
+use super::super::needs::tests::only;
+use super::{super::*, choosing::Site, *};
 use crate::{
+    browsers::{self, Browser, Browsers, Machine},
+    clipboard::tests::watch_the_one_of_tests,
+    cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
-    sheet::FormatSheet,
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
     title_bar::tests::take_notes,
 };
+
+mod cookies;
+mod folders;
 
 /// The app: both windows, and what the system would do for them.
 pub(super) struct Desk<'a> {
@@ -33,7 +36,11 @@ pub(super) struct Desk<'a> {
     picks: Rc<RefCell<Option<PathBuf>>>,
     /// What was opened with the system.
     opened: Rc<RefCell<Vec<PathBuf>>>,
+    held: Held,
 }
+
+/// The folders whose next look ends only when the test says so.
+type Held = Rc<RefCell<HashMap<PathBuf, oneshot::Receiver<()>>>>;
 
 /// The settings window.
 pub(super) struct Pane {
@@ -61,12 +68,23 @@ pub(super) fn start<'a>(
     });
     let picks: Rc<RefCell<Option<PathBuf>>> = Rc::default();
     let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let held = Held::default();
     let pick_path: PickPath = Rc::new({
         let picks = picks.clone();
         move |_, _, _| Task::ready(picks.take())
     });
+    let data = screen.folders.0.data.clone();
+    let machine = Machine::under(data.join("computer"));
+    let programs = data.join("programs");
     let setup = Setup {
         core: screen.core(),
+        browsers: browsers::Setup {
+            host: browsers::Host::beside(&programs, machine.root()),
+            machine,
+            folders: browsers::Folders::of(&programs),
+            ..browsers::Setup::here(Browsers::of(&data))
+        },
+        cookies: screen.read(|view| view.logins.saved.clone()),
         font: ".SystemUIFont",
         data: screen.folders.0.data.clone(),
         downloads: screen.read(|view| view.downloads.clone()),
@@ -75,6 +93,20 @@ pub(super) fn start<'a>(
         open_path: Rc::new({
             let opened = opened.clone();
             move |path, _| opened.borrow_mut().push(path.to_owned())
+        }),
+        try_folder: Rc::new({
+            let held = held.clone();
+            let look = settings_window::try_folder();
+            move |folder, cx| {
+                let gate = held.borrow_mut().remove(&folder);
+                let look = look(folder, cx);
+                cx.spawn(async move |_| {
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    look.await
+                })
+            }
         }),
     };
     let now = wait(screen.core().settings()).unwrap();
@@ -91,6 +123,7 @@ pub(super) fn start<'a>(
         screen,
         picks,
         opened,
+        held,
     }
 }
 
@@ -101,6 +134,40 @@ impl Screen<'_> {
 }
 
 impl Desk<'_> {
+    /// Edge is on this computer, for the settings that open from here on.
+    fn has_edge(&self) {
+        let computer = self.screen.folders.0.data.join("computer");
+        Machine::under(computer).add(Browser::Edge);
+    }
+
+    /// Lets it read the picked file, until the settings ask about it.
+    fn until_asked(&mut self) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let pane = self.pane().expect("the settings window");
+            let importer = pane.view.read_with(&pane.cx, |view, _| view.importer());
+            if importer.unwrap().read_with(&pane.cx, |it, _| it.is_open()) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for the question");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets it work until the table has these sites.
+    fn until_sites(&mut self, sites: &[&str]) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let pane = self.pane().expect("the settings window");
+            let shown = pane.cookies();
+            if shown.iter().map(|[site, ..]| site).eq(sites) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out: {shown:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(super) fn pane(&mut self) -> Option<Pane> {
         self.screen.cx.run_until_parked();
         let (window, view) = self.screen.cx.update(|_, cx| settings_window::shown(cx))?;
@@ -212,6 +279,18 @@ impl Pane {
         self.cx.run_until_parked();
     }
 
+    fn has_no_cookies(&self) -> bool {
+        self.view.read_with(&self.cx, |view, cx| {
+            view.saved_sites(cx).is_some_and(<[_]>::is_empty)
+        })
+    }
+
+    /// The table of cookies, as it is read.
+    fn cookies(&self) -> Vec<[String; 3]> {
+        self.view
+            .read_with(&self.cx, |view, cx| view.cookie_lines(cx))
+    }
+
     /// What is wrong in the table of times, or in the dialog of a category.
     fn errors_inside(&self) -> Vec<String> {
         let errors = |view: &SettingsView, cx: &gpui::App| view.errors_inside(cx);
@@ -227,10 +306,11 @@ impl Pane {
     /// Puts the focus into the nav, from where the first Tab is the first row.
     fn click_nav(&mut self, row: Row) {
         let section = match row {
-            Row::Theme | Row::ReduceMotion | Row::OnClose => "nav General",
+            Row::Theme | Row::ReduceMotion | Row::WatchClipboard | Row::OnClose => "nav General",
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
+            Row::Extension | Row::Cookies => "nav Browser",
             Row::Scheduled | Row::Times => "nav Schedule",
             Row::Categories => "nav Categories",
             _ => "nav About",
@@ -368,11 +448,8 @@ const DESIGN: [Section; 9] = [
     (
         "Browser",
         &[
-            ("Extension", None),
-            ("Take over downloads from the browser", None),
-            ("Show “Download this video” on pages", None),
-            ("Sites switched off", None),
-            ("Cookies", None),
+            ("Extension", Some(Row::Extension)),
+            ("Cookies", Some(Row::Cookies)),
         ],
     ),
     (
@@ -434,6 +511,7 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
     let ground = Ground::new("set-rows");
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
+    desk.has_edge();
     let waits = |row| WAITING.iter().find(|(one, _)| *one == row);
     for row in &all {
         if let Some((_, reason)) = waits(*row) {
@@ -457,6 +535,7 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
             "Downloads",
             "Speed",
             "Media",
+            "Browser",
             "Schedule",
             "Categories",
             "About"
@@ -504,6 +583,54 @@ impl Desk<'_> {
                 pane.keys("tab tab space");
                 self.until_set("less motion", |now| now.reduce_motion);
                 assert!(self.screen.cx.update(|_, cx| cx.global::<ReduceMotion>().0));
+            }
+            Row::WatchClipboard => {
+                // Links that are copied are offered from here on.
+                assert!(!self.settings().watch_clipboard);
+                let reads = self.screen.cx.update(|_, cx| watch_the_one_of_tests(cx));
+                pane.keys("tab tab tab tab space");
+                self.until_set("the clipboard", |now| now.watch_clipboard);
+                self.screen.copy("https://a.example/a.zip");
+                let end = Instant::now() + PATIENCE;
+                while self.screen.read(|view| view.offered.is_none()) {
+                    assert!(Instant::now() < end, "nothing is offered");
+                    self.screen
+                        .cx
+                        .executor()
+                        .advance_clock(Duration::from_secs(1));
+                    self.screen.a_while();
+                }
+                pane.keys("space");
+                self.until_set("the clipboard off", |now| !now.watch_clipboard);
+                self.screen.until("the end", |view| view.offered.is_none());
+                let before = reads.get();
+                self.screen
+                    .cx
+                    .executor()
+                    .advance_clock(Duration::from_secs(60));
+                assert!(before > 0 && reads.get() == before);
+            }
+            Row::Extension => {
+                let lines = |pane: &Pane| {
+                    let lines = |view: &SettingsView, cx: &gpui::App| view.browser_lines(cx);
+                    pane.view.read_with(&pane.cx, lines)
+                };
+                let end = Instant::now() + PATIENCE;
+                while lines(&pane).is_none() {
+                    assert!(Instant::now() < end, "the browsers are not found");
+                    thread::sleep(Duration::from_millis(5));
+                    pane = self.pane().unwrap();
+                }
+                let line = ["Edge", "Not set up", "Set up…"].map(str::to_owned);
+                assert_eq!(lines(&pane).unwrap(), [line]);
+                pane.keys("tab space");
+                let steps = |pane: &Pane| {
+                    let panel = |view: &SettingsView, _: &gpui::App| view.browser_panel();
+                    pane.view.read_with(&pane.cx, panel)
+                };
+                assert!(steps(&pane).is_some());
+                pane.keys("escape");
+                assert!(steps(&pane).is_none());
             }
             Row::SaveTo => {
                 let folder = self.screen.folders.0.data.join("elsewhere");
@@ -648,6 +775,22 @@ impl Desk<'_> {
                 let folder = self.screen.read(|view| view.folder.join("Video"));
                 assert_eq!(self.folder_of(id), folder);
             }
+            Row::Cookies => {
+                let folder = self.screen.folders.0.data.clone();
+                let hosts = [("127.0.0.1", VALID)];
+                let file = cookies_txt(&folder, "cookies.txt", &hosts);
+                self.picks.replace(Some(file));
+                // The browser comes first.
+                pane.keys("tab tab enter");
+                self.until_asked();
+                pane.keys("enter");
+                self.until_sites(&["127.0.0.1"]);
+                // They go with a download from there.
+                self.screen.download("/mine.bin", 2000, JobState::Completed);
+                let requests = self.screen.server.state.requests_to("/mine.bin");
+                let sent = requests.iter().filter_map(|it| it.header("cookie"));
+                assert_eq!(sent.count(), requests.len());
+            }
             Row::Version => {
                 let version = pane
                     .view
@@ -668,7 +811,6 @@ impl Desk<'_> {
             }
             Row::Density
             | Row::Notify
-            | Row::WatchClipboard
             | Row::WhenDone
             | Row::WhenAllDone
             | Row::LimitUpload
@@ -741,6 +883,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
     let ground = Ground::new("set-tab");
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
+    desk.has_edge();
     let looks = [Theming::Light, Theming::Dark].into_iter();
     let looks = looks.flat_map(|theme| [SETTINGS_MIN, SETTINGS_DEFAULT].map(|size| (theme, size)));
     for (theme, (width, height)) in looks {
@@ -748,10 +891,12 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         desk.until_set("the theme", |now| now.theme == theme);
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
-            (Row::Theme, 4),
+            (Row::Theme, 5),
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
+            // One browser, and no cookies.
+            (Row::Extension, 3),
             // While it is off, its table is.
             (Row::Scheduled, 2),
             // The list, the menu of each row and the button.
@@ -897,7 +1042,7 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
 
 /// Lets nobody write there, as a folder of another user.
 #[cfg(unix)]
-fn close_folder(folder: &Path, mode: u32) {
+fn close_folder(folder: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(folder).unwrap();
     fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
@@ -932,7 +1077,8 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     let sentence = says(&mut desk, first);
     let own = "/downloads. Choose another folder in Settings.";
     assert!(sentence.starts_with("Can’t write to ") && sentence.ends_with(own));
-    desk.screen.until("the banner", |view| view.folder_blocked);
+    desk.screen
+        .until("the banner", |view| view.blocked_folder().is_some());
     desk.screen.cx.run_until_parked();
 
     // One that is no better, and the banner is about that one at once.
@@ -941,7 +1087,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.picks.replace(Some(other.clone()));
     desk.screen.press_banner();
     desk.screen.until("the other folder", |view| {
-        view.folder == other && view.folder_blocked && view.folder_watch.is_some()
+        view.folder == other && view.blocked_folder() == Some(&*other)
     });
     close_folder(&other, 0o755);
 
@@ -949,7 +1095,7 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
     desk.screen.press_banner();
     desk.until_set("the folder", |now| now.save_to.as_ref() == Some(&good));
     desk.screen.until("the end of the banner", |view| {
-        view.folder == good && !view.folder_blocked
+        view.folder == good && view.blocked_folder().is_none()
     });
     assert_eq!(says(&mut desk, first), sentence, "it names its own folder");
 
@@ -1040,7 +1186,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     let core = desk.screen.core();
     wait(core.change_setting(Change::SaveTo(Some(good.clone())))).unwrap();
     desk.screen.until("the folder", |view| {
-        view.folder == *good && !view.folder_blocked
+        view.folder == *good && view.blocked_folder().is_none()
     });
     desk.screen.click("retry song");
     assert!(desk.screen.file(id) == *song);
@@ -1050,8 +1196,9 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     close_folder(&shut, 0o755);
 }
 
-/// `ALLMEDIA_DOWNLOAD_DIR` keeps a run away from the user's folders, also from
-/// one that they have set.
+/// `ALLMEDIA_DOWNLOAD_DIR` stands in for the folder of new downloads, also for
+/// one that the user has set. What it does to the folders of the categories is
+/// tested in `folders`.
 #[gpui::test]
 fn a_folder_from_the_environment_counts_for_the_run_and_is_not_saved(cx: &mut TestAppContext) {
     let ground = Ground::new("set-given");
@@ -1372,10 +1519,9 @@ fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) 
     let answer = pickers.borrow_mut().pop().unwrap();
     let _ = answer.send(late.clone());
     desk.screen.cx.run_until_parked();
-    let shown = |desk: &mut Desk, sheet: &Entity<FormatSheet>| {
-        sheet.read_with(desk.screen.cx, |sheet, _| sheet.folder().to_owned())
-    };
-    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    // Both are videos, and go where those go by themselves.
+    let video = GoesTo::Folder(desk.screen.folders.0.downloads.join("Video"));
+    desk.screen.until_goes_to(&sheet, &video);
 
     // Two ask, and the answer finds two others.
     desk.screen.keys("tab tab tab space");
@@ -1391,10 +1537,11 @@ fn a_folder_goes_to_the_shared_sheet_that_asked_for_it(cx: &mut TestAppContext) 
     let late_picker = pickers.borrow_mut().pop().unwrap();
     let _ = late_picker.send(late.clone());
     desk.screen.cx.run_until_parked();
-    assert_eq!(shown(&mut desk, &sheet), desk.screen.folders.0.downloads);
+    desk.screen.until_goes_to(&sheet, &video);
     own_picker.send(own.clone()).unwrap();
     desk.screen.cx.run_until_parked();
-    assert_eq!(shown(&mut desk, &sheet), own);
+    let shown = sheet.read_with(desk.screen.cx, |sheet, _| sheet.goes_to());
+    assert_eq!(shown, Some(GoesTo::Folder(own.clone())));
 
     // It is for all of them, and for these alone.
     desk.screen.keys("shift-tab shift-tab shift-tab enter");
@@ -1459,7 +1606,11 @@ esac
 #[cfg(unix)]
 #[gpui::test]
 fn what_waits_for_ffmpeg_goes_on_once_there_is_one(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    use allmedia_core::{Format, FormatKind};
+
+    use super::choosing::format;
 
     let ground = Ground::new("set-ffmpeg");
     let site = Site::new(&ground.server);

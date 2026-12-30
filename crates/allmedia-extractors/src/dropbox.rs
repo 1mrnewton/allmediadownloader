@@ -6,6 +6,8 @@ use allmedia_extract::{
     util::{from_base64, name_from_disposition, percent_decode},
 };
 
+use crate::names::dropbox as name;
+
 const ID: &str = "dropbox";
 
 /// Defaults for values kept in the [`PatchSet`].
@@ -72,7 +74,7 @@ fn classify(url: &Url) -> Option<Link> {
 /// its query stays as it is (`rlkey` is the key to the file). Only `raw` goes:
 /// next to it Dropbox sends the file without its name.
 fn download_link(link: &Link, url: &Url, patches: &PatchSet) -> Result<Url, ExtractError> {
-    let mut out = Url::parse(patches.str(ID, "base_url", BASE_URL))
+    let mut out = Url::parse(patches.str(ID, name::base_url, BASE_URL))
         .map_err(|e| ExtractError::parse(ID, format!("base address: {e}")))?;
     out.set_path(&link.path);
     let mut query = String::new();
@@ -93,20 +95,20 @@ fn download_link(link: &Link, url: &Url, patches: &PatchSet) -> Result<Url, Extr
 /// The pages are built by scripts, so there is no message to read: the title
 /// tells most of them apart.
 fn page_error(page_url: &Url, page: &str, patches: &PatchSet) -> ExtractError {
-    let password = patches.str(ID, "password_path", PASSWORD_PATH);
+    let password = patches.str(ID, name::password_path, PASSWORD_PATH);
     if page_url.path().starts_with(password)
         || page.contains(password)
         || embedded_data(page).any(|data| contains(&data, password.as_bytes()))
     {
         return ExtractError::Refused("this Dropbox link is protected by a password".into());
     }
-    if page.contains(patches.str(ID, "traffic_text", TRAFFIC_TEXT)) {
+    if page.contains(patches.str(ID, name::traffic_text, TRAFFIC_TEXT)) {
         return ExtractError::Refused(
             "this Dropbox link had too many downloads and is switched off for now".into(),
         );
     }
     let title = html::title(page).unwrap_or_default();
-    if title.contains(patches.str(ID, "sign_in_title", SIGN_IN_TITLE)) {
+    if title.contains(patches.str(ID, name::sign_in_title, SIGN_IN_TITLE)) {
         return ExtractError::LoginRequired;
     }
     if GONE_TITLES.iter().any(|gone| title.contains(gone)) {

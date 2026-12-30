@@ -4,7 +4,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 use allmedia_signed::PublicKey;
@@ -31,13 +31,22 @@ impl Folder {
     }
 
     pub fn run_args(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> (bool, Vec<u8>) {
-        let output = Command::new(env!("CARGO_BIN_EXE_allmedia-sign"))
+        let output = self.output_of(args);
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.success(), text)
+    }
+
+    /// Runs the tool in this folder, for what [`Folder::run`] mixes up.
+    pub fn output(&self, line: &str) -> Output {
+        self.output_of(line.split_whitespace())
+    }
+
+    fn output_of(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_allmedia-sign"))
             .args(args)
             .current_dir(&self.0)
             .output()
-            .unwrap();
-        let text = [output.stdout, output.stderr].concat();
-        (output.status.success(), text)
+            .unwrap()
     }
 
     pub fn succeeds(&self, line: &str) -> String {

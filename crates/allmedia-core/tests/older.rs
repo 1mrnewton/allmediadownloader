@@ -133,6 +133,8 @@ async fn records_of_the_version_before_load_and_go_on() {
     );
     assert_eq!(half.details.facts, FailureFacts::default());
     assert_eq!(pair.details.title.as_deref(), Some("Sunset"));
+    // Nobody had asked yet whether its page has others.
+    assert_eq!(pair.details.left_out, []);
 
     assert_eq!(full.details.failure, Some(FailureKind::Disk));
     let room = DiskFull {

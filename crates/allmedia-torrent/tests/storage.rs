@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use allmedia_torrent::peer::{Bitfield, Block};
 use allmedia_torrent::storage::{DiskStorage, Error, MemoryStorage, Selection, Storage};
 use common::Random;
-use support::{Folder, Torrent, check, counting, missing};
+use support::{Folder, Torrent, check, counting, left_in_part, missing};
 
 const KIB: usize = 1024;
 
@@ -1295,7 +1295,7 @@ fn only_files_left_unfinished_and_untouched_are_named_as_such() {
     let path = |file: usize| storage.path(file).unwrap();
     let left = |saved: &[u8]| {
         let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([]));
-        storage.unwrap().left_in_part(saved).unwrap()
+        left_in_part(&storage.unwrap(), saved)
     };
     assert_eq!(left(&saved), [1, 2]);
     assert_eq!(left(&[]), [0; 0], "nothing is known");
@@ -1313,6 +1313,34 @@ fn only_files_left_unfinished_and_untouched_are_named_as_such() {
 }
 
 #[test]
+fn a_piece_of_many_files_is_asked_about_once() {
+    // More files than are open at once, and two pieces.
+    let names: Vec<String> = (0..300).map(|at| format!("{at}")).collect();
+    let files: Vec<(&str, usize)> = names.iter().map(|name| (&**name, KIB)).collect();
+    let torrent = Torrent::new("many", 256 * KIB, &files);
+    let folder = Folder::new();
+    let storage = restart(&torrent, &folder);
+    for block in &torrent.blocks(0)[..5] {
+        storage
+            .write_block(*block, torrent.data_of(*block))
+            .unwrap();
+    }
+    let saved = storage.save_state().unwrap();
+    drop(storage);
+    let storage = restart(&torrent, &folder);
+    let mut asked = Vec::new();
+    let since = storage.since(&saved).unwrap().unwrap();
+    let left = since.left_in_part(|piece| {
+        asked.push(piece);
+        storage.verify(piece)
+    });
+    assert_eq!(left.unwrap(), (0..5 * 16).collect::<Vec<_>>());
+    assert_eq!(asked, [0]);
+    let opened = (0..300).map(|file| storage.times_opened(file)).max();
+    assert!(opened <= Some(2), "{opened:?}");
+}
+
+#[test]
 fn a_small_file_in_a_piece_that_was_being_written_is_unfinished() {
     let torrent = Torrent::new("small", 64 * KIB, &[("a", 20 * KIB), ("b", 30 * KIB)]);
     let folder = Folder::new();
@@ -1321,7 +1349,7 @@ fn a_small_file_in_a_piece_that_was_being_written_is_unfinished() {
     storage.write_block(first, torrent.data_of(first)).unwrap();
     let saved = storage.save_state().unwrap();
     drop(storage);
-    let left = |saved: &[u8]| restart(&torrent, &folder).left_in_part(saved).unwrap();
+    let left = |saved: &[u8]| left_in_part(&restart(&torrent, &folder), saved);
     assert_eq!(left(&saved), [0], "there is nothing of the other yet");
     // Somebody has put the right bytes there since.
     torrent.save(&folder.root());

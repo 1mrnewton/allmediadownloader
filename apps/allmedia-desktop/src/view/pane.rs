@@ -263,6 +263,7 @@ impl MainView {
 /// a list: each is a download of its own.
 fn download_of(row: &Row, around: &Surroundings) -> Download {
     let (job, details) = (&row.job, &row.job.details);
+    let failure = row.failure(around);
     let ranges = row.ranges().map(|(ranges, _)| {
         let on_disk = ranges.iter().map(bar_range).map(|range| DiskRange {
             start: range.start,
@@ -280,7 +281,8 @@ fn download_of(row: &Row, around: &Surroundings) -> Download {
         id: job.id.as_uuid().as_u128(),
         name: row.name().into_owned().into(),
         state: shown(row.state()),
-        message: row.failure_message(around).map(Into::into),
+        message: failure.as_ref().map(|said| said.text().into()),
+        whole_message: failure.map(|said| said.whole().into()),
         connections: row.connections.into(),
         done: job.downloaded,
         total: job.total,

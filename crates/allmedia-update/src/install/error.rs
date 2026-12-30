@@ -1,9 +1,9 @@
-use std::{error, fmt, path::PathBuf};
+use std::{error, fmt, io, path::PathBuf};
 
 use crate::{Error, System, Version};
 
 /// Why an update was not put in place. The app that is installed is still
-/// there and complete.
+/// there and complete, but after [`InstallError::NotPutBack`] not at its place.
 ///
 /// The first five say that this copy of the app never can or never may
 /// replace itself, or not where it is now. The user has to update it another
@@ -27,6 +27,9 @@ pub enum InstallError {
     Changed,
     /// It is not newer than what is running.
     NotNewer { found: Version, running: Version },
+    /// The app at its place is newer than the update: the user put it there
+    /// while an older one is running. It only has to be started.
+    NewerInstalled { found: Version, installed: Version },
     /// It is newer, and not the version the manifest spoke of.
     OtherVersion { found: Version, expected: Version },
     /// There is no app in the disk image.
@@ -44,6 +47,17 @@ pub enum InstallError {
     OtherTeam,
     /// A program of the system could not do its part.
     Tool { program: PathBuf, said: String },
+    /// The old app was moved aside, and then neither the new one could be put
+    /// in its place nor the old one back. There is no app at `app` now; both
+    /// are whole at `old` and `new`, under hidden names, and nothing deletes
+    /// them as long as that is so. The user has to rename one of them by hand,
+    /// so show this. Only on a disk that can't exchange two names.
+    NotPutBack {
+        app: PathBuf,
+        old: PathBuf,
+        new: PathBuf,
+        source: io::Error,
+    },
     /// [`Error::Busy`], or a file that could not be read or written.
     Files(Error),
 }
@@ -69,6 +83,10 @@ impl fmt::Display for InstallError {
             Self::NotNewer { found, running } => {
                 write!(f, "the update is version {found}, and {running} is running")
             }
+            Self::NewerInstalled { found, installed } => write!(
+                f,
+                "the update is version {found}, and the newer {installed} is installed already"
+            ),
             Self::OtherVersion { found, expected } => {
                 write!(f, "the update is version {found} and should be {expected}")
             }
@@ -81,6 +99,14 @@ impl fmt::Display for InstallError {
             Self::BrokenSeal(said) => write!(f, "the signature of the app is not valid: {said}"),
             Self::OtherTeam => f.write_str("the update is not signed by the makers of this app"),
             Self::Tool { program, said } => write!(f, "{} failed: {said}", program.display()),
+            Self::NotPutBack {
+                app, old, source, ..
+            } => write!(
+                f,
+                "the app is no longer at {}. It is whole at {}, and could not be put back: {source}",
+                app.display(),
+                old.display()
+            ),
             Self::Files(e) => e.fmt(f),
         }
     }
@@ -89,6 +115,7 @@ impl fmt::Display for InstallError {
 impl error::Error for InstallError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::NotPutBack { source, .. } => Some(source),
             Self::Files(e) => e.source(),
             _ => None,
         }

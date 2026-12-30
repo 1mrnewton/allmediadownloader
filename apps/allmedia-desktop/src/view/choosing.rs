@@ -141,6 +141,8 @@ struct OpenSheet {
     about: About,
     sheet: Entity<FormatSheet>,
     asking: Asking,
+    /// The core says where the files go with what is chosen in the sheet.
+    placing: Placing,
     /// The core's answer to what was pressed last.
     answer: Option<Task<()>>,
     /// The system's picker, open for a folder for this sheet. It stays open
@@ -149,7 +151,17 @@ struct OpenSheet {
     /// The downloads of the sheet are being told their quality. Those that
     /// go on leave it once all have been told.
     is_sending: bool,
-    _events: [Subscription; 2],
+    _events: [Subscription; 3],
+}
+
+/// The core is asked where the downloads of the sheet go. It answers at once:
+/// it goes by what it has in memory.
+#[derive(Default)]
+struct Placing {
+    /// What it was asked last.
+    asked: Vec<(JobId, CoreChoice)>,
+    /// Dropped with the next question, so that no older answer comes after it.
+    _task: Option<Task<()>>,
 }
 
 /// The core is asked what each quality takes and which formats can be had. It
@@ -212,6 +224,31 @@ impl About {
         match self {
             Self::One(id) => vec![*id],
             Self::Together(links) => links.iter().map(|link| link.id).collect(),
+        }
+    }
+}
+
+impl OpenSheet {
+    /// The downloads of the sheet, each with what it would get by what is
+    /// chosen now. With no quality chosen it is `default`: the folder can be
+    /// the same whatever comes.
+    fn where_to(&self, default: Preset, cx: &App) -> Vec<(JobId, CoreChoice)> {
+        let sheet = self.sheet.read(cx);
+        let default = sheet.preset_chosen().unwrap_or(default);
+        let choice = sheet.chosen().unwrap_or(Choice::Preset(default));
+        match (&self.about, &choice) {
+            (About::One(id), choice) => vec![(*id, quality::for_core(choice))],
+            (About::Together(links), Choice::Items { items, preset }) => {
+                let answer = Choice::Preset(preset.unwrap_or(default));
+                let answer = quality::for_core(&answer);
+                let ticked = links.iter().filter(|link| items.contains(&link.item));
+                ticked.map(|link| (link.id, answer.clone())).collect()
+            }
+            (About::Together(links), choice) => {
+                let answer = quality::for_core(choice);
+                let each = links.iter().map(|link| (link.id, answer.clone()));
+                each.collect()
+            }
         }
     }
 }
@@ -294,6 +331,11 @@ impl MainView {
         let due = self.choosing.questions.note(id, self.stage_of(id));
         self.tell_of_stuck();
         self.look_after_sheets(due, cx);
+        let open = self.choosing.open.as_ref();
+        if open.is_some_and(|open| open.about.ids().contains(&id)) {
+            // Its folder may be another one.
+            self.ask_where_it_goes(true, cx);
+        }
     }
 
     /// The whole list was read anew.
@@ -372,6 +414,9 @@ impl MainView {
             is_occupied: self.choosing.is_open()
                 || self.asking.is_some()
                 || self.crashed.is_some()
+                || self.asks_for_cookies(cx)
+                || self.linking.is_some()
+                || self.logins.importer.read(cx).is_working()
                 || self.row_menu.is_some(),
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
             field_has_changed: !text.is_empty() && typed.is_some_and(|typed| typed != text),
@@ -623,11 +668,13 @@ impl MainView {
     ) {
         offer.picture = self.picture_for(&about);
         let options = Options {
-            folder: self.folder_of(&about.ids()),
+            goes_to: None,
             preset: quality::preset(&self.settings.default_quality),
         };
         let sheet = cx.new(|cx| FormatSheet::new(offer, options, window, cx));
         let events = [
+            // Something else may have been chosen.
+            cx.observe(&sheet, |this, _, cx| this.ask_where_it_goes(false, cx)),
             cx.subscribe_in(&sheet, window, |this, from, event, window, cx| {
                 if this.choosing.sheet().as_ref() == Some(from) {
                     this.on_sheet(event, window, cx);
@@ -649,12 +696,43 @@ impl MainView {
             about,
             sheet,
             asking: Asking::default(),
+            placing: Placing::default(),
             answer: None,
             picking: None,
             is_sending: false,
             _events: events,
         });
+        self.ask_where_it_goes(true, cx);
         self.ask_what_can_be_had(cx);
+    }
+
+    /// Has the open sheet name the folder that its files go to. The core is
+    /// asked for each choice, and again (`anew`) when it may know more than
+    /// it did, or the rules have changed.
+    pub(super) fn ask_where_it_goes(&mut self, anew: bool, cx: &mut Context<Self>) {
+        let default = quality::preset(&self.settings.default_quality);
+        // What it said is what is done now.
+        let is_free = |open: &&mut OpenSheet| !open.is_sending && !open.sheet.read(cx).is_closing();
+        let Some(open) = self.choosing.open.as_mut().filter(is_free) else {
+            return;
+        };
+        let asked = open.where_to(default, cx);
+        if asked.is_empty() || (open.placing.asked == asked && !anew) {
+            return;
+        }
+        let (core, sheet) = (self.core.clone(), open.sheet.downgrade());
+        let question = asked.clone();
+        let task = cx.spawn(async move |_, cx| {
+            // Without an answer one of the downloads is gone, and the sheet
+            // hears of that.
+            if let Ok(goes_to) = core.goes_to(question).await {
+                let _ = sheet.update(cx, |sheet, cx| sheet.set_goes_to(goes_to, cx));
+            }
+        });
+        open.placing = Placing {
+            asked,
+            _task: Some(task),
+        };
     }
 
     /// Asks about all downloads of the open sheet anew.
@@ -722,6 +800,7 @@ impl MainView {
         }
         let sheet = open.sheet.clone();
         sheet.update(cx, |sheet, cx| sheet.refine(offer, cx));
+        self.ask_where_it_goes(true, cx);
         self.renew_picture(id, cx);
     }
 
@@ -762,16 +841,6 @@ impl MainView {
             open.sheet
                 .update(cx, |sheet, cx| sheet.set_picture(file, cx));
         }
-    }
-
-    /// The folder that the files of these downloads go to. Where they don't
-    /// all have the same one it is the folder for new downloads.
-    fn folder_of(&self, ids: &[JobId]) -> PathBuf {
-        let own = |id: &JobId| self.list.get(*id)?.job.details.folder.as_ref();
-        let mut folders = ids.iter().map(own);
-        let first = folders.next().flatten();
-        let first = first.filter(|first| folders.all(|own| own == Some(*first)));
-        first.unwrap_or(&self.folder).clone()
     }
 
     /// Goes on to the next sheet of the round, if there is one and nothing
@@ -1258,6 +1327,7 @@ impl MainView {
                 open.about = about;
             }
             sheet.update(cx, |sheet, cx| sheet.set_offer(offer, cx));
+            self.ask_where_it_goes(true, cx);
             self.ask_what_can_be_had(cx);
         } else {
             // Another sheet would hide why there is none for this.

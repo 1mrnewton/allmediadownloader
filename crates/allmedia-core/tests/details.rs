@@ -7,10 +7,13 @@ mod support;
 
 use std::{sync::atomic::Ordering, time::Duration};
 
-use allmedia_core::{AddRequest, Core, CoreEvent, FailureKind, JobDetails, JobState};
-use allmedia_extract::{Extraction, types::Thumbnail};
+use allmedia_core::{
+    AddRequest, Core, CoreEvent, FailureKind, Inspection, JobDetails, JobState, LeftOut,
+    LeftOutReason,
+};
+use allmedia_extract::{ExtractError, Extraction, types::Thumbnail};
 use allmedia_store::{JobRecord, Store};
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Page, ServerConfig, serve, serve_pages};
 use support::*;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -82,6 +85,56 @@ async fn a_finished_media_job_keeps_what_the_page_told() {
     let again = job(&core, id).await;
     assert_eq!(again, done);
     assert_eq!(site.extractions(), looked);
+    core.shutdown().await.unwrap();
+}
+
+/// The page of a protected film whose trailer is free: the job is the trailer,
+/// and says so for as long as it is in the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_only_video_that_can_be_had_says_what_became_of_the_others() {
+    const KEY: &str =
+        r#"METHOD=SAMPLE-AES,URI="skd://k/1",KEYFORMAT="com.apple.streamingkeydelivery""#;
+    let film = format!("#EXTM3U\n#EXT-X-KEY:{KEY}\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n");
+    let html = r#"<title>Film</title><video title="The film" src="/film.m3u8"></video>
+                  <video title="Trailer" src="/trailer.mp4"></video>"#;
+    let base = serve_pages(vec![
+        Page::new("/watch", "text/html", html),
+        Page::new("/film.m3u8", "application/vnd.apple.mpegurl", film),
+        Page::new("/trailer.mp4", "video/mp4", "the trailer"),
+    ])
+    .await;
+    let link = format!("{base}/watch");
+    let dir = temp_dir("details-left-out");
+    let mut cfg = config(&dir);
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let is_film = |left_out: &[LeftOut]| {
+        let [film] = left_out else {
+            panic!("{left_out:?}");
+        };
+        assert_eq!((&*film.id, film.index), ("/film.m3u8", 0));
+        assert_eq!(film.reason, LeftOutReason::Protected);
+        assert_eq!(film.message, ExtractError::Drm.to_string());
+    };
+
+    let looked = core.inspect(&link).await.unwrap();
+    let Inspection::Media { info, .. } = looked else {
+        panic!("no media: {looked:?}");
+    };
+    is_film(&info.left_out);
+    let id = core.add(AddRequest::new(&link)).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "Trailer.mp4");
+    assert_eq!(
+        std::fs::read(done.dest.as_ref().unwrap()).unwrap(),
+        b"the trailer"
+    );
+    is_film(&done.details.left_out);
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let core = Core::spawn(cfg).await.unwrap();
+    assert_eq!(job(&core, id).await, done);
     core.shutdown().await.unwrap();
 }
 

@@ -1,10 +1,7 @@
 //! The file by which a browser finds this program and knows which extensions
 //! may start it. The README names the browsers' own pages about it.
 
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +27,10 @@ impl Browser {
         })
     }
 
-    /// Where the manifest of the user `home` belongs.
-    pub(crate) fn place(self, home: &Path) -> PathBuf {
+    /// Where the manifest of the user `home` belongs. On Windows that is up to
+    /// `windows::place`.
+    #[cfg(not(windows))]
+    pub(crate) fn place(self, home: &Path) -> std::path::PathBuf {
         let folder = if cfg!(target_os = "macos") {
             match self {
                 Self::Chrome => "Library/Application Support/Google/Chrome/NativeMessagingHosts",
@@ -52,6 +51,7 @@ impl Browser {
 
     /// The key of the Windows registry whose default value is the path of the
     /// manifest.
+    #[cfg(any(windows, test))]
     pub(crate) fn registry_key(self) -> String {
         let vendor = match self {
             Self::Chrome => r"Google\Chrome",
@@ -110,8 +110,38 @@ pub(crate) fn text(browser: Browser, id: &str, host: &Path) -> io::Result<String
     Ok(serde_json::to_string_pretty(&manifest)? + "\n")
 }
 
-/// Puts `text` at `place`, whole or not at all.
-pub(crate) fn install(place: &Path, text: &str) -> io::Result<()> {
+/// Whose file is at the place of a manifest.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    Nobody,
+    Us,
+    /// It names another host, or can't be read as a manifest.
+    Other,
+}
+
+fn owner(place: &Path) -> io::Result<Owner> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: String,
+    }
+    let text = match fs::read(place) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Owner::Nobody),
+        Err(e) => return Err(e),
+    };
+    let named = serde_json::from_slice::<Named>(&text);
+    Ok(match named.is_ok_and(|manifest| manifest.name == NAME) {
+        true => Owner::Us,
+        false => Owner::Other,
+    })
+}
+
+/// Puts `text` at `place`, whole or not at all. `false` if a file that is not
+/// of this program is there: that one is left alone.
+pub(crate) fn install(place: &Path, text: &str) -> io::Result<bool> {
+    if owner(place)? == Owner::Other {
+        return Ok(false);
+    }
     if let Some(folder) = place.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -120,7 +150,8 @@ pub(crate) fn install(place: &Path, text: &str) -> io::Result<()> {
         .and_then(|()| fs::rename(&new, place))
         .inspect_err(|_| {
             let _ = fs::remove_file(&new);
-        })
+        })?;
+    Ok(true)
 }
 
 /// What [`uninstall`] found.
@@ -133,19 +164,11 @@ pub(crate) enum Found {
 }
 
 pub(crate) fn uninstall(place: &Path) -> io::Result<Found> {
-    #[derive(Deserialize)]
-    struct Named {
-        name: String,
+    match owner(place)? {
+        Owner::Nobody => Ok(Found::Nothing),
+        Owner::Us => fs::remove_file(place).map(|()| Found::Removed),
+        Owner::Other => Ok(Found::Other),
     }
-    let text = match fs::read(place) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Nothing),
-        Err(e) => return Err(e),
-    };
-    if !serde_json::from_slice::<Named>(&text).is_ok_and(|manifest| manifest.name == NAME) {
-        return Ok(Found::Other);
-    }
-    fs::remove_file(place).map(|()| Found::Removed)
 }
 
 #[cfg(test)]

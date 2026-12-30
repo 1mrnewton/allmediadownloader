@@ -21,6 +21,9 @@ import programs  # noqa: E402
 import stand_in  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.dirname(HERE))
+import extension  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(HERE))
 TESTS = os.path.join(ROOT, "target/package-linux-tests")
 MAIN = os.path.join(ROOT, "apps/allmedia-desktop/src/main.rs")
@@ -184,6 +187,8 @@ class Package(unittest.TestCase):
             "./usr/share/doc/allmediadownloader/copyright",
             "./usr/lib/mozilla/native-messaging-hosts/app.allmedia.host.json",
         }
+        shown = extension.files()
+        files |= {"./%s/browser-extension/%s" % (LIB, name) for name in shown}
         runs = {"./%s/%s" % (LIB, name) for name in programs.PROGRAMS}
         links = {"./usr/bin/allmedia"}
         self.assertEqual({n for n in names if not n.endswith("/")}, files | runs | links)
@@ -204,6 +209,9 @@ class Package(unittest.TestCase):
             os.readlink(os.path.join(place, "usr/bin/allmedia")),
             "../lib/allmediadownloader/allmedia",
         )
+        for name, data in shown.items():
+            with open(os.path.join(place, LIB, "browser-extension", name), "rb") as file:
+                self.assertEqual(file.read(), data, name)
         for name in programs.PROGRAMS:
             with open(os.path.join(place, LIB, name), "rb") as file:
                 made = file.read()

@@ -5,6 +5,8 @@
 
 mod assets;
 mod browsers;
+mod clipboard;
+mod cookies;
 mod crash;
 mod details;
 mod fonts;
@@ -47,6 +49,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{error, info, warn};
 
 use crate::{
+    browsers::Browsers,
+    cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
     paths::Paths,
@@ -95,6 +99,7 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         cx.set_global(title_bar::SystemLook::new());
+        cx.set_global(clipboard::Clipboard::of_system());
         start.open(&paths, cx);
     });
 }
@@ -168,7 +173,7 @@ impl Start {
         cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         let last_save = match self.app {
             Ok(started) => {
-                let running = started.serve();
+                let running = started.serve(paths);
                 let last_save = running.last_save.clone();
                 open_main(running, paths, font, forced, cx);
                 Some(last_save)
@@ -225,13 +230,19 @@ impl Started {
 
     /// Begins to answer other processes. From here on there is something to
     /// save.
-    fn serve(self) -> Running {
+    fn serve(self, paths: &Paths) -> Running {
         let core = self.core;
         let served = self.claimed.map(|claimed| claimed.serve(core.clone()));
         let (reception, tasks) = served.unzip();
+        let browsers = match &reception {
+            Some(reception) => reception.browsers(),
+            // Nobody can speak to this app, but it knows who did before.
+            None => Browsers::of(&paths.data),
+        };
         Running {
             last_save: Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception)),
             core,
+            browsers,
             tasks,
             links: self.links,
             report: self.report,
@@ -242,6 +253,8 @@ impl Started {
 /// The app at work, still without its window.
 struct Running {
     core: CoreHandle,
+    /// Those whose extension has spoken to the app.
+    browsers: Browsers,
     last_save: Arc<LastSave>,
     /// What other processes ask of the window.
     tasks: Option<UnboundedReceiver<WindowTask>>,
@@ -317,6 +330,7 @@ fn open_main(
     input::bind_keys(cx);
     let Running {
         core,
+        browsers,
         last_save,
         tasks,
         links,
@@ -330,12 +344,14 @@ fn open_main(
     });
     settings_window::follow_look(&now, forced, cx);
 
+    // Both windows show them, and either can change them.
+    let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
     let opened = cx.open_window(main_window(None, cx), {
-        let core = core.clone();
+        let (core, cookies) = (core.clone(), cookies.clone());
         let downloads = paths.downloads.clone();
         move |window, cx| {
             settings_window::follow_appearance(window, cx);
-            cx.new(|cx| MainView::new(core, font, downloads, window, cx))
+            cx.new(|cx| MainView::new(core, font, downloads, cookies, window, cx))
         }
     });
     let kept = opened.and_then(|window| {
@@ -359,12 +375,15 @@ fn open_main(
     };
     let setup = settings_window::Setup {
         core: core.clone(),
+        browsers: browsers::Setup::here(browsers),
+        cookies,
         font,
         data: paths.data.clone(),
         downloads: paths.downloads.clone(),
         forced,
         pick_path: settings::system_picker(),
         open_path: Rc::new(|path, cx| cx.open_with_system(path)),
+        try_folder: settings_window::try_folder(),
     };
     settings_window::begin(setup, now, view.clone(), cx);
     tray::show_icon(cx);
@@ -407,6 +426,20 @@ fn do_for_others(mut tasks: UnboundedReceiver<WindowTask>, cx: &mut App) {
                     // dropped, and the other process starts in its place.
                     if matches!(shown, Ok(true)) {
                         answer.accept();
+                    }
+                }
+                WindowTask::TakeCookies { site, json, answer } => {
+                    let mut answer = Some(answer);
+                    let _ = cx.update(|cx| {
+                        let window = tray::show(cx)?;
+                        let answer = answer.take()?;
+                        let taken = window.update(cx, |view, window, cx| {
+                            view.take_cookies(site, json, answer, window, cx);
+                        });
+                        taken.ok()
+                    });
+                    if let Some(answer) = answer {
+                        answer.refuse_with(cookies::words::NO_WINDOW);
                     }
                 }
                 WindowTask::Tell(refused) => {

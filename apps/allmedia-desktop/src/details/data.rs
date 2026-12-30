@@ -75,6 +75,8 @@ pub(crate) struct Download {
     /// The whole message of a download that failed or needs something from
     /// the user (§8.5). It is shown in those states only.
     pub(crate) message: Option<SharedString>,
+    /// The same with all of a path that is shortened in it.
+    pub(crate) whole_message: Option<SharedString>,
     pub(crate) connections: usize,
     /// Bytes on disk.
     pub(crate) done: u64,

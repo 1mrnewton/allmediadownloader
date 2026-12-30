@@ -10,8 +10,8 @@
 # again. Encoders differ between ffmpeg builds, so a new run gives files
 # that differ in their bytes, which the tests do not depend on.
 #
-# Made with ffmpeg 8.1.1 (libx264, libx265, libsvtav1, the native AAC
-# encoder). Set FFMPEG to use another binary.
+# Made with ffmpeg 8.1.1 (libx264, libx265, libsvtav1, libvpx, libopus, the
+# native AAC and Vorbis encoders). Set FFMPEG to use another binary.
 set -eu
 
 cd "$(dirname "$0")"
@@ -101,6 +101,35 @@ ff $PICTURE $TONE -t 0.2 $H264 -c:a ac3 -b:a 64k -ac 1 $PLAIN ts/ac3.ts
 # held upright: only the track's display matrix differs.
 ff -display_rotation 90 -i av.mp4 -c copy $PLAIN rotated.mp4
 
+# The codecs of WebM. The VP9 is marked as HDR, with pixels of 3:2.
+mkdir -p webm
+VP9="-c:v libvpx-vp9 -b:v 0 -crf 60 -g 12 -pix_fmt yuv420p -row-mt 0 -threads 1"
+OPUS="-c:a libopus -b:a 16k -ac 1"
+TONE48="-f lavfi -i sine=frequency=440:sample_rate=48000 -t 1"
+HDR="setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv"
+ff $PICTURE -vf "setsar=3/2,$HDR" $VP9 $PLAIN webm/vp9.webm
+ff $PICTURE -c:v libvpx -b:v 40k -g 12 -pix_fmt yuv420p $PLAIN webm/vp8.webm
+ff -i av1.mp4 -c copy $PLAIN webm/av1.webm
+ff $TONE48 $OPUS $PLAIN -metadata:s:a:0 language=fra webm/opus.webm
+ff $TONE48 -c:a vorbis -strict -2 -ac 2 $PLAIN webm/vorbis.webm
+# Both in one, in clusters of a third of a second.
+ff $PICTURE $TONE48 $VP9 $OPUS $PLAIN -cluster_time_limit 320 webm/av.webm
+ff -display_rotation 90 -i webm/vp9.webm -c copy $PLAIN webm/rotated.webm
+# HDR10 with all that belongs to it: the screen it was graded on, how bright it
+# gets and where its colours are sampled. x265 is the way to
+# get the first two into ffmpeg, which hands them on to VP9. In clusters of a
+# third of a second as well.
+SCREEN="master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+ff $PICTURE -vf "format=yuv420p10le,$HDR" -c:v libx265 -tag:v hvc1 \
+    -x265-params "log-level=error:hdr10=1:$SCREEN" webm/graded.mp4
+ff -i webm/graded.mp4 $VP9 -profile:v 2 -pix_fmt yuv420p10le $PLAIN -cluster_time_limit 320 webm/hdr10.webm
+rm webm/graded.mp4
+# See-through on the left.
+ff $PICTURE -vf "format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='X*4'" \
+    $VP9 -pix_fmt yuva420p -auto-alt-ref 0 $PLAIN webm/alpha.webm
+# And of MP4, in Matroska.
+ff -i av.mp4 -c copy $PLAIN webm/av.mkv
+
 # A second audio track, marked as French.
 ff -i av.mp4 -i aac.m4a -map 0 -map 1 -c copy $PLAIN \
     -metadata:s:a:1 language=fra two-audio.mp4
@@ -112,4 +141,4 @@ ff -i av.mp4 -c copy $PLAIN -encryption_scheme cenc-aes-ctr \
     -encryption_key 00112233445566778899aabbccddeeff \
     -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
 
-ls -l . segments ts
+ls -l . segments ts webm

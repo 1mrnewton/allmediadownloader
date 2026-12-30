@@ -8,7 +8,7 @@ use super::{
     MainView,
     model::{Row, State},
 };
-use crate::{format, paths, theme::ROW_HINT_MAX_CHARS};
+use crate::{cookies::SignIns, format, paths, theme::ROW_HINT_MAX_CHARS};
 
 /// A sentence fits the pane at its default width.
 const SENTENCE_MAX: usize = 100;
@@ -20,6 +20,8 @@ pub(super) struct Surroundings<'a> {
     pub(super) folder: &'a str,
     pub(super) conditions: &'a Conditions,
     pub(super) has_ffmpeg: bool,
+    /// Which cookies there are for those that need a login.
+    pub(super) logins: &'a SignIns,
 }
 
 impl MainView {
@@ -28,6 +30,7 @@ impl MainView {
             folder: &self.folder_name,
             conditions: &self.conditions,
             has_ffmpeg: self.has_ffmpeg,
+            logins: &self.logins.seen,
         }
     }
 }
@@ -124,7 +127,7 @@ impl Row {
             State::NeedsFfmpeg => "Install ffmpeg, or pick another format".to_owned(),
             State::NoNetwork => "Resumes when the connection is back".to_owned(),
             State::DiskFull => Room::of(&self.job.details, around.conditions).hint(),
-            _ => return None,
+            _ => return self.link_hint().map(str::to_owned),
         })
     }
 
@@ -138,7 +141,10 @@ impl Row {
             State::NoNetwork => {
                 "No internet connection. This will resume when it’s back.".to_owned()
             }
-            _ => return None,
+            State::Failed if self.has_new_login(around) => {
+                "There are cookies for this site now. Retry to use them.".to_owned()
+            }
+            _ => return self.link_to_do().map(str::to_owned),
         })
     }
 }
@@ -249,7 +255,9 @@ pub(super) mod tests {
     }
 
     fn around(conditions: &Conditions, has_ffmpeg: bool) -> Surroundings<'_> {
+        static NO_LOGINS: LazyLock<SignIns> = LazyLock::new(SignIns::default);
         Surroundings {
+            logins: &NO_LOGINS,
             folder: "~/Downloads",
             conditions,
             has_ffmpeg,

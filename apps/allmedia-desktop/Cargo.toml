@@ -36,6 +36,9 @@ gpui = "0.2.2"
 # Cuts the small pictures to their slot. gpui decodes them with it, and
 # takes points in its type only, so this is the version that gpui has.
 image = { version = "0.25", default-features = false }
+# Writes the cookies that the browser's extension hands over in the form that
+# the core reads. `allmedia-ipc` reads all its messages with it.
+serde_json.workspace = true
 # The error type of the receiver `CoreHandle::subscribe` returns, the small
 # runtime that serves other processes (`allmedia-ipc` needs one), and the
 # signals that end the app from outside.
@@ -52,8 +55,6 @@ allmedia-extract.workspace = true
 allmedia-testkit.workspace = true
 # Makes the torrents that the window is tested with.
 allmedia-torrent = { path = "../../crates/allmedia-torrent" }
-# Reads the messages of the browser's extension.
-serde_json.workspace = true
 # Windows that are never on screen, with a keyboard and a mouse for the tests
 # of the views. Cargo builds the examples with it too, and it brings git2 and
 # with that some C to compile. The app itself is built without.
@@ -67,10 +68,29 @@ gpui = { version = "0.2.2", features = ["test-support"] }
 libc = ">=0.2.186, <0.2.190"
 
 # The colours of the title bar and of the system's panels when a theme is
-# forced, which gpui 0.2.2 has no call for. It brings all of these itself.
+# forced, and the counter of the clipboard, which gpui 0.2.2 has no calls for.
+# It brings all of these itself.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSPasteboard", "NSResponder"] }
+
+# Where a browser is on Windows, the registry says. gpui brings it as well.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.5"
+
+# Puts the icon and the version into the program for Windows: build.rs. gpui
+# brings it as well.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+# Cargo goes by the computer that builds when it picks the crates of a build
+# script. This brings the same one where a program for Windows is built on
+# another system, with the GNU tools for Windows.
+[features]
+cross-resource = ["dep:embed-resource"]
+
+[build-dependencies]
+embed-resource = { version = "3", optional = true }
 
 [lints]
 workspace = true

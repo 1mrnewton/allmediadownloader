@@ -51,7 +51,7 @@ impl<'a> Watch<'a> {
     /// read once for the copy, so that is the share of the work done. The
     /// index is read as well, and a copy may have to start over, so the
     /// share is kept just short of the whole until the run is over.
-    fn count(&self, bytes: u64) {
+    pub(crate) fn count(&self, bytes: u64) {
         let read = self.read.get().saturating_add(bytes);
         self.read.set(read);
         let total = self.total.get();
@@ -312,6 +312,13 @@ impl Sink {
         self.file
             .into_inner()
             .map_err(io::IntoInnerError::into_error)
+    }
+
+    /// Reads what was written, from `at` on. Writing goes on from there.
+    pub(crate) fn read_back(&mut self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(at))?;
+        let read = self.file.get_mut().read_exact(bytes);
+        self.keep(read)
     }
 
     fn keep<T>(&self, result: io::Result<T>) -> io::Result<T> {

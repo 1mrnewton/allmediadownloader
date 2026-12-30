@@ -10,6 +10,15 @@ use allmedia_core::Settings;
 
 const APP_DIR: &str = "AllMediaDownloader";
 
+/// The file manager has a name of its own on each system.
+pub(crate) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in folder"
+};
+
 /// The browser's helper program, which looks for the app where this says that
 /// it is.
 #[cfg(test)]
@@ -45,8 +54,12 @@ impl SaveFolder {
 
 impl Paths {
     /// The OS defaults. `ALLMEDIA_DATA_DIR` stands in for the one of the data,
-    /// and `ALLMEDIA_DOWNLOAD_DIR` keeps all new files in another folder
-    /// (development, portable installs).
+    /// and `ALLMEDIA_DOWNLOAD_DIR` for the folder of new downloads
+    /// (development, portable installs). For this run it also has the folders
+    /// of all categories in it ([`allmedia_core::category_folder`]), and takes
+    /// what is in the list from before and has not begun. Two kinds of file go
+    /// elsewhere still: those that the user has named a folder for, and those
+    /// that an earlier run has begun elsewhere.
     pub(crate) fn detect() -> Self {
         let home = home();
         Self {
@@ -83,7 +96,7 @@ fn var(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     let found = if cfg!(windows) {
         var("USERPROFILE")
     } else {

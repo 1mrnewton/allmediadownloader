@@ -9,6 +9,8 @@ mod manifest;
 mod message;
 mod paths;
 mod relay;
+#[cfg(any(windows, test))]
+mod windows;
 
 use std::{
     env,
@@ -31,8 +33,12 @@ fn main() -> ExitCode {
         return match command::run(command, args) {
             Ok(text) => done(io::stdout().write_all(text.as_bytes())),
             Err(problem) => {
-                report(&problem);
-                ExitCode::FAILURE
+                report(&problem.text);
+                let Some(entry) = problem.taken_by else {
+                    return ExitCode::FAILURE;
+                };
+                let _ = writeln!(io::stdout(), "{entry}");
+                ExitCode::from(command::TAKEN)
             }
         };
     }

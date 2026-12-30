@@ -724,6 +724,41 @@ async fn a_server_that_resets_the_handshake_was_reached() {
     }
 }
 
+/// A plain `http` link has no secure connection that could fail.
+#[tokio::test]
+async fn a_reset_is_blamed_on_the_secure_connection_only_where_there_is_one() {
+    let config = NetConfig {
+        retry: RetryPolicy::NONE,
+        ..NetConfig::default()
+    };
+    let net = Net::new(&config).unwrap();
+    for reads in [true, false] {
+        let addr = resetting_server(reads).await;
+        let link = |scheme| Url::parse(&format!("{scheme}://{addr}/f")).unwrap();
+        // When the reset comes differs, and with that the error.
+        for _ in 0..20 {
+            let sent = net.send_builder(net.get(link("http"))).await;
+            let err = sent.unwrap_err();
+            assert_eq!(err.unreached(), None, "{reads}: {err:?}");
+            let text = err.to_string();
+            assert!(text.contains("closed") && !text.contains("TLS"), "{text}");
+        }
+
+        // A reset while the connection is still being made is a matter of
+        // chance there. With a handshake it is certain, and the error is the
+        // same but for the link.
+        let sent = net.send_builder(net.get(link("https"))).await;
+        let NetError::Transport(e) = sent.unwrap_err() else {
+            panic!("a server is no proxy");
+        };
+        assert!(e.is_connect(), "{e:?}");
+        let err = NetError::Transport(e.with_url(link("http")));
+        let words = format!("network error: the server closed the connection (http://{addr}/f)");
+        assert_eq!(err.to_string(), words);
+        assert_eq!(err.unreached(), None, "somebody was there");
+    }
+}
+
 #[tokio::test]
 async fn replies_are_counted_whatever_they_say() {
     let config = NetConfig {

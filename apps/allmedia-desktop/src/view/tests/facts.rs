@@ -22,7 +22,10 @@ use super::{
     },
     *,
 };
-use crate::theme::{COL_ACTIONS_W, COL_RATE_W, ROW_HINT_MAX_CHARS, SP_4, SP_16, WINDOW_MIN};
+use crate::{
+    clipboard::Shown,
+    theme::{COL_ACTIONS_W, COL_RATE_W, ROW_HINT_MAX_CHARS, SP_4, SP_16, WINDOW_MIN},
+};
 
 /// Where something with this name is on the screen.
 fn at(screen: &mut Screen, name: String) -> Bounds<Pixels> {
@@ -292,12 +295,13 @@ fn downloads_go_on_by_themselves_when_the_network_is_back(cx: &mut TestAppContex
 // ---- the banners --------------------------------------------------------------
 
 /// The matters of the banner in the order of the design, and what each says.
-const MATTERS: [&str; 5] = [
-    "banner Can’t write to ~/nowhere.",
+const MATTERS: [&str; 6] = [
+    "banner Can’t write to /nowhere.",
     "banner No internet connection. Downloads resume when it’s back.",
     "banner Macintosh HD is almost full. The active downloads need 3.00 GB more.",
     "banner 1 download needs ffmpeg.",
     "banner 1 download is waiting for your choice.",
+    "banner Download the link you copied? a.example/…/file.zip",
 ];
 
 impl Screen<'_> {
@@ -305,8 +309,11 @@ impl Screen<'_> {
     fn last(&mut self, matters: &[usize]) {
         let lasts = |matter: usize| matters.contains(&matter);
         self.view.update(self.cx, |view, cx| {
-            view.folder_name = "~/nowhere".to_owned();
-            view.folder_blocked = lasts(0);
+            view.set_blocked(lasts(0).then_some(Path::new("/nowhere")));
+            view.offered = lasts(5).then(|| Offered {
+                count: 1,
+                first: Shown::Link("a.example/…/file.zip".to_owned()),
+            });
             cx.notify();
         });
         const GB: u64 = 1 << 30;
@@ -353,11 +360,12 @@ fn one_banner_shows_at_a_time_and_goes_with_its_matter(cx: &mut TestAppContext) 
     let mut screen = open_on(ground, config, cx);
     screen.until("a look", |view| !view.conditions.disks.is_empty());
     let place = |matter: &Matter| match matter {
-        Matter::Folder => 0,
+        Matter::Folder { .. } => 0,
         Matter::NoNetwork => 1,
         Matter::DiskLow { .. } => 2,
         Matter::Ffmpeg { .. } => 3,
         Matter::Waiting(_) => 4,
+        Matter::Copied(_) => 5,
     };
     let mut shown = |matters: &[usize]| {
         screen.last(matters);
@@ -380,7 +388,7 @@ fn one_banner_shows_at_a_time_and_goes_with_its_matter(cx: &mut TestAppContext) 
         assert_eq!(shown(&[first]), Some(first));
         assert_eq!(shown(&[]), None);
     }
-    assert_eq!(shown(&[0, 1, 2, 3, 4]), Some(0));
+    assert_eq!(shown(&[0, 1, 2, 3, 4, 5]), Some(0));
 }
 
 // ---- the disk -------------------------------------------------------------------
@@ -400,6 +408,10 @@ fn the_status_bar_says_how_much_room_there_is(cx: &mut TestAppContext) {
         })
     });
     config.watch.disk_every = Duration::from_millis(20);
+    // Written from its beginning to its end, the file takes up only what has
+    // come. With several gaps in it, the system gives it all of its room
+    // after a few seconds, and then it needs no more.
+    config.connections = Some(1);
     let mut screen = open_on(ground, config, cx);
     screen.until("a look", |view| !view.conditions.disks.is_empty());
     let bar = screen.place("212 GB free on Macintosh HD");

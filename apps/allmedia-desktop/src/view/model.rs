@@ -15,7 +15,7 @@ use allmedia_core::{
 };
 
 use super::{
-    failures,
+    failures::{self, Said},
     history::{History, now},
     needs::{self, Surroundings},
     pieces::Pieces,
@@ -389,24 +389,30 @@ impl Row {
         known.or_else(|| format::host(&self.job.url))
     }
 
-    /// The folder its file is in, or will be.
+    /// The folder its file is in, or will be. `None` before the quality is
+    /// chosen: a video and its sound alone can go to different ones. That of
+    /// a torrent is known before its files are.
     pub(super) fn folder(&self) -> Option<&Path> {
-        let known = self.job.details.folder.as_deref();
+        let details = &self.job.details;
+        if details.awaiting_choice && details.torrent.is_none() {
+            return None;
+        }
+        let known = details.folder.as_deref();
         known.or_else(|| self.job.dest.as_deref()?.parent())
     }
 
     /// What a failed row says after its state word. It names the folder of
     /// this download, which can be another than that of the next one; only
     /// where the core has not said which it is, it names that one.
-    pub(super) fn failure_message(&self, around: &Surroundings) -> Option<String> {
+    pub(super) fn failure(&self, around: &Surroundings) -> Option<Said> {
         self.failure_detail()?;
         if let Some(sentence) = self.need_now(around) {
-            return Some(sentence);
+            return Some(Said::Text(sentence));
         }
         let (details, host) = (&self.job.details, self.host());
         let room = needs::Room::of(details, around.conditions);
         let own = details.folder.as_deref().map(paths::shown);
-        Some(failures::sentence(
+        Some(failures::failure(
             details.failure,
             &details.facts,
             &self.job.url,
@@ -416,7 +422,13 @@ impl Row {
                 is_kept: details.keeps_folder,
                 room: &room,
             },
+            details.fresh_link,
         ))
+    }
+
+    /// The same as one text.
+    pub(super) fn failure_message(&self, around: &Surroundings) -> Option<String> {
+        Some(self.failure(around)?.text())
     }
 
     /// The technical text of a failure, as the core gave it. It is for a
@@ -568,6 +580,8 @@ impl Row {
             State::Finishing => None,
             State::Done => Some(Action::Reveal),
             State::NeedsFfmpeg => Some(Action::Settings),
+            State::Failed if self.needs_login() => Some(Action::ImportCookies),
+            State::Failed if self.needs_fresh_link() => Some(Action::FreshLink),
             State::NoNetwork | State::DiskFull | State::Failed => Some(Action::Retry),
         }
     }
@@ -578,13 +592,19 @@ impl Row {
     }
 
     /// Whether More is the button at the row's end. On a row that needs its
-    /// user that is Retry, "Settings…" or "Choose…", and More stands before
-    /// it.
+    /// user that is Retry, "Settings…", "Import cookies…", "Get a fresh link"
+    /// or "Choose…", and More stands before it.
     pub(super) fn is_more_last(&self) -> bool {
         let action = self.action();
         !matches!(
             action,
-            Some(Action::Retry | Action::Settings | Action::Choose)
+            Some(
+                Action::Retry
+                    | Action::Settings
+                    | Action::ImportCookies
+                    | Action::FreshLink
+                    | Action::Choose
+            )
         )
     }
 }
@@ -723,6 +743,10 @@ pub(super) enum Action {
     Retry,
     /// Go to where it is said how to get what the download needs.
     Settings,
+    /// Take the user's login for the site from a file.
+    ImportCookies,
+    /// Open its page, where the browser gets another link.
+    FreshLink,
     /// Pick the quality the download waits for.
     Choose,
     /// Stop reading the page and take the row away. Only while nothing is
@@ -741,6 +765,8 @@ impl Action {
             Self::StartNow => "Start now",
             Self::Retry => "Retry",
             Self::Settings => "Settings…",
+            Self::ImportCookies => "Import cookies…",
+            Self::FreshLink => "Get a fresh link",
             Self::Choose => "Choose quality…",
             Self::Cancel => "Cancel",
             Self::Reveal => words::SHOW_IN_FOLDER,
@@ -753,6 +779,7 @@ impl Action {
             Self::Resume | Self::StartNow => "play",
             Self::Retry => "retry",
             Self::Settings => "settings",
+            Self::ImportCookies | Self::FreshLink => "link",
             Self::Choose => "download",
             Self::Cancel => "close",
             Self::Reveal => "folder",

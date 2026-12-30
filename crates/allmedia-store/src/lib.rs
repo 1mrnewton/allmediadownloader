@@ -12,7 +12,7 @@ mod job;
 mod local_time;
 mod lock;
 mod migrations;
-mod private;
+pub mod private;
 
 use std::path::{Path, PathBuf};
 
@@ -244,6 +244,25 @@ impl Store {
                     "UPDATE jobs SET state = ?2, updated_at = ?3, completed_at = ?4
                      WHERE id = ?1",
                     params![id.to_string(), to_json(&JobState::Completed)?, now_ms(), at],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Records another link for a job, with the headers that go with it. The
+    /// old ones are gone with this.
+    pub async fn set_link(
+        &self,
+        id: JobId,
+        url: String,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), StoreError> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE jobs SET url = ?2, headers = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id.to_string(), url, to_json(&headers)?, now_ms()],
                 )?;
                 Ok(())
             })

@@ -10,7 +10,7 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
-use crate::{items, streams};
+use crate::{items, names::bluesky as name, streams};
 
 const ID: &str = "bluesky";
 
@@ -87,6 +87,10 @@ impl Extractor for Bluesky {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::Profile | Link::Feed))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,
@@ -121,7 +125,9 @@ impl Extractor for Bluesky {
 }
 
 fn thread_url(post: &PostRef, patches: &PatchSet) -> Result<Url, ExtractError> {
-    let base = patches.str(ID, "api_base", API_BASE).trim_end_matches('/');
+    let base = patches
+        .str(ID, name::api_base, API_BASE)
+        .trim_end_matches('/');
     let mut url = Url::parse(&format!("{base}/xrpc/app.bsky.feed.getPostThread"))
         .map_err(|e| ExtractError::parse(ID, format!("api_base: {e}")))?;
     url.query_pairs_mut()
@@ -266,7 +272,7 @@ fn from_thread(thread: &Value, asked: &Url, patches: &PatchSet) -> Result<Found,
         record: &post["record"],
         embed: &post["embed"],
     };
-    let label = patches.str(ID, "signed_in_label", SIGNED_IN_LABEL);
+    let label = patches.str(ID, name::signed_in_label, SIGNED_IN_LABEL);
     for post in [Some(post), post.quoted()].into_iter().flatten() {
         if post.signed_in_only(label) {
             return Err(ExtractError::LoginRequired);
@@ -378,7 +384,7 @@ fn picture_ext(url: &Url, patches: &PatchSet) -> String {
     match url.path().rsplit_once('@') {
         Some((_, "jpeg")) => "jpg".into(),
         Some((_, ext @ ("jpg" | "png" | "webp"))) => ext.into(),
-        _ => patches.str(ID, "picture_ext", PICTURE_EXT).into(),
+        _ => patches.str(ID, name::picture_ext, PICTURE_EXT).into(),
     }
 }
 
@@ -460,7 +466,7 @@ fn did_document_url(did: &str, patches: &PatchSet) -> Option<Url> {
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    let base = patches.str(ID, "did_directory", DID_DIRECTORY);
+    let base = patches.str(ID, name::did_directory, DID_DIRECTORY);
     Url::parse(&format!("{}/{did}", base.trim_end_matches('/'))).ok()
 }
 

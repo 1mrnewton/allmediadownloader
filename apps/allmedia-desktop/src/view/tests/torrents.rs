@@ -187,7 +187,7 @@ impl Drop for Seeder {
 }
 
 /// The window with an empty list, whose torrents stay on this machine.
-fn open_torrents<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
+pub(super) fn open_torrents<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Site) {
     let ground = Ground::new(name);
     let site = Site::new(&ground.server);
     let mut config = site.config(&ground);

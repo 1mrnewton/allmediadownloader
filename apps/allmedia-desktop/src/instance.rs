@@ -1,5 +1,6 @@
-//! One running copy of the app, and links handed to it by other processes: a
-//! second start, or the browser's helper.
+//! One running copy of the app, and what is handed to it by other processes:
+//! links by a second start or the browser's helper, and by the helper alone
+//! the cookies of a site.
 //!
 //! [`take_place`] comes before the log, the core and the window. Either it
 //! makes this process the app, or it hands the links of the command line to
@@ -7,7 +8,7 @@
 //! closed, which is the first step of quitting.
 //!
 //! Links hold logins and headers hold cookies. The log gets the number of
-//! links and their hosts, and an answer is one of a few sentences that repeat
+//! links and their hosts, or of cookies, and an answer is one of a few sentences that repeat
 //! nothing of them.
 
 use std::{
@@ -255,6 +256,13 @@ pub(crate) enum WindowTask {
     Show(Answer),
     /// Tell the user of these links that were not added.
     Tell(Refused),
+    /// Ask the user about the cookies of the page of `site`, and answer once
+    /// that is asked. `json` has them as the core reads them.
+    TakeCookies {
+        site: String,
+        json: Vec<u8>,
+        answer: Answer,
+    },
 }
 
 /// This process is the app. What others ask of it waits until it is served.
@@ -305,7 +313,6 @@ pub(crate) struct Reception {
 impl Reception {
     /// The browsers whose extension has spoken to the app, now or in an
     /// earlier run. It keeps up with those that are heard from here on.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the settings window"))]
     pub(crate) fn browsers(&self) -> Browsers {
         self.browsers.clone()
     }
@@ -357,6 +364,12 @@ async fn receive(
                 }
                 Request::Ping => {
                     answer.accept();
+                }
+                Request::Cookies { site, cookies } => {
+                    // The window's core reads them in the form the browser
+                    // gives them. Writing it can't fail.
+                    let json = serde_json::to_vec(&cookies).unwrap_or_default();
+                    let _ = window.send(WindowTask::TakeCookies { site, json, answer });
                 }
             },
             Some(Event::Heard(from)) => {
@@ -597,11 +610,48 @@ mod tests {
         }
     }
 
+    /// They go to the window as the core reads them, and to nobody else. Only
+    /// what the extension's helper says is heard at all.
+    #[test]
+    fn cookies_are_for_the_window_to_ask_about() {
+        let folders = Folders::new("cookies");
+        let (_app, mut tasks) = App::serve(claimed(&folders), &folders);
+        let given = r#"[{"name":"sid","value":"s3cr3t","domain":".a.example","hostOnly":false,
+            "path":"/","secure":true,"httpOnly":true,"session":false,
+            "expirationDate":4102444800.5}]"#;
+        let given: serde_json::Value = serde_json::from_str(given).unwrap();
+        let cookies = Request::Cookies {
+            site: "www.a.example".into(),
+            cookies: serde_json::from_value(given.clone()).unwrap(),
+        };
+        // A second start of the app, and whoever else has the client.
+        let reply = request(&folders, &cookies).unwrap();
+        assert!(matches!(&reply, Reply::Refused(r) if r.reason == Reason::Invalid));
+
+        let edge = Extension::new(Browser::Edge, "1").unwrap();
+        let why = "Finish the import that is open in the app first.";
+        let reply = thread::scope(|scope| {
+            let asked = scope.spawn(|| request_from(Some(&edge), &folders, &cookies));
+            match tasks.blocking_recv() {
+                Some(WindowTask::TakeCookies { site, json, answer }) => {
+                    assert_eq!(site, "www.a.example");
+                    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+                    assert_eq!(json, given);
+                    answer.refuse_with(why);
+                }
+                _ => panic!("no cookies came"),
+            }
+            asked.join().unwrap()
+        });
+        assert!(matches!(reply, Ok(Reply::Refused(r)) if r.message == why));
+    }
+
     /// Brings the window forward, which must be the next thing it is to do.
     fn come_forward(tasks: &mut Tasks) {
         match tasks.blocking_recv() {
             Some(WindowTask::Show(answer)) => assert!(answer.accept()),
             Some(WindowTask::Tell(_)) => panic!("links were refused"),
+            Some(WindowTask::TakeCookies { .. }) => panic!("cookies came"),
             None => panic!("nobody has asked"),
         }
     }
@@ -827,7 +877,7 @@ mod tests {
                             asked += 1;
                             drop(answer);
                         }
-                        Ok(WindowTask::Tell(_)) => {}
+                        Ok(WindowTask::Tell(_) | WindowTask::TakeCookies { .. }) => {}
                         Err(_) => thread::sleep(Duration::from_millis(5)),
                     }
                 }
@@ -1084,6 +1134,7 @@ mod tests {
                 http_headers: Headers::default(),
                 is_live: false,
                 drm: false,
+                left_out: vec![],
             };
             Box::pin(async { Ok(Extraction::Media(Box::new(info))) })
         }

@@ -379,9 +379,10 @@ mod tests {
         let Ok(link) = env::var(LINK) else {
             return;
         };
-        let start = Start::new(&Paths::detect(), vec![Link::new(link)]).unwrap();
+        let paths = Paths::detect();
+        let start = Start::new(&paths, vec![Link::new(link)]).unwrap();
         let mut signals = start.signals.unwrap();
-        let running = start.app.unwrap().serve();
+        let running = start.app.unwrap().serve(&paths);
         wait_for(instance::add_each(&running.core, running.links), PATIENCE).unwrap();
         let mut events = running.core.subscribe();
         loop {

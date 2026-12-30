@@ -15,9 +15,13 @@ use tokio::runtime::Runtime;
 
 use super::{model::Area, *};
 mod choosing;
+mod copied;
 mod crashed;
 mod details;
 mod facts;
+mod fresh;
+mod hand_over;
+mod logins;
 mod offers;
 mod pictures;
 mod settings;
@@ -96,7 +100,8 @@ fn open_on(ground: Ground, config: CoreConfig, cx: &mut TestAppContext) -> Scree
         input::bind_keys(cx);
     });
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        MainView::new(core, ".SystemUIFont", downloads, window, cx)
+        let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
+        MainView::new(core, ".SystemUIFont", downloads, cookies, window, cx)
     });
     cx.simulate_resize(size(px(1120.), px(720.)));
     cx.update(|window, _| window.activate_window());
@@ -1432,12 +1437,14 @@ fn a_folder_that_cannot_be_written_to_has_a_banner_until_it_can(cx: &mut TestApp
     };
     job.details.failure = Some(FailureKind::Disk);
     screen.change(CoreEvent::Changed(job));
-    screen.until("the banner", |view| view.folder_blocked);
+    screen.until("the banner", |view| view.blocked_folder().is_some());
     screen.place("banner");
 
     std::fs::remove_file(&folder).unwrap();
     screen.cx.executor().advance_clock(Duration::from_secs(6));
-    screen.until("the end of the banner", |view| !view.folder_blocked);
+    screen.until("the end of the banner", |view| {
+        view.blocked_folder().is_none()
+    });
 }
 
 // ---- the list from the core ---------------------------------------------------

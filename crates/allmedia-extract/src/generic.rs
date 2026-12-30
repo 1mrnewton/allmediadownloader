@@ -15,7 +15,7 @@ mod players;
 mod stated;
 mod videos;
 
-use allmedia_net::{NetResponse, header, is_attachment};
+use allmedia_net::{NetResponse, header, is_attachment, shown};
 use allmedia_types::{Format, FormatKind, MediaInfo, Protocol};
 use tracing::debug;
 use url::Url;
@@ -75,7 +75,8 @@ impl Extractor for Generic {
             if drm::is_listed_service(cx, url) {
                 return Err(ExtractError::Drm);
             }
-            let page = match read_file(cx, cx.get(url, &[("Accept", PAGES)]).await?).await? {
+            let response = cx.get(url, &[("Accept", PAGES)]).await?;
+            let page = match read_file(cx, url, response).await? {
                 Answer::File(info) => return Ok(Extraction::Media(info)),
                 Answer::Page(page) => page,
             };
@@ -124,9 +125,18 @@ enum Answer {
     Page(Box<NetResponse>),
 }
 
-/// Tells a web page from a file. A file that is no media, or one the server
-/// wants saved, is an [`ExtractError::PlainFile`].
-async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, ExtractError> {
+/// Tells a web page from a file, in the answer to `asked`. A file that is no
+/// media, or one the server wants saved, is an [`ExtractError::PlainFile`].
+///
+/// A media file is downloaded from `asked`, as a plain one is, also when that
+/// only led to it. A redirect may set the cookie that the file is refused
+/// without, or lead to a link that is good for a short time. Its name, type
+/// and size are those of the file it led to.
+async fn read_file(
+    cx: &ExtractCx,
+    asked: &Url,
+    response: NetResponse,
+) -> Result<Answer, ExtractError> {
     let final_url = response.url().clone();
     let mime = mime_of(&response).to_owned();
     let html_page = mime.contains("html");
@@ -136,9 +146,12 @@ async fn read_file(cx: &ExtractCx, response: NetResponse) -> Result<Answer, Extr
         if drm::is_manifest_type(&info.formats[0].ext, &mime) {
             let page = cx.read_text(response).await;
             info = direct_stream(cx, info, page).await?;
+        } else {
+            info.formats[0].url = asked.clone();
+            info.webpage_url = asked.clone();
+            // Dropping the response stops the transfer; the accelerator
+            // fetches the file itself.
         }
-        // Otherwise dropping the response stops the transfer; the accelerator
-        // fetches the file itself.
         return Ok(Answer::File(Box::new(info)));
     }
     if !html_page || is_to_save(&response) {
@@ -158,24 +171,24 @@ async fn ask_for_file(cx: &ExtractCx, url: &Url) -> Result<Option<Box<MediaInfo>
     let response = match cx.get(url, &[("Accept", "*/*")]).await {
         Ok(response) => response,
         Err(error) => {
-            debug!(%url, %error, "no file behind the page");
+            debug!(url = %shown(url), %error, "no file behind the page");
             return Ok(None);
         }
     };
     if !is_to_save(&response) && !may_be_file(url, mime_of(&response)) {
-        debug!(%url, mime = mime_of(&response), "no file behind the page");
+        debug!(url = %shown(url), mime = mime_of(&response), "no file behind the page");
         return Ok(None);
     }
     if names_a_manifest(url) && !is_media_mime(mime_of(&response)) {
         return match cx.read_text(response).await {
             Ok((at, text)) => misnamed_manifest(cx, &at, &text).await,
             Err(error) => {
-                debug!(%url, %error, "no file behind the page");
+                debug!(url = %shown(url), %error, "no file behind the page");
                 Ok(None)
             }
         };
     }
-    Ok(match read_file(cx, response).await? {
+    Ok(match read_file(cx, url, response).await? {
         Answer::File(info) => Some(info),
         Answer::Page(_) => None,
     })
@@ -244,7 +257,7 @@ async fn read_streams(cx: &ExtractCx, page: &Url, videos: Vec<Video>) -> Vec<Vid
             }
             manifests += 1;
             if manifests > MAX_MANIFESTS {
-                debug!(url = %found.url, "not checked, so not offered");
+                debug!(url = %shown(&found.url), "not checked, so not offered");
                 continue;
             }
             // Each is asked for as if it were the only one: a request that is
@@ -361,15 +374,15 @@ impl Listing {
         let offer = match offer {
             Ok(offer) => offer,
             Err(error) if looks::is_dead(&error) => {
-                debug!(url = %found.url, %error, "no manifest there");
+                debug!(url = %shown(&found.url), %error, "no manifest there");
                 return self.dead.push(found);
             }
             Err(ExtractError::Net(error)) => {
-                debug!(url = %found.url, %error, "manifest not read");
+                debug!(url = %shown(&found.url), %error, "manifest not read");
                 return self.add_unread(found);
             }
             Err(error) => {
-                debug!(url = %found.url, %error, "stream not offered");
+                debug!(url = %shown(&found.url), %error, "stream not offered");
                 return page::keep_worse(&mut self.refusal, error);
             }
         };

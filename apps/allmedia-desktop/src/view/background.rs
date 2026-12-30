@@ -5,21 +5,29 @@
 
 use allmedia_core::settings::OnClose;
 use allmedia_tray::TrayState;
-use gpui::{Context, FocusHandle, Focusable, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Focusable, Subscription, Window};
 
 use super::MainView;
-use crate::{tray, ui::Toast};
+use crate::{clipboard::Watcher, tray, ui::Toast};
 
 /// What the view follows of its window.
 pub(super) fn hear(
+    copied: &Entity<Watcher>,
     nav_focus: &FocusHandle,
     list_focus: &FocusHandle,
     window: &mut Window,
     cx: &mut Context<MainView>,
 ) -> [Subscription; 3] {
+    let copied = copied.clone();
     [
-        // The selection marker is neutral while another window is in front.
-        cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+        // The selection marker is neutral while another window is in front,
+        // and something may have been copied there.
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                copied.update(cx, Watcher::look);
+            }
+            cx.notify();
+        }),
         // gpui tells of the focus while it draws, and does not draw what
         // changes then. So the filters are made ready for the next time when
         // they are left, and the list waits for the end of the drawing.
@@ -70,7 +78,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.window = Some(window.window_handle());
-        self._window = hear(&self.nav_focus, &self.list_focus, window, cx);
+        self._window = hear(&self.copied, &self.nav_focus, &self.list_focus, window, cx);
         self.toasts
             .update(cx, |toasts, cx| toasts.enter(window, cx));
         self.pane.enter(window, cx);

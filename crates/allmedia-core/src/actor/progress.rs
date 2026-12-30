@@ -14,6 +14,7 @@ impl Actor {
     pub(super) async fn tell(&mut self) {
         self.note_finishing().await;
         self.emit_progress();
+        self.end_waits_for_links();
         self.announce_news();
         self.announce_queue();
         self.look_around().await;

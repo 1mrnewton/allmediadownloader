@@ -64,12 +64,16 @@ allmedia-log = { path = "../allmedia-log" }
 # Signs the files of a test, with a key that is made for it.
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
 allmedia-testkit.workspace = true
+# SHA-256, to compare a downloaded Linux image with what its project says of it.
+ring.workspace = true
 # Another program that has the database open: it looks into it, or locks it.
 rusqlite.workspace = true
 # Reads the finished files back, to see which streams are in them. The same
 # pin as in allmedia-media-cutlass, where it says why it is one.
 cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+# With `test-util` a test stops the clock that the speed limits go by, and sets
+# it forward.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [lints]
 workspace = true
