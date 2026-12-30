@@ -375,8 +375,8 @@ async fn a_torrent_file_that_is_refused_tells_of_the_cookies_too() {
             (Some(status), was_sent),
             "{host}"
         );
-        let asked = asked.lock().unwrap();
-        assert!(asked.len() >= 3, "{asked:?}");
+        let asked = asked.lock().unwrap().len();
+        assert!(asked >= 3, "{asked}");
         core.shutdown().await.unwrap();
     }
     log_hides();

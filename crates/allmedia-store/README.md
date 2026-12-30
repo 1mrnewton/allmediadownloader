@@ -36,6 +36,9 @@ Links hold logins and tokens, and saved headers hold cookies. On Unix:
 - A disk that knows no rights (FAT, some network drives) gets a line in the
   log, and the store opens all the same.
 
+The module `private` has what that takes, for whoever keeps something beside
+the database: the core does so with its folder of torrents.
+
 On Windows there is nothing to do: the files have the rights of their folder,
 and the folders of a user's profile are closed to other users.
 
