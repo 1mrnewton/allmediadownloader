@@ -612,6 +612,57 @@ fn a_dub_or_a_comment_with_a_variant_of_its_own_is_not_the_default() {
     assert_eq!(dub.note.as_deref(), Some("audio_2, 157 kbit/s"));
 }
 
+/// A dub in two qualities, of which only the better one has more bits than the
+/// main track: whoever asks for its language gets that one all the same.
+#[test]
+fn the_better_track_of_a_dub_is_the_one_for_its_language() {
+    let mut text = "#EXTM3U\n".to_owned();
+    for (group, height, rates) in [("lo", 360, [64, 66]), ("hi", 1080, [128, 131])] {
+        for (language, rate) in ["en", "es"].into_iter().zip(rates) {
+            text += &format!(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{group}\",NAME=\"{language}\",\
+                 LANGUAGE=\"{language}\",DEFAULT=YES,URI=\"{group}-{language}\"\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH={rate}000,CODECS=\"mp4a.40.2\",\
+                 AUDIO=\"{group}\"\n{group}-{language}\n"
+            );
+        }
+        text += &format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={height}0000,RESOLUTION=640x{height},\
+             CODECS=\"avc1.64001e,mp4a.40.2\",AUDIO=\"{group}\"\nv{height}\n"
+        );
+    }
+    let formats = hls(&text);
+    for (selector, want) in [
+        ("ba", "/show/hi-en"),
+        ("ba[language=en]", "/show/hi-en"),
+        ("ba[language=es]", "/show/hi-es"),
+    ] {
+        let parsed = Selector::parse(selector).expect("selector");
+        let Some(Selection::Single(sound)) = parsed.select(&formats, None) else {
+            panic!("{selector}");
+        };
+        assert_eq!(sound.url.path(), want, "{selector}");
+    }
+    // Nor does it matter whether the main track says its language.
+    let unsaid = hls(&text.replace("LANGUAGE=\"en\",", ""));
+    let dub = Selector::parse("ba[language=es]").expect("selector");
+    assert!(matches!(
+        dub.select(&unsaid, None),
+        Some(Selection::Single(sound)) if sound.url.path() == "/show/hi-es"
+    ));
+
+    let notes: Vec<_> = sounds(&formats).iter().map(|s| (s.1, s.3)).collect();
+    assert_eq!(
+        notes,
+        [
+            (None, "es, 66 kbit/s"),
+            (Some(64), "en"),
+            (None, "es, 131 kbit/s"),
+            (Some(128), "en"),
+        ]
+    );
+}
+
 /// The lines that matter of six public example playlists: two from Unified
 /// Streaming, three from Apple, one of Shaka Packager. Checked against the
 /// whole ones on 2026-12-30.

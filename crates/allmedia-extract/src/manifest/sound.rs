@@ -5,7 +5,7 @@
 //! written around it says so, and a track of which nothing is stated keeps
 //! its fields empty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use allmedia_types::{Format, FormatKind};
 use url::Url;
@@ -279,9 +279,17 @@ fn keep_the_main_of(sounds: &mut [Candidate], places: &[usize], has_nameless: bo
             let mains = these().filter(|s| is_measured && is_like_main(s) && is_a_main(s));
             mains.filter_map(|sound| sound.format.tbr_kbps).max()
         });
+    let loses = |sound: &Candidate| sound.format.tbr_kbps > highest && !stays(sound);
+    // A dub keeps all of its rates or none. Without that of its best track the
+    // others would win where its language is asked for.
+    let mut dubs: HashSet<_> = these()
+        .filter(|sound| loses(sound) && sound.format.language != main.format.language)
+        .map(|sound| &sound.format.language)
+        .collect();
+    dubs.remove(&None);
     let moved: Vec<usize> = places
         .iter()
-        .filter(|at| sounds[**at].format.tbr_kbps > highest && !stays(&sounds[**at]))
+        .filter(|at| loses(&sounds[**at]) || dubs.contains(&sounds[**at].format.language))
         .copied()
         .collect();
     for at in moved {

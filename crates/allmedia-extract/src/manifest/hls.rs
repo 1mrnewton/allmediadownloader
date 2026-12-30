@@ -66,7 +66,7 @@ impl Group {
 ///   bitrate only where one is stated: by a variant that is this sound alone,
 ///   by its name, its link or its group's id. Its `note` is its name and its
 ///   channels, and the bitrate where that is no measure: one that was only
-///   read from words, beside a track that states none, or that of a dub that
+///   read from words, beside a track that states none, or those of a dub that
 ///   has more bits than the main track.
 ///
 /// See the [module](super) for ids, order and limits.
