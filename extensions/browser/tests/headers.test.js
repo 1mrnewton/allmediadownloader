@@ -31,6 +31,7 @@ test("cookie and authorization go only with a click, and are never stored or log
   expect(browser.messages("add")[1].links).toEqual([
     {
       url: "https://cdn.test/film.mp4",
+      kind: "caught",
       page_url: "https://site.test/watch",
       page_title: "The film",
       file_name: "film.mp4",

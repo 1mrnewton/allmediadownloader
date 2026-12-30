@@ -6,7 +6,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    Endpoint, Error, Reply, Request, VERSION, frame, lock::Lock, message::Hello, note::Note, sys,
+    Endpoint, Error, Extension, Reply, Request, VERSION, extension::Signed, frame, lock::Lock,
+    message::Hello, note::Note, sys,
 };
 
 /// Hands requests to the app that is running. Every request makes its own
@@ -30,8 +31,19 @@ impl Client {
     /// With every error but [`Error::NoReply`] the app did not get the
     /// request.
     pub async fn send(&self, request: &Request, limit: Duration) -> Result<Reply, Error> {
+        self.send_from(None, request, limit).await
+    }
+
+    /// As [`Client::send`], for the browser extension `from`. The app hears of
+    /// it as [`Event::Heard`](crate::Event::Heard).
+    pub async fn send_from(
+        &self,
+        from: Option<&Extension>,
+        request: &Request,
+        limit: Duration,
+    ) -> Result<Reply, Error> {
         request.check().map_err(Error::Request)?;
-        let request = frame::encode(request).map_err(Error::Request)?;
+        let request = frame::encode(&Signed { request, from }).map_err(Error::Request)?;
         let mut sent = false;
         timeout(limit, self.exchange(&request, &mut sent))
             .await
