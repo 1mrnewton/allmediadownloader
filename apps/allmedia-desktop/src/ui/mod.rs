@@ -17,6 +17,7 @@ mod icon;
 mod menu;
 mod message;
 mod motion;
+mod pictures;
 mod popup;
 mod rows;
 mod scrollbar;
@@ -37,7 +38,7 @@ pub(crate) use {
     choice::{Check, Checkbox, Segmented, check_box, radio},
     dialog::{Dialog, DialogEvent, DialogText},
     field::{Field, FieldEvent, FieldLook, path_field},
-    fitted::{Fitted, fitted_line, path_line},
+    fitted::{Fitted, fitted_line, path_line, short_path},
     focus::{
         DIALOG, FocusBack, MENU, cycle_focus, focus_keeper, focus_keeper_in, in_menu,
         is_keyboard_nav, is_press, keyboard_root, shows_ring, tab_direction,
@@ -48,6 +49,7 @@ pub(crate) use {
     menu::{Menu, MenuEntry, MenuItem, menu_at, menu_below},
     message::message,
     motion::{Motion, Stage},
+    pictures::{Pictures, picture},
     rows::{row, rows},
     scrollbar::Scrollbar,
     section::section,

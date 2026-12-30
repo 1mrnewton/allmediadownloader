@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use allmedia_core::{JobId, JobRange};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent, Pixels,
-    Point, Window, canvas, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent,
+    Pixels, Point, Window, canvas, div, prelude::*, px,
 };
 
 use super::{
@@ -16,10 +16,11 @@ use super::{
 };
 use crate::{
     format::Day,
+    settings, settings_window,
     theme::{
-        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FeaturesExt, FileKind, KeyboardNav,
-        MARKER, NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16,
-        TEXT_MD, TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
+        self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FeaturesExt, KeyboardNav, MARKER,
+        NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
+        TEXT_MD_STRONG, TEXT_SM, TEXT_SM_STRONG, TextExt, Theme,
     },
     ui::{self, BarFill, BarRange, Button, ButtonSize, IconButton, Stage, TooltipExt, Work},
 };
@@ -44,6 +45,8 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        self.rows_drawn.set(self.rows_drawn.get() + 1);
         let row = &self.list.rows()[ix];
         let id = row.job.id;
         let columns = self.columns;
@@ -114,7 +117,7 @@ impl MainView {
                     .h(px(BORDER))
                     .bg(t.border_hairline),
             )
-            .child(slot(row.kind(), t))
+            .child(self.slot(row, t, cx))
             .child(self.name_column(row, t));
         // Buttons show under the pointer, on a selected row and with the
         // keyboard.
@@ -137,6 +140,46 @@ impl MainView {
                 .debug_selector(|| format!("ring {}", row.job.name))
         });
 
+        // The track is drawn to stand out from the row it is on.
+        let on_row = Theme {
+            seg_empty: match standing {
+                Standing::Selected => t.seg_empty_selected,
+                Standing::Plain | Standing::SelectedBehind => t.seg_empty,
+            },
+            ..*t
+        };
+        // One that waits for a disk, the network or ffmpeg has no speed. So
+        // its button, which is always there, takes that room.
+        if row.state().needs_action() {
+            let group = buttons();
+            let more = self.more_button(row, has_keys, cx);
+            let more = if columns.has_actions() {
+                on_hover_unless(shows, div().size(px(CONTROL_MD))).child(more)
+            } else {
+                // Over the end of the bar, on a patch of the row's colour.
+                let patch = div().absolute().right_full().top_0().bottom_0();
+                let beside = div().flex().items_center().size_full().px(px(SP_4));
+                on_hover_unless(shows, patch.bg(t.bg_sheet))
+                    .child(on_patch(beside, standing, t).child(more))
+            };
+            let buttons = group
+                .relative()
+                .child(more)
+                .child(self.last_button(row, has_keys, cx));
+            let place = div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .w(px(columns.rate_and_actions_width()))
+                .ml(px(SP_16))
+                .child(buttons);
+            return base
+                .child(progress_column(row, columns, &self.stage, &on_row))
+                .child(place)
+                .children(ring)
+                .into_any_element();
+        }
+
         // A download that failed, or waits for its quality, has nothing to
         // show under Progress and Speed. So its text takes that room, and its
         // button is always there.
@@ -156,14 +199,6 @@ impl MainView {
         let buttons = buttons()
             .children(row.action().map(|action| action_button(id, action, cx)))
             .child(self.more_button(row, has_keys, cx));
-        // The track is drawn to stand out from the row it is on.
-        let on_row = Theme {
-            seg_empty: match standing {
-                Standing::Selected => t.seg_empty_selected,
-                Standing::Plain | Standing::SelectedBehind => t.seg_empty,
-            },
-            ..*t
-        };
         base.child(progress_column(row, columns, &self.stage, &on_row))
             .child(rate_column(row, self.today, t))
             .map(|base| {
@@ -188,12 +223,7 @@ impl MainView {
                         .w(px(SP_8 + COL_RATE_W + SP_16))
                         .bg(t.bg_sheet);
                     let buttons = buttons.size_full().justify_end().pr(px(SP_16));
-                    let buttons = match standing {
-                        Standing::Selected => buttons
-                            .bg(t.bg_selected)
-                            .group_hover(ROW, move |s| s.bg(selected_hover)),
-                        Standing::Plain | Standing::SelectedBehind => buttons.bg(hover),
-                    };
+                    let buttons = on_patch(buttons, standing, t);
                     base.child(on_hover_unless(shows, patch).child(buttons))
                 }
             })
@@ -234,14 +264,20 @@ impl MainView {
         cx.notify();
     }
 
-    /// Retry, or "Choose…" while the download waits for its quality.
+    /// Retry, "Settings…" while the download needs ffmpeg and there is none,
+    /// or "Choose…" while it waits for its quality.
     fn last_button(&self, row: &Row, has_keys: bool, cx: &mut Context<Self>) -> Div {
         let id = row.job.id;
-        let is_choice = row.waits();
-        let button = if is_choice {
-            Button::new("choose", "Choose…").busy(self.choosing.is_reading(id))
-        } else {
-            Button::new("retry", "Retry")
+        let (name, button) = match row.action() {
+            Some(Action::Choose) => {
+                let button = Button::new("choose", "Choose…");
+                ("choose", button.busy(self.choosing.is_reading(id)))
+            }
+            Some(Action::Settings) if !self.has_ffmpeg => {
+                let settings = Button::new("needs-ffmpeg", "Settings…");
+                ("settings", settings)
+            }
+            _ => ("retry", Button::new("retry", "Retry")),
         };
         let button = button
             .size(ButtonSize::Small)
@@ -251,18 +287,20 @@ impl MainView {
                 if click.is_keyboard() {
                     window.focus(&this.list_focus);
                 }
-                if is_choice {
-                    this.choose_quality(&[id], window, cx);
-                    return;
+                match name {
+                    "choose" => return this.choose_quality(&[id], window, cx),
+                    "settings" => {
+                        return settings_window::open(Some(settings::Row::Ffmpeg), cx);
+                    }
+                    _ => {}
                 }
                 if !click.is_keyboard() {
                     this.presses.note_retry(Press::now(id, click));
                 }
                 this.toggle(id, cx);
             }));
-        let name = &row.job.name;
         div()
-            .debug_selector(|| format!("{} {name}", if is_choice { "choose" } else { "retry" }))
+            .debug_selector(|| format!("{name} {}", row.job.name))
             .child(button)
     }
 
@@ -336,6 +374,30 @@ impl MainView {
         }
     }
 
+    /// The picture slot. Without a picture it holds the bare type glyph at
+    /// its left edge and keeps its width, so names line up.
+    fn slot(&self, row: &Row, t: &Theme, cx: &App) -> Div {
+        let file = row.picture();
+        let image = file.and_then(|file| self.pictures.read(cx).get(file));
+        let part = match image {
+            Some(image) => ui::picture(image, SLOT).into_any_element(),
+            None => {
+                let kind = row.kind();
+                ui::icon(kind.icon(), kind.color(t)).into_any_element()
+            }
+        };
+        let name = if image.is_some() { "picture" } else { "glyph" };
+        div()
+            .debug_selector(|| format!("{name} {}", row.job.name))
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(SLOT.0))
+            .h(px(SLOT.1))
+            .mr(px(SP_12))
+            .child(part)
+    }
+
     fn name_column(&self, row: &Row, t: &Theme) -> Div {
         let state = row.state();
         let color = tone_color(state.tone(), t);
@@ -344,15 +406,17 @@ impl MainView {
         } else {
             ui::mark(state.mark(), color).into_any_element()
         };
-        let failure = row.failure_message(&self.folder_name);
+        let around = self.surroundings();
+        let failure = row.failure_message(&around);
         // The facts have a tooltip when they are cut. A failure always has
-        // one, on all of the line.
-        let facts = match &failure {
-            Some(failure) => Some(
+        // one, on all of the line: also where only a hint of it stands there.
+        let facts = match row.hint(&around).as_ref().or(failure.as_ref()) {
+            Some(text) => Some(
                 div()
                     .id("failure")
+                    .debug_selector(|| format!("hint {text}"))
                     .one_line()
-                    .child(format!("{SEPARATOR}{failure}")),
+                    .child(format!("{SEPARATOR}{text}")),
             ),
             None => Some(row.facts().join(SEPARATOR))
                 .filter(|facts| !facts.is_empty())
@@ -402,7 +466,9 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
     let button = match action {
         Action::Pause | Action::Resume => button.shortcut(key::TOGGLE),
         Action::Reveal => button.shortcut(key::REVEAL),
-        Action::Retry | Action::Choose | Action::Cancel => button,
+        Action::StartNow | Action::Retry | Action::Settings | Action::Choose | Action::Cancel => {
+            button
+        }
     };
     button.on_press(
         cx.listener(move |this: &mut MainView, click: &ClickEvent, window, cx| {
@@ -410,9 +476,13 @@ fn action_button(id: JobId, action: Action, cx: &mut Context<MainView>) -> IconB
             cx.stop_propagation();
             match action {
                 Action::Pause => this.press_pause(id, click, cx),
-                Action::Resume | Action::Retry => {
+                Action::Resume | Action::Retry | Action::Settings => {
                     this.presses.note(Press::now(id, click));
                     this.toggle(id, cx);
+                }
+                Action::StartNow => {
+                    this.presses.note(Press::now(id, click));
+                    this.start_now(vec![id], cx);
                 }
                 Action::Reveal => this.reveal(id, cx),
                 Action::Choose => this.choose_quality(&[id], window, cx),
@@ -586,17 +656,15 @@ fn on_hover_unless(shows: bool, part: Div) -> Div {
     }
 }
 
-/// The picture slot. Without a picture it holds the bare type glyph at its
-/// left edge and keeps its width, so names line up.
-fn slot(kind: FileKind, t: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w(px(SLOT.0))
-        .h(px(SLOT.1))
-        .mr(px(SP_12))
-        .child(ui::icon(kind.icon(), kind.color(t)))
+/// Has this in the colour of the row, which it covers a part of.
+fn on_patch(part: Div, standing: Standing, t: &Theme) -> Div {
+    let selected_hover = t.bg_selected_hover;
+    match standing {
+        Standing::Selected => part
+            .bg(t.bg_selected)
+            .group_hover(ROW, move |s| s.bg(selected_hover)),
+        Standing::Plain | Standing::SelectedBehind => part.bg(t.fill_hover),
+    }
 }
 
 fn two_lines() -> Div {
@@ -718,6 +786,7 @@ fn tone_color(tone: Tone, t: &Theme) -> Hsla {
         Tone::Queued => t.state_queued,
         Tone::Done => t.state_done,
         Tone::Failed => t.state_failed,
+        Tone::Warning => t.state_warning,
     }
 }
 

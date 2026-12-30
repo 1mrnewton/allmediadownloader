@@ -393,14 +393,18 @@ pub(crate) async fn add_each(core: &CoreHandle, links: Vec<Link>) -> Option<Refu
 type NotAdded = (usize, String, CoreError);
 
 async fn try_each(core: &CoreHandle, links: Vec<Link>) -> Vec<NotAdded> {
-    let mut refused = Vec::new();
-    for (index, link) in links.into_iter().enumerate() {
-        let text = link.url.clone();
-        if let Err(e) = core.add(request_for(link)).await {
-            refused.push((index, text, e));
-        }
-    }
-    refused
+    let texts: Vec<_> = links.iter().map(|link| link.url.clone()).collect();
+    // In one go: the window asks about them together.
+    let requests = links.into_iter().map(request_for).collect();
+    let jobs = match core.add_many(requests).await {
+        Ok(batch) => batch.jobs,
+        // The core has stopped, and takes none of them.
+        Err(_) => texts.iter().map(|_| Err(CoreError::Shutdown)).collect(),
+    };
+    let links = texts.into_iter().zip(jobs).enumerate();
+    links
+        .filter_map(|(index, (text, job))| Some((index, text, job.err()?)))
+        .collect()
 }
 
 /// For the window and the log: what of the `of` links was not added.

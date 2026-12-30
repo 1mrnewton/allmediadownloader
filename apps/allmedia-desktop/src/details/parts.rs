@@ -36,7 +36,7 @@ pub(super) fn link_line(id: &'static str, link: SharedString) -> Fitted {
 }
 
 fn short_link(link: &str) -> String {
-    if link.starts_with("magnet:") {
+    if format::is_magnet(link) {
         return link.to_owned();
     }
     let end = link.find(['?', '#']).unwrap_or(link.len());
@@ -57,7 +57,7 @@ fn shorten(short: &str, fits: impl Fn(&str) -> bool) -> String {
     // characters. A longer line is a wider one, so the place of the cut is
     // found by halves.
     let cuts: Vec<usize> = short.char_indices().map(|(at, _)| at).skip(1).collect();
-    if short.starts_with("magnet:") {
+    if format::is_magnet(short) {
         let until = |end: usize| format!("{}{LEFT_OUT}", short[..end].trim_end());
         let fitting = cuts.partition_point(|&end| fits(&until(end)));
         return cuts[..fitting]

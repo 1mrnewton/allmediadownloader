@@ -1,0 +1,183 @@
+//! The banner under the toolbar (§5.14): the one lasting matter of the whole
+//! app that comes first. It goes by itself when its matter is over.
+
+use gpui::{Context, Div, div, prelude::*};
+
+use super::{
+    MainView, choosing,
+    keys::{TabPlace, TabPlaceExt},
+    needs, words,
+};
+use crate::{
+    settings::Row,
+    settings_window,
+    ui::{Banner, BannerKind, Button},
+};
+
+/// What lasts, in the order in which the design lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Matter {
+    /// Nothing can be saved to the folder of new downloads.
+    Folder,
+    NoNetwork,
+    /// The downloads that run do not fit on this disk.
+    DiskLow {
+        disk: Option<String>,
+        missing: u64,
+    },
+    Ffmpeg {
+        count: usize,
+    },
+    Waiting(choosing::Waiting),
+}
+
+impl Matter {
+    fn kind(&self) -> BannerKind {
+        match self {
+            Self::Folder => BannerKind::Error,
+            Self::NoNetwork | Self::DiskLow { .. } | Self::Ffmpeg { .. } => BannerKind::Warning,
+            Self::Waiting(_) => BannerKind::Info,
+        }
+    }
+
+    fn text(&self, folder: &str) -> String {
+        match self {
+            Self::Folder => words::folder_blocked(folder),
+            Self::NoNetwork => words::NO_NETWORK.to_owned(),
+            Self::DiskLow { disk, missing } => words::disk_low(disk.as_deref(), *missing),
+            Self::Ffmpeg { count } => words::need_ffmpeg(*count),
+            Self::Waiting(waiting) => words::waiting(waiting.count),
+        }
+    }
+}
+
+/// The one that shows. Of one kind it is the first.
+fn first(matters: impl IntoIterator<Item = Matter>) -> Option<Matter> {
+    matters.into_iter().min_by_key(Matter::kind)
+}
+
+impl MainView {
+    /// The matter the banner is about.
+    pub(super) fn matter(&self) -> Option<Matter> {
+        let ffmpeg = match self.list.need_ffmpeg() {
+            count @ 1.. if !self.has_ffmpeg => Some(Matter::Ffmpeg { count }),
+            _ => None,
+        };
+        let conditions = &self.conditions;
+        let low = needs::disk_told(conditions).filter(|disk| disk.is_low());
+        let matters = [
+            self.folder_blocked.then_some(Matter::Folder),
+            conditions.no_network.then_some(Matter::NoNetwork),
+            low.map(|disk| Matter::DiskLow {
+                disk: needs::called(disk, conditions),
+                missing: disk.missing,
+            }),
+            ffmpeg,
+            self.waiting_banner().map(Matter::Waiting),
+        ];
+        first(matters.into_iter().flatten())
+    }
+
+    pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let matter = self.matter()?;
+        let text = matter.text(&self.folder_name);
+        let banner = |id: &'static str| Banner::new(id, matter.kind(), text.clone());
+        let settings = |id: &'static str, row: Row| {
+            Button::new(id, "Settings…")
+                .on_press(move |_, _, cx| settings_window::open(Some(row), cx))
+        };
+        let banner = match &matter {
+            // Another folder would change nothing for as long as the
+            // environment names this one. The settings say so.
+            Matter::Folder if self.downloads.given.is_some() => {
+                banner("folder").button(settings("folder-settings", Row::SaveTo))
+            }
+            Matter::Folder => banner("folder").button(
+                Button::new("choose-folder", "Choose folder…")
+                    .on_press(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
+            ),
+            Matter::NoNetwork => banner("no-network"),
+            Matter::DiskLow { .. } => banner("disk-low"),
+            Matter::Ffmpeg { .. } => {
+                banner("ffmpeg").button(settings("ffmpeg-settings", Row::Ffmpeg))
+            }
+            Matter::Waiting(waiting) => banner("waiting").button(
+                Button::new("choose-waiting", "Choose…")
+                    .focus_handle(&self.choosing.banner_button)
+                    .busy(waiting.is_busy)
+                    .on_press(cx.listener(|this, _, window, cx| this.choose_all(window, cx))),
+            ),
+        };
+        let at = div()
+            .flex_none()
+            .debug_selector(|| "banner".to_owned())
+            .tab_place(TabPlace::Banner);
+        let named = div().debug_selector(|| format!("banner {text}"));
+        Some(at.child(named.child(banner)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    /// Each with its text, in the order of the design.
+    fn every_matter() -> [(Matter, &'static str); 5] {
+        [
+            (Matter::Folder, "Can’t write to ~/Downloads."),
+            (
+                Matter::NoNetwork,
+                "No internet connection. Downloads resume when it’s back.",
+            ),
+            (
+                Matter::DiskLow {
+                    disk: Some("Macintosh HD".to_owned()),
+                    missing: 3 * GB + GB / 20,
+                },
+                "Macintosh HD is almost full. The active downloads need 3.05 GB more.",
+            ),
+            (Matter::Ffmpeg { count: 2 }, "2 downloads need ffmpeg."),
+            (
+                Matter::Waiting(choosing::Waiting {
+                    count: 3,
+                    is_busy: false,
+                }),
+                "3 downloads are waiting for your choice.",
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_matter_has_the_text_of_the_design() {
+        for (matter, text) in every_matter() {
+            assert_eq!(matter.text("~/Downloads"), text);
+        }
+        let nameless = Matter::DiskLow {
+            disk: None,
+            missing: GB,
+        };
+        assert_eq!(
+            nameless.text(""),
+            "The disk is almost full. The active downloads need 1.00 GB more."
+        );
+    }
+
+    #[test]
+    fn of_two_matters_the_one_that_the_design_has_first_shows() {
+        let every = every_matter().map(|(matter, _)| matter);
+        for (i, before) in every.iter().enumerate() {
+            assert_eq!(first([before.clone()]).as_ref(), Some(before));
+            for after in &every[i + 1..] {
+                let shown = first([before.clone(), after.clone()]);
+                assert_eq!(shown.as_ref(), Some(before), "with {after:?}");
+                assert!(before.kind() <= after.kind());
+            }
+        }
+        assert_eq!(first([]), None);
+        // An error comes first wherever it stands.
+        let [folder, network, ..] = every;
+        assert_eq!(first([network, folder.clone()]), Some(folder));
+    }
+}

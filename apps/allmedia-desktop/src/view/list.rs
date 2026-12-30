@@ -1,5 +1,7 @@
 //! The list of downloads: virtualized, with rows of one height.
 
+use std::{ops::Range, path::Path, sync::Arc};
+
 use gpui::{Context, Div, Pixels, ScrollStrategy, Window, div, prelude::*, px, uniform_list};
 
 use super::{
@@ -12,10 +14,14 @@ use crate::{
     ui::Scrollbar,
 };
 
+/// The rows above and below those in sight that have their pictures too, so
+/// that they are there when a row comes into sight.
+pub(super) const PICTURES_BESIDE: usize = 8;
+
 impl MainView {
     /// The list's place in the window. It is there with or without rows, so
     /// the keyboard focus never sits on something that is gone.
-    pub(super) fn render_list(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         // A stop of Tab while there is a row to be on.
         let focus = self.list_focus.clone();
         let focus = focus.tab_stop(!self.visible.is_empty());
@@ -31,13 +37,18 @@ impl MainView {
         let place = self.list_actions(place, cx);
         let area = self.list.area(self.filter);
         if area != Area::Rows {
+            self.want_pictures(0..0, window, cx);
             return place.children(self.render_no_rows(area, window, &Theme::of(cx)));
         }
         let bar = self.scrollbar.clone();
         let rows = uniform_list(
             "downloads",
             self.visible.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+            cx.processor(|this, range: Range<usize>, window, cx| {
+                // The list also has its first row drawn alone, to measure it.
+                if range.len() > 1 || this.visible.len() == 1 {
+                    this.want_pictures(range.clone(), window, cx);
+                }
                 let t = Theme::of(cx);
                 range
                     .filter_map(|ix| this.visible.get(ix).copied())
@@ -58,6 +69,22 @@ impl MainView {
                 .child(rows)
                 .child(self.scrollbar.clone()),
         )
+    }
+
+    /// Has the pictures of these rows of the list, which are in sight, and of
+    /// some beside them.
+    fn want_pictures(&self, rows: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let picture = |at: usize| {
+            let row = &self.list.rows()[*self.visible.get(at)?];
+            row.picture().map(Arc::from)
+        };
+        let above = rows.start.saturating_sub(PICTURES_BESIDE)..rows.start;
+        let below = rows.end..rows.end + PICTURES_BESIDE;
+        // The nearest first.
+        let files = rows.clone().chain(below).chain(above.rev());
+        let files: Vec<Arc<Path>> = files.filter_map(picture).collect();
+        self.pictures
+            .update(cx, |pictures, cx| pictures.want(files, window, cx));
     }
 
     /// Brings the row at this place of the list into view.
