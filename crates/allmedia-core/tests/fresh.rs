@@ -544,6 +544,41 @@ async fn another_stream_by_hand_is_refused() {
     b.core.shutdown().await.unwrap();
 }
 
+/// Its first piece was refused already, so nothing is on disk that a link could
+/// be compared with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_with_nothing_on_disk_takes_a_link_from_its_very_page_alone() {
+    let b = Bench::new("empty-stream").await;
+    serve_stream(&b.server, EPISODE.0, EPISODE.1);
+    for name in PIECES {
+        b.server
+            .expire(&format!("{}{name}{}", EPISODE.0, EPISODE.1));
+    }
+    let link = b.link(&format!("{}index.m3u8{}", EPISODE.0, EPISODE.1));
+    let id = b.core.add(caught(&link, WATCH)).await.unwrap();
+    expect_failure(&b.core, id, FailureKind::LinkExpired).await;
+    b.core.wait_for_fresh_link(id).await.unwrap();
+    for (folder, query, seconds, page) in OTHER_VIDEOS {
+        // As long as the job's, or with its path, and from its page: that has
+        // to do here.
+        if page == WATCH {
+            continue;
+        }
+        serve_another(&b.server, folder, query, seconds);
+        let added = b.add(&format!("{folder}index.m3u8{query}"), page).await;
+        assert!(!added.goes_on, "{folder}{query} from {page}");
+        assert!(b.is_awaited(id).await);
+    }
+    // Of another length, also from there.
+    serve_another(&b.server, "/play/", "?id=3", "0.9");
+    assert!(!b.add("/play/index.m3u8?id=3", WATCH).await.goes_on);
+    serve_stream(&b.server, "/moved/", "");
+    let added = b.add("/moved/index.m3u8", WATCH).await;
+    assert_eq!((added.id, added.goes_on), (id, true));
+    b.has_exactly(id, &pieces(|piece| piece)).await;
+    b.core.shutdown().await.unwrap();
+}
+
 /// Serves the DASH stream of the fixtures in `folder`, with each piece as
 /// `change` makes it. Returns the names and sizes.
 fn serve_film(
