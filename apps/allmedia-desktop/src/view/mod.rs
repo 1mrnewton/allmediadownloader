@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_core::{CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
+use allmedia_core::{Conditions, CoreError, CoreEvent, CoreHandle, JobId, JobView, Settings};
 use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
@@ -49,6 +49,7 @@ mod menus;
 mod messages;
 mod meter;
 mod model;
+mod needs;
 mod pane;
 mod quality;
 mod questions;
@@ -81,6 +82,8 @@ pub(crate) struct MainView {
     /// Where they are saved now, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// The network and the disks, as the core sees them.
+    conditions: Arc<Conditions>,
     /// Whether the last look for ffmpeg found one. It is only known once it
     /// has been asked for.
     has_ffmpeg: bool,
@@ -260,6 +263,7 @@ impl MainView {
             folder,
             pick_path: system_picker(),
             picking: None,
+            conditions: Arc::default(),
             has_ffmpeg: false,
             input,
             not_a_link: None,
@@ -340,7 +344,8 @@ impl MainView {
     fn reset(&mut self, read: Result<ListRead, CoreError>, cx: &mut Context<Self>) {
         let before = self.order();
         match read {
-            Ok((jobs, settings)) => {
+            Ok((jobs, settings, conditions)) => {
+                self.conditions = conditions;
                 self.list.reset(jobs);
                 self.list.set_settings(&settings);
                 self.follow_settings(settings, cx);
@@ -370,6 +375,10 @@ impl MainView {
         }
         if let CoreEvent::Settings(settings) = &event {
             self.follow_settings(settings.clone(), cx);
+        }
+        if let CoreEvent::Conditions(now) = &event {
+            self.conditions = now.clone();
+            cx.notify();
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
@@ -873,10 +882,14 @@ async fn each(
 const FIRST_LIST_WAIT: Duration = Duration::from_millis(100);
 
 /// What the window starts from: every download, and the settings it shows.
-type ListRead = (Vec<JobView>, Arc<Settings>);
+type ListRead = (Vec<JobView>, Arc<Settings>, Arc<Conditions>);
 
 async fn read_list(core: CoreHandle) -> Result<ListRead, CoreError> {
-    Ok((core.list().await?, core.settings().await?))
+    Ok((
+        core.list().await?,
+        core.settings().await?,
+        core.conditions().await?,
+    ))
 }
 
 /// Feeds core events into the view until the view or the core goes away, or

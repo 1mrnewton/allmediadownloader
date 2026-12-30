@@ -17,6 +17,7 @@ use super::{model::Area, *};
 mod choosing;
 mod crashed;
 mod details;
+mod facts;
 mod settings;
 
 use crate::{
@@ -1444,7 +1445,7 @@ fn core() -> CoreHandle {
 
 #[test]
 fn a_new_list_is_read_as_empty() {
-    let (jobs, _) = wait(read_list(core())).expect("the list");
+    let (jobs, ..) = wait(read_list(core())).expect("the list");
     let mut list = Downloads::default();
     list.reset(jobs);
     assert_eq!(list.area(Filter::All), Area::NoDownloads);

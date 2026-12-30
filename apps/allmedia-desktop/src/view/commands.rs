@@ -202,6 +202,13 @@ impl MainView {
         entries
     }
 
+    /// Starts these downloads before their turn, or their time.
+    pub(super) fn start_now(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
+        self.run(cx, async move |core| {
+            each(ids, "started", async |id| core.start_now(id).await).await
+        });
+    }
+
     /// Does this with these downloads: with those of them that are still
     /// there and that it can be done to.
     pub(super) fn perform(
@@ -235,18 +242,13 @@ impl MainView {
                 self.copy(links, said, cx);
             }
             Command::CopyDetails => {
-                let report = self.list.failure_report(ids, &self.folder_name);
+                let report = self.list.failure_report(ids, &self.surroundings());
                 self.copy(report, "Details copied.", cx);
             }
             Command::Remove => self.ask_to_remove(ids, window, cx),
             Command::DeleteFiles => self.ask_to_delete(ids, window, cx),
             Command::ChooseQuality => self.choose_quality(ids, window, cx),
-            Command::StartNow => {
-                let ids = self.list.queued(ids);
-                self.run(cx, async move |core| {
-                    each(ids, "started", async |id| core.start_now(id).await).await
-                });
-            }
+            Command::StartNow => self.start_now(self.list.queued(ids), cx),
         }
     }
 

@@ -21,7 +21,7 @@ use allmedia_extract::{
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
-use super::*;
+use super::{super::needs::tests::only, *};
 use crate::{
     sheet::{Choice, FormatSheet, Message, Preset},
     theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
@@ -375,7 +375,13 @@ impl Screen<'_> {
 
     /// What a failed row says.
     fn why(&mut self, id: JobId) -> String {
-        self.read(|view| view.list.get(id).unwrap().failure_message("~").unwrap())
+        self.read(|view| {
+            view.list
+                .get(id)
+                .unwrap()
+                .failure_message(&only("~"))
+                .unwrap()
+        })
     }
 
     /// The bytes of the file, once it is complete.

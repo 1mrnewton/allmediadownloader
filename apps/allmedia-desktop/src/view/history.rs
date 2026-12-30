@@ -131,7 +131,7 @@ impl Row {
     /// It had failed before the window looked: why is what the user is told
     /// to look for in the log. Nobody knows when that was.
     pub(super) fn log_failed_before(&mut self) {
-        if self.state() == State::Failed {
+        if self.has_failed() {
             let (text, is_error) = self.state_line();
             self.history.push(None, &text, is_error);
         }
@@ -146,6 +146,7 @@ impl Row {
         };
         let text = match self.state() {
             State::Queued => "Queued.".to_owned(),
+            State::Scheduled => "Waiting for its time.".to_owned(),
             State::FindingMedia => "Finding media.".to_owned(),
             State::ChooseQuality => "Waiting for a choice of quality.".to_owned(),
             State::Downloading => format!("Downloading.{}", progress()),
@@ -155,7 +156,8 @@ impl Row {
                 Some(file) => format!("Done: {}", paths::shown(file)),
                 None => "Done.".to_owned(),
             },
-            State::Failed => match &self.job.state {
+            State::NoNetwork => format!("Waiting for the network.{}", progress()),
+            State::Failed | State::NeedsFfmpeg | State::DiskFull => match &self.job.state {
                 JobState::Failed { reason } => return (format!("Failed: {reason}"), true),
                 _ => return ("Failed.".to_owned(), true),
             },

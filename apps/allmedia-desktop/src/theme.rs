@@ -491,7 +491,6 @@ pub(crate) const COMPACT_BREAK_SIZE: f32 = 696.;
 #[expect(dead_code)] // As above.
 pub(crate) const COMPACT_BREAK_STATE: f32 = 608.;
 /// Longest hint in a Needs action row, in characters (§5.4.1).
-#[expect(dead_code)] // Until such a row has a hint.
 pub(crate) const ROW_HINT_MAX_CHARS: usize = 45;
 
 // ---- controls ---------------------------------------------------------------

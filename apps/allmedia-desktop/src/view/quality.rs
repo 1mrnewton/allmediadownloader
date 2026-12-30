@@ -14,7 +14,7 @@ use allmedia_core::{
     PlaylistEntry, Preset as CorePreset, Protocol, Quality, Selection, Selector,
 };
 
-use super::{failures, words};
+use super::{failures, needs::Room, words};
 use crate::{
     format,
     sheet::{Answers, Choice, Contents, Offer, Preset, Reason, Take},
@@ -548,6 +548,7 @@ fn in_words(why: &Failure) -> String {
     let place = failures::Place {
         folder: "the download folder",
         is_kept: false,
+        room: &Room::told(&why.facts),
     };
     failures::sentence(Some(why.kind), &why.facts, "", None, place)
 }

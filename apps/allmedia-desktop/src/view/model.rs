@@ -10,16 +10,23 @@ use std::{
 };
 
 use allmedia_core::{
-    CoreEvent, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState, JobView, Settings,
+    CoreEvent, DiskProblem, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState,
+    JobView, Settings,
 };
 
-use super::{failures, history::History, words};
+use super::{
+    failures,
+    history::{History, now},
+    needs::{self, Surroundings},
+    words,
+};
 use crate::{
     format::{self, Day},
     paths,
     sheet::{media_length, one_line},
     theme::{
-        COL_PROGRESS_NARROW_W, COL_PROGRESS_W, FileKind, ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS,
+        COL_ACTIONS_W, COL_PROGRESS_NARROW_W, COL_PROGRESS_W, COL_RATE_W, FileKind,
+        ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS, SP_16,
     },
 };
 
@@ -186,10 +193,10 @@ impl Row {
         match self.state() {
             State::FindingMedia => Bar::Indeterminate,
             State::Downloading => on_disk(true).unwrap_or(Bar::Indeterminate),
-            State::Queued | State::Paused if self.job.downloaded > 0 => {
+            state if state.is_at_rest() && self.job.downloaded > 0 => {
                 on_disk(false).unwrap_or(Bar::Empty)
             }
-            State::Queued | State::Paused => Bar::Empty,
+            state if state.is_at_rest() => Bar::Empty,
             State::Finishing => Bar::Range {
                 fraction: 1.0,
                 moving: true,
@@ -198,7 +205,7 @@ impl Row {
             // The moment a row turns from live to record is marked on
             // the bar, once; after it a record has no bar.
             State::Done if self.completing => Bar::Completed,
-            State::ChooseQuality | State::Done | State::Failed => Bar::None,
+            _ => Bar::None,
         }
     }
 
@@ -212,6 +219,10 @@ impl Row {
             State::Queued => {
                 let place = details.queue_position;
                 [place.map(words::queue_place), host(), None]
+            }
+            State::Scheduled => {
+                let starts = details.starts_at.and_then(|at| format::starts(at, now()));
+                [starts.map(|at| format!("starts {at}")), host(), None]
             }
             State::FindingMedia | State::Paused => [host(), None, None],
             State::ChooseQuality => {
@@ -231,8 +242,10 @@ impl Row {
             // The fact here is what it is doing, which the core does not
             // say yet.
             State::Finishing => [None, None, None],
-            // A sentence stands there instead: `failure_message`.
-            State::Failed => [None, None, None],
+            // What to do stands there instead: `hint` and `failure_message`.
+            State::NeedsFfmpeg | State::NoNetwork | State::DiskFull | State::Failed => {
+                [None, None, None]
+            }
         };
         facts.into_iter().flatten().collect()
     }
@@ -251,10 +264,14 @@ impl Row {
 
     /// What a failed row says after its state word. It names the folder of
     /// this download, which can be another than that of the next one; only
-    /// where the core has not said which it is, it names `folder`.
-    pub(super) fn failure_message(&self, folder: &str) -> Option<String> {
+    /// where the core has not said which it is, it names that one.
+    pub(super) fn failure_message(&self, around: &Surroundings) -> Option<String> {
         self.failure_detail()?;
+        if let Some(sentence) = self.need_now(around) {
+            return Some(sentence);
+        }
         let (details, host) = (&self.job.details, self.host());
+        let room = needs::Room::of(details, around.conditions);
         let own = details.folder.as_deref().map(paths::shown);
         Some(failures::sentence(
             details.failure,
@@ -262,8 +279,9 @@ impl Row {
             &self.job.url,
             host.as_deref(),
             failures::Place {
-                folder: own.as_deref().unwrap_or(folder),
+                folder: own.as_deref().unwrap_or(around.folder),
                 is_kept: details.keeps_folder,
+                room: &room,
             },
         ))
     }
@@ -275,6 +293,10 @@ impl Row {
             JobState::Failed { reason } => Some(reason),
             _ => None,
         }
+    }
+
+    pub(super) fn has_failed(&self) -> bool {
+        self.failure_detail().is_some()
     }
 
     /// Under the bar: the percentage at the left and the bytes at the right.
@@ -295,7 +317,7 @@ impl Row {
                 Some(format::of_total(done, total)),
             ),
             // At rest with nothing on disk: that is 0% of any size.
-            (State::Queued | State::Paused, None) if done == 0 => {
+            (state, None) if state.is_at_rest() && done == 0 => {
                 (Some(format::PERCENT_NONE.to_owned()), None)
             }
             // Size unknown: there is no percentage, only what has arrived.
@@ -345,7 +367,7 @@ impl Row {
     /// more, or holds more than the core takes. The core has no failure for
     /// that, and never says of one download that it has failed and waits.
     pub(super) fn is_stuck(&self) -> bool {
-        self.job.details.awaiting_choice && self.state() == State::Failed
+        self.job.details.awaiting_choice && self.has_failed()
     }
 
     /// Whether the download has been asked for and nothing has come of it
@@ -354,10 +376,16 @@ impl Row {
         matches!(self.state(), State::Queued | State::FindingMedia)
     }
 
+    /// Whether pausing would keep it from going on.
+    fn can_pause(&self) -> bool {
+        self.job.state.can_pause() || self.job.details.waits_for_network
+    }
+
     /// The first thing to do with this row.
     pub(super) fn action(&self) -> Option<Action> {
         match self.state() {
-            State::Queued | State::Downloading => Some(Action::Pause),
+            State::Queued | State::Scheduled => Some(Action::StartNow),
+            State::Downloading => Some(Action::Pause),
             // Cancelling takes the row off the list. A download that is being
             // tried again has kept what it had on disk, and must not lose it
             // that way.
@@ -367,7 +395,8 @@ impl Row {
             State::Paused => Some(Action::Resume),
             State::Finishing => None,
             State::Done => Some(Action::Reveal),
-            State::Failed => Some(Action::Retry),
+            State::NeedsFfmpeg => Some(Action::Settings),
+            State::NoNetwork | State::DiskFull | State::Failed => Some(Action::Retry),
         }
     }
 
@@ -377,9 +406,14 @@ impl Row {
     }
 
     /// Whether More is the button at the row's end. On a row that needs its
-    /// user that is Retry or "Choose…", and More stands before it.
+    /// user that is Retry, "Settings…" or "Choose…", and More stands before
+    /// it.
     pub(super) fn is_more_last(&self) -> bool {
-        !matches!(self.action(), Some(Action::Retry | Action::Choose))
+        let action = self.action();
+        !matches!(
+            action,
+            Some(Action::Retry | Action::Settings | Action::Choose)
+        )
     }
 }
 
@@ -411,6 +445,15 @@ impl Columns {
 
     pub(super) fn has_actions(self) -> bool {
         self == Self::Full
+    }
+
+    /// The columns after Progress, for a row that uses them as one.
+    pub(super) fn rate_and_actions_width(self) -> f32 {
+        if self.has_actions() {
+            COL_RATE_W + SP_16 + COL_ACTIONS_W
+        } else {
+            COL_RATE_W
+        }
     }
 
     pub(super) fn progress_width(self) -> f32 {
@@ -503,7 +546,11 @@ pub(super) enum Bar {
 pub(super) enum Action {
     Pause,
     Resume,
+    /// Start it before its turn or its time.
+    StartNow,
     Retry,
+    /// Go to where it is said how to get what the download needs.
+    Settings,
     /// Pick the quality the download waits for.
     Choose,
     /// Stop reading the page and take the row away. Only while nothing is
@@ -519,7 +566,9 @@ impl Action {
         match self {
             Self::Pause => "Pause",
             Self::Resume => "Resume",
+            Self::StartNow => "Start now",
             Self::Retry => "Retry",
+            Self::Settings => "Settings…",
             Self::Choose => "Choose quality…",
             Self::Cancel => "Cancel",
             Self::Reveal => words::SHOW_IN_FOLDER,
@@ -529,8 +578,9 @@ impl Action {
     pub(super) fn icon(self) -> &'static str {
         match self {
             Self::Pause => "pause",
-            Self::Resume => "play",
+            Self::Resume | Self::StartNow => "play",
             Self::Retry => "retry",
+            Self::Settings => "settings",
             Self::Choose => "download",
             Self::Cancel => "close",
             Self::Reveal => "folder",
@@ -613,9 +663,11 @@ impl Filter {
             | State::ChooseQuality
             | State::Downloading
             | State::Finishing => Self::Active,
-            State::Paused => Self::Paused,
+            State::Paused | State::Scheduled => Self::Paused,
             State::Done => Self::Done,
-            State::Failed => Self::NeedsAttention,
+            State::NeedsFfmpeg | State::NoNetwork | State::DiskFull | State::Failed => {
+                Self::NeedsAttention
+            }
         }
     }
 }
@@ -624,6 +676,8 @@ impl Filter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
     Queued,
+    /// It waits for its time.
+    Scheduled,
     FindingMedia,
     /// Read, and waiting for the user to say what to download.
     ChooseQuality,
@@ -632,6 +686,11 @@ pub(super) enum State {
     Finishing,
     Done,
     Failed,
+    // It has failed too, and these three are named after what there has to be
+    // for another try. They keep their bar.
+    NeedsFfmpeg,
+    NoNetwork,
+    DiskFull,
 }
 
 /// Which of the state colours a state is written in. The colours themselves
@@ -643,27 +702,48 @@ pub(super) enum Tone {
     Queued,
     Done,
     Failed,
+    Warning,
 }
 
 impl State {
     fn of(job: &JobView) -> Self {
+        let details = &job.details;
+        let is_full = matches!(details.facts.disk, Some(DiskProblem::Full { .. }));
         match &job.state {
             // To the core it is one more that is stopped.
             JobState::Paused if job.details.awaiting_choice => Self::ChooseQuality,
+            JobState::Queued if details.scheduled => Self::Scheduled,
             JobState::Queued => Self::Queued,
             JobState::Probing => Self::FindingMedia,
             JobState::Downloading => Self::Downloading,
             JobState::Paused => Self::Paused,
             JobState::Finalizing => Self::Finishing,
             JobState::Completed => Self::Done,
-            JobState::Failed { .. } => Self::Failed,
+            JobState::Failed { .. } if details.waits_for_network => Self::NoNetwork,
+            JobState::Failed { .. } => match details.failure {
+                Some(FailureKind::NeedsFfmpeg) => Self::NeedsFfmpeg,
+                Some(FailureKind::Disk) if is_full => Self::DiskFull,
+                _ => Self::Failed,
+            },
         }
+    }
+
+    /// Stopped until something is there that the user can see to, or that
+    /// comes back by itself.
+    pub(super) fn needs_action(self) -> bool {
+        matches!(self, Self::NeedsFfmpeg | Self::NoNetwork | Self::DiskFull)
+    }
+
+    /// Nothing goes on, and what is on disk is still to be added to.
+    fn is_at_rest(self) -> bool {
+        matches!(self, Self::Queued | Self::Scheduled | Self::Paused) || self.needs_action()
     }
 
     /// The same word in the row, the sidebar and anywhere else.
     pub(super) fn word(self) -> &'static str {
         match self {
             Self::Queued => "Queued",
+            Self::Scheduled => "Scheduled",
             Self::FindingMedia => "Finding media",
             Self::ChooseQuality => "Choose quality",
             Self::Downloading => "Downloading",
@@ -671,6 +751,9 @@ impl State {
             Self::Finishing => "Finishing",
             Self::Done => "Done",
             Self::Failed => "Failed",
+            Self::NeedsFfmpeg => "Needs ffmpeg",
+            Self::NoNetwork => "No network",
+            Self::DiskFull => "Disk full",
         }
     }
 
@@ -679,12 +762,13 @@ impl State {
     /// the word tells them apart.
     pub(super) fn mark(self) -> &'static str {
         match self {
-            Self::Queued | Self::ChooseQuality => "mark-queued",
+            Self::Queued | Self::Scheduled | Self::ChooseQuality => "mark-queued",
             Self::FindingMedia | Self::Finishing => "mark-spinner",
             Self::Downloading => "mark-down",
             Self::Paused => "mark-paused",
             Self::Done => "mark-done",
             Self::Failed => "mark-failed",
+            Self::NeedsFfmpeg | Self::NoNetwork | Self::DiskFull => "mark-warning",
         }
     }
 
@@ -696,10 +780,11 @@ impl State {
     pub(super) fn tone(self) -> Tone {
         match self {
             Self::FindingMedia | Self::Downloading | Self::Finishing => Tone::Downloading,
-            Self::Paused => Tone::Paused,
+            Self::Paused | Self::Scheduled => Tone::Paused,
             Self::Queued | Self::ChooseQuality => Tone::Queued,
             Self::Done => Tone::Done,
             Self::Failed => Tone::Failed,
+            Self::NeedsFfmpeg | Self::NoNetwork | Self::DiskFull => Tone::Warning,
         }
     }
 }
@@ -878,6 +963,8 @@ pub(super) struct Counts {
     pub(super) paused: usize,
     pub(super) done: usize,
     pub(super) attention: usize,
+    /// How many of those that need attention have failed for good.
+    pub(super) failed: usize,
 }
 
 impl Counts {
@@ -899,6 +986,9 @@ impl Counts {
             Filter::Paused => self.paused += 1,
             Filter::Done => self.done += 1,
             Filter::NeedsAttention => self.attention += 1,
+        }
+        if state == State::Failed {
+            self.failed += 1;
         }
     }
 }
@@ -1070,7 +1160,7 @@ impl Downloads {
                 }
             }
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
-            // Nothing on screen says any of it yet.
+            // The window keeps them beside the list.
             CoreEvent::Conditions(_) => return false,
             // They change nothing in the list.
             CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
@@ -1082,16 +1172,18 @@ impl Downloads {
 
     /// The download an event reports as failed, if it had not failed
     /// before: its name as it is shown and the technical text of the failure.
-    /// Asked before the event is applied.
+    /// One that waits for the network has not failed for good: it goes on by
+    /// itself. Asked before the event is applied.
     pub(super) fn newly_failed<'a>(&self, event: &'a CoreEvent) -> Option<(String, &'a str)> {
         let (CoreEvent::Added(job) | CoreEvent::Changed(job)) = event else {
             return None;
         };
+        let waits = |job: &JobView| job.details.waits_for_network;
         let known = self
-            .position(job.id)
-            .is_some_and(|i| self.rows[i].failure_detail().is_some());
+            .get(job.id)
+            .is_some_and(|row| row.has_failed() && !waits(&row.job));
         match &job.state {
-            JobState::Failed { reason } if !known => {
+            JobState::Failed { reason } if !known && !waits(job) => {
                 Some((Row::new(job.clone()).name().into_owned(), reason))
             }
             _ => None,
@@ -1218,9 +1310,14 @@ impl Downloads {
 
     /// Those of these downloads that can be paused. Waiting ones first:
     /// pausing a running one frees its place, and one that waits would start
-    /// just to be paused.
+    /// just to be paused. With one of them there one that waits for the
+    /// network is paused as well: it would go on by itself. Alone it is tried
+    /// again, as its button does.
     pub(super) fn pausable(&self, ids: &[JobId]) -> Vec<JobId> {
-        let mut pause = self.those(ids, |row| row.job.state.can_pause());
+        let mut pause = self.those(ids, Row::can_pause);
+        if !pause.iter().any(|row| row.job.state.can_pause()) {
+            pause.clear();
+        }
         pause.sort_by_key(|row| row.job.state.is_active());
         ids_of(&pause)
     }
@@ -1229,14 +1326,15 @@ impl Downloads {
     /// first; the oldest is first in the queue. One that waits for its
     /// quality goes on with an answer and not without.
     pub(super) fn resumable(&self, ids: &[JobId]) -> Vec<JobId> {
-        let can = |row: &Row| matches!(row.state(), State::Paused | State::Failed);
+        let can = |row: &Row| row.state() == State::Paused || row.has_failed();
         let resume = self.those(ids, can);
         ids_of(&resume.into_iter().rev().collect::<Vec<_>>())
     }
 
     /// Those that wait for their turn or for their time, the oldest first.
     pub(super) fn queued(&self, ids: &[JobId]) -> Vec<JobId> {
-        let queued = self.those(ids, |row| row.state() == State::Queued);
+        let waits = |row: &Row| matches!(row.state(), State::Queued | State::Scheduled);
+        let queued = self.those(ids, waits);
         ids_of(&queued.into_iter().rev().collect::<Vec<_>>())
     }
 
@@ -1304,7 +1402,7 @@ impl Downloads {
     /// The failed ones of these downloads, the oldest first as they are tried
     /// again.
     pub(super) fn failed(&self, ids: &[JobId]) -> Vec<JobId> {
-        let failed = self.those(ids, |row| row.state() == State::Failed);
+        let failed = self.those(ids, Row::has_failed);
         ids_of(&failed.into_iter().rev().collect::<Vec<_>>())
     }
 
@@ -1364,12 +1462,12 @@ impl Downloads {
     /// What a report about these downloads needs: for each failed one its
     /// name, its link, the message and the technical text. A report is given
     /// to others, so no link in it has its query or its login.
-    pub(super) fn failure_report(&self, ids: &[JobId], folder: &str) -> String {
+    pub(super) fn failure_report(&self, ids: &[JobId], around: &Surroundings) -> String {
         let rows = self.those(ids, |_| true);
         let reports: Vec<String> = rows
             .iter()
             .filter_map(|row| {
-                let message = row.failure_message(folder)?;
+                let message = row.failure_message(around)?;
                 let detail = words::without_secrets(row.failure_detail()?);
                 let link = allmedia_log::bare_link(&row.job.url);
                 Some(format!("{}\n{link}\n{message}\n{detail}", row.name()))
@@ -1380,10 +1478,7 @@ impl Downloads {
 
     /// How many can't be finished without ffmpeg.
     pub(super) fn need_ffmpeg(&self) -> usize {
-        let needs = |row: &&Row| {
-            row.failure_detail().is_some()
-                && row.job.details.failure == Some(FailureKind::NeedsFfmpeg)
-        };
+        let needs = |row: &&Row| row.state() == State::NeedsFfmpeg;
         self.rows.iter().filter(needs).count()
     }
 
@@ -1406,7 +1501,7 @@ impl Downloads {
 
     /// Whether "pause all" would do anything.
     pub(super) fn any_can_pause(&self) -> bool {
-        self.rows.iter().any(|r| r.job.state.can_pause())
+        self.rows.iter().any(Row::can_pause)
     }
 
     /// Whether "resume all" would do anything. A failed download is not
@@ -1441,7 +1536,7 @@ mod tests {
 
     use allmedia_core::{Change, FailureKind, JobDetails, Limit};
 
-    use super::*;
+    use super::{super::needs::tests::only, *};
 
     fn job(state: JobState) -> JobView {
         JobView {
@@ -1809,6 +1904,123 @@ mod tests {
         assert_eq!(Failed.tone(), Tone::Failed);
     }
 
+    /// The four states that a download is in for what is around it.
+    fn waiting_for() -> [JobView; 4] {
+        let of = |state, learn: fn(&mut JobDetails)| {
+            let mut job = job(state);
+            (job.downloaded, job.total) = (250, Some(1000));
+            learn(&mut job.details);
+            job
+        };
+        [
+            of(JobState::Queued, |details| details.scheduled = true),
+            of(failed(), |details| {
+                details.failure = Some(FailureKind::NeedsFfmpeg);
+            }),
+            of(failed(), |details| {
+                details.failure = Some(FailureKind::Network);
+                details.waits_for_network = true;
+            }),
+            of(failed(), |details| {
+                details.failure = Some(FailureKind::Disk);
+                details.facts.disk = Some(DiskProblem::Full { room: None });
+            }),
+        ]
+    }
+
+    #[test]
+    fn what_a_download_waits_for_has_its_word_and_keeps_what_is_on_disk() {
+        use State::{DiskFull, NeedsFfmpeg, NoNetwork, Scheduled};
+        let attention = (Filter::NeedsAttention, "mark-warning", Tone::Warning);
+        let table = [
+            (
+                Scheduled,
+                "Scheduled",
+                (Filter::Paused, "mark-queued", Tone::Paused),
+                Action::StartNow,
+            ),
+            (NeedsFfmpeg, "Needs ffmpeg", attention, Action::Settings),
+            (NoNetwork, "No network", attention, Action::Retry),
+            (DiskFull, "Disk full", attention, Action::Retry),
+        ];
+        for (job, (state, word, look, action)) in waiting_for().into_iter().zip(table) {
+            let mut row = Row::new(job);
+            assert_eq!((row.state(), row.state().word()), (state, word));
+            let filter = Filter::of(state);
+            assert_eq!((filter, state.mark(), state.tone()), look, "{word}");
+            assert_eq!(row.action(), Some(action), "{word}");
+            // The buttons of a row at rest, or one that is always there.
+            assert_eq!(row.is_more_last(), state == Scheduled, "{word}");
+            assert!(matches!(row.bar(), Bar::Range { moving: false, .. }));
+            assert_eq!(row.progress_text().0.as_deref(), Some("25%"), "{word}");
+            assert_eq!(row.rate_text(Day::today()), (None, None), "{word}");
+            row.job.downloaded = 0;
+            assert_eq!(row.bar(), Bar::Empty, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_scheduled_download_says_when_it_starts() {
+        let [mut job, ..] = waiting_for();
+        job.url = "https://example.com/film.mp4".to_owned();
+        // Nobody knows when: the table has no time.
+        assert_eq!(Row::new(job.clone()).facts(), ["example.com"]);
+        let soon = now() + 3_600_000;
+        job.details.starts_at = Some(soon);
+        let time = format::starts(soon, now()).unwrap();
+        let facts = Row::new(job).facts();
+        assert_eq!(facts, [format!("starts {time}"), "example.com".to_owned()]);
+    }
+
+    #[test]
+    fn a_download_that_waits_for_the_network_has_not_failed_for_good() {
+        let [scheduled, joins, offline, full] = waiting_for();
+        let mut list = Downloads::default();
+        list.reset(vec![scheduled.clone()]);
+        // The log has a line for the others, once each.
+        for job in [&joins, &full] {
+            assert!(list.newly_failed(&CoreEvent::Added(job.clone())).is_some());
+        }
+        let event = CoreEvent::Added(offline.clone());
+        assert_eq!(list.newly_failed(&event), None);
+        list.apply(event);
+        assert_eq!(list.counts().failed, 0);
+        // The server is there again, and says no.
+        let mut gone = offline;
+        gone.details.waits_for_network = false;
+        let event = CoreEvent::Changed(gone);
+        assert!(list.newly_failed(&event).is_some());
+        list.apply(event.clone());
+        assert_eq!(list.newly_failed(&event), None);
+        assert_eq!(list.counts().failed, 1);
+    }
+
+    #[test]
+    fn what_waits_for_the_network_is_paused_with_others_and_retried_alone() {
+        let [scheduled, joins, offline, full] = waiting_for();
+        let running = job(JobState::Downloading);
+        let [plan, join, net, disk, run] =
+            [&scheduled, &joins, &offline, &full, &running].map(|job| job.id);
+        let mut list = Downloads::default();
+        list.reset(vec![scheduled, joins, offline.clone(), full, running]);
+        assert!(list.pausable(&[net]).is_empty());
+        assert!(matches!(list.toggle(&[net]), Some(Toggle::Resume(ids)) if ids == [net]));
+        let mut both = list.pausable(&[net, run]);
+        both.sort_unstable();
+        let mut wanted = [net, run];
+        wanted.sort_unstable();
+        assert_eq!(both, wanted);
+        // The other two stand still as it is.
+        assert_eq!(list.pausable(&[join, disk, run]), [run]);
+        for id in [join, net, disk] {
+            assert_eq!(list.failed(&[id]), [id]);
+        }
+        assert_eq!(list.queued(&[plan, join, net, disk]), [plan]);
+        // It alone is a reason for "Pause all": it would go on by itself.
+        list.reset(vec![offline]);
+        assert!(list.any_can_pause());
+    }
+
     #[test]
     fn counts_agree_with_the_filters() {
         let mut list = Downloads::default();
@@ -1827,6 +2039,7 @@ mod tests {
                 paused: 1,
                 done: 2,
                 attention: 3,
+                failed: 3,
             }
         );
         for filter in Filter::EVERY {
@@ -2193,7 +2406,7 @@ mod tests {
         assert_eq!(r.facts(), ["media.example.org"]);
         r.job.state = failed();
         r.job.details.failure = Some(FailureKind::RateLimited);
-        let message = r.failure_message("Downloads").unwrap();
+        let message = r.failure_message(&only("Downloads")).unwrap();
         assert!(message.contains("media.example.org"), "{message}");
     }
 
@@ -2220,17 +2433,20 @@ mod tests {
     fn a_failed_row_says_the_message_and_keeps_the_detail_apart() {
         let r = row(failed(), 10, Some(1000));
         assert!(r.facts().is_empty());
-        assert_eq!(r.failure_message("~").as_deref(), Some(failures::UNKNOWN));
+        assert_eq!(
+            r.failure_message(&only("~")).as_deref(),
+            Some(failures::UNKNOWN)
+        );
         assert_eq!(r.failure_detail(), Some("the server said no"));
         let paused = row(JobState::Paused, 0, None);
         assert_eq!(paused.failure_detail(), None);
-        assert_eq!(paused.failure_message("~"), None);
+        assert_eq!(paused.failure_message(&only("~")), None);
         // With a kind the message is about it, and names the link's host.
         let mut r = row(failed(), 10, Some(1000));
         r.job.url = "https://bob:hunter2@www.example.com/f?token=tok3n".to_owned();
         r.job.details.failure = Some(FailureKind::Network);
         assert_eq!(
-            r.failure_message("~").as_deref(),
+            r.failure_message(&only("~")).as_deref(),
             Some("Can’t reach example.com. Check the connection, then retry.")
         );
     }
@@ -2356,7 +2572,7 @@ mod tests {
     #[test]
     fn the_first_action_fits_the_state() {
         let action = |state| row(state, 0, None).action();
-        assert_eq!(action(JobState::Queued), Some(Action::Pause));
+        assert_eq!(action(JobState::Queued), Some(Action::StartNow));
         assert_eq!(action(JobState::Probing), Some(Action::Cancel));
         assert_eq!(action(JobState::Downloading), Some(Action::Pause));
         assert_eq!(action(JobState::Paused), Some(Action::Resume));
@@ -2388,9 +2604,10 @@ mod tests {
             let row = list.get(id).expect("the row");
             row.action()
         };
-        // Pause has its place from the start and keeps it: a press meant for
-        // it never lands on Cancel.
-        for state in [JobState::Queued, JobState::Probing, JobState::Downloading] {
+        // The button before Pause takes nothing away, and Pause keeps its
+        // place from then on: a press meant for it never lands on Cancel.
+        assert_eq!(change(JobState::Queued), Some(Action::StartNow));
+        for state in [JobState::Probing, JobState::Downloading] {
             assert_eq!(change(state.clone()), Some(Action::Pause), "{state:?}");
         }
         // It fails again: what is on disk is still there to go on from.
@@ -3134,7 +3351,7 @@ mod tests {
                 list.failed(&shown),
                 list.finished(&shown, s.cursor()),
                 list.links(&shown),
-                list.failure_report(&shown, "~").is_empty(),
+                list.failure_report(&shown, &only("~")).is_empty(),
             )
         };
         let link = |at| format!("https://example.com/{at}");
@@ -3251,13 +3468,13 @@ mod tests {
         let (list, ids) = list_of(&[JobState::Paused, failed()]);
         let link = "https://example.com/file.zip";
         assert_eq!(list.links(&ids), format!("{link}\n{link}"));
-        let report = list.failure_report(&ids, "~");
+        let report = list.failure_report(&ids, &only("~"));
         let message = failures::UNKNOWN;
         assert_eq!(
             report,
             format!("file.zip\n{link}\n{message}\nthe server said no")
         );
-        assert_eq!(list.failure_report(&ids[..1], "~"), "");
+        assert_eq!(list.failure_report(&ids[..1], &only("~")), "");
     }
 
     #[test]
@@ -3280,7 +3497,7 @@ mod tests {
             list.rows()[0].name().into_owned(),
             list.remove_question(&ids[1..]).unwrap().title,
             list.delete_question(&ids[..1]).title,
-            list.failure_report(&ids, "~"),
+            list.failure_report(&ids, &only("~")),
         ] {
             assert!(said.contains("http://h.test:8080/"), "{said}");
             for secret in ["bob", "hunter2", "token", "tok3n"] {
@@ -3299,7 +3516,7 @@ mod tests {
         let ids = [broken.id];
         let mut list = Downloads::default();
         list.reset(vec![broken]);
-        let report = list.failure_report(&ids, "~");
+        let report = list.failure_report(&ids, &only("~"));
         assert!(report.contains("h.test/v"), "{report}");
         for secret in ["bob", "hunter2", "token", "tok3n"] {
             assert!(!report.contains(secret), "{report}");

@@ -159,6 +159,11 @@ impl Day {
         Some(day)
     }
 
+    fn weekday(self) -> &'static str {
+        // The first of them was a Thursday.
+        ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][self.0.rem_euclid(7) as usize]
+    }
+
     /// The Gregorian year, the month from 0 and the day of the month. Years
     /// are counted from March, so that the leap day is the last of its year.
     fn date(self) -> (i64, usize, i64) {
@@ -203,6 +208,18 @@ fn on_day(day: Day, secs: i64, today: Day) -> String {
     } else {
         format!("{date} {month} {year}")
     }
+}
+
+/// When something begins, seen from `now`: `02:00` within a day, and later
+/// with its weekday, `Mon 02:00`. Both are in Unix milliseconds. `None` as
+/// above.
+pub(crate) fn starts(at: i64, now: i64) -> Option<String> {
+    let (day, secs) = local(at.div_euclid(1000))?;
+    let time = format!("{:02}:{:02}", secs / 3600, secs / 60 % 60);
+    if at.saturating_sub(now) < DAY * 1000 {
+        return Some(time);
+    }
+    Some(format!("{} {time}", day.weekday()))
 }
 
 /// The time of day of a moment, to the second: `14:02:31`. `at` is in Unix
@@ -297,6 +314,15 @@ pub(crate) fn middle(text: &str) -> String {
         Some(link) => middle_of_link(link),
         None => middle_of_path(text),
     }
+}
+
+/// A name for a place with room for this many characters: its beginning.
+pub(crate) fn cut_to(name: &str, room: usize) -> String {
+    if name.chars().count() <= room {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(room.saturating_sub(1)).collect();
+    format!("{}{LEFT_OUT}", start.trim_end())
 }
 
 /// Whether this is a magnet link. Its scheme can be in capitals, as that of
@@ -617,6 +643,21 @@ mod tests {
         assert_eq!(on_day(Day(20_818), 0, Day(20_819)), "Yesterday");
         // A clock that was put back since.
         assert_eq!(on(20_813, 14, 2), "26 Dec");
+    }
+
+    #[test]
+    fn a_start_has_its_weekday_when_it_is_not_soon() {
+        // Monday, 28 December 2026.
+        let day = Day(20_815);
+        assert_eq!((day.date(), day.weekday()), ((2026, 11, 28), "Mon"));
+        assert_eq!(Day(day.0 + 6).weekday(), "Sun");
+        assert_eq!(Day(-1).weekday(), "Wed");
+        let (now, hour) = (day.0 * DAY * 1000, 3_600_000);
+        let starts = |hours: i64| starts(now + hours * hour, now).unwrap();
+        assert_eq!(starts(5).len(), "02:00".len());
+        assert_eq!(starts(23).len(), "02:00".len());
+        assert_eq!(starts(24 * 3), format!("Thu {}", &starts(24 * 3)[4..]));
+        assert_eq!(starts(24 * 3).len(), "Thu 02:00".len());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use allmedia_core::{DiskProblem, FailureFacts, FailureKind, Url};
 
+use super::needs::Room;
 use crate::ui::short_path;
 
 /// Said when there is nothing better to say.
@@ -24,6 +25,8 @@ pub(super) struct Place<'a> {
     pub(super) folder: &'a str,
     /// The download has begun there, and can go to no other.
     pub(super) is_kept: bool,
+    /// On its disk.
+    pub(super) room: &'a Room,
 }
 
 /// The sentence for a failure. `host` is the server the `link` names.
@@ -80,12 +83,7 @@ pub(super) fn sentence(
             "The file changed on the server. Retry downloads it again from the start.".to_owned()
         }
         Some(K::Disk) => match facts.disk {
-            Some(DiskProblem::Full { room }) => {
-                // There can be room again: then nobody knows what to free.
-                let missing = room.map(|room| room.missing()).filter(|bytes| *bytes > 0);
-                let space = missing.map_or_else(|| "some space".to_owned(), at_least);
-                format!("Not enough space on the disk. Free up {space}, then retry.")
-            }
+            Some(DiskProblem::Full { .. }) => place.room.sentence(),
             // The settings would change nothing for this one.
             _ if place.is_kept => about_folder(
                 "The download stays in ",
@@ -174,21 +172,6 @@ pub(super) fn is_about_folder(kind: Option<FailureKind>, facts: &FailureFacts) -
     kind == Some(FailureKind::Disk) && !matches!(facts.disk, Some(DiskProblem::Full { .. }))
 }
 
-/// A size to free: `340 MB`, `1.2 GB`. Rounded up, so that whoever frees as
-/// much as it says has done enough.
-fn at_least(bytes: u64) -> String {
-    const MB: u64 = 1 << 20;
-    const UNITS: [(u64, &str); 2] = [(1 << 40, "TB"), (1 << 30, "GB")];
-    for (unit, name) in UNITS {
-        // 1023.5 MB would be 1024 MB: that is 1.0 GB.
-        if bytes > unit - unit / 1024 {
-            let tenths = (u128::from(bytes) * 10).div_ceil(u128::from(unit));
-            return format!("{}.{} {name}", tenths / 10, tenths % 10);
-        }
-    }
-    format!("{} MB", bytes.div_ceil(MB))
-}
-
 /// A sentence with a folder in it, which is shortened as everywhere in the
 /// window (§3.5).
 fn about_folder(before: &str, folder: &str, after: &str) -> String {
@@ -213,19 +196,25 @@ fn short(host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::DiskFull;
+    use std::sync::LazyLock;
 
     use super::*;
 
     const LINK: &str = "https://example.com/watch/1";
     const HOST: Option<&str> = Some("example.com");
-    const PLACE: Place<'_> = Place {
-        folder: "~/Downloads",
-        is_kept: false,
-    };
+    /// A disk without a name that has been full.
+    static ROOM: LazyLock<Room> = LazyLock::new(|| Room::told(&FailureFacts::default()));
+
+    fn at(folder: &str, is_kept: bool) -> Place<'_> {
+        Place {
+            folder,
+            is_kept,
+            room: &ROOM,
+        }
+    }
 
     fn said(kind: FailureKind, facts: &FailureFacts) -> String {
-        sentence(Some(kind), facts, LINK, HOST, PLACE)
+        sentence(Some(kind), facts, LINK, HOST, at("~/Downloads", false))
     }
 
     fn facts(learn: impl FnOnce(&mut FailureFacts)) -> FailureFacts {
@@ -246,10 +235,6 @@ mod tests {
     fn every_kind() -> Vec<(FailureKind, FailureFacts, &'static str)> {
         use FailureKind as K;
         let none = FailureFacts::default;
-        let room = Some(DiskFull {
-            needed: 5_000 << 20,
-            free: 3_800 << 20,
-        });
         vec![
             (
                 K::Network,
@@ -317,11 +302,6 @@ mod tests {
                 K::SignInNeeded,
                 none(),
                 "This post is private or needs a login.",
-            ),
-            (
-                K::Disk,
-                disk(DiskProblem::Full { room }),
-                "Not enough space on the disk. Free up 1.2 GB, then retry.",
             ),
             (
                 K::Disk,
@@ -400,7 +380,10 @@ mod tests {
         }
         // Saved by a version that did not know kinds.
         let none = FailureFacts::default();
-        assert_eq!(sentence(None, &none, LINK, HOST, PLACE), UNKNOWN);
+        assert_eq!(
+            sentence(None, &none, LINK, HOST, at("~/Downloads", false)),
+            UNKNOWN
+        );
     }
 
     #[test]
@@ -425,7 +408,13 @@ mod tests {
         ] {
             let none = FailureFacts::default();
             assert_eq!(
-                sentence(Some(FailureKind::Drm), &none, link, HOST, PLACE),
+                sentence(
+                    Some(FailureKind::Drm),
+                    &none,
+                    link,
+                    HOST,
+                    at("~/Downloads", false)
+                ),
                 format!("{what} DRM-protected and can’t be downloaded."),
                 "{link}"
             );
@@ -453,45 +442,8 @@ mod tests {
     }
 
     #[test]
-    fn a_full_disk_says_how_much_to_free() {
-        const MB: u64 = 1 << 20;
-        let said = |needed, free| {
-            let room = Some(DiskFull { needed, free });
-            said(FailureKind::Disk, &disk(DiskProblem::Full { room }))
-        };
-        for (missing, space) in [
-            // To the safe side: a little more is no harm.
-            (1, "1 MB"),
-            (340 * MB, "340 MB"),
-            (340 * MB + 1, "341 MB"),
-            (1023 * MB, "1023 MB"),
-            (1023 * MB + 1, "1.0 GB"),
-            (1024 * MB, "1.0 GB"),
-            (1024 * MB + 1, "1.1 GB"),
-            (3 << 40, "3.0 TB"),
-        ] {
-            let text = format!("Not enough space on the disk. Free up {space}, then retry.");
-            assert_eq!(said(9 * MB + missing, 9 * MB), text);
-        }
-    }
-
-    #[test]
-    fn a_full_disk_without_numbers_says_to_free_some() {
-        let text = "Not enough space on the disk. Free up some space, then retry.";
-        let none = disk(DiskProblem::Full { room: None });
-        assert_eq!(said(FailureKind::Disk, &none), text);
-        // Something else had filled it for a moment.
-        let room = Some(DiskFull { needed: 5, free: 9 });
-        let over = disk(DiskProblem::Full { room });
-        assert_eq!(said(FailureKind::Disk, &over), text);
-    }
-
-    #[test]
     fn a_download_that_has_begun_is_not_sent_to_the_settings() {
-        let place = Place {
-            is_kept: true,
-            ..PLACE
-        };
+        let place = at("~/Downloads", true);
         let facts = disk(DiskProblem::NoPermission);
         assert_eq!(
             sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
@@ -503,7 +455,7 @@ mod tests {
     fn a_folder_is_shortened_as_everywhere() {
         let facts = disk(DiskProblem::NoPermission);
         let said = |folder, is_kept| {
-            let place = Place { folder, is_kept };
+            let place = at(folder, is_kept);
             sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place)
         };
         let long = "a name of a folder that goes on and on";
@@ -574,7 +526,13 @@ mod tests {
         let link = "https://bob:hunter2@media.example.com/watch?token=tok3n#frag";
         let host = crate::format::host(link);
         for (kind, facts, _) in every_kind() {
-            let text = sentence(Some(kind), &facts, link, host.as_deref(), PLACE);
+            let text = sentence(
+                Some(kind),
+                &facts,
+                link,
+                host.as_deref(),
+                at("~/Downloads", false),
+            );
             for secret in ["bob", "hunter2", "tok3n", "token", "frag", "?", "@", "://"] {
                 assert!(!text.contains(secret), "{text}");
             }
@@ -588,7 +546,7 @@ mod tests {
         for (kind, facts, _) in every_kind() {
             for (host, is_kept) in [(HOST, false), (Some(host.as_str()), true), (None, false)] {
                 let folder = &folder;
-                let place = Place { folder, is_kept };
+                let place = at(folder, is_kept);
                 let text = sentence(Some(kind), &facts, LINK, host, place);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");

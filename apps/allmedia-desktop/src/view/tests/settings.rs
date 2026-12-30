@@ -11,7 +11,7 @@ use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
 use tokio::sync::oneshot;
 
 use super::{
-    super::*,
+    super::{needs::tests::only, *},
     choosing::{Site, format},
     *,
 };
@@ -607,7 +607,7 @@ impl Desk<'_> {
                 self.screen.server.add_file("/now.bin", 2000, "\"v1\"");
                 let link = self.screen.server.url_for("/now.bin");
                 let id = wait(self.screen.core().add(AddRequest::new(link))).unwrap();
-                self.screen.until_state(id, "Queued");
+                self.screen.until_state(id, "Scheduled");
                 // From midnight to midnight, which is always.
                 pane.keys("tab tab enter");
                 self.until_set("a time", |now| now.times == [Slot::NEW]);
@@ -905,12 +905,12 @@ fn there_is_a_way_out_of_a_folder_that_cannot_be_written_to(cx: &mut TestAppCont
         desk.screen.until("the failure", |view| {
             view.list
                 .get(id)
-                .is_some_and(|row| row.failure_message("").is_some())
+                .is_some_and(|row| row.failure_message(&only("")).is_some())
         });
         (id, body)
     };
     let says = |desk: &mut Desk, id: JobId| {
-        let message = |view: &MainView| view.list.get(id)?.failure_message(&view.folder_name);
+        let message = |view: &MainView| view.list.get(id)?.failure_message(&view.surroundings());
         desk.screen.read(message).unwrap()
     };
     let (first, body) = fail(&mut desk, "/first.bin");
@@ -1015,7 +1015,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     let id = wait(desk.screen.core().add(AddRequest::new(link))).unwrap();
     let is_failed = |view: &MainView| {
         let row = view.list.get(id);
-        row.is_some_and(|row| row.failure_message("").is_some())
+        row.is_some_and(|row| row.failure_message(&only("")).is_some())
     };
     desk.screen.until("the failure", is_failed);
     // The folder is another one than that for downloads, and yet none that
@@ -1144,7 +1144,7 @@ fn a_download_that_has_begun_says_that_it_stays_in_its_folder(cx: &mut TestAppCo
     set(&desk, Change::LimitDownload(Limit { on: false, ..limit }));
 
     let says = |desk: &mut Desk| {
-        let message = |view: &MainView| view.list.get(id)?.failure_message("");
+        let message = |view: &MainView| view.list.get(id)?.failure_message(&only(""));
         desk.screen
             .until("the failure", |view| message(view).is_some());
         desk.screen.read(message).unwrap()
