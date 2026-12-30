@@ -216,6 +216,16 @@ impl RunControl {
         self.stop.send_replace(true);
     }
 
+    /// The same for a job that is removed: nothing is kept, so no disk is
+    /// waited for, not even by a download that was paused before.
+    pub(crate) fn cancel(&self) {
+        match &self.download {
+            Running::File(control) => control.cancel(),
+            Running::Parts(control) => control.cancel(),
+        }
+        self.stop.send_replace(true);
+    }
+
     /// Of parts, the numbers of all together. The size of a stream is an
     /// estimate until its last piece is there.
     pub(crate) fn progress(&self) -> Progress {

@@ -328,6 +328,10 @@ impl Actor {
                 control,
             } => {
                 let stopping = self.shutdown.is_some() || self.is_out_of_time(id);
+                let is_kept = (self.jobs.get(&id)).is_some_and(|entry| entry.removing.is_none());
+                if !is_kept {
+                    control.cancel();
+                }
                 let Some(run) = self.run_mut(id, generation) else {
                     // Stale run: make sure it stops.
                     control.pause();

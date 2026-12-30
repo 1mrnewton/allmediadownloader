@@ -390,7 +390,7 @@ impl Actor {
                     // Let the download stop and close its files first; the rest
                     // happens in `finished`.
                     if let Phase::Downloading(control) = &run.phase {
-                        control.pause();
+                        control.cancel();
                     }
                     run.pause_requested = true;
                     entry.removing = Some(delete_files);
