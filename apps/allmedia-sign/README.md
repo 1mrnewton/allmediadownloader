@@ -14,6 +14,7 @@ allmedia-sign public <KEYFILE>
 allmedia-sign manifest --version <VERSION> --date <DAY> --notes <URL> --base <URL>
               [--direct-from <VERSION>] --<SYSTEM> <FILE>...
 allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
+              [--strict]
 allmedia-sign verify --public <KEY> <FILE>
 ```
 
@@ -97,11 +98,10 @@ occasions.
    }
    ```
 
-   First the id of the extractor, then the name of the value. Both are in the
-   extractor's source, in `crates/allmedia-extractors/src`: `x.rs` reads this one
-   with `patches.str(ID, "query_id", QUERY_ID)`. Take care with them. A name that
-   no extractor asks for changes nothing, and neither this tool nor the app says
-   so.
+   First the id of the extractor, then the name of the value. All of them are
+   listed in `crates/allmedia-extractors/src/names.rs`, and what a value is for
+   shows where the extractor reads it: `x.rs` has this one in
+   `patches.str(ID, name::query_id, QUERY_ID)`.
 
    The file replaces the one before it as a whole, so keep the values that are
    still needed.
@@ -115,7 +115,16 @@ occasions.
        --key /Volumes/KEYS/allmedia-patches.key patches.json --out patches.signed
    ```
 
-   A payload the app could not read is not signed.
+   A payload the app could not read is not signed. A name that no extractor
+   reads would change nothing, and no app would say so. So the tool warns of it,
+   with the name that comes nearest:
+
+   ```
+   warning: no extractor reads `x.querry_id`, so it changes nothing. The nearest name is `x.query_id`.
+   ```
+
+   The file is signed all the same, as such a value may be for apps of an older
+   version. With `--strict` it is not: the tool ends with 1 and writes nothing.
 3. Check the file as the app will:
 
    ```

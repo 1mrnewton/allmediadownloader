@@ -3,6 +3,7 @@
 //! For the maintainer; it is not part of what users get.
 
 mod args;
+mod names;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -63,11 +64,16 @@ fn run(command: Command) -> Result<String, String> {
             key,
             payload,
             out,
+            strict,
         } => {
             let key = read_key(&key)?;
             let content = read(&payload, MAX_LEN)?;
-            let what =
-                describe(kind, &content).map_err(|e| format!("{}: {e}", payload.display()))?;
+            let failed = |e: String| format!("{}: {e}", payload.display());
+            let what = describe(kind, &content).map_err(failed)?;
+            let without_use = warn(kind, &content).map_err(failed)?;
+            if strict && without_use > 0 {
+                return Err(failed("not signed, because of `--strict`".into()));
+            }
             let file = key
                 .sign(kind, serial, &content)
                 .map_err(|e| e.to_string())?;
@@ -162,6 +168,20 @@ fn describe(kind: Kind, payload: &[u8]) -> Result<String, String> {
             "this tool can't check the content of kind `{kind}` yet"
         )),
     }
+}
+
+/// Warns of what the app would read and never use. Returns how much that is.
+/// In the other kinds, such a thing is an error in any case.
+fn warn(kind: Kind, payload: &[u8]) -> Result<usize, String> {
+    if kind != Kind::Patches {
+        return Ok(0);
+    }
+    let payload = Payload::parse(payload).map_err(|e| e.to_string())?;
+    let unknown = names::unknown(&payload);
+    for unknown in &unknown {
+        eprintln!("warning: {unknown}");
+    }
+    Ok(unknown.len())
 }
 
 /// The JSON of an update manifest, for the files as they are now.

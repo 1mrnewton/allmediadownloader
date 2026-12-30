@@ -22,8 +22,10 @@ USAGE:
         like 2026-12-25. SYSTEM is one or more of macos-aarch64, macos-x86_64,
         windows-x86_64, linux-x86_64 and linux-aarch64.
     allmedia-sign sign --kind <KIND> --serial <N> --key <KEYFILE> <PAYLOAD> --out <FILE>
+                  [--strict]
         Check the payload and sign it. KIND is patches, update or scripts. N
-        is higher than in any file of that kind before.
+        is higher than in any file of that kind before. Warns of a value for an
+        extractor that none reads; with --strict, such a file is not signed.
     allmedia-sign verify --public <KEY> <FILE>
         Check a signed file as the app does. KEY is the public half: 64
         hexadecimal digits.
@@ -45,6 +47,8 @@ pub(crate) enum Command {
         key: PathBuf,
         payload: PathBuf,
         out: PathBuf,
+        /// A name that nothing in the app reads is an error.
+        strict: bool,
     },
     Verify {
         public: PublicKey,
@@ -74,6 +78,9 @@ const FILES: [(&str, System); 5] = [
     ("--linux-aarch64", System::LinuxAarch64),
 ];
 
+/// The only option that has no value.
+const STRICT: &str = "--strict";
+
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
@@ -95,7 +102,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             FILES[3].0,
             FILES[4].0,
         ],
-        Some("sign") => &["--kind", "--serial", "--key", "--out"],
+        Some("sign") => &["--kind", "--serial", "--key", "--out", STRICT],
         Some("verify") => &["--public"],
         _ => return Err("unknown command".into()),
     };
@@ -117,6 +124,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             key: given.option("--key")?.into(),
             payload: given.file("the payload")?,
             out: given.option("--out")?.into(),
+            strict: given.optional(STRICT).is_some(),
         },
         _ => Command::Verify {
             public: public(&given.option("--public")?)?,
@@ -153,7 +161,11 @@ impl Given {
                 if given.options.iter().any(|(seen, _)| *seen == name) {
                     return Err(format!("`{name}` is there twice"));
                 }
-                let value = args.next().ok_or(format!("`{name}` needs a value"))?;
+                let value = match name {
+                    STRICT => Some(OsString::new()),
+                    _ => args.next(),
+                };
+                let value = value.ok_or(format!("`{name}` needs a value"))?;
                 given.options.push((name, value));
             } else if arg.as_encoded_bytes().starts_with(b"-") {
                 return Err("an option this command does not have".into());
@@ -244,18 +256,33 @@ mod tests {
 
     #[test]
     fn commands_are_read_in_any_order() {
-        let sign = Command::Sign {
+        let sign = |strict| Command::Sign {
             kind: Kind::Patches,
             serial: 7,
             key: "k".into(),
             payload: "p.json".into(),
             out: "o".into(),
+            strict,
         };
-        for line in [
-            "sign --kind patches --serial 7 --key k p.json --out o",
-            "sign p.json --out o --key k --serial 7 --kind patches",
+        for (line, strict) in [
+            (
+                "sign --kind patches --serial 7 --key k p.json --out o",
+                false,
+            ),
+            (
+                "sign p.json --out o --key k --serial 7 --kind patches",
+                false,
+            ),
+            (
+                "sign --strict p.json --out o --key k --serial 7 --kind patches",
+                true,
+            ),
+            (
+                "sign --kind patches --serial 7 --key k p.json --out o --strict",
+                true,
+            ),
         ] {
-            assert_eq!(read(line).as_ref(), Ok(&sign), "{line}");
+            assert_eq!(read(line), Ok(sign(strict)), "{line}");
         }
         assert_eq!(
             read("keygen --out k"),
@@ -326,6 +353,9 @@ mod tests {
             "sign --kind patches --serial 7 p --out o",
             "sign --kind patches --serial 7 --key k --out o",
             "sign --kind patches --serial 7 --key k p",
+            "sign --kind patches --serial 7 --key k p --out o --strict hunter2",
+            "sign --kind patches --serial 7 --key k p --out o --strict --strict",
+            "verify --strict --public hunter2 f",
             "verify --public hunter2 f",
             "verify f",
         ] {
