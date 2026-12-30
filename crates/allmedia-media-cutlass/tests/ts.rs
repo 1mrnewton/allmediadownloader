@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::{fs, sync::Mutex};
+use std::{collections::HashSet, fs, sync::Mutex};
 
 use allmedia_media::{
     CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, StreamDesc,
@@ -526,6 +526,37 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
                     missing.iter().all(|at| *at < third),
                     "{name}, {spread:?}, cut at {cut}: {missing:?}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_picture_comes_out_in_part_before_a_clip_with_its_own_count() {
+    let moving: Vec<f64> = (0..100).map(|at| f64::from(at) / 25.0).collect();
+    for fixture in ["plain", "h264", "hevc"] {
+        for ahead in [-0.5, 0.0, 0.5] {
+            let mut clip = Pieces::paced(fixture, &moving, 4.0, ahead, 1.5);
+            clip.recount(true);
+            let name = format!("ts-cut-count-{fixture}-{ahead}");
+            let both = |first: &Pieces| Pieces([first.0.clone(), clip.0.clone()].concat());
+            let whole = joined(&name, &both(&clip));
+            let whole: HashSet<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
+            let last = clip.0.last().expect("a piece");
+            for cut in 3..last.len() / ts::PACKET {
+                // The count goes to 16, so it can't tell of so many.
+                let lost = ts::packets_of(last)[cut..].iter();
+                let lost = lost.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
+                if lost.count() % 16 == 0 {
+                    continue;
+                }
+                let mut first = clip.clone();
+                let end = first.0.last_mut().expect("a piece");
+                end.truncate(cut * ts::PACKET);
+                let got = joined(&name, &both(&first));
+                let mut pictures = got.video().samples.iter();
+                let is_whole = pictures.all(|sample| whole.contains(&sample.payload));
+                assert!(is_whole, "{name}, cut at {cut}");
             }
         }
     }

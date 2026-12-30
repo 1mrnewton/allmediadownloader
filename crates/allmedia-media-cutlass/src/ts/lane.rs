@@ -141,12 +141,13 @@ impl Common {
     /// Whether the picture that a file ended with is whole, as far as that
     /// shows in the sound of the file: some of it comes after the picture, or
     /// it lasts until the picture is over. Writers put what is left of the
-    /// sound at the end.
+    /// sound at the end. And no picture may be missing that is shown before it.
     fn is_last_picture_whole(&self, lasts: Option<i64>) -> bool {
         let Some((file, is_followed)) = self.ended[Which::Picture as usize] else {
             return true;
         };
-        is_followed || self.line.end_together(file as u64, lasts)
+        let file = file as u64;
+        is_followed || self.line.end_together(file, lasts) && !self.line.ends_early(file, lasts)
     }
 }
 

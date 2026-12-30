@@ -162,6 +162,8 @@ struct Span {
     /// The first and the last moment something of it is shown, from the first
     /// time on, as far as it says that.
     shown: Option<(i64, i64)>,
+    /// The last but one.
+    before: Option<i64>,
 }
 
 impl Span {
@@ -204,6 +206,10 @@ impl Span {
             let off = distance(self.first, show);
             let (first, last) = self.shown.unwrap_or((off, off));
             self.shown = Some((first.min(off), last.max(off)));
+            let before = if off > last { last } else { off };
+            if before < last.max(off) {
+                self.before = self.before.max(Some(before));
+            }
         }
     }
 
@@ -360,6 +366,7 @@ impl Line {
             step: None,
             lasts: 0,
             shown: None,
+            before: None,
         });
     }
 
@@ -472,16 +479,37 @@ impl Line {
         Some(time::unwrap(last.ends(), near))
     }
 
+    /// Whether a file ends with a picture that others are to be shown right in
+    /// front of, which are not there: they are decoded after it. `lasts` is how
+    /// long one stands. Where they stand for long, a gap says nothing.
+    pub(crate) fn ends_early(&self, file: u64, lasts: Option<i64>) -> bool {
+        let picture = self.span(Which::Picture, file);
+        let last_two = picture.and_then(|span| span.shown.map(|(_, last)| last).zip(span.before));
+        let lasts = lasts.filter(|lasts| is_moving(*lasts));
+        last_two
+            .zip(lasts)
+            .is_some_and(|((last, before), lasts)| last - before > lasts + lasts / 2)
+    }
+
     /// Whether the last sound that a file has goes on until its last picture is
-    /// over, which lasts so long, and starts before that. Yes when the file has
-    /// no sound, or nothing says how long that lasts.
+    /// over, which lasts so long, and starts before that. Yes when there is no
+    /// sound, or nothing says how long that lasts. A file may have none because
+    /// it has a slide alone. With pictures that move, the sound of the file
+    /// before counts then, and all of that is there.
     pub(crate) fn end_together(&self, file: u64, lasts: Option<i64>) -> bool {
-        let spans = [Which::Picture, Which::Sound].map(|which| self.span(which, file));
-        let [Some(picture), Some(sound)] = spans else {
+        let lasts = lasts.unwrap_or(USUAL);
+        let sound = match self.spans_near(Which::Sound, file)[0] {
+            Some(sound) if sound.file == file || is_moving(lasts) => sound,
+            _ => return true,
+        };
+        let Some(picture) = self.span(Which::Picture, file) else {
             return true;
         };
         let shown = picture.shown.map_or(picture.most, |(_, last)| last);
-        let over = moved(picture.first, shown + lasts.unwrap_or(USUAL));
+        let over = moved(picture.first, shown + lasts);
+        if sound.file != file {
+            return distance(over, sound.ends()) >= -lasts / 2;
+        }
         // The last may be shorter than others are.
         let most = self.spans[Which::Sound as usize].iter();
         let most = most.filter_map(|span| span.step).max();
@@ -1761,6 +1789,11 @@ fn stated(part: &Part<RawPes>) -> Option<u64> {
         Part::Pes { pes, .. } => pes.dts.or(pes.pts),
         Part::Break => None,
     }
+}
+
+/// Whether pictures that are so far apart are a film and no slides.
+fn is_moving(apart: i64) -> bool {
+    apart < SECOND / 2
 }
 
 /// Whether one bit is wrong in a time that would be right without that.

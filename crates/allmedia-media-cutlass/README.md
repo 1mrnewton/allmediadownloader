@@ -360,6 +360,7 @@ cases:
 | Among pictures that stand long, a wrong time still lies between its neighbours, or a picture says it is shown later but before the sound of its clip is over | It is taken as it is. A clip after it starts later by as much as the picture is shown after the end |
 | Among pictures that stand long, a wrong time comes after the next one, but before the one after that, and nothing says at what pace they come | It may be taken as it is, and the next one is put after it instead |
 | A clip on a clock of its own, such as an advert, is cut in between slides whose sound lies in other pieces than they do | The slides after it may be out of step with their sound, by as long as some of them stand |
+| A piece ends early, exactly between two packets, in front of a clip with a count of its own, and neither its sound nor a gap says so | The last picture of the piece may be shown in part |
 | A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
 | The first picture of slides is decoded early, the time it is shown at is wrong, and the sound of its clip has not started when the next two pictures have | It is shown when it is decoded, and the sound starts after it by as much as that is early |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
@@ -400,9 +401,11 @@ does not go on, everything counts from zero, and the clock is at another place,
 which is back or more than a minute ahead. The last picture before such a clip
 stays, although nothing in its own packets may say that it is whole. That is so
 when the last of them has no byte to spare, or two, in about one clip of 90. It
-is taken for cut only when the sound of its file says so: none of that comes
-after the picture, and the last of it ends before the picture is over, or
-starts later.
+is taken for cut in two cases, and in both no sound of its file comes after it.
+Either the last of that ends before the picture is over, or starts later. Or
+pictures that stand for less than half a second have a gap in front of it: those
+that are shown there are decoded after it, and are missing. When such a file has
+no sound at all, that of the file before has to last until the picture is over.
 
 **A hole that can't be seen.** When the number of bytes that are missing is a
 multiple of 188 and they are not whole packets, everything after the hole is
@@ -676,11 +679,12 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   process that grows by less than 16 MiB over what two minutes take.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, slides alone in
   a piece with the sound of theirs in others, clips that end in a packet with no
-  room to spare in front of one with a count of its own, tables that
-  change, several programs, a picture or sound that starts late, holes, damage,
-  packets lost at every place, bytes missing from inside them, protection, changed parameter
-  sets, and 300 streams damaged at random. The pieces were cut from an MP4
-  with nothing re-encoded, and every sample is compared with that MP4's.
+  room to spare in front of one with a count of its own, or are cut there,
+  tables that change, several programs, a picture or sound that starts late,
+  holes, damage, packets lost at every place, bytes missing from inside them,
+  protection, changed parameter sets, and 300 streams damaged at random. The
+  pieces were cut from an MP4 with nothing re-encoded, and every sample is
+  compared with that MP4's.
 - `tests/memory.rs`: 160 MB of pictures through a process that stays at its
   size.
 - `tests/cancel.rs`: a cancel, and a dropped future, in the middle of a
