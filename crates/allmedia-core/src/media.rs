@@ -20,7 +20,7 @@ use crate::{
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     live::Sites,
-    naming::{name_from_path, stem_from_title},
+    naming::name_of_media,
     pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
     torrents::TorrentInfo,
@@ -861,12 +861,11 @@ fn download(
     playlists: &Playlists,
     link: &SourceRequest,
 ) -> Download {
-    let title = stem_from_title(&info.title);
     if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
         let is_the_link = format.url == info.webpage_url;
-        let name = (!is_the_link && !title.is_empty()).then(|| format!("{title}.{}", format.ext));
+        let name = (!is_the_link).then(|| name_of_media(info, &format.ext));
         return Download::File {
             request: format_request(info, format, link),
             name,
@@ -886,21 +885,11 @@ fn download(
             }),
     });
     let container = pick.container.unwrap_or(Container::Mp4);
-    // No server names what is made of parts. A page without a title is
-    // called by the end of its link.
-    let stem = if title.is_empty() {
-        let name = name_from_path(&info.webpage_url).unwrap_or_else(|| info.extractor.clone());
-        match name.rsplit_once('.') {
-            Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
-            _ => name,
-        }
-    } else {
-        title
-    };
     Download::Parts {
         parts: parts.collect(),
         container,
-        name: format!("{stem}.{}", container.extension()),
+        // No server names what is made of parts.
+        name: name_of_media(info, container.extension()),
     }
 }
 
