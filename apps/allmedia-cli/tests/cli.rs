@@ -558,6 +558,26 @@ async fn a_picture_and_its_sound_have_one_size_from_the_start() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn info_says_which_item_of_a_page_is_which() {
+    let html = r#"<title>Concert</title>
+        <script type="application/ld+json">{"@type":"VideoObject","name":"Interview",
+          "contentUrl":"/a/talk.mp4?key=tok3n","duration":"PT1M30S"}</script>
+        <video src="/a/first%20act.mp4?key=tok3n"></video>
+        <audio src="/a/all.mp3?key=tok3n"></audio>"#;
+    let link = page(html.into()).await;
+    let sandbox = Sandbox::new("info-items");
+    let ran = sandbox.run(&["info", &link]).ok();
+    let rows = "
+  1  Interview    video  1:30
+  2  Concert (2)  video        first act.mp4
+  3  Concert (3)  sound        all.mp3
+";
+    assert!(ran.out.contains(rows), "{}", ran.out);
+    let all = [ran.out, ran.err, sandbox.log()].concat();
+    assert!(!all.contains("tok3n") && !all.contains('?'), "{all}");
+}
+
 /// The codecs of the stream on [`dash_page`], its larger picture first, and
 /// some that only ffmpeg can put into a file.
 const CODECS: [&str; 3] = ["avc1.640032", "avc1.640015", "mp4a.40.2"];
