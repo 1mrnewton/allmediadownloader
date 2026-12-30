@@ -7,11 +7,14 @@ mod support;
 
 use std::{
     collections::BTreeSet,
+    future::poll_fn,
     path::Path,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -22,16 +25,19 @@ use support::{Reply, Server, Vod, playlist, segment_index};
 
 /// The segments the state file of `folder` lists as complete.
 fn recorded(folder: &Path) -> BTreeSet<usize> {
-    let text = std::fs::read_to_string(folder.join("stream.state")).unwrap();
+    listed(folder).unwrap()
+}
+
+/// [`recorded`], for a folder that may be without a state file.
+fn listed(folder: &Path) -> Option<BTreeSet<usize>> {
+    let text = std::fs::read_to_string(folder.join("stream.state")).ok()?;
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("allmedia-stream 2"));
-    lines
-        .map(|line| {
-            let name = line.split(' ').next().unwrap();
-            let number = name.strip_prefix("seg-").unwrap();
-            number.split('.').next().unwrap().parse().unwrap()
-        })
-        .collect()
+    let segments = lines.map(|line| {
+        let name = line.split(' ').next().unwrap();
+        segment_index(name).unwrap()
+    });
+    Some(segments.collect())
 }
 
 /// The names of everything in `folder`.
@@ -81,6 +87,22 @@ fn part_files(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = names(folder).into_iter().collect();
     names.retain(|name| name.ends_with(".part"));
     names
+}
+
+/// Lets `work` go on for as many `steps`, the times that it is polled, and no
+/// further. `None` when it has not ended by then. Where it stands after a step
+/// is the same on a slow machine and on a fast one.
+async fn steps<F: Future>(steps: usize, mut work: Pin<&mut F>) -> Option<F::Output> {
+    let mut taken = 0;
+    poll_fn(|cx| {
+        taken += 1;
+        match work.as_mut().poll(cx) {
+            Poll::Ready(ended) => Poll::Ready(Some(ended)),
+            Poll::Pending if taken >= steps => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// A server for `vod` that holds every segment for `delay`.
@@ -695,34 +717,39 @@ async fn a_folder_another_fetch_keeps_is_busy_and_stays_as_it_is() {
         ..FetchOptions::default()
     };
 
-    let first = fetch(&net, &request, &folder, &options);
-    let second = async {
-        while server.targets().len() < 7 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let first = tokio::spawn({
+        let (net, request, folder) = (net.clone(), request.clone(), folder.clone());
+        async move { fetch(&net, &request, &folder, &options).await }
+    });
+    while server.targets().len() < 7 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let before = names(&folder);
+    for wait in [Duration::ZERO, Duration::from_millis(50)] {
+        let impatient = FetchOptions {
+            folder_wait: wait,
+            ..FetchOptions::default()
+        };
+        match fetch(&net, &request, &folder, &impatient).await {
+            Err(StreamError::Busy { folder: named }) => assert_eq!(named, folder),
+            other => panic!("expected a busy folder, got {other:?}"),
         }
-        let before = names(&folder);
-        for wait in [Duration::ZERO, Duration::from_millis(50)] {
-            let impatient = FetchOptions {
-                folder_wait: wait,
-                ..FetchOptions::default()
-            };
-            match fetch(&net, &request, &folder, &impatient).await {
-                Err(StreamError::Busy { folder: named }) => assert_eq!(named, folder),
-                other => panic!("expected a busy folder, got {other:?}"),
-            }
-        }
-        // Waiting for the folder can be cancelled too. This one would wait
-        // for an hour.
-        let waiting = patient();
-        let (result, ()) = tokio::join!(fetch(&net, &request, &folder, &waiting), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            waiting.cancel.cancel();
-        });
-        assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
-        assert_eq!(names(&folder), before);
-        cancel.cancel();
-    };
-    let (first, ()) = tokio::join!(first, second);
+    }
+    // Waiting for the folder can be cancelled too. This one would wait for an
+    // hour. It takes a few steps to come to that, and two for each look.
+    let waiting = patient();
+    let mut waits = pin!(fetch(&net, &request, &folder, &waiting));
+    let early = steps(30, waits.as_mut()).await;
+    assert!(early.is_none(), "{early:?}");
+    waiting.cancel.cancel();
+    // A minute only ends a hang.
+    let result = tokio::time::timeout(Duration::from_secs(60), waits)
+        .await
+        .expect("cancelled, and still there after 60 s");
+    assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
+    assert_eq!(names(&folder), before);
+    cancel.cancel();
+    let first = first.await.unwrap();
     assert!(matches!(first, Err(StreamError::Cancelled)), "{first:?}");
 
     // Free again, and nothing of any of them is in it.
@@ -738,13 +765,22 @@ async fn a_fetch_dropped_again_and_again_ends_byte_exact() {
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
     let (net, options) = (support::net(), patient());
 
-    // Dropped after a little longer each time, wherever it happens to be,
-    // and started again at once.
-    for round in 0..40 {
-        let time = Duration::from_micros(500 * round);
-        let ended = tokio::time::timeout(time, fetch(&net, &request, &folder, &options)).await;
-        if let Ok(result) = ended {
+    // Dropped one step later each time, and started again at once, until one
+    // comes to its end. What was complete by then is not asked for again.
+    for last in 1.. {
+        let complete = listed(&folder).unwrap_or_default();
+        server.forget();
+        let ended = steps(last, pin!(fetch(&net, &request, &folder, &options))).await;
+        let targets = server.targets();
+        let again: Vec<usize> = targets
+            .iter()
+            .filter_map(|target| segment_index(target))
+            .filter(|index| complete.contains(index))
+            .collect();
+        assert_eq!(again, [], "after {last} steps");
+        if let Some(result) = ended {
             result.unwrap();
+            break;
         }
     }
     let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
