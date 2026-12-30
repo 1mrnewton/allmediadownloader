@@ -79,7 +79,6 @@ impl Toast {
     }
 
     /// One thing to do about it: "Undo", "Show". It closes the toast.
-    #[allow(dead_code)] // As above. None has something to do about it yet.
     pub(crate) fn action(
         mut self,
         label: impl Into<SharedString>,
@@ -425,12 +424,10 @@ impl Render for Toasts {
             .flex()
             .flex_col()
             .gap(px(SP_8))
-            // The last stops of the window. A press on a toast leaves the
-            // focus where it is: the toast will be gone in a moment.
+            // The last stops of the window.
             .tab_group()
             .tab_index(isize::MAX)
             .tab_stop(false)
-            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .children(cards)
     }
 }
@@ -447,6 +444,9 @@ pub(crate) fn toast_card(
     let on_first_line = || div().flex().flex_none().items_center().h(px(TEXT_MD.line));
     floating(R_LG, t)
         .occlude()
+        // A press leaves the focus where it is: the toast will be gone in a
+        // moment.
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .relative()
         .flex()
         .items_start()
@@ -460,7 +460,11 @@ pub(crate) fn toast_card(
                 .text(TEXT_MD)
                 .text_color(t.text_primary),
         )
-        .children(action.map(|action| on_first_line().child(action)))
+        .children(action.map(|action| {
+            on_first_line()
+                .debug_selector(|| "toast action".into())
+                .child(action)
+        }))
         .child(
             on_first_line().child(
                 IconButton::new("close", "close", "Close")

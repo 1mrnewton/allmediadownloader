@@ -7,11 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use allmedia_engine::{SpeedMeter, sanitize_filename};
+use allmedia_engine::SpeedMeter;
 use allmedia_extract::Selector;
 use allmedia_net::Url;
-use allmedia_settings::AskQuality;
-use allmedia_store::{JobId, JobRecord, JobState, ProgressUpdate};
+use allmedia_store::{JobId, JobState, ProgressUpdate};
 use tracing::{info, warn};
 
 use super::{
@@ -19,14 +18,18 @@ use super::{
     jobs::{remove_file_quietly, remove_if_empty, remove_work_folder},
     progress::resume_update,
     save::Part,
+    timetable::{expected_name, sort},
 };
 use crate::{
     Failure, FailureKind,
     choice::Offer,
     failure::{CRASHED, Data, RunFailure},
     media::{Facts, Plan, link_request},
-    naming::{Place, is_empty_file, next_dest, part_path, reserve_again, reserve_dest, work_path},
-    saved::{OnDisk, Saved},
+    naming::{
+        Place, first_good, is_empty_file, next_dest, part_path, reserve_again, reserve_dest,
+        work_path,
+    },
+    saved::{FileId, FileMark, OnDisk, Saved, is_other_part, is_own_part},
     task::{Ended, Internal, JobTask, Lists},
 };
 
@@ -41,73 +44,71 @@ struct Left {
 }
 
 impl Left {
-    /// `phase` is how far the run got, and `resume` what is to be saved
-    /// about the job `rec`.
-    fn after(phase: &Phase, rec: &JobRecord, resume: Option<&str>, data: Data) -> Self {
+    /// `resume` is what is to be saved about the job.
+    fn after(entry: &Entry, resume: Option<&str>, data: Data) -> Self {
         let saved = resume.and_then(|json| Saved::read(json).ok());
         let downloaded = saved.as_ref().map(Saved::downloaded);
-        if data == Data::Gone {
-            return Self {
-                data: OnDisk::Gone,
-                downloaded,
-                is_ours: false,
-            };
-        }
-        // The file of parts only keeps the name. With something in it, it is
-        // another download's.
-        let has_parts = match phase {
-            Phase::Downloading(control) => control.has_parts(),
-            Phase::Probing | Phase::Starting => matches!(saved, Some(Saved::Parts(_))),
-        };
-        let part = rec.dest.as_deref().map(part_path);
-        let is_anothers = has_parts && !part.is_some_and(|part| is_empty_file(&part));
-        // One that has no bytes has no use for its file.
-        let saved = saved.filter(|saved| saved.downloaded() > 0);
-        let found = rec
-            .dest
-            .as_deref()
-            .zip(saved)
-            .map_or(OnDisk::There, |(dest, saved)| saved.on_disk(dest, rec.id));
-        let (found, is_ours) = match phase {
-            Phase::Probing => (found, found != OnDisk::Gone),
-            // Reserved a moment ago.
-            Phase::Starting => (found, true),
-            // The file could not be opened. Or it was written anew, for a
-            // server that knows no ranges any more: then it is not what was
-            // saved, and still the job's.
-            Phase::Downloading(control) if control.saved().is_none() => (found, true),
-            Phase::Downloading(_) => match found {
-                OnDisk::There => (found, true),
-                // The run had its file open. Writing to one that is deleted
-                // goes on as if nothing had happened, so it may be only here
-                // that the folder turns out to be gone.
-                OnDisk::Gone | OnDisk::Away => (OnDisk::Gone, has_parts),
-            },
-        };
-        Self {
-            data: match data {
-                Data::Useless => OnDisk::Gone,
-                _ => found,
-            },
+        let left = |data, is_ours| Self {
+            data,
             downloaded,
-            is_ours: is_ours && !is_anothers,
+            is_ours,
+        };
+        let Some(dest) = entry.rec.dest.as_deref() else {
+            return left(OnDisk::There, false);
+        };
+        if !dest.parent().is_some_and(Path::is_dir) {
+            // Whatever became of the data: the file is there again when the
+            // folder is, and is the job's to go on with or to write anew.
+            return left(OnDisk::Away, true);
         }
+        let part = part_path(dest);
+        let is_ours = match data {
+            // It was there and then not. The folder may be back by now.
+            Data::Gone => entry.has_made(&part),
+            Data::Kept | Data::Useless => {
+                is_own_part(entry.meta.part, saved.as_ref(), &part) && !entry.meta.released
+            }
+        };
+        let is_lost = match (&saved, data) {
+            (_, Data::Useless) => true,
+            // One that has no bytes has no use for its file.
+            (Some(saved), _) if saved.downloaded() > 0 => {
+                let is_file = matches!(saved, Saved::File(_));
+                (is_file && !is_ours) || saved.on_disk(dest, entry.rec.id) != OnDisk::There
+            }
+            (_, data) => data == Data::Gone,
+        };
+        let data = if is_lost { OnDisk::Gone } else { OnDisk::There };
+        left(data, is_ours)
     }
 }
 
 impl Actor {
-    /// Starts queued jobs, oldest first, while there are free slots.
+    /// Starts queued jobs, oldest first, while there are free slots. One that
+    /// waits for its time is passed over, and one that the user has started by
+    /// hand needs no slot.
     pub(super) async fn schedule(&mut self) {
         if self.shutdown.is_some() {
             return;
         }
+        // Without a network one after the other would only fail. They go on
+        // when it is back.
+        if !self.row_facts.network.is_down() {
+            self.start_what_is_ready().await;
+        }
+        // Told on the next progress tick.
+        self.queue_moved = true;
+        self.settle();
+    }
+
+    async fn start_what_is_ready(&mut self) {
         let mut running = self.jobs.values().filter(|e| e.run.is_some()).count();
         for id in self.order.clone() {
-            if running >= self.max_active {
-                break;
-            }
             let ready = self.jobs.get(&id).is_some_and(|e| {
-                e.run.is_none() && e.removing.is_none() && e.rec.state == JobState::Queued
+                e.run.is_none()
+                    && e.is_waiting()
+                    && (running < self.max_active || e.meta.start_now)
+                    && e.scheduled(&self.timetable).is_none()
             });
             if ready {
                 self.start(id).await;
@@ -119,8 +120,6 @@ impl Actor {
                 }
             }
         }
-        // Told on the next progress tick.
-        self.queue_moved = true;
     }
 
     async fn start(&mut self, id: JobId) {
@@ -156,6 +155,7 @@ impl Actor {
             item: entry.meta.item.clone(),
         };
         let link = link_request(url, &entry.rec.headers);
+        let ask = entry.question(self.preferences.ask_quality());
         let job = JobTask {
             id,
             generation: self.next_generation,
@@ -164,7 +164,7 @@ impl Actor {
             itx: self.itx.clone(),
             link,
             plan,
-            ask: self.whether_to_ask(entry),
+            ask,
             chosen: entry.meta.chosen && entry.rec.dest.is_none(),
             chose_items: entry.meta.items.is_some(),
             lists: match entry.meta.no_expand {
@@ -173,11 +173,13 @@ impl Actor {
                 false => Lists::Expand,
             },
             connections: usize::from(entry.rec.connections.max(1)),
+            sync_every: self.config.save_interval,
             resume,
         };
         self.next_generation += 1;
 
         let generation = job.generation;
+        let answers_before = self.row_facts.net.answers();
         let task = job.spawn();
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.meter = SpeedMeter::new();
@@ -187,19 +189,11 @@ impl Actor {
                 phase: Phase::Probing,
                 pause_requested: false,
             });
+            entry.row.answers_before = answers_before;
+            entry.asked = ask;
+            entry.has_looked = false;
         }
         self.set_state(id, JobState::Probing).await;
-    }
-
-    /// For which links the user chooses, if the job's is one of them.
-    fn whether_to_ask(&self, entry: &Entry) -> AskQuality {
-        // A job that has a file already is past the question.
-        match &entry.meta {
-            _ if entry.rec.dest.is_some() => AskQuality::Never,
-            meta if meta.ask => AskQuality::Always,
-            meta if meta.ask_as_set => self.preferences.ask_quality(),
-            _ => AskQuality::Never,
-        }
     }
 
     /// The job's own selector, or the app's.
@@ -224,6 +218,9 @@ impl Actor {
                 facts,
             } => {
                 if self.run_mut(id, generation).is_some() {
+                    if self.was_answered(id) {
+                        self.has_answered(id);
+                    }
                     self.learned(id, facts).await;
                 }
             }
@@ -260,11 +257,19 @@ impl Actor {
                 id,
                 generation,
                 total,
+                has_parts,
                 names,
                 reply,
             } => {
-                let dest = self.assign_dest(id, generation, total, names).await;
-                let _ = reply.send(dest);
+                let is_known = total.is_some() && self.run_mut(id, generation).is_some();
+                if is_known && self.was_answered(id) {
+                    self.has_answered(id);
+                }
+                let place = self.assign_dest(id, generation, total, names).await;
+                if place.is_some() {
+                    self.drop_other_form(id, has_parts).await;
+                }
+                let _ = reply.send(place);
             }
             Internal::DestTaken {
                 id,
@@ -279,18 +284,24 @@ impl Actor {
                 generation,
                 control,
             } => {
-                let stopping = self.shutdown.is_some();
+                let stopping = self.shutdown.is_some() || self.is_out_of_time(id);
                 let Some(run) = self.run_mut(id, generation) else {
                     // Stale run: make sure it stops.
                     control.pause();
                     return;
                 };
-                // A pause or a shutdown that came while the engine was being
-                // started had no control to signal yet.
+                // A pause, a shutdown or the end of the time for downloads
+                // that came while the engine was being started had no control
+                // to signal yet.
                 if run.pause_requested || stopping {
                     control.pause();
                 }
                 run.phase = Phase::Downloading(control);
+                if let Some(entry) = self.jobs.get_mut(&id) {
+                    entry.row.begins(entry.rec.downloaded);
+                }
+                // From now on it is known how much room it wants.
+                self.row_facts.disks.look_soon();
             }
             Internal::Finished {
                 id,
@@ -305,11 +316,14 @@ impl Actor {
                 id,
                 offer,
                 failure,
+                was_answered,
                 done,
             } => {
-                self.cannot_offer(id, &offer, failure).await;
+                self.cannot_offer(id, &offer, failure, was_answered).await;
+                self.settle();
                 drop(done);
             }
+            Internal::Answered => self.row_facts.network.answered(),
             Internal::Tried(tried) => self.tried(tried).await,
             Internal::Crashed { id, generation } => {
                 let Some(run) = self.run_mut(id, generation) else {
@@ -337,13 +351,24 @@ impl Actor {
         meta.site = Some(facts.site);
         // A page that says less than it did last time takes nothing back.
         meta.title = facts.title.or(meta.title.take());
-        meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        // Many sites make a new link for the same picture each time. The one
+        // whose picture is here stays, or it would not be found again at the
+        // next start.
+        if entry.row.picture.is_none() {
+            meta.thumbnail = facts.thumbnail.or(meta.thumbnail.take());
+        }
         meta.duration_ms = facts.duration_ms.or(meta.duration_ms);
         // The first choice stays for the life of the job; the task was told
         // to take it again, so this is the same format.
         meta.format = facts.format.or(meta.format.take());
-        if *meta != before {
+        let is_new = *meta != before;
+        if is_new {
+            // The format says what the file will be.
+            let name = expected_name(&entry.rec, &entry.meta);
+            entry.replace &= !sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             self.save_meta(id).await;
+        }
+        if self.find_picture(id, true) || is_new {
             self.announce(id);
         }
     }
@@ -360,6 +385,9 @@ impl Actor {
         entry.meta.awaiting_choice = true;
         // An earlier run may have picked one, when nobody was to be asked.
         entry.meta.format = None;
+        // Whoever chooses wants to know whether it fits.
+        self.row_facts.disks.look_soon();
+        entry.meta.found_name = None;
         // The mark first: a job that is saved as under way with the mark on
         // it loads as waiting.
         self.save_meta(id).await;
@@ -369,8 +397,15 @@ impl Actor {
     }
 
     /// There is nothing to choose from any more, and the job fails like one
-    /// whose page can't be read the first time. The next try asks again.
-    async fn cannot_offer(&mut self, id: JobId, offer: &Offer, failure: Failure) {
+    /// whose page can't be read the first time: also in that it waits for the
+    /// network if there is none. The next try asks again.
+    async fn cannot_offer(
+        &mut self,
+        id: JobId,
+        offer: &Offer,
+        failure: Failure,
+        was_answered: bool,
+    ) {
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none());
         // The user may have chosen in the meantime.
         let Some(entry) = entry.filter(|e| e.awaits_choice() && e.offer.is(offer)) else {
@@ -380,7 +415,9 @@ impl Actor {
         entry.offer = Offer::default();
         entry.meta.awaiting_choice = false;
         entry.meta.list_len = None;
+        self.judge_failure(id, &failure, was_answered, false);
         self.fail(id, failure).await;
+        self.note_no_network().await;
     }
 
     /// What the user chose cannot be had, and nothing was downloaded yet:
@@ -416,6 +453,18 @@ impl Actor {
         if !matches!(run.phase, Phase::Probing) {
             return None;
         }
+        let entry = self.jobs.get_mut(&id)?;
+        let own = entry.rec.filename.clone();
+        let name = first_good(own.into_iter().chain(names.iter().cloned()));
+        if sort(&self.timetable, &entry.meta, &mut entry.rec, &name) {
+            // The leave to replace a file was for the other folder.
+            entry.replace = false;
+        }
+        if self.is_out_of_time(id) {
+            self.put_back(id, name).await;
+            return None;
+        }
+        let entry = self.jobs.get(&id)?;
         let (wanted, place) = match self.reserve_place(entry, names) {
             Ok(found) => found,
             Err(failure) => {
@@ -432,6 +481,8 @@ impl Actor {
         entry.replace = place.replace;
         entry.to_release = None;
         entry.meta.released = false;
+        entry.meta.part = FileId::at(&part_path(&place.dest));
+        entry.meta.found_name = None;
         if total.is_some() {
             entry.rec.total = total;
         }
@@ -444,6 +495,47 @@ impl Actor {
         self.save_meta(id).await;
         self.set_state(id, JobState::Downloading).await;
         Some(place)
+    }
+
+    /// A page can have a file in one piece today and the same format as a
+    /// stream tomorrow. What the job has of the one is no use for the other,
+    /// and goes before the run begins to write: `has_parts` says what that
+    /// makes.
+    async fn drop_other_form(&mut self, id: JobId, has_parts: bool) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let Some(dest) = entry.rec.dest.clone() else {
+            return;
+        };
+        let saved = entry
+            .rec
+            .resume
+            .as_deref()
+            .and_then(|s| Saved::read(s).ok());
+        let is_other = match &saved {
+            Some(Saved::File(_)) => has_parts,
+            Some(Saved::Parts(_)) => !has_parts,
+            None => false,
+        };
+        if is_other {
+            entry.rec.downloaded = 0;
+            entry.rec.resume = None;
+            entry.rec.total = entry.rec.total.filter(|_| !has_parts);
+            entry.read_ranges();
+            self.save(id, Part::Progress).await;
+        }
+        if has_parts {
+            // It is the job's own, and from here on it only keeps the name.
+            let part = part_path(&dest);
+            if !is_empty_file(&part)
+                && let Err(e) = std::fs::File::create(&part)
+            {
+                warn!(%id, "couldn't empty {}: {e}", part.display());
+            }
+        } else {
+            remove_work_folder(work_path(&dest, id)).await;
+        }
     }
 
     /// Reserves the place the job has already, or its first one, which is
@@ -481,13 +573,7 @@ impl Actor {
                 (dest.clone(), place)
             }
             None => {
-                let own = rec.filename.clone();
-                let name = own
-                    .into_iter()
-                    .chain(names)
-                    .map(|n| sanitize_filename(&n))
-                    .find(|n| !n.is_empty())
-                    .unwrap_or_else(|| "download".into());
+                let name = first_good(rec.filename.clone().into_iter().chain(names));
                 let place = reserve_dest(&rec.dir, &name, &others, entry.replace);
                 (rec.dir.join(name), place)
             }
@@ -516,6 +602,7 @@ impl Actor {
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.replace = place.replace;
             entry.note_wanted(&old, &place.dest);
+            entry.meta.part = FileId::at(&part_path(&place.dest));
         }
         self.save_meta(id).await;
         remove_if_empty(&part_path(&old));
@@ -546,6 +633,8 @@ impl Actor {
     }
 
     pub(super) async fn finished(&mut self, id: JobId, result: Result<Ended, RunFailure>) {
+        self.row_facts.disks.look_soon();
+        self.judge_end(id, &result);
         if let Ok(Ended::Completed { path, .. }) = &result
             && let Some(entry) = self.jobs.get(&id)
             && let Some(dest) = entry.rec.dest.clone()
@@ -554,13 +643,17 @@ impl Actor {
                 &entry.run,
                 Some(Run { phase: Phase::Downloading(control), .. }) if control.has_parts()
             );
+            let is_made = entry.has_made(&part_path(&dest));
             if dest != *path {
                 self.moved(id, path.clone()).await;
             }
             // The engine makes the partial file the finished one. Of parts
             // it has only kept the name, and the file has that by now.
-            if has_parts {
-                remove_if_empty(&part_path(&dest));
+            let part = part_path(&dest);
+            if has_parts && is_made {
+                remove_file_quietly(&part);
+            } else if has_parts {
+                remove_if_empty(&part);
             }
         }
         let Some(entry) = self.jobs.get_mut(&id) else {
@@ -572,7 +665,10 @@ impl Actor {
 
         let data = result.as_ref().err().map_or(Data::Kept, |e| e.data);
         if let Some(delete_files) = entry.removing {
-            entry.meta.released |= data == Data::Gone;
+            if data == Data::Gone {
+                let part = entry.rec.dest.as_deref().map(part_path);
+                entry.meta.released |= !part.is_some_and(|part| entry.has_made(&part));
+            }
             if let Phase::Downloading(control) = &run.phase {
                 entry.rec.resume = control.saved().and_then(|saved| saved.to_json());
             }
@@ -640,7 +736,7 @@ impl Actor {
                 resume: entry.rec.resume.clone(),
             });
             let left = (end != Ok(JobState::Completed))
-                .then(|| Left::after(&run.phase, &entry.rec, update.resume.as_deref(), data));
+                .then(|| Left::after(entry, update.resume.as_deref(), data));
             // Nobody may be told that there is something to go on from when
             // there is not.
             if let Some(left) = &left {
@@ -658,10 +754,17 @@ impl Actor {
             entry.rec.downloaded = update.downloaded;
             entry.rec.resume = update.resume;
             entry.read_ranges();
+            if end == Ok(JobState::Completed) {
+                entry.meta.part = None;
+                entry.meta.file = entry.rec.dest.as_deref().and_then(FileMark::at);
+            }
             // Of parts that were left by an earlier run, when this one ended
             // before it had anything to do with them.
             let useless = entry.rec.dest.clone().filter(|_| data == Data::Useless);
             self.save(id, Part::Progress).await;
+            // Before the state: a complete job without the mark is taken for
+            // one from before there was any.
+            self.save_meta(id).await;
             if let Some(dest) = useless {
                 remove_work_folder(work_path(&dest, id)).await;
             }
@@ -671,11 +774,19 @@ impl Actor {
                 self.release(id, left.is_ours).await;
             }
             match end {
-                Ok(state) => self.set_state(id, state).await,
+                Ok(state) => {
+                    let is_complete = state == JobState::Completed;
+                    self.set_state(id, state).await;
+                    if is_complete {
+                        self.follow(id).await;
+                    }
+                }
                 Err(failure) => self.fail(id, failure).await,
             }
         }
 
+        // Before anybody asks whether everything has finished.
+        self.note_no_network().await;
         self.schedule().await;
         self.check_shutdown().await;
     }
@@ -700,6 +811,7 @@ impl Actor {
         // another download took the name, the next run would write into that
         // one's file.
         entry.meta.released = true;
+        let made = entry.meta.part;
         self.save_meta(id).await;
         if self.unsaved.has(id, Part::Meta) {
             if let Some(entry) = self.jobs.get_mut(&id) {
@@ -711,7 +823,7 @@ impl Actor {
             }
             return;
         }
-        if is_ours {
+        if is_ours && !is_other_part(made, &part) {
             remove_file_quietly(&part);
         }
     }

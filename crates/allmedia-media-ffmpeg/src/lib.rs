@@ -37,6 +37,7 @@ use allmedia_media::{
     Support, Unsupported,
 };
 
+pub use check::protection;
 pub use discovery::{Discovery, PassedOver, Status, Tool};
 pub use version::Version;
 

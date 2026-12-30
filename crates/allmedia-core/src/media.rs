@@ -148,6 +148,10 @@ pub(crate) enum Download {
         request: SourceRequest,
         /// A filename from the media's title, or the file's own name.
         name: Option<String>,
+        /// Whether an extractor found it in a page, as a video or audio. It
+        /// may be protected, and the page need not say so. A file that the
+        /// user has the link of is none of our business.
+        is_media: bool,
     },
     /// Parts that a media backend makes one file of.
     Parts {
@@ -273,22 +277,23 @@ impl Media {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
-                    Some(item) => item.take_from(vec![PlaylistEntry::Media(info)]),
-                    None => Some(info),
+                    Some(item) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+                    None => Ok(info),
                 };
                 return match info {
-                    Some(info) => self.media(info, plan, link, read).await,
-                    None => item_gone().into(),
+                    Ok(info) => self.media(info, plan, link, read).await,
+                    Err(e) => e.into(),
                 };
             }
-            Ok(Extraction::Playlist(list)) if plan.item.is_some() => {
-                let item = plan.item.as_ref();
-                return match item.and_then(|item| item.take_from(list.entries)) {
-                    Some(info) => self.media(info, plan, link, read).await,
-                    None => item_gone().into(),
-                };
-            }
-            Ok(Extraction::Playlist(list)) => several(list),
+            Ok(Extraction::Playlist(list)) => match &plan.item {
+                None => several(list),
+                Some(item) => {
+                    return match item.find(list.entries, &list.left_out) {
+                        Ok(info) => self.media(info, plan, link, read).await,
+                        Err(e) => e.into(),
+                    };
+                }
+            },
             Ok(Extraction::File(file)) => shared_file(*file, link),
             // The registry follows these itself.
             Ok(Extraction::Redirect(url)) => {
@@ -301,6 +306,7 @@ impl Media {
                 download: Ok(Download::File {
                     request: link.clone(),
                     name: None,
+                    is_media: false,
                 }),
                 refused: false,
             },
@@ -761,6 +767,7 @@ fn shared_file(file: FileInfo, link: &SourceRequest) -> Looked {
         download: Ok(Download::File {
             request,
             name: (!name.is_empty()).then(|| name.to_owned()),
+            is_media: false,
         }),
         refused: false,
     }
@@ -798,11 +805,12 @@ fn download(
     if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
-        let name = (format.url != info.webpage_url && !title.is_empty())
-            .then(|| format!("{title}.{}", format.ext));
+        let is_the_link = format.url == info.webpage_url;
+        let name = (!is_the_link && !title.is_empty()).then(|| format!("{title}.{}", format.ext));
         return Download::File {
             request: format_request(info, format, link),
             name,
+            is_media: !is_the_link,
         };
     }
     let parts = pick.formats.iter().map(|format| Part {

@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 pub(crate) mod av;
+pub(crate) mod clock;
 pub(crate) mod warnings;
 
 use std::{
@@ -29,7 +30,7 @@ pub(crate) const KIB: usize = 1024;
 /// How long a test waits for what is sure to come. Only a test that fails
 /// takes so long: a busy machine needs seconds for what is otherwise done in
 /// a moment.
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// A folder for one test, inside the build's `target/` folder so nothing is
 /// written elsewhere on the machine. It is deleted when the test ends,
@@ -70,6 +71,8 @@ pub(crate) fn temp_dir(name: &str) -> TestDir {
 pub(crate) fn config(dir: &Path) -> CoreConfig {
     let mut c = CoreConfig::new(dir.join("downloads"));
     c.connections = Some(4);
+    // Every file in one folder, at any time. `timetable.rs` turns it on.
+    c.timetable = false;
     c.progress_interval = Duration::from_millis(20);
     c.save_interval = Duration::from_millis(50);
     // What a test sees must not depend on an ffmpeg that is installed.

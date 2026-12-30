@@ -68,9 +68,9 @@ actions!(
         OpenHelp,
         ReportProblem,
         OpenDataFolder,
-        // Nothing runs these yet, so their menu items are disabled. Whatever
-        // brings one to life puts its handler on the window.
         OpenSettings,
+        /// Nothing runs this yet, so its menu item is disabled. Whatever
+        /// brings it to life puts its handler on the window.
         StartSelectedNow,
     ]
 );
@@ -283,6 +283,9 @@ impl MainView {
         })
         .when(allows(Command::Retry), |root| {
             root.on_action(runs::<RetrySelected>(Command::Retry, cx))
+        })
+        .when(allows(Command::StartNow), |root| {
+            root.on_action(runs::<StartSelectedNow>(Command::StartNow, cx))
         })
         .when(allows(Command::CopyDetails), |root| {
             root.on_action(runs::<CopyDetails>(Command::CopyDetails, cx))

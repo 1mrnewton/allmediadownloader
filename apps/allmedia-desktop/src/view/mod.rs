@@ -2,7 +2,8 @@
 //! field, and the download list.
 
 use std::{
-    collections::VecDeque,
+    cell::Cell,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -25,8 +26,9 @@ use crate::{
     format::Day,
     input::{Submit, TextInput},
     instance::add_each,
-    paths,
+    paths::{self, SaveFolder},
     refused::Refused,
+    settings::{PickPath, system_picker},
     theme::{
         self, FeaturesExt, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD, MS_SPEED_SAMPLE, SIDEBAR_W,
         SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
@@ -57,6 +59,11 @@ mod toolbar;
 mod words;
 
 use keys::TabPlace;
+pub(crate) use keys::{
+    CloseWindow, HideApp, HideOtherApps, MinimiseWindow, OpenSettings, ShowWindow,
+    ToggleFullScreen, ZoomWindow,
+};
+pub(crate) use messages::can_write;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
 pub(crate) use words::error_text;
 
@@ -66,9 +73,19 @@ pub(crate) struct MainView {
     /// The interface font's family: the bundled one, or the system's if it
     /// could not be registered.
     font: SharedString,
-    /// Where files are saved, and how that is shown.
+    settings: Arc<Settings>,
+    /// What says beside the settings where files are saved.
+    downloads: SaveFolder,
+    /// Where they are saved now, and how that is shown.
     folder: PathBuf,
     folder_name: String,
+    /// Whether the last look for ffmpeg found one. It is only known once it
+    /// has been asked for.
+    has_ffmpeg: bool,
+    /// Asks the user for a folder.
+    pick_path: PickPath,
+    /// The picker that the banner about the folder has opened.
+    picking: Option<Task<()>>,
     input: Entity<TextInput>,
     /// What the core refused of what was in the field, which is marked for as
     /// long as it holds exactly this.
@@ -133,6 +150,16 @@ struct NotALink {
     why: SharedString,
 }
 
+/// A download that could not write to its folder.
+#[derive(Clone)]
+struct Stuck {
+    own: PathBuf,
+    /// Where it would go if it were added now.
+    wanted: PathBuf,
+    /// It has begun there, and can go to no other.
+    is_kept: bool,
+}
+
 /// The dialog about a crash, and what waits until it is closed.
 struct Crashed {
     dialog: Entity<CrashDialog>,
@@ -145,7 +172,7 @@ impl MainView {
     pub(crate) fn new(
         core: CoreHandle,
         font: &'static str,
-        folder: PathBuf,
+        downloads: SaveFolder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -213,12 +240,19 @@ impl MainView {
 
         let (stage, scroll) = (Stage::default(), UniformListScrollHandle::new());
         let main = cx.entity();
+        let settings = Arc::<Settings>::default();
+        let folder = downloads.folder(&settings).to_owned();
         let mut view = Self {
             core,
             window: window.window_handle(),
             font: font.into(),
+            settings,
             folder_name: paths::shown(&folder),
+            downloads,
             folder,
+            pick_path: system_picker(),
+            picking: None,
+            has_ffmpeg: false,
             input,
             not_a_link: None,
             adding: None,
@@ -300,6 +334,7 @@ impl MainView {
             Ok((jobs, settings)) => {
                 self.list.reset(jobs);
                 self.list.set_settings(&settings);
+                self.follow_settings(settings, cx);
             }
             // Said in the list's own place, for as long as it is so.
             Err(e) => {
@@ -310,6 +345,10 @@ impl MainView {
         self.selection.follow(&before, &self.order());
         let list = &self.list;
         self.selection.keep(|id| list.position(id).is_some());
+        if self.list.need_ffmpeg() > 0 {
+            // They failed in another run, and it may have come since.
+            self.look_for_ffmpeg(cx);
+        }
         self.note_all_stages(cx);
         cx.notify();
     }
@@ -319,6 +358,9 @@ impl MainView {
         // to the log. The core's own line there has no name to look for.
         if let Some((name, reason)) = self.list.newly_failed(&event) {
             info!(%name, "couldn't finish: {reason}");
+        }
+        if let CoreEvent::Settings(settings) = &event {
+            self.follow_settings(settings.clone(), cx);
         }
         let removed = match event {
             CoreEvent::Removed(id) => Some(id),
@@ -372,6 +414,24 @@ impl MainView {
         }
         if let Some(id) = about {
             self.note_stage(id, cx);
+        }
+    }
+
+    /// What the window itself has of the settings. The list has its own.
+    fn follow_settings(&mut self, now: Arc<Settings>, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.settings, now);
+        if before.default_quality != self.settings.default_quality {
+            // They offer what the default was then.
+            self.choosing.forget_found();
+        }
+        let folder = self.downloads.folder(&self.settings);
+        if self.folder != folder {
+            self.folder = folder.to_owned();
+            self.folder_name = paths::shown(&self.folder);
+            if self.folder_watch.is_some() {
+                self.watch_folder(cx);
+            }
+            cx.notify();
         }
     }
 
@@ -521,9 +581,59 @@ impl MainView {
         if ids.is_empty() {
             return;
         }
-        self.run(cx, async move |core| {
-            each(ids, "resumed", async |id| core.resume(id).await).await
-        });
+        // One whose folder can't be written to goes to where files like it are
+        // saved by now, or it would fail as before.
+        let stuck: HashMap<JobId, Stuck> = ids
+            .iter()
+            .filter_map(|id| Some((*id, self.stuck(*id)?)))
+            .collect();
+        let (core, background) = (self.core.clone(), cx.background_executor().clone());
+        cx.spawn(async move |this, cx| {
+            let staying = Cell::new(0);
+            let resume = async |id| {
+                if let Some(stuck) = stuck.get(&id).cloned() {
+                    let can = background.spawn(async move { can_write(&stuck.own) });
+                    match (can.await, stuck.is_kept) {
+                        (true, _) => {}
+                        (false, false) => core.set_folder(id, stuck.wanted).await?,
+                        // It is tried where it is, and its row says how it went.
+                        (false, true) => staying.update(|count| count + 1),
+                    }
+                }
+                core.resume(id).await
+            };
+            let resumed = each(ids, "resumed", resume).await;
+            let _ = this.update(cx, |this, cx| {
+                if let count @ 1.. = staying.get() {
+                    this.complain(words::stay_in_folder(count), cx);
+                }
+                if let Err(e) = resumed {
+                    this.show_error(&e, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What there is to know before this download is tried again, if it could
+    /// not write to its folder and files like it are saved in another one now.
+    fn stuck(&self, id: JobId) -> Option<Stuck> {
+        let details = &self.list.get(id)?.job.details;
+        if !failures::is_about_folder(details.failure, &details.facts) {
+            return None;
+        }
+        let mut categories = self.settings.categories.iter();
+        let category = categories.find(|one| Some(&one.name) == details.category.as_ref());
+        let wanted = match category {
+            Some(category) => category.folder(&self.folder),
+            None => self.folder.clone(),
+        };
+        let own = details.folder.clone().filter(|own| *own != wanted)?;
+        Some(Stuck {
+            own,
+            wanted,
+            is_kept: details.keeps_folder,
+        })
     }
 
     /// Pauses all while anything can be paused, else resumes all.

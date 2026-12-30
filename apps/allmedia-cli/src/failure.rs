@@ -121,8 +121,8 @@ pub(crate) fn explain(
     if kind == Some(FailureKind::Disk) && had_data && !folder.is_dir() {
         let next = match left {
             Left::Away => away(job, unsaved),
-            // It went away in the middle of the download. The core doesn't
-            // trust the partial file after that, should it come back.
+            // Nothing that was downloaded could be used again, wherever the
+            // folder is: a server without ranges, say.
             _ => "What was downloaded went with it, so the same command starts over. \
                   If the folder is on a disk that is not connected, connect that first."
                 .into(),

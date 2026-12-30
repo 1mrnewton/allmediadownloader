@@ -33,6 +33,14 @@ struct Seen {
     fresh_until: Instant,
 }
 
+/// The answer of a look at a link.
+pub(crate) struct Found<T> {
+    pub(crate) what: T,
+    /// A server was asked for it now. `false` for what was here already,
+    /// which says nothing about the network.
+    pub(crate) was_asked: bool,
+}
+
 /// What there is to choose from.
 #[derive(Clone)]
 pub(crate) enum Offering {
@@ -89,9 +97,11 @@ impl Offer {
         engine: &Engine,
         link: SourceRequest,
         selector: &Selector,
-    ) -> Result<Inspection, Failure> {
+    ) -> Result<Found<Inspection>, Failure> {
         let mut seen = self.0.lock().await;
-        Ok(match refreshed(&mut seen, media, engine, &link).await? {
+        let seen = refreshed(&mut seen, media, engine, &link).await?;
+        let was_asked = seen.was_asked;
+        let what = match seen.what {
             Offering::Media { info, playlists } => {
                 let pick = media.pick(info, playlists, &link, selector).await;
                 let info = Box::new(MediaInfo::clone(info));
@@ -99,7 +109,8 @@ impl Offer {
             }
             Offering::List(list) => Inspection::Playlist(Playlist::clone(list)),
             Offering::File(file) => Inspection::clone(file),
-        })
+        };
+        Ok(Found { what, was_asked })
     }
 
     /// The same with a word about each of `selectors` and every format. What
@@ -110,9 +121,11 @@ impl Offer {
         engine: &Engine,
         link: SourceRequest,
         selectors: &[Selector],
-    ) -> Result<Offers, Failure> {
+    ) -> Result<Found<Offers>, Failure> {
         let mut seen = self.0.lock().await;
-        Ok(match refreshed(&mut seen, media, engine, &link).await? {
+        let seen = refreshed(&mut seen, media, engine, &link).await?;
+        let was_asked = seen.was_asked;
+        let what = match seen.what {
             Offering::Media { info, playlists } => {
                 let (qualities, formats) = media.offers(info, playlists, &link, selectors).await;
                 Offers::Media {
@@ -123,7 +136,8 @@ impl Offer {
             }
             Offering::List(list) => Offers::Playlist(Playlist::clone(list)),
             Offering::File(_) => Offers::File,
-        })
+        };
+        Ok(Found { what, was_asked })
     }
 
     /// Whether these share what they hold.
@@ -140,8 +154,10 @@ async fn refreshed<'a>(
     media: &Media,
     engine: &Engine,
     link: &SourceRequest,
-) -> Result<&'a mut Offering, Failure> {
-    let fresh = match seen.take_if(|seen| Instant::now() < seen.fresh_until) {
+) -> Result<Found<&'a mut Offering>, Failure> {
+    let fresh = seen.take_if(|seen| Instant::now() < seen.fresh_until);
+    let was_asked = fresh.is_none();
+    let fresh = match fresh {
         Some(fresh) => fresh,
         None => Seen::now(look(media, engine, link).await?),
     };
@@ -149,7 +165,7 @@ async fn refreshed<'a>(
     if let Offering::Media { playlists, .. } = what {
         playlists.reach_again();
     }
-    Ok(what)
+    Ok(Found { what, was_asked })
 }
 
 /// Fails with what a run of the job would fail with that finds nothing to ask
@@ -179,6 +195,7 @@ mod tests {
         BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Registry,
         types::{Format, FormatKind, Headers, Protocol},
     };
+    use allmedia_media_ffmpeg::Discovery;
     use allmedia_net::{Net, NetConfig, Url};
 
     use super::*;
@@ -251,26 +268,30 @@ mod tests {
         let mut registry = Registry::new();
         registry.add(site.clone());
         let engine = Engine::new(net.clone());
-        let tools = Tools::new(engine.clone(), net.clone(), None, None);
+        let tools = Tools::new(engine.clone(), net.clone(), None, Discovery::new(), None);
         let sites = Sites::fixed(ExtractCx::new(net), registry);
         let media = Media::new(sites, Selector::parse("b").unwrap(), tools);
         let url = Url::parse("https://site.example/watch/1").unwrap();
         let selector = Selector::parse("b").unwrap();
+        // The title, and whether the site was asked for it.
         let title = async |offer: &Offer| {
             let link = SourceRequest::new(url.clone());
-            match offer.inspect(&media, &engine, link, &selector).await {
-                Ok(Inspection::Media { info, .. }) => info.title,
+            let found = offer.inspect(&media, &engine, link, &selector).await;
+            let Found { what, was_asked } = found.unwrap();
+            match what {
+                Inspection::Media { info, .. } => (info.title, was_asked),
                 other => panic!("{other:?}"),
             }
         };
+        let visit = |n: usize, was_asked: bool| (format!("visit {n}"), was_asked);
 
         let offer = Offer::media(info(&url, 0));
-        assert_eq!(title(&offer).await, "visit 0", "from memory");
+        assert_eq!(title(&offer).await, visit(0, false), "from memory");
         offer.0.lock().await.as_mut().unwrap().fresh_until = Instant::now();
         // Two ask at once: the site is asked once.
-        let (a, b) = tokio::join!(title(&offer), title(&offer));
-        assert_eq!((a.as_str(), b.as_str()), ("visit 1", "visit 1"));
-        assert_eq!(title(&offer).await, "visit 1", "kept for the next");
+        let both = tokio::join!(title(&offer), title(&offer));
+        assert_eq!(both, (visit(1, true), visit(1, false)));
+        assert_eq!(title(&offer).await, visit(1, false), "kept for the next");
         let Some(Offering::Media { info: seen, .. }) = offer.last_seen() else {
             panic!("nothing seen");
         };
@@ -279,6 +300,6 @@ mod tests {
         // After a restart there is nothing in memory.
         let offer = Offer::default();
         assert!(offer.last_seen().is_none());
-        assert_eq!(title(&offer).await, "visit 2");
+        assert_eq!(title(&offer).await, visit(2, true));
     }
 }

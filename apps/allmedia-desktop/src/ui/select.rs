@@ -59,6 +59,20 @@ impl Select {
         self.chosen
     }
 
+    /// Shows these options and this value, whatever was chosen. Nothing is
+    /// emitted.
+    pub(crate) fn show(
+        &mut self,
+        options: Vec<SharedString>,
+        chosen: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if (&self.options, self.chosen) != (&options, chosen) {
+            (self.options, self.chosen) = (options, chosen);
+            cx.notify();
+        }
+    }
+
     #[allow(dead_code)] // No window has one that can't be used yet.
     pub(crate) fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         self.disabled = disabled;

@@ -285,6 +285,7 @@ impl World {
         assembly.options.files.write_buffer = 32 * 1024;
         assembly.options.files.max_retries = 1;
         assembly.options.files.retry_delay = Duration::from_millis(20);
+        assembly.options.files.sync_every = Duration::from_millis(10);
         assembly.options.streams.parallel = 2;
         assembly.options.streams.piece_retries = 1;
         assembly.options.streams.retry_delay = Duration::from_millis(20);
@@ -507,12 +508,15 @@ pub async fn until_record(control: &AssemblyControl, wanted: impl Fn(&ResumeReco
     until(control, |_| wanted(&control.resume_record())).await;
 }
 
-/// Waits until a part of the video file is there, and has the server send
-/// no more of it: it stays incomplete, however slow the machine is.
+/// Has the server send some of the video file and no more, so that it stays
+/// incomplete however slow the machine is, and waits until that is there.
 pub async fn hold_video(world: &World, control: &AssemblyControl, part: usize) {
-    until_record(control, |record| file_bytes(record, part) > 0).await;
+    // More than the answer to the question what the file is.
+    let is_sent = || world.server.state.bytes_served_on("/file.bin") > 1;
+    until(control, |_| is_sent()).await;
     let forever = Duration::from_secs(3600);
     world.server.set_chunk_delay("/file.bin", forever);
+    until_record(control, |record| file_bytes(record, part) > 0).await;
 }
 
 /// Waits until the media backend hangs in the finish.

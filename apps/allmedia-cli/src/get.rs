@@ -99,6 +99,12 @@ impl Command {
         config.format = Some(self.format().to_owned());
         config.max_active = Some(1);
         config.speed_limit = Some(self.limit());
+        // Nobody sees one here.
+        config.pictures = false;
+        // A command that can't do its work says so and ends.
+        config.wait_for_network = false;
+        // The command says where the file goes, and when.
+        config.timetable = false;
         // Saved work waits for `resume`, so the saved progress is read before
         // anything runs.
         config.resume_on_start = false;
