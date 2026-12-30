@@ -170,12 +170,21 @@ pub struct FailureFacts {
     /// to keep a [`Failure`] small, and with it every `Result` around it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreached: Option<Box<Unreached>>,
-    /// Cookies that the user had handed over were sent, and still the answer
-    /// was that signing in is needed ([`FailureKind::SignInNeeded`], or the
-    /// status 401 or 403). That login no longer works, or its user can't see
-    /// this either.
+    /// The server that said that signing in is needed
+    /// ([`FailureKind::SignInNeeded`], or the status 401 or 403) had been sent
+    /// cookies that the user had handed over. That login no longer works, or
+    /// its user can't see this either.
+    ///
+    /// `false` if only other servers got some, such as that of the page whose
+    /// file was refused, or one that has sent the request on to this one. Also
+    /// if that was a site's own way to a sign-in page on another server.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cookies_sent: bool,
+    /// The server that wants a login, or that refused with 401 or 403, until
+    /// it is clear what that means for `cookies_sent`: `Sent::note` takes it.
+    /// As [`server_of`] names it.
+    #[serde(skip)]
+    pub(crate) refused_by: Option<Box<str>>,
 }
 
 /// A server that could not be reached: its name was not found, or no
@@ -557,10 +566,18 @@ fn net_kind(e: &NetError) -> FailureKind {
     }
 }
 
+/// The scheme, host and port of a link.
+pub(crate) fn server_of(url: &Url) -> Box<str> {
+    url.origin().ascii_serialization().into()
+}
+
 fn net_facts(e: &NetError) -> FailureFacts {
+    let status = e.status().map(|status| status.as_u16());
+    let refused = e.url().filter(|_| matches!(status, Some(401 | 403)));
     FailureFacts {
-        status: e.status().map(|status| status.as_u16()),
+        status,
         unreached: Unreached::of(e).map(Box::new),
+        refused_by: refused.map(server_of),
         ..FailureFacts::default()
     }
 }
@@ -647,17 +664,12 @@ impl From<EngineError> for Failure {
 /// looked at, and answered. A link that is refused right after that was good
 /// for one request, as some download pages make them, and the look used it.
 pub(crate) fn after_a_look(e: EngineError) -> Failure {
-    let status = match &e {
-        EngineError::Net(e) => e.status(),
-        _ => None,
-    };
-    if matches!(status, Some(StatusCode::FORBIDDEN | StatusCode::GONE)) {
+    if let EngineError::Net(e) = &e
+        && matches!(e.status(), Some(StatusCode::FORBIDDEN | StatusCode::GONE))
+    {
         let words = "this link seems to work only once, and checking it used it up; \
                      get a fresh link where this one came from";
-        return Failure::new(FailureKind::LinkExpired, words).with(FailureFacts {
-            status: status.map(|status| status.as_u16()),
-            ..FailureFacts::default()
-        });
+        return Failure::new(FailureKind::LinkExpired, words).with(net_facts(e));
     }
     e.into()
 }
@@ -1062,7 +1074,13 @@ mod tests {
             with_status(404)
         );
         assert_eq!(facts(status(429).into()), with_status(429));
-        assert_eq!(facts(after_a_look(status(403).into())), with_status(403));
+        let refused = |code| FailureFacts {
+            refused_by: Some(server_of(&url())),
+            ..with_status(code)
+        };
+        assert_eq!(facts(status(401).into()), refused(401));
+        assert_eq!(facts(after_a_look(status(403).into())), refused(403));
+        assert_eq!(facts(after_a_look(status(410).into())), with_status(410));
         assert_eq!(
             facts(ExtractError::Net(status(500)).into()),
             with_status(500)

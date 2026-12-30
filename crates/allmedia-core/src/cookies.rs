@@ -32,7 +32,7 @@ use tokio::sync::oneshot;
 use tracing::info;
 
 pub(crate) use keep::Cookies;
-pub(crate) use send::Sent;
+pub(crate) use send::{Asked, Sent};
 
 use crate::{CoreError, CoreHandle, live::unix_ms};
 

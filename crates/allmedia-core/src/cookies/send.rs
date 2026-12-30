@@ -6,27 +6,26 @@
 //! engine, or what fetches the pieces of a stream.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 
 use allmedia_cookies::{Cookie, CookieJar};
 use allmedia_engine::SourceRequest;
+use allmedia_extract::ExtractError;
 use allmedia_net::{
     HopHeaders,
     header::{COOKIE, HeaderMap, HeaderValue},
 };
 
 use super::Cookies;
-use crate::{Failure, FailureKind};
+use crate::{Failure, FailureKind, failure::server_of};
 
-/// Whether any cookies of the jar were sent in one run of a job, or one look at
-/// a link. Clones are the same.
+/// The servers that got cookies of the jar in one run of a job, or in one look
+/// at a link. Clones are the same.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Sent(Arc<AtomicBool>);
+pub(crate) struct Sent(Arc<Mutex<HashSet<Box<str>>>>);
 
 impl Cookies {
     /// `link` with the cookies there are now, for every request of the work
@@ -53,11 +52,47 @@ impl Cookies {
             let Some(value) = header(&jar, url, headers) else {
                 return HeaderMap::new();
             };
-            noted.0.store(true, Ordering::Relaxed);
+            lock(&noted.0).insert(server_of(url));
             HeaderMap::from_iter([(COOKIE, value)])
         });
         (link.each_hop(hop), sent)
     }
+}
+
+/// The server that a look at a page asked last, once it has asked one. That a
+/// login is needed, an extractor says without a word about who wants it: it
+/// is what it has read last.
+#[derive(Debug, Default)]
+pub(crate) struct Asked(Arc<Mutex<Option<Box<str>>>>);
+
+impl Asked {
+    /// `link` for a look that is watched. Not if no cookies go with it: then
+    /// there is nothing to tell, and its requests are left alone.
+    pub(crate) fn by(&self, link: &SourceRequest) -> SourceRequest {
+        let mut link = link.clone();
+        if !link.each_hop.is_none() {
+            let last = self.0.clone();
+            link.each_hop = link.each_hop.then(&HopHeaders::new(move |url, _| {
+                *lock(&last) = Some(server_of(url));
+                HeaderMap::new()
+            }));
+        }
+        link
+    }
+
+    /// The failure of that look.
+    pub(crate) fn failed(self, error: ExtractError) -> Failure {
+        let mut failure = Failure::from(error);
+        if failure.kind == FailureKind::SignInNeeded {
+            failure.facts.refused_by = lock(&self.0).take();
+        }
+        failure
+    }
+}
+
+/// Nothing that runs under these locks can leave a half behind.
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The `Cookie` header for `url`, with those cookies that are in `headers`
@@ -89,13 +124,13 @@ fn header(jar: &CookieJar, url: &allmedia_net::Url, headers: &HeaderMap) -> Opti
 }
 
 impl Sent {
-    /// Adds to a failure that asks for a login that saved cookies were sent:
-    /// they are of no use any more, or their user may not see this either.
+    /// Adds to a failure that asks for a login whether the server that asks
+    /// had got saved cookies. Then they are of no use any more, or their user
+    /// may not see this either. Those that another server got say nothing
+    /// about that.
     pub(crate) fn note(&self, failure: &mut Failure) {
-        let asks = failure.kind == FailureKind::SignInNeeded
-            || matches!(failure.facts.status, Some(401 | 403));
-        if asks {
-            failure.facts.cookies_sent = self.0.load(Ordering::Relaxed);
+        if let Some(server) = failure.facts.refused_by.take() {
+            failure.facts.cookies_sent = lock(&self.0).contains(&server);
         }
     }
 
@@ -171,9 +206,9 @@ mod tests {
             assert!(!shown.contains("saved"), "{shown}");
         }
         assert_eq!(sent(&link, "https://elsewhere.example/", &["a=1"]), ["a=1"]);
-        assert!(!noted.0.load(Ordering::Relaxed));
+        assert!(lock(&noted.0).is_empty());
         assert_eq!(sent(&link, to, &[]), ["sid=saved; lang=en"]);
-        assert!(noted.0.load(Ordering::Relaxed));
+        assert!(lock(&noted.0).contains("https://example.com"));
         assert_eq!(
             sent(&link, to, &["sid=fresh; a=1"]),
             ["sid=fresh; a=1; lang=en"]

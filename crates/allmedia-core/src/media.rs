@@ -17,6 +17,7 @@ use allmedia_stream::{
 
 use crate::{
     CoreError, Failure, FailureKind, FormatPick, caught,
+    cookies::Asked,
     failure::after_a_look,
     list::{Item, item_gone, not_expanded},
     live::Sites,
@@ -249,8 +250,14 @@ impl Media {
         self
     }
 
-    async fn extract(&self, link: &SourceRequest) -> Result<Extraction, ExtractError> {
-        let mut found = self.sites.extract(link).await;
+    /// What is behind `link`. `asked` gets to know who was asked for that, and
+    /// makes the failure of an error.
+    async fn extract(
+        &self,
+        link: &SourceRequest,
+        asked: &Asked,
+    ) -> Result<Extraction, ExtractError> {
+        let mut found = self.sites.extract(&asked.by(link)).await;
         if let (Some(caught), Ok(found)) = (&self.caught, &mut found) {
             caught.name(found);
         }
@@ -303,7 +310,8 @@ impl Media {
     /// can be made a file. Without that the answer is the hopeful one: for a
     /// look that only asks what there is, or where the links are now.
     pub(crate) async fn resolve(&self, link: &SourceRequest, plan: &Plan, read: bool) -> Looked {
-        let looked = match self.extract(link).await {
+        let asked = Asked::default();
+        let looked = match self.extract(link, &asked).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
                     // A post can lose items until a single one is left.
@@ -344,7 +352,7 @@ impl Media {
                 let refused = matches!(e.reason(), ExtractError::Net(e) if e.is_link_expired());
                 return Looked {
                     refused,
-                    ..Failure::from(e).into()
+                    ..asked.failed(e).into()
                 };
             }
         };
@@ -500,7 +508,8 @@ impl Media {
 
     /// The same without a word about the formats of a media.
     pub(crate) async fn look(&self, engine: &Engine, link: SourceRequest) -> Result<Look, Failure> {
-        let found = match (self.extract(&link).await, &self.caught) {
+        let asked = Asked::default();
+        let found = match (self.extract(&link, &asked).await, &self.caught) {
             (Ok(found), Some(caught)) => Ok(caught.item_of(found)?),
             (found, _) => found,
         };
@@ -519,7 +528,7 @@ impl Media {
                     url: probe.url,
                 })
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(asked.failed(e)),
         };
         found.map(Look::Other)
     }

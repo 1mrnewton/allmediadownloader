@@ -99,7 +99,9 @@ opens no browser's own store. What a cookie is, and which link it is for, is in
   where both have a cookie of the same name.
 - **A change counts for what begins afterwards.** A download that failed with
   `FailureKind::SignInNeeded` can be resumed after an import. If it fails for
-  that again, `FailureFacts::cookies_sent` says that a saved login was tried.
+  that again, `FailureFacts::cookies_sent` says that the server that refused had
+  got a saved login. What another server got does not count: a page can be fine
+  and the host of its file say no.
 - **One file**, `cookies.json` beside the database, which only the user can
   read. It is not encrypted. It is written whole or not at all. A damaged one,
   or one from a newer version, becomes `cookies.json.aside` with a line in the

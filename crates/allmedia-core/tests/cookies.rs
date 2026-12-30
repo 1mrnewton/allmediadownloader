@@ -247,6 +247,68 @@ async fn after_an_import_a_retry_gets_past_the_login() {
     log_hides();
 }
 
+/// The site whose cookies are saved is fine, and another one refuses, which has
+/// got none: that says nothing about the saved login.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_got_no_cookies_says_nothing_about_them() {
+    LazyLock::force(&LOG);
+    let own = serve(ServerConfig::new(1000)).await;
+    let other = MembersOnly::start(Some(format!("sid=right-{SECRET}"))).await;
+    let base = other.base.replace("127.0.0.1", "localhost");
+    for path in ["/watch/moved", "/moved.bin"] {
+        own.redirect(path, &format!("{base}{path}"));
+    }
+    let media = format!("{base}/clip.mp4");
+    own.add_body("/watch/fine", media.into(), "\"page\"");
+
+    let dir = temp_dir("cookies-elsewhere");
+    let mut cfg = with_database(&dir);
+    cfg.extractors = members();
+    let core = Core::spawn(cfg).await.unwrap();
+    let file = cookies_txt(&dir, "c.txt", &[("127.0.0.1", "sid", "saved")]);
+    import(&core, &file, "127.0.0.1").await;
+    for (path, kind, status) in [
+        ("/watch/moved", FailureKind::SignInNeeded, None),
+        ("/moved.bin", FailureKind::Server, Some(403)),
+        ("/watch/fine", FailureKind::Server, Some(403)),
+    ] {
+        let link = AddRequest::new(own.url_for(path));
+        let id = core.add(link).await.unwrap();
+        expect_failure(&core, id, kind).await;
+        let facts = job(&core, id).await.details.facts;
+        assert_eq!(
+            (facts.status, facts.cookies_sent),
+            (status, false),
+            "{path}"
+        );
+        for request in own.state.requests_to(path) {
+            let saved = format!("sid=saved-{SECRET}");
+            assert_eq!(request.header("cookie"), Some(&*saved), "{path}");
+        }
+    }
+    let CoreError::Failed(failure) =
+        (core.inspect(own.url_for("/watch/moved").as_str()).await).unwrap_err()
+    else {
+        panic!("another error");
+    };
+    assert_eq!(failure.kind, FailureKind::SignInNeeded);
+    assert!(!failure.facts.cookies_sent);
+    let asked = other.requests();
+    assert!(asked.len() >= 4, "{asked:?}");
+    assert!(asked.iter().all(|request| !request.contains("cookie")));
+
+    // The same refusal of a file by the site they are of.
+    let id = core
+        .add(AddRequest::new(format!("{}/file.bin", other.base)))
+        .await
+        .unwrap();
+    expect_failure(&core, id, FailureKind::Server).await;
+    let facts = job(&core, id).await.details.facts;
+    assert_eq!((facts.status, facts.cookies_sent), (Some(403), true));
+    core.shutdown().await.unwrap();
+    log_hides();
+}
+
 /// What the extension sends goes the same way.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_extension_can_hand_them_over() {

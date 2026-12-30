@@ -443,7 +443,8 @@ impl JobTask {
         }
     }
 
-    fn choice_gone(&self, failure: Failure) {
+    fn choice_gone(&self, mut failure: Failure) {
+        self.sent.note(&mut failure);
         let _ = self.itx.send(Internal::ChoiceGone {
             id: self.id,
             generation: self.generation,
