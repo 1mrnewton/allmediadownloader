@@ -319,8 +319,8 @@ user, when the settings of the app tell it to ("Set up…") or by hand:
 
 **An AppImage** lies in another folder each time it runs, and a manifest needs
 a path that stays. The same goes for the folder of the extension, so "Set up…"
-says that it can't be done from there. By hand it can: a link to the AppImage with the name of the host is the
-host:
+says that it can't be done from there. For the host there is a way by hand: a
+link to the AppImage with its name is the host:
 
 ```sh
 ln -s ~/Apps/AllMediaDownloader-….AppImage ~/.local/bin/allmedia-native-host

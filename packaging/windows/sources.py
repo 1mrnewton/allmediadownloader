@@ -14,11 +14,15 @@ Needs Python 3.9, nothing else.
 import os
 import re
 import sys
+from collections import defaultdict
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.append(os.path.dirname(HERE))
+sys.dont_write_bytecode = True
+import extension  # noqa: E402
 
 
 class Problem(Exception):
@@ -73,6 +77,26 @@ def facts():
     }
 
 
+def shown_files():
+    """What extension.wxs has to say of the files that extension.py makes, by
+    the component of their folder: ChromiumLib has those in chromium/lib."""
+    lines = defaultdict(list)
+    for name in sorted(extension.files()):
+        folders = name.split("/")[:-1]
+        lines["".join(folder.capitalize() for folder in folders)].append(
+            '<File Id="%s" Source="browser-extension\\%s" />'
+            % (re.sub(r"[^\w.]", "_", name.replace("/", ".")), name.replace("/", "\\"))
+        )
+    text = read(HERE, "extension.wxs")
+    for component in lines:
+        if "$(%s)" % component not in text:
+            raise Problem(
+                "the extension has files for %s, and extension.wxs has no such component"
+                % component
+            )
+    return {name: "\n        ".join(files) for name, files in lines.items()}
+
+
 def filled(text, facts):
     """`text` with a fact in the place of each $(name)."""
 
@@ -95,7 +119,8 @@ def sources(opens):
         )
     version, known = facts()
     known = {name: escape(value, {'"': "&quot;"}) for name, value in known.items()}
-    names = {"allmedia.wxs": "allmedia.wxs"}
+    known.update(shown_files())
+    names = {name: name for name in ("allmedia.wxs", "extension.wxs")}
     groups = []
     if opens:
         names["capabilities.wxs"] = "capabilities.wxs"
