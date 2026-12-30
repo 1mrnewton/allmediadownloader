@@ -253,6 +253,11 @@ start, removes the rest: a copy that was not finished, an image that is still
 attached, and the version before. That one stays until then, as
 `.<name>.update-old` beside the app. Nothing brings it back by itself.
 
+An app can have folders that may not be changed, and nothing can be deleted out
+of those. So the rest gets its user's rights to its own folders first. If it
+still can't be deleted, `clean_after` says so each time, and the next install
+goes on beside it, with `-2` at the end of the name.
+
 One exception: a disk that can't exchange two names. APFS can, HFS+ and network
 drives may not. There it takes two renames. If the second fails, the first is
 undone. If the process ends just between them, or if the first can't be undone

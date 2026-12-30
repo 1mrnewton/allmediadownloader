@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::{InstallError, place};
+use crate::Error;
 
 /// With their full paths, so that `$PATH` has no say. No shell sees any of
 /// this: what is handed over is a list of arguments, whatever is in them.
@@ -51,6 +52,11 @@ pub(crate) trait Tools: fmt::Debug + Send + Sync {
     /// Gives each of two files or folders the name of the other, in one step.
     fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
         place::exchange(one, other)
+    }
+
+    /// Deletes a file or a folder that an install left over, if it is there.
+    fn remove(&self, path: &Path) -> Result<(), Error> {
+        place::remove(path)
     }
 
     /// A step is done. A test can end the process here.

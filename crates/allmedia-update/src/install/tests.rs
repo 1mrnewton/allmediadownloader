@@ -38,6 +38,8 @@ struct StandIn {
     bad_copy: bool,
     /// The first try to detach fails.
     in_use: AtomicBool,
+    /// What can't be deleted.
+    stuck: Option<PathBuf>,
     /// What happens at a step, besides.
     at: Option<At>,
     log: Mutex<Vec<Vec<OsString>>>,
@@ -144,6 +146,13 @@ impl Tools for StandIn {
         match self.old_disk {
             true => Err(io::ErrorKind::Unsupported.into()),
             false => place::exchange(one, other),
+        }
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), Error> {
+        match self.stuck.as_deref() == Some(path) {
+            true => Err(failed(path)(io::ErrorKind::PermissionDenied.into())),
+            false => place::remove(path),
         }
     }
 
@@ -314,7 +323,7 @@ impl Mac {
 
 impl Drop for Mac {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = place::remove(&self.0);
     }
 }
 
@@ -622,6 +631,85 @@ fn an_app_that_can_not_be_swapped_is_put_back() {
         "{error:?}"
     );
     mac.is_untouched();
+}
+
+/// An app with folders that may not be changed, and a link out of it.
+#[test]
+fn a_version_before_that_may_not_be_changed_is_deleted() {
+    for old_disk in [false, true] {
+        let mac = Mac::new(&format!("read-only-{old_disk}"));
+        let outside = mac.0.join("outside");
+        let deep = mac.app().join("Contents/Resources/deep");
+        for folder in [&outside, &deep] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("file"), "text").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, deep.join("link")).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let allow =
+            |path: &Path, mode| fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        for folder in [&*deep, deep.parent().unwrap(), &mac.app(), &outside] {
+            allow(folder, 0o555);
+        }
+
+        let tools = StandIn {
+            old_disk,
+            ..mac.tools()
+        };
+        let (installed, tools) = mac.install(tools);
+        let _ = installed.unwrap();
+        assert!(content(&mac.app()) == content(&mac.theirs()));
+        let aside = format!(".{APP}.update-old");
+        assert_eq!(names(&mac.0.join("apps")), [aside.as_str(), APP]);
+
+        tidy(&*tools, &mac.updates(), Some(&mac.app())).unwrap();
+        assert_eq!(names(&mac.0.join("apps")), [APP]);
+        // Where the link led, nothing happened.
+        assert_eq!(
+            (mode(&outside), names(&outside)),
+            (0o555, vec!["file".to_owned()])
+        );
+        allow(&outside, 0o755);
+    }
+}
+
+#[test]
+fn what_can_not_be_deleted_is_in_nobodys_way() {
+    for old_disk in [false, true] {
+        for end in ["old", "new"] {
+            let mac = Mac::new(&format!("stuck-{end}-{old_disk}"));
+            let old = content(&mac.app());
+            let apps = mac.0.join("apps");
+            let stuck = format!(".{APP}.update-{end}");
+            make_app(&apps.join(&stuck), ID, "0.0.9", None);
+            // As `carry_out` finds the app.
+            let stuck_at = apps.canonicalize().unwrap().join(&stuck);
+            let tools = StandIn {
+                old_disk,
+                stuck: Some(stuck_at.clone()),
+                ..mac.tools()
+            };
+            let (installed, tools) = mac.install(tools);
+            let _ = installed.unwrap();
+            assert!(content(&mac.app()) == content(&mac.theirs()));
+            let aside = match end {
+                "old" => format!(".{APP}.update-old-2"),
+                _ => format!(".{APP}.update-old"),
+            };
+            assert!(content(&apps.join(&aside)) == old);
+
+            // The next start says what stays, and removes the rest.
+            let app = mac.app().canonicalize().unwrap();
+            let error = tidy(&*tools, &mac.updates(), Some(&app)).unwrap_err();
+            assert!(
+                matches!(&error, Error::Folder { path, .. } if *path == stuck_at),
+                "{error:?}"
+            );
+            assert_eq!(names(&apps), [&*stuck, APP]);
+            tidy(&Real, &mac.updates(), Some(&app)).unwrap();
+            assert_eq!(names(&apps), [APP]);
+        }
+    }
 }
 
 /// Neither the new one can be put in its place nor the old one back.

@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
 };
 
-use tracing::info;
+use tracing::{info, warn};
 
 pub use error::InstallError;
 pub use running::{AppImage, Running};
@@ -133,11 +133,11 @@ impl Install {
         }
         let program = match &self.place {
             Place::Bundle(app) => {
-                tidy(&*self.tools, folder.path(), Some(app))?;
+                self.make_room(folder.path(), app)?;
                 Some(self.replace_bundle(&file, folder.path(), app)?)
             }
             Place::AppImage(app) => {
-                tidy(&*self.tools, folder.path(), Some(app))?;
+                self.make_room(folder.path(), app)?;
                 self.replace_appimage(&file, app)?;
                 Some(app.clone())
             }
@@ -153,6 +153,17 @@ impl Install {
         })
     }
 
+    /// Removes what an install before this one left over. An image that is
+    /// still attached is in the way of the next one. What can't be deleted
+    /// beside `app` is not: the new one gets another name.
+    fn make_room(&self, folder: &Path, app: &Path) -> Result<(), Error> {
+        image::tidy(&*self.tools, folder)?;
+        if let Err(e) = place::tidy(&*self.tools, app) {
+            warn!(error = %e, "what an update left over can't be deleted");
+        }
+        Ok(())
+    }
+
     /// Returns the program of the new app.
     fn replace_bundle(
         &self,
@@ -164,7 +175,7 @@ impl Install {
         let ours = About::read(app)?;
         self.is_no_step_back(&ours)?;
         let team = bundle::team_of(tools, app)?;
-        let new = place::new_beside(app);
+        let new = place::new_beside(app)?;
         let work = || {
             let image = Image::attach(tools, file, folder)?;
             tools.reached(Step::Attached);
@@ -184,14 +195,14 @@ impl Install {
             // All this took some seconds, in which the user can have put
             // another app there.
             self.is_no_step_back(&About::read(app)?)?;
-            place::swap(tools, app)?;
+            place::swap(tools, app, &new)?;
             Ok(about.program(app))
         };
         work().inspect_err(|_| {
             // Without an app at its place, the copy is one of the two that are
             // left.
             if app.symlink_metadata().is_ok() {
-                let _ = place::remove(&new);
+                let _ = tools.remove(&new);
             }
         })
     }
@@ -237,7 +248,7 @@ impl Install {
 
     fn replace_appimage(&self, file: &Path, app: &Path) -> Result<(), InstallError> {
         let tools = &*self.tools;
-        let new = place::new_beside(app);
+        let new = place::new_beside(app)?;
         let copy = || -> io::Result<()> {
             let mut options = File::options();
             options.write(true).create_new(true);
@@ -259,7 +270,7 @@ impl Install {
             Ok(())
         };
         work().inspect_err(|_| {
-            let _ = place::remove(&new);
+            let _ = tools.remove(&new);
         })
     }
 
@@ -326,7 +337,7 @@ impl Updates {
 /// downloads and beside `app`. The caller holds the lock on the downloads.
 fn tidy(tools: &dyn Tools, folder: &Path, app: Option<&Path>) -> Result<(), Error> {
     image::tidy(tools, folder)?;
-    app.map_or(Ok(()), place::tidy)
+    app.map_or(Ok(()), |app| place::tidy(tools, app))
 }
 
 /// Gives `new` the rights that `old` has, and that of its user to run it.
