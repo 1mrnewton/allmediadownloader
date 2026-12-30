@@ -4,6 +4,7 @@
 use std::{
     any::Any,
     cell::{Cell, RefCell},
+    path::Path,
     rc::Rc,
 };
 
@@ -30,6 +31,8 @@ pub(super) struct StandIn {
     is_active: Cell<Option<bool>>,
     /// How many keep the computer awake now, and how many ever did.
     awake: Rc<Cell<[usize; 2]>>,
+    opened: RefCell<Vec<PathBuf>>,
+    revealed: RefCell<Vec<PathBuf>>,
 }
 
 struct Guard(Rc<Cell<[usize; 2]>>);
@@ -57,6 +60,14 @@ impl System for StandIn {
         Box::new(Guard(self.awake.clone()))
     }
 
+    fn open(&self, file: &Path, _: &mut App) {
+        self.opened.borrow_mut().push(file.to_owned());
+    }
+
+    fn reveal(&self, file: &Path, _: &mut App) {
+        self.revealed.borrow_mut().push(file.to_owned());
+    }
+
     fn is_active(&self) -> Option<bool> {
         self.is_active.get()
     }
@@ -71,6 +82,15 @@ impl StandIn {
     /// The notifications since the last time.
     pub(super) fn notes(&self) -> Vec<[String; 2]> {
         self.notes.take()
+    }
+
+    /// The files that were opened since the last time.
+    pub(super) fn opened(&self) -> Vec<PathBuf> {
+        self.opened.take()
+    }
+
+    pub(super) fn revealed(&self) -> Vec<PathBuf> {
+        self.revealed.take()
     }
 
     pub(super) fn titles(&self) -> Vec<String> {
@@ -103,7 +123,7 @@ impl Screen<'_> {
         self.cx.run_until_parked();
     }
 
-    fn job(&mut self, id: JobId) -> JobView {
+    pub(super) fn job(&mut self, id: JobId) -> JobView {
         self.read(|view| view.list.get(id).unwrap().job.clone())
     }
 
@@ -411,4 +431,83 @@ fn the_computer_may_sleep_when_the_app_has_quit(cx: &mut TestAppContext) {
     // What still comes from the core changes nothing.
     screen.becomes(id, JobState::Finalizing);
     assert_eq!(system.awake.get(), [0, 1]);
+}
+
+// ---- files --------------------------------------------------------------------
+
+impl Screen<'_> {
+    fn when_done(&mut self, then: WhenDone) {
+        let core = self.read(|view| view.core.clone());
+        wait_for(core.change_setting(Change::WhenDone(then)), PATIENCE)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Downloads all of these, one or many at a time, until each has its file.
+    fn finish_all(&mut self, paths: &[&str]) -> Vec<PathBuf> {
+        let core = self.read(|view| view.core.clone());
+        let ids = paths.iter().map(|path| {
+            self.server.add_file(path, 2000, "\"v1\"");
+            let link = self.server.url_for(path);
+            wait_for(core.add(AddRequest::new(link)), PATIENCE)
+                .unwrap()
+                .unwrap()
+        });
+        let ids: Vec<JobId> = ids.collect();
+        let is_done = |view: &MainView, id: JobId| {
+            let row = view.list.get(id);
+            row.is_some_and(|row| row.job.state == JobState::Completed)
+        };
+        self.until("the files", |view| ids.iter().all(|id| is_done(view, *id)));
+        self.a_while();
+        let file = |id: &JobId| self.job(*id).dest.unwrap();
+        ids.iter().map(file).collect()
+    }
+}
+
+#[gpui::test]
+fn a_finished_file_is_opened_or_shown_once(cx: &mut TestAppContext) {
+    let mut screen = open("notices-act", cx);
+    let system = screen.notice();
+    screen.finish_all(&["/nothing.pdf"]);
+    screen.passes(OVER);
+
+    screen.when_done(WhenDone::Show);
+    let shown = screen.finish_all(&["/shown.pdf"]);
+    screen.passes(OVER);
+    assert!(system.opened().is_empty());
+    assert_eq!(system.revealed(), shown);
+
+    screen.when_done(WhenDone::Open);
+    let opened = screen.finish_all(&["/opened.pdf"]);
+    // There is nothing to wait for.
+    assert_eq!(system.opened(), opened);
+    let program = screen.finish_all(&["/program.exe"]);
+    assert_eq!(system.revealed(), program);
+    screen.passes(HELD);
+    assert!(system.opened().is_empty() && system.revealed().is_empty());
+}
+
+#[gpui::test]
+fn many_finished_together_show_their_folder_once(cx: &mut TestAppContext) {
+    let mut screen = open("notices-many", cx);
+    let system = screen.notice();
+    screen.when_done(WhenDone::Open);
+    // This one goes on, so there may always be another.
+    let runs = screen.show("runs.bin", JobState::Downloading);
+    let files = screen.finish_all(&["/1.pdf", "/2.pdf", "/3.pdf", "/4.pdf"]);
+    assert!(system.revealed.borrow().is_empty());
+    screen.passes(OVER);
+    assert!(system.opened().is_empty());
+    let revealed = system.revealed();
+    assert!(
+        revealed.len() == 1 && files.contains(&revealed[0]),
+        "{revealed:?}"
+    );
+
+    // One that ends by itself is not kept waiting for the one that goes on.
+    let file = screen.finish_all(&["/5.pdf"]);
+    screen.passes(OVER);
+    assert_eq!(system.opened(), file);
+    screen.change(CoreEvent::Removed(runs));
 }

@@ -7,6 +7,7 @@ use allmedia_core::{
     GoesTo, Settings,
     settings::{
         AskQuality, Change, Field, Limit, OnClose, Quality, Slot, ThemeChoice as Theming, Time,
+        WhenDone,
     },
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
@@ -309,7 +310,12 @@ impl Pane {
             Row::Theme | Row::ReduceMotion | Row::OnClose | Row::Notify | Row::WatchClipboard => {
                 "nav General"
             }
-            Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
+            Row::SaveTo
+            | Row::DownloadsAtOnce
+            | Row::Connections
+            | Row::WhenDone
+            | Row::WhenAllDone
+            | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
             Row::Extension | Row::Cookies => "nav Browser",
@@ -716,8 +722,27 @@ impl Desk<'_> {
                     "The chosen file is not ffmpeg."
                 );
             }
+            Row::WhenDone => {
+                let system = self.screen.notice();
+                pane.keys("tab tab tab tab enter down enter");
+                self.until_set("to show it", |now| now.when_done == WhenDone::Show);
+                let id = self
+                    .screen
+                    .download("/shown.pdf", 2000, JobState::Completed);
+                self.screen.batch_ends();
+                assert_eq!(system.revealed(), [self.screen.job(id).dest.unwrap()]);
+                pane.keys("enter down enter");
+                self.until_set("to open it", |now| now.when_done == WhenDone::Open);
+                let id = self
+                    .screen
+                    .download("/opened.pdf", 2000, JobState::Completed);
+                self.screen.batch_ends();
+                assert_eq!(system.opened(), [self.screen.job(id).dest.unwrap()]);
+                assert!(system.revealed().is_empty());
+                self.remove_all();
+            }
             Row::ThenRun => {
-                pane.keys("tab tab tab tab");
+                pane.keys("tab tab tab tab tab");
                 let note = self.screen.folders.0.data.join("then");
                 let command = match cfg!(windows) {
                     true => format!("cmd /c echo> {}", note.display()),
@@ -826,7 +851,6 @@ impl Desk<'_> {
                 pane.keys("escape");
             }
             Row::Density
-            | Row::WhenDone
             | Row::WhenAllDone
             | Row::LimitUpload
             | Row::Subtitles
@@ -907,7 +931,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
             (Row::Theme, 6),
-            (Row::SaveTo, 5),
+            (Row::SaveTo, 6),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
             // One browser, and no cookies.
@@ -990,7 +1014,7 @@ fn a_refused_value_is_said_and_the_old_one_stays(cx: &mut TestAppContext) {
         ("'' all done", "Enter the program first."),
     ] {
         let mut pane = desk.open_at(Row::ThenRun);
-        pane.keys("tab tab tab tab");
+        pane.keys("tab tab tab tab tab");
         pane.write(command);
         pane.keys("tab");
         assert_eq!(desk.until_error(Row::ThenRun), wrong);

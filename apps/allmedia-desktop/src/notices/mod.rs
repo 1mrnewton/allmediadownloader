@@ -1,5 +1,6 @@
 //! What the app does for downloads, beside showing them in the list: the
-//! notifications of the system (§5.17), and keeping the computer awake.
+//! notifications of the system (§5.17), keeping the computer awake, and showing
+//! or opening what is finished.
 //!
 //! The view of the main window tells what happens as [`News`], also while
 //! there is no window, and is asked for the words of its rows. Nothing of this
@@ -8,14 +9,16 @@
 //!
 //! The app begins with [`begin`], once it has its window.
 
+mod files;
 mod system;
 
-use std::{any::Any, collections::HashMap, rc::Rc, time::Duration};
+use std::{any::Any, collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
 
-use allmedia_core::{CoreEvent, JobId};
-use allmedia_notify::{Batches, Event, Note, Unavailable};
-use gpui::{App, BorrowAppContext, Entity, Global, SharedString, Subscription, Task};
+use allmedia_core::{CoreEvent, JobId, settings::WhenDone};
+use allmedia_notify::{Batches, Event, Note, QUIET, Unavailable};
+use gpui::{App, AppContext, BorrowAppContext, Entity, Global, SharedString, Subscription, Task};
 
+use self::files::Act;
 pub(crate) use self::system::{OfSystem, System};
 use crate::{tray, view::MainView};
 
@@ -23,8 +26,12 @@ use crate::{tray, view::MainView};
 /// the core's list at a start is no news.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum News {
-    /// A download is complete.
-    Finished(JobId),
+    /// A download is complete: [`CoreEvent::Finished`].
+    Finished {
+        id: JobId,
+        file: PathBuf,
+        then: WhenDone,
+    },
     /// One has failed, and does not wait for the network as far as is known.
     Failed(JobId),
 }
@@ -33,7 +40,11 @@ impl News {
     /// What an event of the core says by itself, whatever is in the list.
     pub(crate) fn of(event: &CoreEvent) -> Option<Self> {
         match event {
-            CoreEvent::Finished { id, .. } => Some(Self::Finished(*id)),
+            CoreEvent::Finished { id, file, then } => Some(Self::Finished {
+                id: *id,
+                file: file.clone(),
+                then: *then,
+            }),
             _ => None,
         }
     }
@@ -82,6 +93,10 @@ struct Notices {
     told_it_runs: bool,
     /// Keeps the computer awake.
     awake: Option<Box<dyn Any>>,
+    /// The finished files that are to be shown or opened, together.
+    files: Vec<(PathBuf, WhenDone)>,
+    /// Waits for the last of them.
+    act: Option<Task<()>>,
     _heard: [Subscription; 2],
 }
 
@@ -100,6 +115,8 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         click: None,
         told_it_runs: false,
         awake: None,
+        files: Vec::new(),
+        act: None,
         _heard: [
             cx.subscribe(view, |_, news: &News, cx| hear(news, cx)),
             // The settings come through the view, too.
@@ -133,7 +150,10 @@ fn ask<T>(cx: &App, f: impl FnOnce(&MainView) -> T) -> Option<T> {
 
 fn hear(news: &News, cx: &mut App) {
     match news {
-        News::Finished(id) => {
+        News::Finished { id, file, then } => {
+            if *then != WhenDone::Nothing {
+                act_on(file.clone(), *then, cx);
+            }
             if let Some((name, size)) = ask(cx, |view| view.ended(*id)).flatten() {
                 let size = Some(size);
                 count(Event::Finished { name, size }, cx);
@@ -307,4 +327,47 @@ fn wait_for_click(cx: &mut App) {
         }
     });
     with(cx, |notices| notices.click = Some(click));
+}
+
+// ---- files ------------------------------------------------------------------
+
+/// Shows or opens this file, together with others that are finished about now.
+/// They are all there when nothing else has come for [`QUIET`], as with the
+/// notifications, or at once when there is nothing left that could.
+fn act_on(file: PathBuf, then: WhenDone, cx: &mut App) {
+    with(cx, |notices| notices.files.push((file, then)));
+    let wait = match ask(cx, MainView::may_finish_soon) {
+        Some(false) => Duration::ZERO,
+        _ => QUIET,
+    };
+    let wait = cx.background_executor().timer(wait);
+    let act = cx.spawn(async move |cx| {
+        wait.await;
+        let _ = cx.update(act_now);
+    });
+    with(cx, |notices| notices.act = Some(act));
+}
+
+fn act_now(cx: &mut App) {
+    let Some(programs) = ask(cx, |view| files::programs(&view.settings().categories)) else {
+        return;
+    };
+    let files = with(cx, |notices| std::mem::take(&mut notices.files)).unwrap_or_default();
+    // A disk may take its time.
+    let acts = cx.background_spawn(async move { files::acts(files, &programs) });
+    cx.spawn(async move |cx| {
+        let acts = acts.await;
+        let _ = cx.update(|cx| {
+            let Some(system) = with(cx, |notices| notices.setup.system.clone()) else {
+                return;
+            };
+            for act in acts {
+                match act {
+                    Act::Open(file) => system.open(&file, cx),
+                    Act::Reveal(file) => system.reveal(&file, cx),
+                }
+            }
+        });
+    })
+    .detach();
 }

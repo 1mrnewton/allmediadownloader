@@ -4,6 +4,7 @@
 
 use std::{
     any::Any,
+    path::Path,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -29,6 +30,12 @@ pub(crate) trait System {
     /// Keeps the computer from going to sleep by itself, until this is dropped.
     /// The screen may turn off.
     fn stay_awake(&self) -> Box<dyn Any>;
+
+    /// Opens a file with the app that the system has for it.
+    fn open(&self, file: &Path, cx: &mut App);
+
+    /// Shows a file in its folder.
+    fn reveal(&self, file: &Path, cx: &mut App);
 
     /// Whether the app is the active one, on a system where that is all that
     /// a click on a notification does.
@@ -119,6 +126,14 @@ impl System for OfSystem {
     fn stay_awake(&self) -> Box<dyn Any> {
         // The system shows this where it lists what keeps it awake.
         Box::new(self.awake.hold("Downloading"))
+    }
+
+    fn open(&self, file: &Path, cx: &mut App) {
+        cx.open_with_system(file);
+    }
+
+    fn reveal(&self, file: &Path, cx: &mut App) {
+        cx.reveal_path(file);
     }
 
     #[cfg(target_os = "macos")]
