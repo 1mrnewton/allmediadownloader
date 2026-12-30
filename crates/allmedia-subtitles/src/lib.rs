@@ -1,6 +1,8 @@
 //! Subtitle text.
 
 mod error;
+#[cfg(test)]
+mod hostile;
 mod join;
 mod model;
 mod mp4;

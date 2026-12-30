@@ -78,6 +78,18 @@ impl Mp4Track {
         })
     }
 
+    /// A track of WebVTT with the id 1.
+    #[cfg(test)]
+    pub(crate) fn made_up(timescale: u32, default_size: u32) -> Self {
+        Self {
+            format: Format::WebVtt,
+            id: 1,
+            timescale,
+            default_duration: 1,
+            default_size,
+        }
+    }
+
     pub(crate) fn format(&self) -> Format {
         self.format
     }

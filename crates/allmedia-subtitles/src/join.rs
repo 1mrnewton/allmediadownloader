@@ -74,7 +74,7 @@ pub enum Clock {
 #[derive(Debug)]
 pub struct Joiner {
     clock: Clock,
-    sink: Sink,
+    pub(crate) sink: Sink,
     pieces: usize,
     /// Pieces, and the samples in them: what a cue can be repeated in.
     parts: usize,
@@ -309,6 +309,13 @@ impl Joiner {
         self.join()
     }
 
+    /// How many cues the track has, and the count of all work until then.
+    #[cfg(test)]
+    pub(crate) fn join_counted(mut self) -> (usize, usize) {
+        let cues = self.join().track.cues.len();
+        (cues, self.sink.steps)
+    }
+
     /// Finds out whether the times go on from piece to piece.
     fn settle_clock(&mut self) {
         let both = || {
@@ -335,7 +342,7 @@ impl Joiner {
         }
     }
 
-    fn join(mut self) -> Subtitles {
+    fn join(&mut self) -> Subtitles {
         /// A cue that may go on in the next part.
         struct Run {
             cue: usize,
