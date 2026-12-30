@@ -18,6 +18,7 @@ mod choosing;
 mod crashed;
 mod details;
 mod facts;
+mod logins;
 mod offers;
 mod pictures;
 mod settings;

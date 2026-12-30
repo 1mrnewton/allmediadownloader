@@ -38,6 +38,9 @@ pub(super) fn sentence(
     place: Place<'_>,
 ) -> String {
     use FailureKind as K;
+    if facts.cookies_sent && needs_login(kind, facts) {
+        return login_refused(facts.status);
+    }
     let short = |host| format::ends(host, HOST_MAX);
     let who = host.map_or_else(|| "The server".to_owned(), short);
     let text = match kind {
@@ -63,7 +66,10 @@ pub(super) fn sentence(
                 .to_owned()
         }
         Some(K::Drm) => format!("{} DRM-protected and can’t be downloaded.", protected(link)),
-        Some(K::SignInNeeded) => "This post is private or needs a login.".to_owned(),
+        Some(K::SignInNeeded) => {
+            "This post is private or needs a login. Import your cookies for this site, then retry."
+                .to_owned()
+        }
         Some(K::GeoBlocked) => "This video isn’t available in your country.".to_owned(),
         Some(K::Unsupported) if facts.list_too_long => {
             "This list is too long to download at once. Add a shorter one, or links to single \
@@ -159,12 +165,22 @@ fn capital(words: &str) -> String {
 fn answered(status: Option<u16>, who: &str) -> String {
     match status {
         Some(code @ (404 | 410)) => format!("The file isn’t at this link any more ({code})."),
-        Some(code @ (401 | 403)) => format!(
+        Some(code @ 401) => {
+            format!("{who} needs a login ({code}). Import your cookies for this site, then retry.")
+        }
+        Some(code @ 403) => format!(
             "{who} refused the download ({code}). The link may have expired or need a login."
         ),
         Some(code) => format!("{who} couldn’t send the file ({code}). Retry later."),
         None => format!("{who} couldn’t send the file. Retry later."),
     }
+}
+
+/// The server has got the cookies that the user had imported, and still wants
+/// a login. A code follows where it answered with one.
+fn login_refused(status: Option<u16>) -> String {
+    let code = status.map(|code| format!(" ({code})")).unwrap_or_default();
+    format!("Your saved login for this site no longer works{code}. Import new cookies, then retry.")
 }
 
 /// Whether it has failed because nobody was signed in, or not any more. A
@@ -304,7 +320,35 @@ mod tests {
             (
                 K::SignInNeeded,
                 none(),
-                "This post is private or needs a login.",
+                "This post is private or needs a login. Import your cookies for this site, then \
+                 retry.",
+            ),
+            (
+                K::Server,
+                status(401),
+                "example.com needs a login (401). Import your cookies for this site, then retry.",
+            ),
+            (
+                K::SignInNeeded,
+                facts(|facts| facts.cookies_sent = true),
+                "Your saved login for this site no longer works. Import new cookies, then retry.",
+            ),
+            (
+                K::Server,
+                facts(|facts| {
+                    facts.status = Some(403);
+                    facts.cookies_sent = true;
+                }),
+                "Your saved login for this site no longer works (403). Import new cookies, then \
+                 retry.",
+            ),
+            (
+                K::LinkExpired,
+                facts(|facts| {
+                    facts.status = Some(403);
+                    facts.cookies_sent = true;
+                }),
+                "This link has expired. Get a fresh link from the page and add it again.",
             ),
             (
                 K::Disk,
