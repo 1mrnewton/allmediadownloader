@@ -6,7 +6,10 @@ use std::{collections::VecDeque, path::PathBuf};
 use gpui::SharedString;
 
 use super::Tab;
-use crate::{theme::SPEED_SAMPLES_GRAPH, ui::Work};
+use crate::{
+    theme::SPEED_SAMPLES_GRAPH,
+    ui::{Sample, Work},
+};
 
 /// What is selected in the list.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,6 +42,26 @@ impl Details {
             Self::Nothing | Self::Several(_) => None,
         }
     }
+
+    /// Nothing has changed since `before` but that a second more is known of
+    /// its speed.
+    pub(crate) fn is_a_second_after(&self, before: &Self) -> bool {
+        let (Self::One(now), Self::One(before)) = (self, before) else {
+            return false;
+        };
+        let without_it = Download {
+            speeds: before.speeds.clone(),
+            average_speed: before.average_speed,
+            ..Download::clone(now)
+        };
+        without_it == **before
+    }
+
+    /// There is an error to read about in the log.
+    pub(super) fn has_error(&self) -> bool {
+        self.download()
+            .is_some_and(|it| it.log.iter().any(|line| line.is_error))
+    }
 }
 
 /// One download.
@@ -46,7 +69,7 @@ impl Details {
 pub(crate) struct Download {
     /// Tells one download from another. With a new one, the pane begins at
     /// the top again.
-    pub(crate) id: u64,
+    pub(crate) id: u128,
     pub(crate) name: SharedString,
     pub(crate) state: State,
     /// The whole message of a download that failed or needs something from
@@ -101,6 +124,7 @@ pub(crate) struct Several {
 }
 
 /// What a download is doing (§8.3).
+#[allow(dead_code)] // The window has no torrents and no schedule yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     #[default]
@@ -170,13 +194,6 @@ pub(crate) struct Speeds {
     pub(crate) limit: Option<u64>,
 }
 
-/// Bytes per second.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Sample {
-    pub(crate) down: u64,
-    pub(crate) up: u64,
-}
-
 impl Speeds {
     /// Adds the sample of one second, which was taken `at` this time. What
     /// is older than five minutes is forgotten.
@@ -188,8 +205,14 @@ impl Speeds {
         self.newest_at = at;
     }
 
-    pub(super) fn samples(&self) -> &VecDeque<Sample> {
+    pub(crate) fn samples(&self) -> &VecDeque<Sample> {
         &self.samples
+    }
+
+    /// Nothing was transferred in all of that time.
+    pub(crate) fn is_flat(&self) -> bool {
+        let nothing = Sample::default();
+        self.samples.iter().all(|&sample| sample == nothing)
     }
 }
 
@@ -233,6 +256,7 @@ pub(crate) struct Tracker {
     pub(crate) next_check: Option<u64>,
 }
 
+#[allow(dead_code)] // The window has no torrents yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackerStatus {
     Working,
@@ -242,8 +266,8 @@ pub(crate) enum TrackerStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LogLine {
-    /// In Unix milliseconds.
-    pub(crate) at: i64,
+    /// In Unix milliseconds. `None` when nobody knows when that was.
+    pub(crate) at: Option<i64>,
     pub(crate) text: SharedString,
     pub(crate) is_error: bool,
 }

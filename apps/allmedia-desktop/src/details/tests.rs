@@ -15,7 +15,7 @@ use crate::{
         DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, KeyboardNav, MS_DONE_FADE, MS_DONE_HOLD,
         ReduceMotion, TABLE_ROW_H, Theme,
     },
-    ui::{Stage, Work, keyboard_root},
+    ui::{Sample, Work, keyboard_root},
 };
 
 /// The size of the main column in the window of the tests.
@@ -55,7 +55,7 @@ fn open(details: Details, cx: &mut TestAppContext) -> Harness<'_> {
     let (column, cx) = cx.add_window_view(|window, cx| {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let pane = cx.new(|cx| DetailsPane::new(Stage::default(), window, cx));
+        let pane = cx.new(|cx| DetailsPane::new(window, cx));
         Column { pane, focus }
     });
     let pane = column.read_with(cx, |column, _| column.pane.clone());
@@ -357,6 +357,33 @@ fn the_facts_stand_in_four_columns_or_two(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_folder_with_a_line_break_and_a_signed_link_are_drawn(cx: &mut TestAppContext) {
+    let mut pane = open(one(plain()), cx);
+    // Where the button behind the link is says how long the link is.
+    let link_end = |pane: &mut Harness| {
+        let place = pane.read(|pane| pane.link_button.place.get());
+        place.left() - pane.bounds("fact Link").left()
+    };
+    pane.edit(|download| {
+        download.folder = Some("/downloads/a\nb".into());
+        download.link = "https://files.example.org/image.iso".into();
+    });
+    let short = link_end(&mut pane);
+    assert!(short > px(100.));
+    let signature = "aB3/x9~Q".repeat(200);
+    let signed = format!("https://files.example.org/image.iso?Signature={signature}");
+    pane.edit(|download| download.link = signed.into());
+    assert_eq!(link_end(&mut pane), short);
+    // And in a window that leaves neither of them its room.
+    pane.resize((520., 692.));
+    pane.edit(|download| {
+        download.folder = Some(format!("/downloads/{}", "a\n".repeat(200)).into());
+        download.link = "https://example.org/a\nb".into();
+    });
+    assert!(link_end(&mut pane) > px(0.));
+}
+
+#[gpui::test]
 fn each_range_of_the_bar_has_a_place_for_its_tooltip(cx: &mut TestAppContext) {
     let mut pane = open(one(plain()), cx);
     let bar = pane.bounds("details bar");
@@ -557,6 +584,29 @@ fn the_log_opens_at_its_end_and_follows_it(cx: &mut TestAppContext) {
     pane.events();
     pane.keys("tab enter");
     assert_eq!(pane.events(), [DetailsEvent::CopyLog]);
+}
+
+#[gpui::test]
+fn an_error_in_the_log_has_a_dot_beside_the_word(cx: &mut TestAppContext) {
+    let mut pane = open(one(plain()), cx);
+    let word = pane.bounds("tab Log");
+    assert!(!pane.was_drawn("error dot"));
+    pane.edit(|download| {
+        let is_error = true;
+        download.log.push(LogLine {
+            is_error,
+            ..LogLine::default()
+        });
+    });
+    // The word stays where it was, and the dot is in the space around it.
+    assert_eq!(pane.bounds("tab Log"), word);
+    let dot = pane.bounds("error dot");
+    assert!(dot.right() <= word.right(), "{dot:?} in {word:?}");
+    // Also beside the ring.
+    pane.keys("tab end");
+    let ring = pane.bounds("ring tab");
+    assert!(dot.left() >= ring.right(), "{dot:?} beside {ring:?}");
+    assert!((dot.center().y - word.center().y).abs() < px(1.));
 }
 
 // ---- height ---------------------------------------------------------------------

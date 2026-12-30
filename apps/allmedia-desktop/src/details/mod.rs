@@ -7,10 +7,6 @@
 //! main column is ([`DetailsPane::set_room`]), and gives it new data with
 //! [`DetailsPane::set`] or [`DetailsPane::edit`].
 
-// Nothing opens the pane yet, only the example and the tests do. Remove this
-// when the window does.
-#![allow(dead_code)]
-
 mod data;
 mod graph;
 mod log;
@@ -22,11 +18,13 @@ mod tests;
 mod view;
 mod words;
 
+pub(crate) use {
+    data::{Details, DiskRange, Download, LogLine, Several, Speeds, State},
+    view::{DetailsEvent, DetailsPane},
+};
+// The window has no torrents yet. The tests and the example draw one.
 #[allow(unused_imports)]
 pub(crate) use {
-    data::{
-        Details, DiskRange, Download, File, LogLine, Peer, Sample, Several, Speeds, State, Torrent,
-        Tracker, TrackerStatus,
-    },
-    view::{DetailsEvent, DetailsPane, Tab},
+    data::{File, Peer, Torrent, Tracker, TrackerStatus},
+    view::Tab,
 };

@@ -58,7 +58,6 @@ pub(crate) fn count(n: usize, color: Hsla) -> Option<Div> {
 }
 
 /// A dot in a state colour, where a 12 px mark does not fit.
-#[allow(dead_code)] // For an error in the Log tab, which shows none yet.
 pub(crate) fn state_dot(color: Hsla) -> Div {
     div()
         .flex_none()
