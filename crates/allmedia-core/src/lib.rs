@@ -201,6 +201,7 @@ mod choice;
 mod cookies;
 mod error;
 mod failure;
+mod link_kind;
 mod list;
 mod live;
 mod media;
@@ -250,6 +251,7 @@ pub use error::CoreError;
 pub use failure::{
     DiskFull, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem, Unreached,
 };
+pub use link_kind::LinkKind;
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
@@ -1453,6 +1455,13 @@ impl CoreHandle {
     /// when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
         self.ask(Command::ResumeAll).await?
+    }
+
+    /// What `link` leads to, as far as its text tells: at once, and nobody is
+    /// asked for it. `None` if it is no link that can be downloaded, which
+    /// [`CoreHandle::add`] refuses.
+    pub fn link_kind(&self, link: &str) -> Option<LinkKind> {
+        link_kind::of(link, &self.sites)
     }
 
     /// Which repairs for site extractors are in use, and when newer ones were

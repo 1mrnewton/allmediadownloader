@@ -144,7 +144,7 @@ pub(super) fn plain(text: &str) -> Option<SharedString> {
 }
 
 /// The text with each `%20` in it as the character it stands for.
-pub(super) fn decoded(raw: &str) -> Option<String> {
+pub(crate) fn decoded(raw: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(raw.len());
     let mut rest = raw.as_bytes();
     while let [byte, after @ ..] = rest {
@@ -211,7 +211,7 @@ fn word_start(before: &[char]) -> usize {
 
 /// All of `name` behind `lead` when that `fits`, else as much of its beginning
 /// and its end as does.
-pub(super) fn cut(lead: &str, name: &[char], fits: Fits) -> String {
+pub(crate) fn cut(lead: &str, name: &[char], fits: Fits) -> String {
     let text = |part: &[char]| part.iter().collect::<String>();
     let whole = format!("{lead}{}", text(name));
     if fits(&whole) {

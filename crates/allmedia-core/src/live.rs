@@ -343,6 +343,13 @@ impl Sites {
         self.0.current().registry.site_for(url).map(|e| e.id())
     }
 
+    /// Whether the site extractor for `url` is sure to find nothing there.
+    /// `None` if there is no such extractor.
+    pub(crate) fn refuses(&self, url: &Url) -> Option<bool> {
+        let current = self.0.current();
+        current.registry.site_for(url).map(|site| site.refuses(url))
+    }
+
     pub(crate) fn status(&self) -> LiveStatus {
         let current = self.0.current();
         let last = self.0.fixes.as_ref().and_then(Fixes::last_look);

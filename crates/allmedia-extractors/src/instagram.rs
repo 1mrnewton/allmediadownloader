@@ -158,6 +158,10 @@ impl Extractor for Instagram {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(classify(url), Some(Link::Story | Link::Profile))
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,

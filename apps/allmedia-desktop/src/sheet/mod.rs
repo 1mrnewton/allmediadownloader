@@ -22,6 +22,8 @@ mod words;
 #[allow(unused_imports)] // Some are for the example and the tests alone.
 pub(crate) use {
     choice::Choice,
+    links::{bare, bare_text},
+    names::{cut, decoded},
     offer::{
         Answers, Contents, Fit, FormatOffer, Offer, Preset, PresetOffer, Reason, Size, SoundOffer,
         SubtitleOffer, Take, VideoOffer, one_line,

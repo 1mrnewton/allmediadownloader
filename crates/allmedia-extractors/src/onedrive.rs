@@ -183,6 +183,13 @@ impl Extractor for OneDrive {
         classify(url).is_some()
     }
 
+    fn refuses(&self, url: &Url) -> bool {
+        matches!(
+            classify(url),
+            Some(Link::BusinessFolder | Link::ShortBusiness | Link::SignedIn)
+        )
+    }
+
     fn extract<'a>(
         &'a self,
         cx: &'a ExtractCx,

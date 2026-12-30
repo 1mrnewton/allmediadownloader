@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use super::super::needs::tests::only;
 use super::{super::*, choosing::Site, *};
 use crate::{
+    clipboard::tests::watch_the_one_of_tests,
     cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
@@ -263,7 +264,7 @@ impl Pane {
     /// Puts the focus into the nav, from where the first Tab is the first row.
     fn click_nav(&mut self, row: Row) {
         let section = match row {
-            Row::Theme | Row::ReduceMotion => "nav General",
+            Row::Theme | Row::ReduceMotion | Row::WatchClipboard => "nav General",
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
@@ -527,6 +528,32 @@ impl Desk<'_> {
                 self.until_set("less motion", |now| now.reduce_motion);
                 assert!(self.screen.cx.update(|_, cx| cx.global::<ReduceMotion>().0));
             }
+            Row::WatchClipboard => {
+                // Links that are copied are offered from here on.
+                assert!(!self.settings().watch_clipboard);
+                let reads = self.screen.cx.update(|_, cx| watch_the_one_of_tests(cx));
+                pane.keys("tab tab tab space");
+                self.until_set("the clipboard", |now| now.watch_clipboard);
+                self.screen.copy("https://a.example/a.zip");
+                let end = Instant::now() + PATIENCE;
+                while self.screen.read(|view| view.offered.is_none()) {
+                    assert!(Instant::now() < end, "nothing is offered");
+                    self.screen
+                        .cx
+                        .executor()
+                        .advance_clock(Duration::from_secs(1));
+                    self.screen.a_while();
+                }
+                pane.keys("space");
+                self.until_set("the clipboard off", |now| !now.watch_clipboard);
+                self.screen.until("the end", |view| view.offered.is_none());
+                let before = reads.get();
+                self.screen
+                    .cx
+                    .executor()
+                    .advance_clock(Duration::from_secs(60));
+                assert!(before > 0 && reads.get() == before);
+            }
             Row::SaveTo => {
                 let folder = self.screen.folders.0.data.join("elsewhere");
                 self.picks.replace(Some(folder.clone()));
@@ -706,7 +733,6 @@ impl Desk<'_> {
             Row::Density
             | Row::OnClose
             | Row::Notify
-            | Row::WatchClipboard
             | Row::WhenDone
             | Row::WhenAllDone
             | Row::LimitUpload
@@ -786,7 +812,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         desk.until_set("the theme", |now| now.theme == theme);
         // The nav itself is a stop. Without a limit there is no number.
         for (row, stops) in [
-            (Row::Theme, 3),
+            (Row::Theme, 4),
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),

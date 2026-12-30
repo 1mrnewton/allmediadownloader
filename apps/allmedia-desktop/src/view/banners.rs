@@ -1,7 +1,7 @@
 //! The banner under the toolbar (§5.14): the one lasting matter of the whole
 //! app that comes first. It goes by itself when its matter is over.
 
-use gpui::{Context, Div, div, prelude::*};
+use gpui::{Context, Div, Window, div, prelude::*};
 
 use super::{
     MainView, choosing,
@@ -9,6 +9,7 @@ use super::{
     needs, words,
 };
 use crate::{
+    clipboard::{Offered, Watcher},
     settings::Row,
     settings_window,
     ui::{Banner, BannerKind, Button},
@@ -29,6 +30,8 @@ pub(super) enum Matter {
         count: usize,
     },
     Waiting(choosing::Waiting),
+    /// Links were copied that can be downloaded.
+    Copied(Offered),
 }
 
 impl Matter {
@@ -36,7 +39,7 @@ impl Matter {
         match self {
             Self::Folder => BannerKind::Error,
             Self::NoNetwork | Self::DiskLow { .. } | Self::Ffmpeg { .. } => BannerKind::Warning,
-            Self::Waiting(_) => BannerKind::Info,
+            Self::Waiting(_) | Self::Copied(_) => BannerKind::Info,
         }
     }
 
@@ -47,6 +50,7 @@ impl Matter {
             Self::DiskLow { disk, missing } => words::disk_low(disk.as_deref(), *missing),
             Self::Ffmpeg { count } => words::need_ffmpeg(*count),
             Self::Waiting(waiting) => words::waiting(waiting.count),
+            Self::Copied(offered) => words::copied(offered),
         }
     }
 }
@@ -74,12 +78,16 @@ impl MainView {
             }),
             ffmpeg,
             self.waiting_banner().map(Matter::Waiting),
+            self.offered.clone().map(Matter::Copied),
         ];
         first(matters.into_iter().flatten())
     }
 
-    pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn render_banner(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let matter = self.matter()?;
+        if matches!(matter, Matter::Copied(_)) && window.is_window_active() {
+            self.copied.update(cx, |copied, _| copied.banner_shown());
+        }
         let text = matter.text(&self.folder_name);
         let banner = |id: &'static str| Banner::new(id, matter.kind(), text.clone());
         let settings = |id: &'static str, row: Row| {
@@ -107,6 +115,14 @@ impl MainView {
                     .busy(waiting.is_busy)
                     .on_press(cx.listener(|this, _, window, cx| this.choose_all(window, cx))),
             ),
+            Matter::Copied(_) => banner("copied")
+                .button(
+                    Button::new("download-copied", "Download")
+                        .on_press(cx.listener(|this, _, _, cx| this.add_copied(cx))),
+                )
+                .on_close(cx.listener(|this, _, _, cx| {
+                    this.copied.update(cx, Watcher::dismiss);
+                })),
         };
         let at = div()
             .flex_none()
@@ -120,11 +136,12 @@ impl MainView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::Shown;
 
     const GB: u64 = 1 << 30;
 
     /// Each with its text, in the order of the design.
-    fn every_matter() -> [(Matter, &'static str); 5] {
+    fn every_matter() -> [(Matter, &'static str); 6] {
         [
             (Matter::Folder, "Can’t write to ~/Downloads."),
             (
@@ -146,7 +163,45 @@ mod tests {
                 }),
                 "3 downloads are waiting for your choice.",
             ),
+            (
+                copied(1, Shown::Link("example.com/…/file.zip".to_owned())),
+                "Download the link you copied? example.com/…/file.zip",
+            ),
         ]
+    }
+
+    fn copied(count: usize, first: Shown) -> Matter {
+        Matter::Copied(Offered { count, first })
+    }
+
+    #[test]
+    fn what_was_copied_is_said_as_what_it_is() {
+        let link = || Shown::Link("example.com/file.zip".to_owned());
+        let named = || Shown::Magnet(Some("A film".to_owned()));
+        for (matter, text) in [
+            (
+                copied(1, named()),
+                "Download the magnet link you copied? A film",
+            ),
+            (
+                copied(1, Shown::Magnet(None)),
+                "Download the magnet link you copied?",
+            ),
+            (
+                copied(3, link()),
+                "Download the 3 links you copied? example.com/file.zip and 2 more",
+            ),
+            (
+                copied(2, named()),
+                "Download the 2 links you copied? A film and 1 more",
+            ),
+            (
+                copied(2, Shown::Magnet(None)),
+                "Download the 2 links you copied?",
+            ),
+        ] {
+            assert_eq!(matter.text(""), text);
+        }
     }
 
     #[test]

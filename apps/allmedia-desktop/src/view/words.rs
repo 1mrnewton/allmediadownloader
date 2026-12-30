@@ -10,7 +10,10 @@ use super::{
     files,
     model::{Question, looks_like_link},
 };
-use crate::{format, refused};
+use crate::{
+    clipboard::{Offered, Shown},
+    format, refused,
+};
 
 /// The file manager has a name of its own on each system.
 pub(super) const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
@@ -228,6 +231,28 @@ pub(super) fn waiting(count: usize) -> String {
             "{} downloads are waiting for your choice.",
             format::count(count)
         ),
+    }
+}
+
+/// The banner over the list while there is something to download on the
+/// clipboard.
+pub(super) fn copied(offered: &Offered) -> String {
+    let Offered { count, first } = offered;
+    let name = match first {
+        Shown::Link(name) | Shown::Magnet(Some(name)) => Some(name),
+        Shown::Magnet(None) => None,
+    };
+    let asked = match (count, first) {
+        (1, Shown::Link(_)) => "Download the link you copied?".to_owned(),
+        (1, Shown::Magnet(_)) => "Download the magnet link you copied?".to_owned(),
+        _ => format!("Download the {} links you copied?", format::count(*count)),
+    };
+    match name {
+        Some(name) if *count > 1 => {
+            format!("{asked} {name} and {} more", format::count(count - 1))
+        }
+        Some(name) => format!("{asked} {name}"),
+        None => asked,
     }
 }
 
