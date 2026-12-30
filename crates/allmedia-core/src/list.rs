@@ -80,6 +80,14 @@ impl Item {
         })
     }
 
+    /// The item of a page that has a single media now: a post can lose items
+    /// until one is left, and says what became of the others. For that one
+    /// it is no news: a job for an item was chosen among all of them.
+    pub(crate) fn find_beside(&self, mut last: Box<MediaInfo>) -> Result<Box<MediaInfo>, Failure> {
+        let left_out = std::mem::take(&mut last.left_out);
+        self.find(vec![PlaylistEntry::Media(last)], &left_out)
+    }
+
     /// The item as the page has it now; `entries` are those of its list, or
     /// the one media that is left, and `left_out` what could not be had of
     /// it. Something else is never taken for it.
@@ -423,6 +431,7 @@ mod tests {
             http_headers: Headers::new(),
             drm: false,
             is_live: false,
+            left_out: vec![],
         }))
     }
 
@@ -487,6 +496,29 @@ mod tests {
             assert_eq!(found_or_why("d", None, now(), &out), gone);
             assert_eq!(not_had(&out[0]).message, "the words for it");
         }
+    }
+
+    /// A page that had several videos and has one now is that video.
+    #[test]
+    fn the_last_one_of_a_page_knows_what_became_of_the_others() {
+        let find = |id: &str| {
+            let PlaylistEntry::Media(mut last) = info("a", "A") else {
+                unreachable!("made as a media");
+            };
+            last.left_out = vec![LeftOut::new("b", 0, LeftOutReason::Protected, "DRM")];
+            let item = Item {
+                id: id.into(),
+                index: 7,
+                unclear_among: None,
+                counts_left_out: true,
+            };
+            item.find_beside(last)
+        };
+        assert_eq!(find("b").unwrap_err().kind, FailureKind::Drm);
+        assert_eq!(find("c").unwrap_err().kind, FailureKind::NotFound);
+        // It is one of several that were chosen among, and has nothing to say.
+        let last = find("a").unwrap();
+        assert_eq!((&*last.title, &*last.left_out), ("A", &[][..]));
     }
 
     #[test]

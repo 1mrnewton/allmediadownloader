@@ -413,6 +413,7 @@ fn talk() -> MediaInfo {
         http_headers: Default::default(),
         drm: false,
         is_live: false,
+        left_out: vec![],
     }
 }
 

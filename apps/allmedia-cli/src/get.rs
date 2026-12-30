@@ -402,6 +402,9 @@ impl Run<'_, '_> {
     fn say_downloading(&mut self, job: &JobView) {
         let words = downloading(job, self.dest, None);
         self.session.say(ui::sentence_start(&words));
+        if let Some(missing) = ui::left_out(&job.details.left_out) {
+            self.session.say(format_args!("{missing}."));
+        }
         if let Some(note) = no_sound(job, self.asked) {
             self.session.say(note);
         }

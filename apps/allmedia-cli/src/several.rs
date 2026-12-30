@@ -329,6 +329,9 @@ impl<'a, 'f> Several<'a, 'f> {
 
     /// Goes on with a link that holds one file, or one video, and no list.
     async fn only(&mut self, job: JobView) -> Answer<Option<End>> {
+        if let Some(missing) = ui::left_out(&job.details.left_out) {
+            self.session.say(format_args!("{missing}."));
+        }
         if let Err(why) = self.items.numbers(1) {
             return self.refuse(job.id, why).await;
         }

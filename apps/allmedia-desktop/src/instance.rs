@@ -1134,6 +1134,7 @@ mod tests {
                 http_headers: Headers::default(),
                 is_live: false,
                 drm: false,
+                left_out: vec![],
             };
             Box::pin(async { Ok(Extraction::Media(Box::new(info))) })
         }

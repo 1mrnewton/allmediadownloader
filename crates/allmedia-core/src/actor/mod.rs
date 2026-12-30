@@ -1184,6 +1184,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
+            left_out: meta.left_out.clone(),
             failure: meta.failure.filter(|_| has_failed),
             facts: match has_failed {
                 true => meta.facts.clone(),
