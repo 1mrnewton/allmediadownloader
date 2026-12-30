@@ -11,16 +11,19 @@
 //! - Every share that wants more than an even part gets an even part. How
 //!   many connections a download has, or how large the pieces are in which
 //!   its data arrives, makes no difference.
-//! - A share that uses less than an even part (a slow server, a limit of
-//!   its own) keeps what it uses and a little room to grow; the rest goes
-//!   to the others.
+//! - A share that uses less than an even part (a slow server) keeps what it
+//!   uses and a little room to grow; the rest goes to the others.
+//! - A share that can't use more than so much, because its download has a
+//!   limit of its own, can say so ([`RateShare::set_cap`]). It is given no
+//!   more than that, and no room to grow beyond it.
 //! - A share that is dropped, such as that of a paused download, frees its
 //!   part at once.
 //!
 //! Each share is a token bucket of its own, filled at the part of the rate
-//! it is entitled to. The parts always add up to the rate, so the total
-//! stays on the limit. They are set again five times a second from what
-//! each share used and how long it had to wait.
+//! it is entitled to. The parts never add up to more than the rate, so the
+//! total stays under the limit, and to less only if every share is at its
+//! cap. They are set again five times a second from what each share used and
+//! how long it had to wait.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -180,6 +183,19 @@ impl RateShare {
         self.limiter.consume_as(self.id, bytes).await;
     }
 
+    /// Says how many bytes per second this download can use at most, because
+    /// something else holds it to that; `0` takes this back. What it can't use
+    /// is divided between the other shares, at once.
+    ///
+    /// This only tells how to divide the limit and is no limit itself: as long
+    /// as the limiter has none, nobody waits.
+    pub fn set_cap(&self, bytes_per_sec: u64) {
+        self.limiter
+            .lock()
+            .set_cap(self.id, bytes_per_sec, Instant::now());
+        self.limiter.inner.changed.notify_waiters();
+    }
+
     /// See [`RateLimiter::book`].
     pub(crate) fn book(&self, bytes: u64) {
         self.limiter.lock().debit(self.id, bytes, Instant::now());
@@ -213,6 +229,9 @@ struct State {
 struct Member {
     /// Its part of the rate, in bytes per second.
     part: f64,
+    /// The most that it can use, in bytes per second. Infinite if it has not
+    /// said.
+    cap: f64,
     /// Bytes it may have let through by now, counted from its start. Never
     /// more than a burst ahead of `debited`.
     earned: f64,
@@ -238,6 +257,7 @@ impl Member {
     fn new() -> Self {
         Self {
             part: 0.0,
+            cap: f64::INFINITY,
             earned: 0.0,
             debited: 0.0,
             recent: 0.0,
@@ -329,7 +349,7 @@ impl State {
 
     /// Divides the rate between the shares: those that use less than an
     /// even part get what they use and room to grow, the others share the
-    /// rest evenly. The parts add up to the rate.
+    /// rest evenly. Nobody gets more than its cap.
     fn divide(&mut self) {
         let count = self.members.len();
         if count == 0 || self.rate == 0 {
@@ -339,37 +359,19 @@ impl State {
         // Even an idle share keeps a little, so its first bytes after a
         // rest don't wait long.
         let floor = rate / (count as f64 * 20.0);
-        let mut modest: Vec<(u64, f64)> = self
-            .members
-            .iter()
-            .filter(|(_, m)| !m.hungry)
-            .map(|(id, m)| (*id, m.usage * HEADROOM + floor))
-            .collect();
-        modest.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-
-        let mut left = rate;
-        let mut sharing = count;
-        let mut fixed: HashMap<u64, f64> = HashMap::new();
-        for (id, want) in modest {
-            // Smallest first: once one wants an even part of what is left,
-            // so do all that follow.
-            if want >= left / sharing as f64 {
-                break;
-            }
-            fixed.insert(id, want);
-            left -= want;
-            sharing -= 1;
-        }
+        let wants = self.members.values_mut().map(|m| {
+            m.part = 0.0;
+            let want = match m.hungry {
+                true => f64::INFINITY,
+                false => m.usage * HEADROOM + floor,
+            };
+            (want.min(m.cap), m)
+        });
+        let left = pour(rate, wants.collect());
         // Nobody wants an even part: what is left over is spread, so that
         // nobody is held back for nothing.
-        let (even, extra) = if sharing > 0 {
-            (left / sharing as f64, 0.0)
-        } else {
-            (0.0, left / count as f64)
-        };
-        for (id, m) in &mut self.members {
-            m.part = fixed.get(id).map_or(even, |want| want + extra);
-        }
+        let rooms = self.members.values_mut().map(|m| (m.cap - m.part, m));
+        pour(left, rooms.collect());
     }
 
     fn set_rate(&mut self, rate: u64, now: Instant) {
@@ -384,6 +386,17 @@ impl State {
             }
             // What was saved under a higher rate is no burst for a lower one.
             m.earned = m.earned.min(m.debited + m.burst());
+        }
+    }
+
+    fn set_cap(&mut self, id: u64, cap: u64, now: Instant) {
+        self.advance(now);
+        if let Some(m) = self.members.get_mut(&id) {
+            m.cap = match cap {
+                0 => f64::INFINITY,
+                cap => cap as f64,
+            };
+            self.divide();
         }
     }
 
@@ -437,6 +450,24 @@ impl State {
         let secs = (owed / m.part.max(1.0)).min(TICK.as_secs_f64());
         Some(Duration::from_secs_f64(secs).max(Duration::from_millis(1)))
     }
+}
+
+/// Adds `amount` to the parts of these shares, evenly but for those that have
+/// less room than that: what they can't take is for the others. Returns what
+/// nobody has room for.
+fn pour(amount: f64, mut rooms: Vec<(f64, &mut Member)>) -> f64 {
+    // Smallest first: once one has room for an even part of what is left, so
+    // have all that follow.
+    rooms.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut left = amount;
+    let mut sharing = rooms.len();
+    for (room, member) in rooms {
+        let more = room.min(left / sharing as f64);
+        member.part += more;
+        left -= more;
+        sharing -= 1;
+    }
+    left
 }
 
 #[cfg(test)]
@@ -691,6 +722,84 @@ mod tests {
         let rates = sim.rates(&[a, slow], SECONDS);
         assert_near(rates[0], MIB as f64 / 2.0, 5.0);
         assert_near(rates[1], MIB as f64 / 2.0, 5.0);
+    }
+
+    #[test]
+    fn what_a_share_can_not_use_is_for_the_others() {
+        // Its cap in hundredths of the rate. From a half on it is more than an
+        // even part, and makes no difference.
+        for cap in [1, 10, 30, 35, 38, 40, 45, 49, 50, 80] {
+            let mut sim = Sim::new(MIB);
+            let capped = sim.download(5, 16 * KIB, None);
+            let other = sim.download(5, 16 * KIB, None);
+            sim.state.set_cap(capped, MIB * cap / 100, sim.now);
+            sim.run(Duration::from_secs(10));
+            let rates = sim.rates(&[capped, other], Duration::from_secs(100));
+            let part = (MIB * cap.min(50) / 100) as f64;
+            assert_near(rates[1], MIB as f64 - part, 1.0);
+            // At the smallest cap a chunk takes more than a second.
+            assert!(rates[0] < part * 1.02, "{cap}: {rates:?}");
+        }
+    }
+
+    #[test]
+    fn many_shares_with_a_cap_leave_all_but_that() {
+        let mut sim = Sim::new(MIB);
+        let capped: Vec<u64> = (0..8).map(|_| sim.download(1, 4 * KIB, None)).collect();
+        let others = [
+            sim.download(8, 64 * KIB, None),
+            sim.download(1, 16 * KIB, None),
+        ];
+        for share in &capped {
+            sim.state.set_cap(*share, 10 * KIB, sim.now);
+        }
+        sim.run(Duration::from_secs(10));
+        let rest = (MIB - 80 * KIB) as f64 / 2.0;
+        for rate in sim.rates(&others, Duration::from_secs(100)) {
+            assert_near(rate, rest, 1.0);
+        }
+        for rate in sim.rates(&capped, Duration::from_secs(100)) {
+            assert_near(rate, 10.0 * KIB as f64, 2.0);
+        }
+    }
+
+    #[test]
+    fn nobody_is_given_more_than_its_cap() {
+        let t0 = Instant::now();
+        let mut s = State::new(1000, t0);
+        let [a, b, c] = [(); 3].map(|()| s.join(t0));
+        let parts = |s: &State| [a, b, c].map(|id| s.members[&id].part);
+        s.set_cap(a, 100, t0);
+        assert_eq!(parts(&s), [100.0, 450.0, 450.0]);
+        s.set_cap(b, 200, t0);
+        assert_eq!(parts(&s), [100.0, 200.0, 700.0]);
+        // With two that want little, what is over is spread as far as the caps.
+        for id in [a, b] {
+            s.members.get_mut(&id).unwrap().hungry = false;
+        }
+        s.set_cap(c, 300, t0);
+        assert_eq!(parts(&s), [100.0, 200.0, 300.0], "the rest is for nobody");
+        s.set_cap(b, 0, t0);
+        assert_eq!(parts(&s), [100.0, 600.0, 300.0]);
+        // It counts for a rate that is set later too.
+        s.set_rate(0, t0);
+        s.set_cap(a, 50, t0);
+        assert_eq!(s.debit(a, 1_000_000, t0), None, "no limit of its own");
+        s.set_rate(2000, t0);
+        assert_eq!(parts(&s), [50.0, 1650.0, 300.0]);
+    }
+
+    #[test]
+    fn a_cap_that_is_taken_back_leaves_an_even_part() {
+        let mut sim = Sim::new(MIB);
+        let a = sim.download(5, 16 * KIB, None);
+        let b = sim.download(5, 16 * KIB, None);
+        sim.state.set_cap(a, 100 * KIB, sim.now);
+        sim.run(SECONDS);
+        sim.state.set_cap(a, 0, sim.now);
+        for rate in sim.rates(&[a, b], SECONDS) {
+            assert_near(rate, MIB as f64 / 2.0, 5.0);
+        }
     }
 
     #[test]
