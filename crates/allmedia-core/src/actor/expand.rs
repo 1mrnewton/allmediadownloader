@@ -203,7 +203,9 @@ impl Actor {
             let name = expected_name(&entry.rec, &entry.meta);
             sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
             entry.is_told = false;
-            self.jobs.insert(entry.rec.id, entry);
+            let id = entry.rec.id;
+            self.jobs.insert(id, entry);
+            self.find_picture(id, false);
         }
     }
 

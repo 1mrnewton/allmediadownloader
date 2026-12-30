@@ -125,6 +125,7 @@ dependencies = [
  "allmedia-store",
  "allmedia-stream",
  "allmedia-testkit",
+ "allmedia-thumbs",
  "cutlass-isobmff",
  "idna",
  "percent-encoding",
