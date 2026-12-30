@@ -4,7 +4,6 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::OsStr,
     fmt,
-    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -260,16 +259,6 @@ impl AssemblyControl {
     }
 }
 
-/// Runs `work`, unless a pause comes first. Only for work that may be
-/// dropped at any moment.
-async fn unless_paused<T>(shared: &Shared, work: impl Future<Output = T>) -> Option<T> {
-    tokio::select! {
-        biased;
-        () = shared.paused() => None,
-        done = work => Some(done),
-    }
-}
-
 /// What a run begins with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Begin {
@@ -292,10 +281,15 @@ async fn run(
     assembler.check(&assembly)?;
     let paused = || Ok(Outcome::Paused(shared.record()));
 
-    let claimed = unless_paused(&shared, WorkFolder::claim(&assembly.work)).await;
-    let Some(folder) = claimed.transpose()? else {
+    let claimed = WorkFolder::claim_unless(&assembly.work, shared.paused()).await?;
+    let Some(folder) = claimed else {
         return paused();
     };
+    if shared.is_paused() {
+        // It was made just now, if there is nothing in it.
+        let _ = blocking(move || folder.remove_if_empty()).await;
+        return paused();
+    }
     let shapes: Vec<String> = assembly.parts.iter().map(Part::shape).collect();
     let connections = assembly.options.connections.map(Connections::new);
     let roles = (assembly.parts.iter().enumerate()).map(|(index, part)| PartId::of(index, part));
