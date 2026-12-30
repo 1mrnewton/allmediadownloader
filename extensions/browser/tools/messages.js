@@ -13,12 +13,12 @@ const TITLE = "A talk: part 1/2";
 const SECRET = "?sig=s3cr3t";
 const send = { Cookie: "session=s3cr3t", Origin: "https://site.test" };
 
-const STREAM = [`https://cdn.test/v/master.m3u8${SECRET}`, { mime: "application/x-mpegurl", send }];
+const HLS = { mime: "application/x-mpegurl", send };
 
 export async function make() {
   const chrome = new Browser();
   await chrome.visit(1, PAGE, TITLE);
-  await chrome.request(1, ...STREAM);
+  await chrome.request(1, `https://cdn.test/v/master.m3u8${SECRET}`, HLS);
   await chrome.request(1, `https://cdn.test/v/The%20clip.mp4${SECRET}`, { type: "media", mime: "video/mp4", send });
   // Two that were caught, with the popup and with the button on the page.
   const [stream, file] = await chrome.rows(1);
@@ -35,7 +35,7 @@ export async function make() {
   }
   // One that was caught on a page without a title.
   await firefox.visit(2, PAGE, "");
-  await firefox.request(2, ...STREAM);
+  await firefox.request(2, `https://cdn.test/w/untitled.m3u8${SECRET}`, HLS);
   await firefox.popup(2, { type: "download", id: (await firefox.rows(2))[0].id });
 
   const lines = [chrome, firefox].flatMap((browser) => browser.messages("add")).map((message) => JSON.stringify(message));
