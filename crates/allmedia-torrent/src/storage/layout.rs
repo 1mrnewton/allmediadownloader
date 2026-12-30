@@ -174,6 +174,21 @@ impl Layout {
             })
     }
 
+    /// The part of a piece that this file has, as [`spans`](Self::spans) has
+    /// it for all of the piece, but without going through the other files.
+    /// `None` if it has no byte there, or is padding.
+    pub fn span_of(&self, piece: u32, file: usize) -> Option<Span> {
+        let start = self.piece_start(piece)?;
+        let end = start + self.piece_size(piece)?;
+        let place = self.files.get(file).filter(|file| !file.padding)?;
+        let (from, to) = (place.offset.max(start), place.end().min(end));
+        (from < to).then(|| Span {
+            file,
+            range: from - place.offset..to - place.offset,
+            at: from - start..to - start,
+        })
+    }
+
     /// Checks that a block has bytes and that all of them are in its piece.
     pub fn check_block(&self, block: Block) -> Result<(), Error> {
         let piece_size = self
@@ -297,6 +312,19 @@ mod tests {
         assert_eq!(layout.pieces_of(2), 1..2);
         assert_eq!(layout.pieces_of(3), 1..3);
         assert!(layout.pieces_of(4).is_empty());
+    }
+
+    #[test]
+    fn the_part_of_one_file_is_the_same_as_among_all() {
+        let files = [(5, false), (3, true), (0, false), (8, false), (20, false)];
+        let layout = layout(8, &files);
+        for piece in 0..=layout.piece_count() {
+            for file in 0..=files.len() {
+                let mut all = layout.spans(piece, 0..u64::MAX);
+                let among_all = all.find(|span| span.file == file && !span.is_empty());
+                assert_eq!(layout.span_of(piece, file), among_all, "{piece} {file}");
+            }
+        }
     }
 
     #[test]
