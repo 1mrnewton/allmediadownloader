@@ -316,6 +316,7 @@ class Package(unittest.TestCase):
         self.assertTrue(text.startswith("All Media Downloader %s\n" % VERSION))
         # Only a Linux program has it.
         self.assertIn("\nwayland-client ", text)
+        self.assertIn(" The FreeType Project LICENSE\n", text)
         self.assertEqual(text, read(self.appdir, path))
 
     def test_the_native_host_wrote_the_manifest_for_firefox(self):

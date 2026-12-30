@@ -153,6 +153,12 @@ every crate that is in the way, when one
 Then somebody reads what the crate brings, and adds the licence to `KNOWN` or
 the crate, with its version, to `READ`. In December 2026 `READ` is empty.
 
+`CONTAINS` in the script has what a crate builds into itself without its
+licence files saying so, SQLite and FreeType. FreeType is only in a program for
+Linux, and there only if the system that built it had none that is new enough;
+its licence is in the file either way. It wants to be named with the year of its
+version, so a new `freetype-sys` is read again.
+
 ### Reading a crash report
 
 The programs are stripped, and the numbers in a crash report mean nothing
@@ -299,10 +305,9 @@ packaging/linux/package.sh target/stand-ins x86_64
   [rules for the `.desktop` file](https://specifications.freedesktop.org/desktop-entry/latest/file-naming.html)
   want a `_` before it. Wayland finds the icon of a window by the name of that
   file, and X11 by its `StartupWMClass`: gpui gives both the app's id.
-- **It claims no links and no files**, as on macOS. When the app can take
-  them, the words go into `OPENS`, the same as there: `magnet`, `torrent`,
-  `amd`. With the torrents, `P2P;` belongs in the `Categories` of
-  `app.desktop`.
+- **It can open magnet links, `.torrent` files and its own links**, see
+  [above](#links-and-files). `OPENS` in `package.sh` has the words, the same as
+  on macOS, and with `OPENS=` in front of the command the packages do without.
 - **No script runs when it is installed.** Debian refreshes its lists of apps
   and icons by itself.
 - **The maintainer** is `MAINTAINER` in `package.sh`. Debian wants an address;
@@ -465,13 +470,25 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
 
    ```sh
    sudo apt install ./allmediadownloader_*.deb
+   allmedia --version
    allmedia
    ```
 
-9. The manifest for Firefox: load the extension there, and it finds the app
+9. Links and files. Before the package was installed, `xdg-mime query default
+   x-scheme-handler/magnet` named another program or nothing. If it was
+   another, it still does. Then choose the app as [above](#links-and-files): a
+   click on a magnet link in a browser and a double click on a `.torrent` file
+   open it, also when it is closed or its window is hidden. The last line fills
+   its field and starts nothing:
+
+   ```sh
+   xdg-open 'allmedia:add?url=https%3A%2F%2Fexample.org%2Fa.zip'
+   ```
+
+10. The manifest for Firefox: load the extension there, and it finds the app
    without `install`. Firefox as a Snap or a Flatpak may not be allowed to.
 
-10. Take it off again. `dpkg -L allmediadownloader` must know nothing any more,
+11. Take it off again. `dpkg -L allmediadownloader` must know nothing any more,
     and the downloads and the data folder must still be there:
 
     ```sh
@@ -479,7 +496,7 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
     dpkg -L allmediadownloader
     ```
 
-11. The AppImage, on this system and on one that is no Debian. The second line
+12. The AppImage, on this system and on one that is no Debian. The second line
     starts the native host through a link and must print its help:
 
     ```sh
