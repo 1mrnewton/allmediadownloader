@@ -211,7 +211,7 @@ with MP4 output produced by Cutlass and no ffmpeg installed.
 - [ ] MV3 extension: take over browser downloads, "Download with AMD" menu. Built (`extensions/browser`) and tested with a stand-in for the browser, like everything below that the extension does by itself; not yet tried in a real browser
 - [ ] Install route for the extension, which is not published on the Chrome Web Store: Chrome on Windows and macOS installs self-hosted extensions only through enterprise policy, which leaves "Load unpacked" in developer mode; Firefox takes a self-hosted `.xpi` signed through AMO as unlisted (§15)
 - [ ] Link refresh through the browser for expired, session-bound links
-- [x] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only, and the window asks before it saves any, whether they come from a file or from the extension
+- [ ] Opt-in cookies for login-gated media: handed over by the extension for one site when the user asks, or read from a `cookies.txt` file the user picks. The app itself opens no browser's cookie store and no keychain. The core keeps them and sends each to its own site only, and the window imports a file site by site (both done); the extension's part follows
 - [ ] Opt-in clipboard monitor
 
 **Catch videos playing on a page** (the "Download this video" button, as in IDM; §8)
