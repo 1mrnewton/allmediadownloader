@@ -84,7 +84,7 @@ impl MainView {
 
     /// Each file is a download of its own. They are asked about together, as
     /// links are that were added in one go.
-    fn add_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn add_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
         if files.is_empty() {
             return;
         }

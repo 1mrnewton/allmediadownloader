@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use allmedia_core::{Change, DiskLook, LookAtDisk, TorrentFile, settings::RatioLimit};
@@ -14,7 +15,7 @@ use allmedia_torrent::{InfoHash, Metainfo, bencode::Item};
 use gpui::{FileDropEvent, Point};
 
 use super::{super::model::State, choosing::Site, *};
-use crate::torrents::TorrentSheet;
+use crate::{theme::ThemeChoice, torrents::TorrentSheet};
 
 const KIB: usize = 1024;
 const PIECE: usize = 32 * KIB;
@@ -873,4 +874,109 @@ fn a_magnet_link_that_names_no_torrent_is_refused_in_the_link_field(cx: &mut Tes
         screen.keys("secondary-a backspace");
     }
     assert!(screen.read(|view| view.list.rows().is_empty()));
+}
+
+// ---- the window goes ---------------------------------------------------------
+
+/// The app goes on when the window of this screen is closed, and nothing here
+/// ends it.
+fn goes_on(screen: &mut Screen) {
+    screen.app(|cx| cx.set_global(ThemeChoice::Dark));
+    screen.keep(|_| panic!("the app has something to do"));
+}
+
+fn folder_of(screen: &Screen, id: JobId) -> Option<PathBuf> {
+    let jobs = wait_for(screen.read_core().list(), PATIENCE).unwrap();
+    let job = jobs.unwrap().into_iter().find(|job| job.id == id).unwrap();
+    job.details.folder
+}
+
+#[gpui::test]
+fn a_torrent_waits_on_when_the_window_goes_with_its_sheet(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-window-goes", cx);
+    goes_on(&mut screen);
+    let other = screen.folders.0.data.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let picked = other.clone();
+    screen.view.update(screen.cx, |view, _| {
+        view.pick_path = Rc::new(move |_, _, _| Task::ready(Some(picked.clone())));
+    });
+    let file = write(&screen, "x.torrent", &Torrent::three("waits").bytes());
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    let before = folder_of(&screen, id);
+    screen.click("change");
+    let until_folder = |screen: &mut Screen, folder: Option<&Path>| {
+        let end = Instant::now() + PATIENCE;
+        while folder_of(screen, id).as_deref() != folder {
+            assert!(Instant::now() < end, "the folder is not {folder:?}");
+            screen.a_while();
+        }
+    };
+    until_folder(&mut screen, Some(&other));
+
+    screen.close();
+    assert!(screen.is_hidden());
+    screen.show_again();
+    assert!(!screen.read(|view| view.choosing.is_open()));
+    assert_eq!(screen.state(id), Some("Choose files"));
+    // Nothing was chosen, the folder neither.
+    until_folder(&mut screen, before.as_deref());
+
+    // The row asks again, and the sheet hears the keys of this window.
+    screen.click("choose waits");
+    screen.until_files();
+    screen.keys("escape");
+    screen.until_closed();
+    assert_eq!(screen.state(id), Some("Choose files"));
+    // So does the banner.
+    screen.press_banner();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_closed();
+    screen.until_state(id, "Downloading");
+}
+
+/// In whatever order the window and the choice are dealt with.
+#[gpui::test(iterations = 8)]
+fn files_that_were_chosen_as_the_window_went_are_downloaded(cx: &mut TestAppContext) {
+    // Each time has a folder of its own.
+    static TIMES: AtomicUsize = AtomicUsize::new(0);
+    let time = TIMES.fetch_add(1, Ordering::Relaxed);
+    let (mut screen, _site) = open_torrents(&format!("torrent-window-chosen-{time}"), cx);
+    goes_on(&mut screen);
+    let file = write(&screen, "x.torrent", &Torrent::three("chosen").bytes());
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    screen.cx.update(|window, cx| {
+        crate::tray::close_soon(cx);
+        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+    });
+    screen.cx.run_until_parked();
+    assert!(screen.is_hidden());
+    screen.until_state(id, "Downloading");
+    screen.show_again();
+    assert!(!screen.read(|view| view.choosing.is_open()));
+}
+
+#[gpui::test]
+fn a_torrent_that_is_there_already_is_told_of_without_a_window(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-window-same", cx);
+    goes_on(&mut screen);
+    let file = write(&screen, "x.torrent", &Torrent::three("same").bytes());
+    screen.drop_files(std::slice::from_ref(&file));
+    screen.until_row();
+    screen.until_files();
+    screen.close();
+    // From the picker of the system, which was open when the window went.
+    screen
+        .view
+        .update(screen.cx, |view, cx| view.add_files(vec![file], cx));
+    let same = "This torrent is already in the list.";
+    assert_eq!(screen.until_messages(1), [same]);
+    screen.show_again();
+    assert_eq!(screen.until_messages(2)[0], same);
+    assert!(!screen.read(|view| view.choosing.is_open()));
 }

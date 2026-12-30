@@ -258,19 +258,6 @@ impl Choosing {
             .is_some_and(|reading| reading.left.contains(&id))
     }
 
-    /// Lets go of the open sheet and of those that were to follow, because
-    /// the window goes. Their downloads wait on, but for those whose quality
-    /// is chosen: the core is still told of that.
-    pub(super) fn leave(&mut self) {
-        let answer = self.open.take().and_then(|open| open.answer);
-        if let Some(answer) = answer {
-            answer.detach();
-        }
-        self.reading = None;
-        self.back = None;
-        self.questions.stop();
-    }
-
     /// What was found is no longer what a sheet is to offer.
     pub(super) fn forget_found(&mut self) {
         self.found.0.clear();
@@ -832,6 +819,21 @@ impl MainView {
         if let Some(sheet) = self.choosing.torrent_sheet() {
             sheet.update(cx, |sheet, cx| sheet.close(window, cx));
         }
+    }
+
+    /// Lets go of the open sheet and of those that were to follow, because
+    /// the window goes. Their downloads wait on, but for those that are
+    /// answered for: the core is still told of that.
+    pub(super) fn leave_sheets(&mut self, cx: &mut Context<Self>) {
+        self.leave_torrent(cx);
+        let choosing = &mut self.choosing;
+        let answer = choosing.open.take().and_then(|open| open.answer);
+        if let Some(answer) = answer {
+            answer.detach();
+        }
+        choosing.reading = None;
+        choosing.back = None;
+        choosing.questions.stop();
     }
 
     /// The downloads of the open sheet that are no longer there to choose

@@ -115,7 +115,7 @@ impl Screen<'_> {
         all.iter().filter_map(|window| window.downcast()).collect()
     }
 
-    fn is_hidden(&self) -> bool {
+    pub(super) fn is_hidden(&self) -> bool {
         self.windows().is_empty()
     }
 
@@ -130,20 +130,20 @@ impl Screen<'_> {
     }
 
     /// Does this in the app, with no window around it.
-    fn app<T>(&mut self, f: impl FnOnce(&mut App) -> T) -> T {
+    pub(super) fn app<T>(&mut self, f: impl FnOnce(&mut App) -> T) -> T {
         let cx: &TestAppContext = self.cx;
         let done = cx.update(f);
         self.cx.run_until_parked();
         done
     }
 
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         // It never goes by itself: the app decides.
         assert!(!self.cx.simulate_close());
         self.cx.run_until_parked();
     }
 
-    fn show_again(&mut self) {
+    pub(super) fn show_again(&mut self) {
         self.app(|cx| assert!(tray::show(cx).is_some()));
         self.follow();
     }

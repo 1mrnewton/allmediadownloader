@@ -29,8 +29,7 @@ use crate::{
         COL_ACTIONS_W, COL_PROGRESS_NARROW_W, COL_PROGRESS_W, COL_RATE_W, FileKind,
         ROW_BREAK_ACTIONS, ROW_BREAK_PROGRESS, SP_16,
     },
-    torrents,
-    tray,
+    torrents, tray,
 };
 
 /// One line in the list.

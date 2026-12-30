@@ -51,7 +51,7 @@ impl MainView {
         self.row_menu = None;
         self.asking = None;
         self.crashed = None;
-        self.choosing.leave();
+        self.leave_sheets(cx);
         self.toasts.update(cx, |toasts, cx| toasts.let_go(cx));
         cx.notify();
         on

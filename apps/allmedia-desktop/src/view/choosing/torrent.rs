@@ -151,16 +151,40 @@ impl MainView {
                     return;
                 }
                 let not_taken = self.choosing.questions.cancel();
-                // One that goes on waiting has the folder it had.
-                if not_taken == NotTaken::KeepWaiting && open.sheet.read(cx).folder() != open.before
-                {
-                    let (id, before) = (open.id, open.before.clone());
-                    self.run(cx, async move |core| core.set_folder(id, before).await);
+                if not_taken == NotTaken::KeepWaiting {
+                    self.put_folder_back(cx);
                 }
                 self.put_away(not_taken, cx);
             }
             TorrentEvent::ChangeFolder => self.pick_for_torrent(window, cx),
         }
+    }
+
+    /// The torrent of the open sheet goes on waiting, and has the folder it
+    /// had before.
+    fn put_folder_back(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.choosing.torrent else {
+            return;
+        };
+        if open.sheet.read(cx).folder() != open.before {
+            let (id, before) = (open.id, open.before.clone());
+            self.run(cx, async move |core| core.set_folder(id, before).await);
+        }
+    }
+
+    /// Lets go of the open sheet, because the window goes: what is pressed in
+    /// a sheet is heard only in the window it opened in. The torrent waits on,
+    /// unless its files are chosen: the core is still told of that.
+    pub(super) fn leave_torrent(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.choosing.torrent else {
+            return;
+        };
+        if let Some(answer) = open.answer.take() {
+            answer.detach();
+        } else if !open.sheet.read(cx).is_closing() {
+            self.put_folder_back(cx);
+        }
+        self.choosing.torrent = None;
     }
 
     fn send_files(
