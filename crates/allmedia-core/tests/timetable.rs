@@ -759,60 +759,98 @@ async fn a_download_goes_to_the_folder_of_its_category() {
 async fn a_folder_for_the_run_counts_for_the_categories_too() {
     let dir = temp_dir("categories-given");
     let server = serve(ServerConfig::new(20 * KIB)).await;
-    for path in ["/list.pdf", "/clip.mp4", "/later.pdf"] {
-        server.add_file(path, 20 * KIB, "\"f\"");
+    let names = [
+        "list.pdf",
+        "clip.mp4",
+        "thing.xyz",
+        "later.pdf",
+        "later.mp4",
+    ];
+    for name in names {
+        server.add_file(&format!("/{name}"), 20 * KIB, "\"f\"");
     }
     let mut cfg = at_any_time(&dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
-    // One job is there from before, and has not begun.
     let apart = dir.join("apart").join("books");
     let core = Core::spawn(cfg.clone()).await.unwrap();
     let mut categories = vec![category("My/books", "pdf", "", Some(apart.clone()))];
     categories.extend(standard());
     change(&core, [Change::Categories(categories.clone())]).await;
-    let later = AddRequest {
-        paused: true,
-        ..AddRequest::new(server.url_for("/later.pdf"))
+    // These are there from before, and have not begun.
+    let add = async |core: &CoreHandle, name: &str, folder: Option<PathBuf>| {
+        let request = AddRequest {
+            paused: true,
+            dir: folder,
+            ..AddRequest::new(server.url_for(&format!("/{name}")))
+        };
+        core.add(request).await.unwrap()
     };
-    let later = core.add(later).await.unwrap();
-    let is_to_go = |job: JobView| job.details.folder.unwrap();
-    assert_eq!(is_to_go(job(&core, later).await), apart);
+    let is_to_go = async |core: &CoreHandle, id| job(core, id).await.details.folder.unwrap();
+    let [downloads, chosen, given] = ["downloads", "chosen", "given"].map(|name| dir.join(name));
+    let mut old = Vec::new();
+    for (name, folder, own, of_run) in [
+        ("list.pdf", None, apart.clone(), given.join("My_books")),
+        (
+            "clip.mp4",
+            None,
+            downloads.join("Video"),
+            given.join("Video"),
+        ),
+        ("thing.xyz", None, downloads.clone(), given.clone()),
+        ("later.pdf", None, apart.clone(), given.join("My_books")),
+        (
+            "later.mp4",
+            None,
+            downloads.join("Video"),
+            given.join("Video"),
+        ),
+        // The user has said where this one goes.
+        ("clip.mp4", Some(chosen.clone()), chosen.clone(), chosen),
+    ] {
+        let id = add(&core, name, folder).await;
+        assert_eq!(is_to_go(&core, id).await, own, "{name}");
+        old.push((id, name, own, of_run));
+    }
     core.shutdown().await.unwrap();
 
     // For one run there is another folder.
-    let given = dir.join("given");
     let of_run = CoreConfig {
         save_to: Some(given.clone()),
         ..cfg.clone()
     };
     let core = Core::spawn(of_run).await.unwrap();
-    assert_eq!(is_to_go(job(&core, later).await), given.join("My_books"));
-    for (path, place) in [
-        ("/list.pdf", "My_books/list.pdf"),
-        ("/clip.mp4", "Video/clip.mp4"),
-    ] {
-        let id = core
-            .add(AddRequest::new(server.url_for(path)))
-            .await
-            .unwrap();
-        let done = wait_for(&core, id, path, is(JobState::Completed)).await;
-        assert_eq!(done.dest, Some(given.join(place)));
+    for (id, name, _, of_run) in &old {
+        assert_eq!(is_to_go(&core, *id).await, *of_run, "{name}");
     }
+    let begins = |name: &str| !name.starts_with("later");
+    for (id, name, _, of_run) in old.iter().filter(|(_, name, ..)| begins(name)) {
+        core.resume(*id).await.unwrap();
+        let done = wait_for(&core, *id, name, is(JobState::Completed)).await;
+        assert_eq!(done.dest, Some(of_run.join(name)));
+    }
+    let new = add(&core, "clip.mp4", None).await;
+    core.resume(new).await.unwrap();
+    let done = wait_for(&core, new, "a new one", is(JobState::Completed)).await;
+    assert_eq!(done.dest, Some(given.join("Video").join("clip (1).mp4")));
     // Also after a change of the rules, and with nothing changed in them.
     categories[0].name = "Papers".into();
     change(&core, [Change::Categories(categories.clone())]).await;
-    assert_eq!(is_to_go(job(&core, later).await), given.join("Papers"));
+    let (later, later_video) = (old[3].0, old[4].0);
+    assert_eq!(is_to_go(&core, later).await, given.join("Papers"));
+    assert_eq!(is_to_go(&core, later_video).await, given.join("Video"));
     let saved = core.settings().await.unwrap();
     assert_eq!(saved.categories[0].folder, Some(apart.clone()));
     core.shutdown().await.unwrap();
-    assert!(!dir.join("apart").exists() && !dir.join("downloads").exists());
+    assert!(!dir.join("apart").exists() && !downloads.exists());
 
-    // Without it the user's own folder counts again.
+    // Without it the user's own folders count again.
     let core = Core::spawn(cfg).await.unwrap();
-    assert_eq!(is_to_go(job(&core, later).await), apart);
-    core.resume(later).await.unwrap();
-    let done = wait_for(&core, later, "the end", is(JobState::Completed)).await;
-    assert_eq!(done.dest, Some(apart.join("later.pdf")));
+    for (id, name, own, _) in old.iter().filter(|(_, name, ..)| !begins(name)) {
+        assert_eq!(is_to_go(&core, *id).await, *own, "{name}");
+        core.resume(*id).await.unwrap();
+        let done = wait_for(&core, *id, name, is(JobState::Completed)).await;
+        assert_eq!(done.dest, Some(own.join(name)));
+    }
     core.shutdown().await.unwrap();
 }
 
@@ -1116,10 +1154,12 @@ async fn the_folder_of_a_choice_goes_by_the_rules_as_they_are() {
     core.choices(id).await.unwrap();
     assert_eq!(ask(&core).await, of(downloads.join("Films")));
 
-    // With a folder for the run, the whole path counts for nothing.
+    // With a folder for the run, neither the download folder of before nor
+    // the whole path counts for anything.
     let given = dir.join("given");
     cfg.save_to = Some(given.clone());
     let core = restart(core, &cfg).await;
+    assert_eq!(ask(&core).await, GoesTo::Sorted(given.clone()));
     let site_only = category("Site", "", "site.example", Some(apart));
     change(&core, [Change::Categories(vec![site_only])]).await;
     assert_eq!(ask(&core).await, of(given.join("Site")));

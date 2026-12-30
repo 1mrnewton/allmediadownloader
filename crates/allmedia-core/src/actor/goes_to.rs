@@ -97,8 +97,9 @@ impl Actor {
             }
         };
         Ok(match (&entry.meta.sort_in, entry.awaits_choice()) {
-            (Some(downloads), true) if !entry.has_begun() => {
-                Asked::Waits(Box::new(Waiting::new(entry, downloads.clone(), what)))
+            (Some(saved), true) if !entry.has_begun() => {
+                let downloads = self.timetable.sorting().downloads(saved).to_owned();
+                Asked::Waits(Box::new(Waiting::new(entry, downloads, what)))
             }
             _ => Asked::Stays(entry.folder().to_owned()),
         })

@@ -300,7 +300,10 @@ pub struct CoreConfig {
     /// neither [`CoreConfig::save_to`] nor the settings name another one.
     pub download_dir: PathBuf,
     /// The folder for new downloads, instead of [`settings::Values::save_to`].
-    /// It counts for the categories too: see [`category_folder`].
+    /// It counts for the categories too: see [`category_folder`]. And for the
+    /// downloads of earlier runs that have not begun, unless the user has named
+    /// a folder for them; they go back to their own if they don't begin in
+    /// this run either.
     pub save_to: Option<PathBuf>,
     /// Downloads running at the same time; the rest wait in the queue.
     /// Instead of [`settings::Values::downloads_at_once`].

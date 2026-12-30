@@ -37,6 +37,13 @@ impl Sorting {
         category(self.categories(), name, links)
     }
 
+    /// The download folder that counts for a job that was added to be sorted
+    /// in `saved`. A folder that was given for this run counts for the jobs of
+    /// earlier runs too: it is there to keep the run away from the others.
+    pub(crate) fn downloads<'a>(&'a self, saved: &'a Path) -> &'a Path {
+        self.given.as_deref().unwrap_or(saved)
+    }
+
     /// The folder for a file of this name from these links that is sorted in
     /// this download folder.
     pub(crate) fn folder(&self, name: &str, links: &[&str], downloads: &Path) -> PathBuf {
@@ -69,7 +76,7 @@ impl Sorting {
     fn folder_of(&self, category: Option<&Category>, downloads: &Path) -> PathBuf {
         match category {
             Some(category) => category_folder(category, downloads, self.given.as_deref()),
-            None => downloads.to_owned(),
+            None => self.downloads(downloads).to_owned(),
         }
     }
 }
@@ -95,15 +102,16 @@ pub(crate) fn category<'a>(
 ///
 /// `given` is the folder that the app was given for this run
 /// ([`crate::CoreConfig::save_to`]). It is there to keep a run away from the
-/// user's own folders. So a category whose folder is a whole path, which can
-/// be anywhere, has one with its name in the given folder meanwhile.
+/// user's own folders, so it counts instead of `downloads`. A category whose
+/// folder is a whole path, which can be anywhere, has one with its name in the
+/// given folder meanwhile.
 pub fn category_folder(category: &Category, downloads: &Path, given: Option<&Path>) -> PathBuf {
     let is_whole = |folder: &PathBuf| !folder.is_relative();
     match given {
         Some(given) if category.folder.as_ref().is_some_and(is_whole) => {
             given.join(first_good([category.name.clone()]))
         }
-        _ => category.folder(downloads),
+        _ => category.folder(given.unwrap_or(downloads)),
     }
 }
 
@@ -129,7 +137,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_whole_path_is_left_for_the_given_folder() {
+    fn every_category_is_in_the_given_folder() {
         let whole = std::env::temp_dir().join("books");
         let of = |name: &str, folder: Option<&Path>, given: Option<&str>| {
             let category = Category {
@@ -142,13 +150,13 @@ mod tests {
         let inside = Path::new("My books");
         for (name, folder, given, expected) in [
             ("Books", None, None, PathBuf::from("downloads")),
-            ("Books", None, Some("given"), "downloads".into()),
+            ("Books", None, Some("given"), "given".into()),
             ("Books", Some(inside), None, "downloads/My books".into()),
             (
                 "Books",
                 Some(inside),
                 Some("given"),
-                "downloads/My books".into(),
+                "given/My books".into(),
             ),
             ("Books", Some(&*whole), None, whole.clone()),
             ("Books", Some(&*whole), Some("given"), "given/Books".into()),
