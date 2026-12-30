@@ -210,6 +210,12 @@ impl Aac {
 
     /// As a transport stream with nothing else in it.
     pub(crate) fn ts(&self) -> Vec<u8> {
+        self.ts_with_hole(0, 0.0)
+    }
+
+    /// The same with `seconds` of nothing in front of one of the frames.
+    pub(crate) fn ts_with_hole(&self, before: i64, seconds: f64) -> Vec<u8> {
+        let hole = (seconds * ts::SECOND as f64) as i64;
         let mut stream = [
             ts::programs(&[(1, ts::PMT)]),
             ts::program(ts::PMT, 1, &[(ts::AAC, ts::SOUND)]),
@@ -218,6 +224,7 @@ impl Aac {
         let mut count = 0;
         for (at, frame) in (0i64..).zip(&self.frames) {
             let time = ts::SECOND + at * FRAME as i64 * ts::SECOND / i64::from(self.rate);
+            let time = if at < before { time } else { time + hole };
             let packet = ts::pes(0xC0, time, &self.framed(frame));
             stream.extend(ts::packets(ts::SOUND, &packet, &mut count));
         }

@@ -53,7 +53,7 @@ fn memory_does_not_grow_with_the_length_of_the_sound() {
             convert: (to == Container::Mp3).then(|| AudioTarget::new(AudioCodec::Mp3)),
         };
         let most = most_in_use(|| {
-            support::run(op).expect("done");
+            support::run_long(op).expect("done");
         });
         (most, out)
     };

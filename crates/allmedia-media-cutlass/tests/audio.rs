@@ -468,6 +468,8 @@ fn what_is_not_converted_is_refused_before_anything_is_written() {
         sound.settings(3),
         sound.settings(4),
         sound.settings(23),
+        // xHE-AAC.
+        in_bytes("11111 001010 0100 0001 00000000"),
         rate_of_its_own.to_be_bytes()[..5].to_vec(),
         vec![lc[0], lc[1] | 4],
         // One channel in front.
@@ -485,6 +487,77 @@ fn what_is_not_converted_is_refused_before_anything_is_written() {
             refused(to(Container::Mp3), &dir);
         }
     }
+}
+
+#[test]
+fn he_aac_that_starts_part_way_is_refused_and_leaves_no_file() {
+    let dir = scratch("audio-late-sbr");
+    let file = dir.join("in.m4a");
+    let mut sound = Aac::tones(24_000, 1, 4.0);
+    for frame in &mut sound.frames[60..] {
+        *frame = with_sbr(frame);
+    }
+    sound.m4a(sound.settings(LC), true, &file);
+    let op = extract(file, vec![aac(Container::M4a)], Container::Mp3);
+    let reason = refused(op, &dir);
+    assert!(reason.contains("HE-AAC"), "{reason}");
+}
+
+#[test]
+fn a_hole_is_filled_with_silence_and_a_long_one_is_closed_up() {
+    let dir = scratch("audio-hole");
+    let file = dir.join("in.ts");
+    let sound = Aac::tones(44_100, 2, 2.0);
+    let whole = sound.frames.len() * FRAME;
+    for (seconds, filled) in [
+        (0.0, 0),
+        (0.02, 0),
+        (1.5, 66_150),
+        (9.0, 396_900),
+        (30.0, 0),
+    ] {
+        fs::write(&file, sound.ts_with_hole(40, seconds)).expect("write");
+        let op = extract(file.clone(), vec![aac(Container::Ts)], Container::Mp3);
+        let heard = Mp3::read(&run(op).expect("converted").path);
+        // The clock of a transport stream has 90 000 ticks a second.
+        let off = heard.samples().abs_diff(whole + filled);
+        assert!(off <= 2, "{seconds} s: {} samples", heard.samples());
+        if filled > 0 {
+            let from = (41 * FRAME + 1200) * 2;
+            let middle = &heard.sound[from..from + 40_000];
+            assert!(middle.iter().all(|sample| sample.abs() < 1e-3));
+        }
+        // There are no times in raw AAC.
+        let op = extract(file.clone(), vec![aac(Container::Ts)], Container::Aac);
+        let output = run(op).expect("copied");
+        assert_eq!(fs::read(&output.path).expect("read"), sound.raw());
+    }
+}
+
+#[test]
+fn what_raw_aac_has_no_word_for_may_still_become_mp3() {
+    let dir = scratch("audio-only-mp3");
+    let file = dir.join("in.m4a");
+    let to = |container| extract(file.clone(), vec![aac(Container::M4a)], container);
+    // The channels laid out by the file itself: one in front.
+    let sound = Aac::tones(44_100, 1, 1.0);
+    let settings =
+        "00010 0100 0000 000 0000 01 0100 0001 0000 0000 00 000 0000 000 0 0000 0 00000000";
+    sound.m4a(in_bytes(settings), true, &file);
+    let reason = refused(to(Container::Aac), &dir);
+    assert!(reason.contains("channels"), "{reason}");
+    let heard = Mp3::read(&run(to(Container::Mp3)).expect("converted").path);
+    assert!(below(&sound.decoded(), &heard.sound) > QUIET);
+
+    // And two frames.
+    let mut short = sound;
+    short.frames.truncate(2);
+    short.m4a(short.settings(LC), false, &file);
+    fs::remove_file(dir.join("out.mp3")).expect("remove");
+    let reason = refused(to(Container::Aac), &dir);
+    assert!(reason.contains("three frames"), "{reason}");
+    let heard = Mp3::read(&run(to(Container::Mp3)).expect("converted").path);
+    assert_eq!(heard.samples(), 2 * FRAME);
 }
 
 #[test]
