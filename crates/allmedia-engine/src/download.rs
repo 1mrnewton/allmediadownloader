@@ -821,6 +821,18 @@ impl Shared {
         // An error can't come: this has the sender.
         let _ = signal.wait_for(|signal| *signal == Signal::Cancel).await;
     }
+
+    /// What `work` gives, or `None` as soon as nothing of the download has to
+    /// be kept. For questions to a disk, which may never answer. The disk goes
+    /// on with what it was asked, so that must not make a file: the caller may
+    /// have deleted the folder by then.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            done = work => Some(done),
+        }
+    }
 }
 
 /// One download's place on the host it fetches from. A host's connection
@@ -913,7 +925,9 @@ async fn run(
         "download starting"
     );
 
-    let mut partial = Partial::find(&request, &info).await?;
+    let Some(mut partial) = Partial::find(&request, &info, &shared).await? else {
+        return Ok(Outcome::Paused(None));
+    };
     let path = partial.path.clone();
     let is_beside = partial.beside().is_some();
     let mut held = partial.file.take();
@@ -964,62 +978,78 @@ struct Partial {
 impl Partial {
     /// Looks whether the partial file is what the request's state says. If
     /// it is another file, there is a new one beside it from here on. If
-    /// another download is writing to it, that is an error.
-    async fn find(request: &DownloadRequest, info: &ProbeInfo) -> Result<Self, EngineError> {
+    /// another download is writing to it, that is an error. `None`: cancelled.
+    async fn find(
+        request: &DownloadRequest,
+        info: &ProbeInfo,
+        shared: &Shared,
+    ) -> Result<Option<Self>, EngineError> {
         let asked = request.part_path();
         let Some(state) = request.resume.clone() else {
-            return Ok(Self {
+            return Ok(Some(Self {
                 path: asked.clone(),
                 asked,
                 resumed: None,
                 file: None,
-            });
+            }));
         };
-        let info = info.clone();
-        let look = move || {
-            let mut path = state.part_path(&asked);
-            let mut file = PartFile::open_existing(&path)?;
-            let known_by = state.known_by();
-            let found = match &file {
-                Some(file) => known_by.look_into(file.contents(), state.total)?,
-                // It isn't there, or can only be read.
-                None => known_by.look(&path, state.total)?,
-            };
-            let resumed = match found {
-                Found::Own if state.matches(&info) => Some(state),
-                Found::Own => {
-                    info!("file changed on the server since the pause; starting over");
-                    None
-                }
-                Found::Nothing | Found::Spoilt => {
-                    warn!(
-                        path = %path.display(),
-                        "partial file is missing or was cut short; starting over"
-                    );
-                    None
-                }
-                Found::Anothers => {
-                    let new = create_beside(&asked)?;
-                    warn!(
-                        path = %path.display(),
-                        new = %new.path().display(),
-                        "partial file is another one or was changed; leaving it alone and starting over"
-                    );
-                    path = new.path().to_owned();
+        let path = state.part_path(&asked);
+        let look = {
+            let (state, path) = (state.clone(), path.clone());
+            move || {
+                let file = PartFile::open_existing(&path)?;
+                let known_by = state.known_by();
+                let found = match &file {
+                    Some(file) => known_by.look_into(file.contents(), state.total)?,
+                    // It isn't there, or can only be read.
+                    None => known_by.look(&path, state.total)?,
+                };
+                Ok::<_, EngineError>((file, found))
+            }
+        };
+        // This reads some megabytes.
+        let looked = shared.unless_cancelled(tokio::task::spawn_blocking(look));
+        let Some(looked) = looked.await else {
+            return Ok(None);
+        };
+        let (file, found) = looked.map_err(io::Error::other)??;
+        let resumed = match found {
+            Found::Own if state.matches(info) => Some(state),
+            Found::Own => {
+                info!("file changed on the server since the pause; starting over");
+                None
+            }
+            Found::Nothing | Found::Spoilt => {
+                warn!(
+                    path = %path.display(),
+                    "partial file is missing or was cut short; starting over"
+                );
+                None
+            }
+            Found::Anothers => {
+                let from = asked.clone();
+                let create = tokio::task::spawn_blocking(move || create_beside(&from));
+                let new = create.await.map_err(io::Error::other)??;
+                warn!(
+                    path = %path.display(),
+                    new = %new.path().display(),
+                    "partial file is another one or was changed; leaving it alone and starting over"
+                );
+                return Ok(Some(Self {
+                    asked,
+                    path: new.path().to_owned(),
+                    resumed: None,
                     // The one before is of no concern to this download.
-                    file = Some(new);
-                    None
-                }
-            };
-            Ok::<_, EngineError>(Self {
-                asked,
-                path,
-                resumed,
-                file,
-            })
+                    file: Some(new),
+                }));
+            }
         };
-        let found = tokio::task::spawn_blocking(look).await;
-        found.map_err(io::Error::other)?
+        Ok(Some(Self {
+            asked,
+            path,
+            resumed,
+            file,
+        }))
     }
 
     /// See [`ResumeState::partial`].
@@ -1034,16 +1064,19 @@ impl Partial {
 // Segmented (multi-connection) downloads
 // ---------------------------------------------------------------------------
 
-/// Opens and locks the partial file at `path`, with nothing in it.
-async fn empty_part_file(path: &Path) -> Result<PartFile, EngineError> {
+/// Opens and locks the partial file at `path`, or makes it. So this is waited
+/// for also by a download that is cancelled.
+async fn open_part_file(path: &Path) -> Result<PartFile, EngineError> {
     let path = path.to_owned();
-    let open = move || {
-        let file = PartFile::open(&path)?;
-        file.clear()?;
-        Ok(file)
-    };
-    let opened = tokio::task::spawn_blocking(open).await;
+    let opened = tokio::task::spawn_blocking(move || PartFile::open(&path)).await;
     opened.map_err(io::Error::other)?
+}
+
+/// Whether something is at `path`, also a link that leads nowhere.
+async fn is_there(path: &Path) -> bool {
+    let path = path.to_owned();
+    let look = move || std::fs::symlink_metadata(path).is_ok();
+    tokio::task::spawn_blocking(look).await.unwrap_or(false)
 }
 
 /// State shared by the connections of one segmented download.
@@ -1171,35 +1204,40 @@ async fn run_segmented(
         None => SegmentTable::plan(total, opts.connections, opts.min_split),
     };
     let missing = total.saturating_sub(table.downloaded());
-    room::check(part_path.clone(), total, missing).await?;
+    let look = async {
+        room::check(part_path.clone(), total, missing).await?;
+        Ok::<_, EngineError>(is_there(part_path).await)
+    };
     // One that is there already was reserved for this download, or is its
     // own from an earlier run.
-    let reserved = std::fs::symlink_metadata(part_path).is_ok();
-    let file = match held.take() {
-        Some(file) => {
-            if resumed.is_none() {
-                file.clear()?;
-            }
-            file
-        }
-        None if resumed.is_none() => empty_part_file(part_path).await?,
-        None => {
-            // It couldn't be opened a moment ago. The error says why.
-            let path = part_path.clone();
-            let opened = tokio::task::spawn_blocking(move || PartFile::open(&path)).await;
-            opened.map_err(io::Error::other)??
-        }
+    let Some(reserved) = shared.unless_cancelled(look).await else {
+        return Ok(Outcome::Paused(None));
     };
-    if let Err(e) = file.set_len(total) {
+    let reserved = reserved?;
+    let file = match held {
+        Some(file) => file.clone(),
+        // Or it is there and couldn't be opened to look at it. Then the error
+        // says why.
+        None => held.insert(open_part_file(part_path).await?).clone(),
+    };
+    let is_new = resumed.is_none();
+    let make_room = file.blocking(move |file| {
+        if is_new {
+            file.clear()?;
+        }
+        file.set_len(total)
+    });
+    let Some(has_room) = shared.unless_cancelled(make_room).await else {
+        return Ok(Outcome::Paused(None));
+    };
+    if let Err(e) = has_room {
         // A disk without sparse files can turn out to be full here.
         let e = room::write_error(e, part_path, missing);
-        *held = Some(file);
-        if resumed.is_none() {
+        if is_new {
             discard(shared, held, reserved);
         }
         return Err(e);
     }
-    *held = Some(file.clone());
 
     shared
         .downloaded
@@ -2334,7 +2372,9 @@ async fn run_single(
     let opts = &request.options;
     // A partial file that is there before the first attempt was reserved
     // for this download, or is its own from an earlier run.
-    let reserved = std::fs::symlink_metadata(part_path).is_ok();
+    let Some(reserved) = shared.unless_cancelled(is_there(part_path)).await else {
+        return Ok(Outcome::Paused(None));
+    };
     // One connection, and it is never given up for another download: with
     // no ranges that would throw away everything received so far.
     let seat = Seat::take(&engine.net, &info.url)?;
@@ -2493,22 +2533,27 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
 
     let expected = shared.total.load(Ordering::Relaxed);
     if expected != UNKNOWN {
-        room::check(part_path.to_owned(), expected, expected).await?;
+        let look = room::check(part_path.to_owned(), expected, expected);
+        let Some(has_room) = shared.unless_cancelled(look).await else {
+            return Ok(Outcome::Paused(None));
+        };
+        has_room?;
     }
     let file = match held.as_ref() {
         // Not opened anew: another file can be there by now.
-        Some(file) => {
-            let is_there = file.blocking(|file| {
-                let is_there = !matches!(file.is_in_place(false), Ok(false));
-                file.clear().map(|()| is_there)
-            });
-            if !is_there.await? {
-                return Err(PartFileGone::error(part_path).into());
-            }
-            file.clone()
-        }
-        None => held.insert(empty_part_file(part_path).await?).clone(),
+        Some(file) => file.clone(),
+        None => held.insert(open_part_file(part_path).await?).clone(),
     };
+    let empty = file.blocking(|file| {
+        let is_in_place = !matches!(file.is_in_place(false), Ok(false));
+        file.clear().map(|()| is_in_place)
+    });
+    let Some(is_in_place) = shared.unless_cancelled(empty).await else {
+        return Ok(Outcome::Paused(None));
+    };
+    if !is_in_place? {
+        return Err(PartFileGone::error(part_path).into());
+    }
     let write = async |offset: u64, data: Vec<u8>| {
         let end = offset + data.len() as u64;
         let missing = match expected {

@@ -248,6 +248,55 @@ async fn a_download_that_is_cancelled_leaves_the_file_it_was_given_and_no_other(
     }
 }
 
+/// The disk doesn't answer: the one thread for such questions is taken. What
+/// was asked is answered after the caller has deleted the folder.
+#[test]
+fn a_download_that_is_cancelled_as_it_begins_waits_for_no_disk() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let test = async {
+        for (ranges, is_resumed) in [(true, true), (true, false), (false, false)] {
+            let server = serve(ServerConfig {
+                ranges,
+                ..ServerConfig::new(MIB)
+            })
+            .await;
+            server.hold("/file.bin", 100 * KIB as u64);
+            let dir = TempDir::new();
+            let mut r = request(server.url(), &dir.path("out.bin"));
+            r.probe = Some(engine().probe(&*r.source).await.unwrap());
+            if is_resumed {
+                let handle = engine().start(r.clone());
+                until(|| handle.progress().downloaded > 0).await;
+                r.resume = Some(paused(handle).await);
+            }
+
+            let (answer, asked) = std::sync::mpsc::channel::<()>();
+            let disk = tokio::task::spawn_blocking(move || asked.recv());
+            let handle = engine().start(r);
+            // From here on it has only the disk to ask.
+            until(|| handle.progress().total.is_some()).await;
+            handle.cancel();
+            let limit = Duration::from_secs(120);
+            let ended = tokio::time::timeout(limit, handle.wait()).await;
+            assert_eq!(ended.expect("it waits").unwrap(), Outcome::Paused(None));
+            assert!(!disk.is_finished());
+
+            std::fs::remove_dir_all(&dir.0).unwrap();
+            answer.send(()).unwrap();
+            disk.await.unwrap().unwrap();
+            // Its turn comes after everything that was asked before.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!dir.0.exists(), "ranges: {ranges}, resumed: {is_resumed}");
+        }
+    };
+    runtime.block_on(test);
+}
+
 /// A download that has begun in `out.bin (1).part`, because a file of someone
 /// else is at `out.bin.part`. It has some bytes and never gets the last ones.
 async fn beside_another_file(
