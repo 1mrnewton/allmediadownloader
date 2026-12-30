@@ -105,7 +105,7 @@ both SHA-256 sums matched the official ones.
 - [x] `amd` exits with an error whenever the file is not complete, says at once what it is doing, and its messages name the file, the folder and the next step
 
 **Found by the fifth to seventh end-to-end tests** (2026-12-26):
-- [ ] Removing a download with its files deletes only the file it made, never one the user put in its place later
+- [x] Removing a download with its files deletes only the file it made, never one the user put in its place later
 
 ## M3 Extractors I 🚧
 
