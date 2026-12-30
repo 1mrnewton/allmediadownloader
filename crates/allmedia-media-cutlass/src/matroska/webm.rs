@@ -632,6 +632,7 @@ fn copyable(entry: &TrackEntry, params: &StreamParams) -> Result<(Codec, Copyabl
     let needs_settings = !matches!(entry.codec_id.as_slice(), b"V_VP8" | b"V_VP9");
     if needs_settings && private.is_empty()
         || entry.codec_id == b"A_AAC" && bare_aac_config(private).is_err()
+        || entry.codec_id == b"A_OPUS" && (private.len() < 19 || !private.starts_with(b"OpusHead"))
         || entry.private_encoded
     {
         return Err(format!(

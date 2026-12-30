@@ -1,0 +1,1023 @@
+//! WebM and Matroska: what goes into such a file comes out of it, and what
+//! can't is refused.
+//!
+//! The files are read back with Cutlass's reader. The tests in `mod ffmpeg`
+//! ask another one, and need ffmpeg and ffprobe, so they are ignored by
+//! default:
+//!
+//! ```text
+//! cargo test -p allmedia-media-cutlass --test matroska -- --ignored
+//! ```
+
+mod support;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use allmedia_media::{
+    AudioCodec, Codec, Container, Input, MediaBackend, MediaError, MediaOp, MediaOutput, Output,
+    StreamDesc, Support, VideoCodec,
+};
+use allmedia_media_cutlass::CutlassBackend;
+use cutlass_matroska::{
+    ebml::{put_bytes, put_master, put_uint},
+    ids,
+};
+
+use support::{
+    aac, fixture, h264,
+    webm::{Segment, Track, piece, read},
+};
+
+const MS: i64 = 1_000_000;
+
+fn stream(codec: impl Into<Codec>, container: Container) -> StreamDesc {
+    StreamDesc::new(codec.into()).in_container(container)
+}
+
+fn vp8() -> StreamDesc {
+    StreamDesc::video(None).in_container(Container::WebM)
+}
+
+fn vp9() -> StreamDesc {
+    stream(VideoCodec::Vp9, Container::WebM)
+}
+
+fn av1() -> StreamDesc {
+    stream(VideoCodec::Av1, Container::WebM)
+}
+
+fn opus() -> StreamDesc {
+    stream(AudioCodec::Opus, Container::WebM)
+}
+
+fn vorbis() -> StreamDesc {
+    stream(AudioCodec::Vorbis, Container::WebM)
+}
+
+/// Runs an operation that is said to be supported.
+fn run(op: MediaOp) -> Result<MediaOutput, MediaError> {
+    let spec = op.spec();
+    assert_eq!(
+        CutlassBackend::new().supports(&spec),
+        Support::Yes,
+        "{spec}"
+    );
+    support::run(op)
+}
+
+fn merge(
+    video: (impl Into<PathBuf>, StreamDesc),
+    audio: (impl Into<PathBuf>, StreamDesc),
+    out: &Path,
+    container: Container,
+) -> MediaOp {
+    MediaOp::Merge {
+        video: Input::new(video.0, vec![video.1]),
+        audio: vec![Input::new(audio.0, vec![audio.1])],
+        subtitles: vec![],
+        out: Output::new(out, container),
+    }
+}
+
+fn remux(from: &Path, streams: Vec<StreamDesc>, out: &Path, container: Container) -> MediaOp {
+    MediaOp::Remux {
+        input: Input::new(from, streams),
+        out: Output::new(out, container),
+    }
+}
+
+/// The blocks of a track are those of another: the same bytes in the same
+/// order, shown `later` nanoseconds later, to half a millisecond.
+fn same_blocks(got: &Track, want: &Track, later: i64) {
+    assert_eq!(got.codec(), want.codec());
+    assert_eq!(got.blocks.len(), want.blocks.len(), "{}", want.codec());
+    let is_opus = want.codec() == "A_OPUS";
+    let (last, want_padding) = (want.blocks.len(), want.padding);
+    for (number, (got, want)) in got.blocks.iter().zip(&want.blocks).enumerate() {
+        assert!(got.bytes == want.bytes, "block {number} has other bytes");
+        assert_eq!(got.key, want.key, "block {number} at {}", want.at);
+        let off = got.at - want.at - later;
+        assert!(off.abs() <= MS / 2, "block {number} is {off} ns off");
+        if let (Some(got), Some(want)) = (got.lasts, want.lasts) {
+            assert!((got - want).abs() <= MS, "block {number}: {got} for {want}");
+        }
+        // A packet of Opus says how long it is. And the writer has to say it
+        // of a block that is not to be heard whole.
+        let is_cut = number + 1 == last && want_padding.is_some();
+        let is_said = want.lasts.is_some() || is_opus || is_cut;
+        assert_eq!(got.lasts.is_some(), is_said, "block {number}");
+    }
+    assert_eq!(got.padding, want.padding);
+    for id in [
+        ids::CODEC_PRIVATE,
+        ids::CODEC_DELAY,
+        ids::SEEK_PRE_ROLL,
+        ids::VIDEO,
+        ids::AUDIO,
+        ids::LANGUAGE,
+    ] {
+        assert_eq!(got.element(&[id]), want.element(&[id]), "element {id:x}");
+    }
+    let usual = |track: &Track| track.entry.default_duration.filter(|_| !is_opus);
+    assert_eq!(usual(got), usual(want));
+}
+
+fn webm(name: &str) -> PathBuf {
+    fixture(&format!("webm/{name}"))
+}
+
+#[test]
+fn picture_and_sound_that_lie_apart_become_one_webm() {
+    let dir = support::scratch("webm-merge");
+    for (video, desc, audio, sound) in [
+        ("vp9.webm", vp9(), "opus.webm", opus()),
+        ("vp8.webm", vp8(), "vorbis.webm", vorbis()),
+        ("av1.webm", av1(), "opus.webm", opus()),
+        ("rotated.webm", vp9(), "vorbis.webm", vorbis()),
+    ] {
+        for container in [Container::WebM, Container::Mkv] {
+            let out = dir.join(format!("{video}.{}", container.extension()));
+            let op = merge(
+                (webm(video), desc.clone()),
+                (webm(audio), sound.clone()),
+                &out,
+                container,
+            );
+            let output = run(op).expect("merged");
+            assert_eq!(output.streams.len(), 2);
+            assert_eq!(output.streams[0].container, Some(container));
+            let tracks = read(&out);
+            assert_eq!(tracks.len(), 2);
+            same_blocks(&tracks[0], &read(&webm(video))[0], 0);
+            same_blocks(&tracks[1], &read(&webm(audio))[0], 0);
+            assert!(support::webm::cues(&out) >= 2, "{video} can be sought in");
+        }
+    }
+    let left: Vec<_> = support::listing(&dir).into_iter().collect();
+    assert_eq!(left.len(), 8, "nothing else is left: {left:?}");
+}
+
+/// When the first sound that is to be heard starts, less when the first
+/// picture is shown.
+fn lead(tracks: &[Track]) -> i64 {
+    // The delay is part of a block's time, and it is not heard.
+    tracks[1].blocks[0].at - tracks[0].blocks[0].at
+}
+
+#[test]
+fn what_an_mp4_holds_goes_into_matroska() {
+    let dir = support::scratch("mkv-merge");
+    let mkv = Container::Mkv;
+    let mp4 = |codec: VideoCodec| stream(codec, Container::Mp4);
+    let pairs = [
+        ("h264.mp4", h264(Container::Mp4), "webm/opus.webm", opus()),
+        (
+            "h264.frag.mp4",
+            h264(Container::Mp4),
+            "webm/opus.webm",
+            opus(),
+        ),
+        ("hevc.mp4", mp4(VideoCodec::Hevc), "webm/opus.webm", opus()),
+        (
+            "av1.mp4",
+            mp4(VideoCodec::Av1),
+            "webm/vorbis.webm",
+            vorbis(),
+        ),
+        ("webm/vp9.webm", vp9(), "aac.m4a", aac(Container::M4a)),
+        ("webm/vp9.webm", vp9(), "aac.frag.m4a", aac(Container::M4a)),
+        (
+            "h264.mp4",
+            h264(Container::Mp4),
+            "aac.m4a",
+            aac(Container::M4a),
+        ),
+    ];
+    for (number, (video, desc, audio, sound)) in pairs.into_iter().enumerate() {
+        let out = dir.join(format!("{number}.mkv"));
+        let op = merge((fixture(video), desc), (fixture(audio), sound), &out, mkv);
+        run(op).unwrap_or_else(|error| panic!("{video} and {audio}: {error}"));
+        let tracks = read(&out);
+        for (track, name) in tracks.iter().zip([video, audio]) {
+            if name.starts_with("webm/") {
+                same_blocks(track, &read(&fixture(name))[0], 0);
+                continue;
+            }
+            let movie = support::read(&fixture(name)).expect("the fixture");
+            let want = &movie.tracks[0];
+            assert_eq!(track.blocks.len(), want.samples.len());
+            assert_eq!(track.entry.codec_private, want.extradata);
+            let delay = i64::try_from(track.entry.codec_delay).expect("small");
+            let shown = want.shown();
+            for ((block, sample), shown) in track.blocks.iter().zip(&want.samples).zip(shown) {
+                assert!(block.bytes == sample.payload);
+                assert_eq!(block.key, sample.keyframe);
+                let off = (block.at - delay) as f64 / 1e9 - shown;
+                assert!(off.abs() <= 0.000_501, "{name}: {off} s off");
+            }
+            // The AAC of the fixtures starts with a frame that is not heard.
+            let primed = want.media_start_seconds();
+            assert!((delay as f64 / 1e9 - primed).abs() < 1e-6 || want.is_video());
+        }
+        // One fixture says that its picture is shown two pictures late.
+        let late = if video == "h264.frag.mp4" { 80 * MS } else { 0 };
+        let lead = lead(&tracks) + late;
+        assert!(lead.abs() <= MS, "{video} and {audio}: {lead}");
+    }
+}
+
+#[test]
+fn a_file_goes_from_one_container_to_the_other() {
+    let dir = support::scratch("webm-remux");
+    let both = vec![vp9(), opus()];
+    let mkv = dir.join("out.mkv");
+    run(remux(&webm("av.webm"), both.clone(), &mkv, Container::Mkv)).expect("remuxed");
+    let back = dir.join("back.webm");
+    let named = both
+        .into_iter()
+        .map(|desc| desc.in_container(Container::Mkv));
+    run(remux(&mkv, named.collect(), &back, Container::WebM)).expect("remuxed back");
+    let want = read(&webm("av.webm"));
+    for file in [&mkv, &back] {
+        for (got, want) in read(file).iter().zip(&want) {
+            same_blocks(got, want, 0);
+        }
+    }
+    let kind = |path: &Path| fs::read(path).expect("read")[..64].to_vec();
+    let says = |head: &[u8], word: &[u8]| head.windows(word.len()).any(|part| part == word);
+    assert!(says(&kind(&mkv), b"matroska") && says(&kind(&back), b"webm"));
+
+    // H.264 and AAC, whose first picture is not at the start of the file.
+    let from = webm("av.mkv");
+    let streams = vec![h264(Container::Mkv), aac(Container::Mkv)];
+    let out = dir.join("h264.mkv");
+    run(remux(&from, streams, &out, Container::Mkv)).expect("remuxed");
+    for (got, want) in read(&out).iter().zip(&read(&from)) {
+        same_blocks(got, want, 0);
+    }
+}
+
+#[test]
+fn an_mp4_goes_into_matroska_whole() {
+    let dir = support::scratch("mkv-remux");
+    for name in ["av.mp4", "av.frag.mp4", "rotated.mp4"] {
+        let out = dir.join("out.mkv");
+        let streams = vec![h264(Container::Mp4), aac(Container::Mp4)];
+        run(remux(&fixture(name), streams, &out, Container::Mkv)).expect("remuxed");
+        let movie = support::read(&fixture(name)).expect("the fixture");
+        for (track, want) in read(&out).iter().zip(&movie.tracks) {
+            assert_eq!(track.blocks.len(), want.samples.len());
+            let delay = track.entry.codec_delay as f64 / 1e9;
+            for (block, shown) in track.blocks.iter().zip(want.shown()) {
+                assert!((block.at as f64 / 1e9 - delay - shown).abs() <= 0.000_501);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sound_is_taken_out_as_it_is() {
+    let dir = support::scratch("webm-extract");
+    for (from, streams, container) in [
+        ("webm/av.webm", vec![vp9(), opus()], Container::WebM),
+        ("webm/av.webm", vec![vp9(), opus()], Container::Mkv),
+        ("webm/opus.webm", vec![opus()], Container::WebM),
+        ("webm/vorbis.webm", vec![vorbis()], Container::WebM),
+        (
+            "webm/av.mkv",
+            vec![h264(Container::Mkv), aac(Container::Mkv)],
+            Container::Mkv,
+        ),
+    ] {
+        let out = dir.join("out");
+        let op = MediaOp::ExtractAudio {
+            input: Input::new(fixture(from), streams),
+            out: Output::new(&out, container),
+            convert: None,
+        };
+        let output = run(op).expect("taken out");
+        assert_eq!(output.streams.len(), 1, "{from}");
+        let got = read(&out);
+        let want = read(&fixture(from));
+        let want = want.iter().find(|track| track.codec().starts_with("A_"));
+        same_blocks(&got[0], want.expect("a sound track"), 0);
+        assert!(support::webm::cues(&out) >= 1);
+    }
+}
+
+/// Joins pieces of a stream with VP9 and Opus.
+fn join(dir: &Path, init: Option<&[u8]>, pieces: &[Vec<u8>]) -> Result<Vec<Track>, MediaError> {
+    let write = |name: String, bytes: &[u8]| {
+        let path = dir.join(name);
+        fs::write(&path, bytes).expect("write");
+        path
+    };
+    let segments = pieces.iter().enumerate();
+    let segments = segments.map(|(n, bytes)| write(format!("{n}.piece"), bytes));
+    let out = dir.join("out.webm");
+    run(MediaOp::JoinSegments {
+        segments: segments.collect(),
+        init: init.map(|bytes| write("init".into(), bytes)),
+        streams: vec![vp9(), opus()],
+        out: Output::new(&out, Container::WebM),
+    })?;
+    Ok(read(&out))
+}
+
+#[test]
+fn the_pieces_of_a_stream_are_joined() {
+    let dir = support::scratch("webm-join");
+    let segment = Segment::fixture("webm/av.webm");
+    let want = read(&webm("av.webm"));
+    let pieces: Vec<_> = segment.clusters().iter().map(|c| piece(c, 0)).collect();
+    assert!(pieces.len() >= 3, "the fixture has {} pieces", pieces.len());
+
+    let same = |tracks: &[Track], later: i64| {
+        for (got, want) in tracks.iter().zip(&want) {
+            assert_eq!(got.blocks.len(), want.blocks.len());
+            for (got, want) in got.blocks.iter().zip(&want.blocks) {
+                assert!(got.bytes == want.bytes);
+                assert!((got.at - want.at - later).abs() <= MS / 2);
+            }
+        }
+    };
+    same(
+        &join(&dir, Some(&segment.init()), &pieces).expect("joined"),
+        0,
+    );
+
+    // The description in front of the first piece, or of every one.
+    let mut led = pieces.clone();
+    led[0] = [segment.init(), led[0].clone()].concat();
+    same(&join(&dir, None, &led).expect("joined"), 0);
+    let all: Vec<_> = pieces
+        .iter()
+        .map(|piece| [segment.init(), piece.clone()].concat())
+        .collect();
+    same(&join(&dir, None, &all).expect("joined"), 0);
+
+    // An empty piece, and a stream that has run for an hour.
+    let mut late: Vec<_> = segment
+        .clusters()
+        .iter()
+        .map(|cluster| piece(cluster, 3_600_000))
+        .collect();
+    late.insert(1, Vec::new());
+    same(
+        &join(&dir, Some(&segment.init()), &late).expect("joined"),
+        0,
+    );
+}
+
+/// When the blocks of both tracks are shown, in milliseconds.
+fn times(tracks: &[Track]) -> [Vec<i64>; 2] {
+    let of = |track: &Track| track.blocks.iter().map(|block| block.at / MS).collect();
+    [of(&tracks[0]), of(&tracks[1])]
+}
+
+#[test]
+fn a_clock_that_breaks_between_pieces_is_mended_for_both_tracks() {
+    let dir = support::scratch("webm-clock");
+    let segment = Segment::fixture("webm/av.webm");
+    let init = segment.init();
+    let clusters = segment.clusters();
+    let straight: Vec<_> = clusters.iter().map(|c| piece(c, 0)).collect();
+    let want = times(&join(&dir, Some(&init), &straight).expect("joined"));
+
+    // A clock that starts again with the second piece, and one that leaps by
+    // an hour, are closed up.
+    for leap in [None, Some(3_600_000)] {
+        let pieces: Vec<_> = clusters
+            .iter()
+            .enumerate()
+            .map(|(n, cluster)| match (n, leap) {
+                (0, _) => piece(cluster, 0),
+                (_, Some(leap)) => piece(cluster, leap),
+                (_, None) => piece(cluster, -cluster_time(clusters[1])),
+            })
+            .collect();
+        let got = times(&join(&dir, Some(&init), &pieces).expect("joined"));
+        for (got, want) in got.iter().zip(&want) {
+            assert_eq!(got.len(), want.len());
+            let off: Vec<_> = got.iter().zip(want).map(|(a, b)| a - b).collect();
+            assert!(off.iter().all(|off| off.abs() <= 25), "{leap:?}: {off:?}");
+        }
+        // The distance between the two is the same in every piece.
+        let apart = |times: &[Vec<i64>; 2]| {
+            let picture = times[0].last().expect("pictures");
+            picture - times[1].last().expect("sound")
+        };
+        assert!((apart(&got) - apart(&want)).abs() <= 1, "{leap:?}");
+    }
+
+    // A piece that is missing leaves a hole of its length.
+    let mut holed = straight.clone();
+    holed.remove(1);
+    let got = times(&join(&dir, Some(&init), &holed).expect("joined"));
+    assert_eq!(got[0].last(), want[0].last());
+
+    // The same inside one file can't be told from damage.
+    let mut whole = segment.clone();
+    let again = whole.parts.clone();
+    whole.parts.extend(again);
+    let path = dir.join("again.webm");
+    fs::write(&path, whole.whole()).expect("write");
+    let error = run(remux(
+        &path,
+        vec![vp9(), opus()],
+        &dir.join("again.mkv"),
+        Container::Mkv,
+    ))
+    .expect_err("refused");
+    assert!(
+        error.to_string().contains("start again part-way"),
+        "{error}"
+    );
+}
+
+fn cluster_time(cluster: &[u8]) -> i64 {
+    let mut parts = cutlass_matroska::ebml::Children::new(cluster).flatten();
+    let time = parts
+        .find(|part| part.id == ids::TIMESTAMP)
+        .expect("a time");
+    let time = cutlass_matroska::ebml::uint(time.id, time.data).expect("a number");
+    i64::try_from(time).expect("small")
+}
+
+/// The error of a remux of these bytes.
+fn refused(dir: &Path, name: &str, bytes: &[u8]) -> MediaError {
+    let path = dir.join(name);
+    fs::write(&path, bytes).expect("write");
+    let out = dir.join("out.mkv");
+    let error = run(remux(&path, vec![vp9(), opus()], &out, Container::Mkv));
+    let error = error.err().unwrap_or_else(|| panic!("{name} was taken"));
+    assert!(!out.exists(), "{name}: an output is left");
+    let left = support::listing(dir);
+    assert!(left.iter().all(|name| !name.ends_with(".part")), "{left:?}");
+    error
+}
+
+/// A `ContentEncodings` with one step of this kind.
+fn encodings(kind: u64, inside: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut one = Vec::new();
+    put_uint(&mut one, ids::CONTENT_ENCODING_TYPE, kind);
+    for (id, contents) in inside {
+        put_master(&mut one, *id, contents);
+    }
+    let mut out = Vec::new();
+    put_master(&mut out, ids::CONTENT_ENCODING, &one);
+    out
+}
+
+#[test]
+fn an_encrypted_file_is_protected_and_not_touched() {
+    let dir = support::scratch("webm-encrypted");
+    let mut algorithm = Vec::new();
+    put_uint(&mut algorithm, 0x47E1, 5);
+    put_bytes(&mut algorithm, 0x47E2, &[7; 16]);
+    let locked = encodings(1, &[(ids::CONTENT_ENCRYPTION, &algorithm)]);
+    // Encrypted and then packed: that it is encrypted counts.
+    let mut packed = encodings(0, &[(ids::CONTENT_COMPRESSION, &[])]);
+    packed.extend(&locked);
+    for (name, encodings) in [("locked", &locked), ("packed", &packed)] {
+        for container in [Container::WebM, Container::Mkv] {
+            let mut segment = Segment::fixture("webm/av.webm");
+            segment.change_tracks(|entry| put_master(entry, ids::CONTENT_ENCODINGS, encodings));
+            let path = dir.join(format!("{name}.webm"));
+            fs::write(&path, segment.whole()).expect("write");
+            let out = dir.join("out");
+            let streams = vec![vp9(), opus()];
+            let error = run(remux(&path, streams, &out, container)).expect_err("refused");
+            assert!(
+                matches!(&error, MediaError::Protected { .. }),
+                "{name}: {error}"
+            );
+            assert!(!out.exists());
+        }
+    }
+
+    // Packed alone is not protected, and not read either.
+    let mut segment = Segment::fixture("webm/av.webm");
+    let zlib = encodings(0, &[(ids::CONTENT_COMPRESSION, &[])]);
+    segment.change_tracks(|entry| put_master(entry, ids::CONTENT_ENCODINGS, &zlib));
+    let error = refused(&dir, "zlib.webm", &segment.whole());
+    assert!(matches!(error, MediaError::InputUnfit { .. }), "{error}");
+    assert!(error.to_string().contains("packed"), "{error}");
+}
+
+#[test]
+fn a_bad_input_is_named_and_leaves_nothing() {
+    let dir = support::scratch("webm-bad");
+    let whole = fs::read(webm("av.webm")).expect("the fixture");
+    let twice = whole.repeat(2);
+    let mut damaged = whole.clone();
+    // The size of the segment stays, and its contents end early.
+    damaged.truncate(whole.len() / 2);
+    for (name, bytes, is_damage, words) in [
+        ("cut", &damaged[..], true, "cut short"),
+        ("twice", &twice, false, "several files"),
+        ("empty", b"", true, "neither"),
+        (
+            "page",
+            b"<!doctype html><title>Sorry</title>",
+            true,
+            "neither",
+        ),
+        ("ogg", b"OggS\0\x02 and more of it here", false, "neither"),
+    ] {
+        let error = refused(&dir, name, bytes);
+        let unreadable = matches!(error, MediaError::InputUnreadable { .. });
+        let unfit = matches!(error, MediaError::InputUnfit { .. });
+        assert_eq!(
+            (unreadable, unfit),
+            (is_damage, !is_damage),
+            "{name}: {error}"
+        );
+        assert!(error.to_string().contains(words), "{name}: {error}");
+        assert!(error.to_string().contains(name), "{error}");
+    }
+
+    // A piece without the one that describes it.
+    let segment = Segment::fixture("webm/av.webm");
+    let pieces: Vec<_> = segment.clusters().iter().map(|c| piece(c, 0)).collect();
+    let error = join(&dir, None, &pieces).expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("describes the stream is missing"),
+        "{error}"
+    );
+    // A piece that is none, and one of another stream.
+    let mut strange = pieces.clone();
+    strange[1] = b"<html>not found</html>".to_vec();
+    let error = join(&dir, Some(&segment.init()), &strange).expect_err("refused");
+    assert!(error.to_string().contains("1.piece"), "{error}");
+    let other = Segment::fixture("webm/vp9.webm");
+    strange[1] = [other.init(), pieces[1].clone()].concat();
+    let error = join(&dir, Some(&segment.init()), &strange).expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("otherwise than the pieces before"),
+        "{error}"
+    );
+
+    // What is in the file counts, not what it is said to hold.
+    let op = merge(
+        (webm("vp9.webm"), vp9()),
+        (webm("av1.webm"), opus()),
+        &dir.join("x"),
+        Container::WebM,
+    );
+    let error = run(op).expect_err("refused");
+    assert!(error.to_string().contains("no audio track"), "{error}");
+    let missing = remux(
+        &dir.join("nowhere"),
+        vec![vp9()],
+        &dir.join("x"),
+        Container::WebM,
+    );
+    assert!(matches!(run(missing), Err(MediaError::InputMissing { .. })));
+}
+
+#[test]
+fn an_input_may_be_the_other_kind_of_file() {
+    let dir = support::scratch("webm-named");
+    // An MP4 that is said to be a WebM file, and the other way round.
+    let out = dir.join("out.mkv");
+    let op = merge(
+        (fixture("av1.mp4"), av1()),
+        (webm("opus.webm"), opus()),
+        &out,
+        Container::WebM,
+    );
+    run(op).expect("read for what it is");
+    assert_eq!(read(&out)[0].codec(), "V_AV1");
+    let op = merge(
+        (webm("av1.webm"), stream(VideoCodec::Av1, Container::Mp4)),
+        (webm("opus.webm"), opus()),
+        &out,
+        Container::WebM,
+    );
+    run(op).expect("read for what it is");
+    // One that holds what the output can't.
+    let op = merge(
+        (fixture("h264.mp4"), av1()),
+        (webm("opus.webm"), opus()),
+        &out,
+        Container::WebM,
+    );
+    let error = run(op).expect_err("refused");
+    assert!(matches!(error, MediaError::InputUnfit { .. }), "{error}");
+    assert!(
+        error.to_string().contains("which WebM can't hold"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_operations_word_on_a_language_counts() {
+    let dir = support::scratch("webm-language");
+    let texts = |track: &Track| {
+        [ids::LANGUAGE, ids::LANGUAGE_BCP47].map(|id| {
+            let text = track.element(&[id])?;
+            Some(String::from_utf8(text).expect("text"))
+        })
+    };
+    let some = |text: &str| Some(text.to_owned());
+    for (said, container, wanted, told) in [
+        (None, Container::WebM, [some("fra"), None], some("fr")),
+        (Some("de"), Container::WebM, [some("deu"), None], some("de")),
+        (
+            Some("pt-BR"),
+            Container::Mkv,
+            [some("por"), some("pt-BR")],
+            some("pt-BR"),
+        ),
+    ] {
+        let out = dir.join("out");
+        let sound = match said {
+            Some(tag) => opus().with_language(tag),
+            None => opus(),
+        };
+        let op = merge(
+            (webm("vp9.webm"), vp9()),
+            (webm("opus.webm"), sound),
+            &out,
+            container,
+        );
+        let output = run(op).expect("merged");
+        assert_eq!(texts(&read(&out)[1]), wanted);
+        assert_eq!(output.streams[1].language, told);
+    }
+}
+
+/// A picture track without lengths of its own, with times that vary.
+#[test]
+fn a_length_nobody_states_is_not_made_up() {
+    let dir = support::scratch("webm-lengths");
+    let mut segment = Segment::fixture("webm/vp9.webm");
+    segment.change_tracks(|entry| {
+        let mut without = Vec::new();
+        for part in cutlass_matroska::ebml::Children::new(entry).flatten() {
+            if part.id != ids::DEFAULT_DURATION {
+                put_bytes(&mut without, part.id, part.data);
+            }
+        }
+        *entry = without;
+    });
+    let path = dir.join("in.webm");
+    fs::write(&path, segment.whole()).expect("write");
+    let out = dir.join("out.webm");
+    run(remux(&path, vec![vp9()], &out, Container::WebM)).expect("remuxed");
+    let (got, want) = (read(&out), read(&path));
+    assert!(want[0].blocks.iter().any(|block| block.lasts.is_none()));
+    same_blocks(&got[0], &want[0], 0);
+}
+
+/// The same numbers each time.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % u64::try_from(end.max(1)).expect("small")).expect("small")
+    }
+}
+
+#[test]
+fn ten_thousand_bad_files_do_no_harm() {
+    let dir = support::scratch("webm-fuzz");
+    let names = [
+        "av.webm",
+        "av.mkv",
+        "vp9.webm",
+        "av1.webm",
+        "vorbis.webm",
+        "opus.webm",
+    ];
+    let whole: Vec<Vec<u8>> = names
+        .iter()
+        .map(|name| fs::read(webm(name)).expect("the fixture"))
+        .collect();
+    let (path, out) = (dir.join("in"), dir.join("out"));
+    let mut taken = 0;
+    for seed in 1..=10_000u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let which = dice.below(whole.len());
+        let mut bytes = whole[which].clone();
+        match seed % 4 {
+            // Cut.
+            0 => bytes.truncate(dice.below(bytes.len())),
+            // A few bytes changed, more of them in the description.
+            1 | 2 => {
+                for _ in 0..=dice.below(8) {
+                    let end = if dice.below(2) == 0 { 700 } else { bytes.len() };
+                    let at = dice.below(end.min(bytes.len()));
+                    bytes[at] = u8::try_from(dice.below(256)).expect("a byte");
+                }
+            }
+            // Noise behind a start that is right.
+            _ => {
+                let start = [0, 4, 50][dice.below(3)];
+                bytes.truncate(start + dice.below(3000));
+                for byte in bytes.iter_mut().skip(start) {
+                    *byte = u8::try_from(dice.below(256)).expect("a byte");
+                }
+            }
+        }
+        fs::write(&path, &bytes).expect("write");
+        let streams = match which {
+            0 => vec![vp9(), opus()],
+            1 => vec![h264(Container::Mkv), aac(Container::Mkv)],
+            2 => vec![vp9()],
+            3 => vec![av1()],
+            4 => vec![vorbis()],
+            _ => vec![opus()],
+        };
+        match run(remux(&path, streams, &out, Container::Mkv)) {
+            Ok(_) => {
+                taken += 1;
+                let tracks = support::webm::read_bytes(&fs::read(&out).expect("read"));
+                tracks.unwrap_or_else(|error| panic!("{seed}: the output: {error}"));
+                fs::remove_file(&out).expect("remove");
+            }
+            Err(
+                MediaError::InputUnreadable { .. }
+                | MediaError::InputUnfit { .. }
+                | MediaError::Protected { .. },
+            ) => {}
+            Err(error) => panic!("{seed} ({}): {error:?}", names[which]),
+        }
+        assert_eq!(support::listing(&dir), ["in"], "{seed}");
+    }
+    assert!(taken > 500, "only {taken} were taken");
+}
+
+mod ffmpeg {
+    //! What ffmpeg and ffprobe make of the outputs, and outputs made from
+    //! what ffmpeg's encoders write.
+
+    use std::process::Command;
+
+    use super::*;
+    use crate::support::ffmpeg::{made, program};
+
+    /// Runs one of the programs, and wants no word of warning from it.
+    fn asked(name: &str, arguments: &str, file: &Path, rest: &str) -> String {
+        let output = Command::new(program(name))
+            .args(["-v", "warning"])
+            .args(arguments.split_whitespace())
+            .arg(file)
+            .args(rest.split_whitespace())
+            .output()
+            .expect("run it");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && said.is_empty(),
+            "{name} {arguments} {}: {said}",
+            file.display()
+        );
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    /// When each packet of the first picture or sound track is shown.
+    fn packets(file: &Path, kind: &str) -> Vec<f64> {
+        let arguments =
+            format!("-select_streams {kind}:0 -show_entries packet=pts_time -of csv=p=0");
+        let text = asked("ffprobe", &arguments, file, "");
+        let times = text.lines().map(|line| line.trim_end_matches(','));
+        times.map(|time| time.parse().expect("a time")).collect()
+    }
+
+    /// Some entries of the first picture track, or of the whole file.
+    fn entries(file: &Path, kind: &str, entries: &str) -> String {
+        let arguments = format!("-select_streams {kind}:0 -show_entries {entries} -of csv=p=0");
+        asked("ffprobe", &arguments, file, "").trim().to_owned()
+    }
+
+    /// The pictures or the sound that come out of a file, as a hash.
+    fn decoded(file: &Path, kind: &str) -> String {
+        asked(
+            "ffmpeg",
+            "-nostdin -i",
+            file,
+            &format!("-map 0:{kind}:0 -f md5 -"),
+        )
+    }
+
+    const PICTURES: &str = "-f lavfi -i testsrc=size=160x120:rate=30";
+    const TONE: &str = "-f lavfi -i sine=frequency=440:sample_rate=48000";
+
+    const VP9: &str = "-c:v libvpx-vp9 -b:v 0 -crf 50 -deadline realtime -cpu-used 8 -g 60";
+
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn merges_are_read_without_a_warning_and_keep_every_packet() {
+        let dir = support::scratch("webm-ffmpeg");
+        let make = |arguments: &str, name: &str| {
+            let to = dir.join(name);
+            made(arguments, &to);
+            to
+        };
+        let vp9_file = make(&format!("{PICTURES} -t 5 {VP9}"), "vp9.webm");
+        let vp8_file = make(
+            &format!("{PICTURES} -t 5 -c:v libvpx -b:v 200k"),
+            "vp8.webm",
+        );
+        let av1_file = make(
+            &format!("{PICTURES} -t 5 -c:v libsvtav1 -preset 10 -svtav1-params lp=1"),
+            "av1.webm",
+        );
+        let h264_file = make(&format!("{PICTURES} -t 5 -c:v libx264 -bf 3"), "h264.mp4");
+        let hevc_file = make(
+            &format!("{PICTURES} -t 5 -c:v libx265 -tag:v hvc1 -x265-params log-level=error"),
+            "hevc.mp4",
+        );
+        let opus_file = make(&format!("{TONE} -t 5 -c:a libopus"), "opus.webm");
+        let vorbis_file = make(
+            &format!("{TONE} -t 5 -c:a vorbis -strict -2 -ac 2"),
+            "vorbis.webm",
+        );
+        let aac_file = make(&format!("{TONE} -t 5 -c:a aac"), "aac.m4a");
+        let (webm, mkv) = (Container::WebM, Container::Mkv);
+        let mp4 = |codec: VideoCodec| stream(codec, Container::Mp4);
+        for (number, (video, desc, audio, sound, container)) in [
+            (&vp9_file, vp9(), &opus_file, opus(), webm),
+            (&vp8_file, vp8(), &vorbis_file, vorbis(), webm),
+            (&av1_file, av1(), &opus_file, opus(), webm),
+            (&h264_file, mp4(VideoCodec::H264), &opus_file, opus(), mkv),
+            (&hevc_file, mp4(VideoCodec::Hevc), &opus_file, opus(), mkv),
+            (&vp9_file, vp9(), &aac_file, aac(Container::M4a), mkv),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = dir.join(format!("{number}.{}", container.extension()));
+            run(merge((video, desc), (audio, sound), &out, container)).expect("merged");
+            for (kind, from) in [("v", video), ("a", audio)] {
+                let (got, want) = (packets(&out, kind), packets(from, kind));
+                assert_eq!(got.len(), want.len(), "{number} {kind}");
+                for (got, want) in got.iter().zip(&want) {
+                    assert!(
+                        (got - want).abs() <= 0.001_01,
+                        "{number} {kind}: {got} {want}"
+                    );
+                }
+                assert_eq!(decoded(&out, kind), decoded(from, kind), "{number} {kind}");
+            }
+            // What is heard first is heard when the first picture is shown.
+            let start = |kind| {
+                let text = asked(
+                    "ffprobe",
+                    &format!(
+                        "-select_streams {kind}:0 -show_entries frame=pts_time -read_intervals %+0.2 -of csv=p=0"
+                    ),
+                    &out,
+                    "",
+                );
+                let first = text.lines().next().expect("a frame");
+                first.trim_end_matches(',').parse::<f64>().expect("a time")
+            };
+            let apart = start("v") - start("a");
+            assert!(apart.abs() < 0.02, "{number}: {apart} s apart");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn ten_minutes_can_be_sought_in() {
+        let dir = support::scratch("webm-seek");
+        let (video, audio) = (dir.join("v.webm"), dir.join("a.webm"));
+        // The pictures are of another brightness every second.
+        let pictures =
+            "-f lavfi -i color=size=64x48:rate=10,geq=lum='16+mod(floor(T),200)':cb=128:cr=128";
+        made(&format!("{pictures} -t 600 {VP9} -crf 10"), &video);
+        made(&format!("{TONE} -t 600 -c:a libopus -b:a 16k"), &audio);
+        let out = dir.join("out.webm");
+        run(merge(
+            (&video, vp9()),
+            (&audio, opus()),
+            &out,
+            Container::WebM,
+        ))
+        .expect("merged");
+        for at in [1, 299, 300, 598] {
+            let frame = |file: &Path| {
+                let output = Command::new(program("ffmpeg"))
+                    .args(["-v", "error", "-nostdin", "-copyts", "-ss", &at.to_string()])
+                    .arg("-i")
+                    .arg(file)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-f",
+                        "rawvideo",
+                        "-",
+                    ])
+                    .output()
+                    .expect("run ffmpeg");
+                assert!(output.stderr.is_empty());
+                output.stdout
+            };
+            let got = frame(&out);
+            assert_eq!(got, frame(&video), "at {at} s");
+            let lightness = i64::from(got[0]) - 16;
+            assert!((lightness - at % 200).abs() <= 3, "at {at} s: {lightness}");
+        }
+        // The last packet a reader finds when it goes there by the index.
+        let near = asked(
+            "ffprobe",
+            "-select_streams v:0 -show_entries packet=pts_time -read_intervals 300%+#1 -of csv=p=0",
+            &out,
+            "",
+        );
+        let near: f64 = near.trim().trim_end_matches(',').parse().expect("a time");
+        assert!((290.0..=300.0).contains(&near), "{near}");
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn how_a_picture_is_shown_goes_along() {
+        let dir = support::scratch("webm-look");
+        let shown = "stream=width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries:stream_side_data=side_data_type,rotation,max_content,max_average,red_x,red_y,green_x,green_y,blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance";
+        // From WebM, all of it at once.
+        for name in ["webm/vp9.webm", "webm/rotated.webm"] {
+            let out = dir.join("out.mkv");
+            run(remux(&fixture(name), vec![vp9()], &out, Container::Mkv)).expect("remuxed");
+            let want = entries(&fixture(name), "v", shown);
+            assert!(want.contains("smpte2084") && want.contains("3:2"), "{want}");
+            assert_eq!(entries(&out, "v", shown), want, "{name}");
+        }
+
+        // From MP4, against what ffmpeg makes of the same file.
+        let (once, hdr) = (dir.join("once.mp4"), dir.join("hdr.mp4"));
+        made(
+            &format!(
+                "{PICTURES},setsar=3/2,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv -t 1 -c:v libx265 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+            ),
+            &once,
+        );
+        // Encoded again, for only then ffmpeg tells the container as well.
+        let again = "-c:v libx265 -tag:v hvc1 -x265-params log-level=error";
+        made(&format!("-i {} {again}", once.display()), &hdr);
+        let plain = dir.join("plain.mp4");
+        made(&format!("{PICTURES} -t 1 -c:v libx264"), &plain);
+        let turned = |options: &str, name: &str| {
+            let to = dir.join(name);
+            let from = plain.display();
+            made(&format!("{options} -i {from} -c copy"), &to);
+            to
+        };
+        let files = [
+            (hdr, stream(VideoCodec::Hevc, Container::Mp4)),
+            (
+                turned("-display_rotation 90", "90.mp4"),
+                h264(Container::Mp4),
+            ),
+            (
+                turned("-display_rotation 180", "180.mp4"),
+                h264(Container::Mp4),
+            ),
+            (
+                turned("-display_rotation -90", "270.mp4"),
+                h264(Container::Mp4),
+            ),
+            (turned("-display_hflip", "h.mp4"), h264(Container::Mp4)),
+            (turned("-display_vflip", "v.mp4"), h264(Container::Mp4)),
+            (
+                turned("-display_hflip -display_rotation 90", "h90.mp4"),
+                h264(Container::Mp4),
+            ),
+            (plain.clone(), h264(Container::Mp4)),
+        ];
+        let matrix = |file: &Path| {
+            let entry = "stream=width:stream_side_data=displaymatrix";
+            entries(file, "v", entry)
+        };
+        for (from, desc) in files {
+            let (out, theirs) = (dir.join("out.mkv"), dir.join("theirs.mkv"));
+            run(remux(&from, vec![desc], &out, Container::Mkv)).expect("remuxed");
+            made(&format!("-i {} -c copy", from.display()), &theirs);
+            let name = from.display();
+            assert_eq!(
+                entries(&out, "v", shown),
+                entries(&theirs, "v", shown),
+                "{name}"
+            );
+            assert_eq!(matrix(&out), matrix(&theirs), "{name}");
+        }
+        let theirs = entries(&dir.join("hdr.mp4"), "v", shown);
+        assert!(
+            theirs.contains("1000") && theirs.contains("smpte2084"),
+            "{theirs}"
+        );
+    }
+}

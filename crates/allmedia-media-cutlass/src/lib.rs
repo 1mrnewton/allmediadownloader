@@ -1,9 +1,10 @@
-//! A media backend written on Cutlass's container crates: the MP4 work of a
-//! download done in pure Rust, with no external program.
+//! A media backend written on Cutlass's container crates: the MP4, WebM and
+//! Matroska work of a download done in pure Rust, with no external program.
 //!
 //! [`CutlassBackend`] implements [`allmedia_media::MediaBackend`] under the
-//! name `cutlass`. It copies streams from MP4 files and MPEG transport streams
-//! into a plain MP4 or M4A file without decoding them:
+//! name `cutlass`. It copies streams from one file into another without
+//! decoding them. Into a plain MP4 or M4A, from MP4 files and MPEG transport
+//! streams:
 //!
 //! - **Merge**: one video file (H.264, HEVC or AV1) and one AAC audio file,
 //!   plain or fragmented, into one MP4.
@@ -14,8 +15,13 @@
 //!   an MP4.
 //! - **Extract audio**: the AAC track of an MP4 into an M4A, unconverted.
 //!
+//! Into WebM, from WebM and Matroska files: VP8, VP9 and AV1 with Opus and
+//! Vorbis. Into Matroska (MKV) the same, and H.264, HEVC and AAC beside them,
+//! also from MP4 files. A merge, a remux, the pieces of a WebM stream, and the
+//! sound of a file alone.
+//!
 //! Everything else gets a reason in plain words from
-//! [`supports`](allmedia_media::MediaBackend::supports): WebM, Opus, MP3,
+//! [`supports`](allmedia_media::MediaBackend::supports): Opus into an MP4, MP3,
 //! tags, subtitles, any conversion. The answer comes from the
 //! operation's shape alone; no file is opened to give it.
 //!
@@ -36,7 +42,7 @@
 //! );
 //! assert_eq!(backend.supports(&merge), Support::Yes);
 //!
-//! let webm = OpSpec::new(
+//! let mut webm = OpSpec::new(
 //!     OpKind::Merge,
 //!     vec![
 //!         StreamDesc::video(VideoCodec::Vp9).in_container(Container::WebM),
@@ -44,7 +50,12 @@
 //!     ],
 //!     Container::WebM,
 //! );
-//! assert_eq!(backend.supports(&webm), Support::no("Can't write WebM yet"));
+//! assert_eq!(backend.supports(&webm), Support::Yes);
+//! webm.out = Container::Mp4;
+//! assert_eq!(
+//!     backend.supports(&webm),
+//!     Support::no("Can't put WebM into an MP4 yet")
+//! );
 //! ```
 //!
 //! # How a run goes
@@ -56,7 +67,7 @@
 //! the run then removes the temporary file and returns
 //! [`MediaError::Cancelled`]. Dropping the future does the same.
 //!
-//! What the output keeps of an input: every sample byte for byte, each
+//! What an MP4 keeps of an input: every sample byte for byte, each
 //! track's codec configuration, timescale, language and colour tags, which way
 //! up its picture is and the shape of its pixels, the decode order and the
 //! time every sample is shown. HEVC is written as `hvc1`, the name Apple's
@@ -65,7 +76,8 @@
 //! stream's pieces do not join up they are mended for all tracks together,
 //! so that picture and sound stay in step; the README has the rule. What
 //! changes is the layout: one index at the end of the file and the media in
-//! one piece before it.
+//! one piece before it. The start of `src/matroska.rs` has the same for WebM and
+//! Matroska.
 //!
 //! Protected media is recognised and refused by name. Nothing here
 //! decrypts.
@@ -99,7 +111,7 @@ use crate::{
 /// The backend's name, as a router and the settings know it.
 const NAME: &str = "cutlass";
 
-/// The MP4 paths of a download on Cutlass's reader and writer.
+/// The copies of a download on Cutlass's readers and writers.
 ///
 /// It holds nothing: make one and hand it to a
 /// [`MediaRouter`](allmedia_media::MediaRouter).

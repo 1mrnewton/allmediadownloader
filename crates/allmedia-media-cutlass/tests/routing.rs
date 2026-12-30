@@ -89,9 +89,9 @@ fn it_gives_a_readable_reason_for_what_it_does_not_do() {
     let vp9_opus = OpSpec::new(
         OpKind::Merge,
         vec![video(VideoCodec::Vp9, webm), audio(AudioCodec::Opus, webm)],
-        webm,
+        mp4,
     );
-    assert_eq!(reason(&vp9_opus), "Can't write WebM yet");
+    assert_eq!(reason(&vp9_opus), "Can't put WebM into an MP4 yet");
 
     let to_mp3 = OpSpec::new(
         OpKind::ExtractAudio,
@@ -147,12 +147,12 @@ fn a_router_with_only_this_backend_plans_the_mp4_merge_on_it() {
             video(VideoCodec::Vp9, Container::WebM),
             audio(AudioCodec::Opus, Container::WebM),
         ],
-        Container::WebM,
+        Container::Mp4,
     );
-    let refused = router.plan(&webm).err().expect("WebM is refused");
+    let refused = router.plan(&webm).err().expect("it is refused");
     assert_eq!(refused.refusals.len(), 1);
     assert_eq!(refused.refusals[0].backend, "cutlass");
-    assert_eq!(refused.refusals[0].reason, "Can't write WebM yet");
+    assert_eq!(refused.refusals[0].reason, "Can't put WebM into an MP4 yet");
 }
 
 #[test]
@@ -198,17 +198,17 @@ fn asked_directly_for_what_it_refuses_it_refuses_again() {
             dir.join("in.webm"),
             vec![video(VideoCodec::Vp9, webm), audio(AudioCodec::Opus, webm)],
         ),
-        out: Output::new(dir.join("out.webm"), webm),
+        out: Output::new(dir.join("out.mp4"), Container::Mp4),
     };
     let error = support::run(remux).expect_err("refused");
     let MediaError::Unsupported(refused) = &error else {
         panic!("expected a refusal, got {error:?}");
     };
     assert_eq!(refused.backends, ["cutlass"]);
-    assert_eq!(refused.refusals[0].reason, "Can't write WebM yet");
+    assert_eq!(refused.refusals[0].reason, "Can't put WebM into an MP4 yet");
     assert_eq!(
         error.to_string(),
-        "the cutlass backend can't remux VP9 (WebM) + Opus (WebM) into WebM: Can't write WebM yet"
+        "the cutlass backend can't remux VP9 (WebM) + Opus (WebM) into MP4: Can't put WebM into an MP4 yet"
     );
 
     let tag = MediaOp::Tag {
