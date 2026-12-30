@@ -3,9 +3,12 @@
 A small async HTTP layer for download tools, built on `reqwest` + `rustls` (ring).
 
 - **Per-host connection limits** shared across your whole app. A permit is held
-  until the response body is finished, not just until headers arrive.
+  until the response body is finished, not just until headers arrive. The number
+  can be changed at any time (`HostLimiter::set_max_per_host`).
 - **Retries** for timeouts, connection errors, 408/429/5xx with exponential
   backoff, honouring `Retry-After`. A `POST` is never carried out twice.
+- **Cookies set on a redirect** go back at the next link on the same origin, by
+  their path, and to no other origin. They are never written down.
 - **Streaming bodies** chunk by chunk, so large files never sit in memory.
 - **Pages in any encoding of the web** as readable text, not only UTF-8.
 - **File names as they are meant**, in every form that servers write them in.
@@ -67,7 +70,9 @@ Both take one host slot and follow the same retry rules.
 |---|---|
 | `for_origin(names)` | These headers are for the origin of the link, and stay behind when a redirect leaves it |
 | `each_hop(headers)` | Asks `headers` (a `HopHeaders`) for more headers at every link the request goes to. What it gives for one link goes to no other |
+| `keep_cookies(cookies)` | Cookies that a redirect sets are kept in `cookies` (a `HopCookies`) for further requests. Without it they last for the one request |
 | `once()` | The request is not repeated: the first failure is returned |
+| `no_reconnect()` | A request that gets no answer is not repeated. One that is answered with 429 or 503 is |
 | `https_only()` | A link or a redirect that is not `https` is `NetError::NotHttps`, and no request goes there |
 | `file()` | The reply's bytes as the server sends them. Without it, one packed with gzip is unpacked |
 | `file_part()` | The same, over a connection of its own: HTTP/1.1, because over HTTP/2 all requests to a server share one. A server that has only HTTP/2, or takes no further connection, is asked with that |
