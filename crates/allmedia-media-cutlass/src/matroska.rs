@@ -116,6 +116,12 @@ trait Blocks {
     fn settings(&self) -> Vec<Option<Vec<u8>>> {
         Vec::new()
     }
+
+    /// What more is to be said of the tracks, as their blocks have shown. It is
+    /// a few bytes, for which there is always room.
+    fn found(&self) -> Vec<Elements> {
+        Vec::new()
+    }
 }
 
 /// A track of an input that goes into the output.
@@ -308,6 +314,12 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             settings.filter_map(|(at, settings)| Some((feed.first + at, settings?)))
         })
         .collect();
+    for feed in &feeds {
+        for (at, found) in feed.blocks.found().into_iter().enumerate() {
+            let lane = &mut writer.lanes[feed.first + at];
+            lane.entry.elements.extend(found);
+        }
+    }
     let first = job.inputs.first().and_then(|input| input.paths.first());
     let streams = writer.finish(settings, first.map_or(Path::new(""), PathBuf::as_path))?;
     // The inputs are closed before the output takes its name: it may be one

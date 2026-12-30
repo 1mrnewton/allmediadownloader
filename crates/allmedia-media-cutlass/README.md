@@ -431,6 +431,12 @@ an MP4 they are written from its boxes:
 The files that ffmpeg reads the same from the MP4 and from the output are in
 the tests: eight ways a picture may stand, HDR, and wide pixels.
 
+What lies beside the media in each block goes along: how see-through a picture
+is, and its light in HDR10+. An MKV has to say in front that there is any
+(`MaxBlockAdditionID`), and that the number 4 is HDR10+
+(`BlockAdditionMapping`). A WebM never says either, so both are written by what
+the blocks turned out to have.
+
 **Times** are counted in milliseconds in the output, as in every WebM. Inside
 they are nanoseconds, and each is rounded for itself when it is written. So
 none is more than half a millisecond off, and picture and sound can't drift
@@ -593,7 +599,7 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   the packets, times and descriptions compared; pieces joined, with a clock that
   breaks, a hole, and pieces that are missing, empty, of another stream or cut
   short at any byte; live files, laced blocks, encrypted and packed tracks,
-  languages, HDR10, see-through pictures, and sound that is silent at the end.
+  languages, HDR10, HDR10+, see-through pictures, and sound that is silent at the end.
   The ignored part has ffprobe read merges of what six encoders write, ffmpeg
   decode them, seek in ten minutes of video, and say how a picture is shown.
 - `tests/matroska_hostile.rs`: 10,000 files and pieces, cut, changed or made of

@@ -1,21 +1,44 @@
 //! What the two containers may hold, and how they call it.
 
 use allmedia_media::{AudioCodec, Codec, Container, StreamKind, VideoCodec};
-use cutlass_matroska::ids;
+use cutlass_matroska::{
+    ebml::{self, Children, put_uint},
+    ids,
+};
 
 use crate::language;
 
 // Elements of RFC 9559 that Cutlass has no name for.
 pub(super) const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
-/// That a picture is see-through, which each block has more to say about.
-pub(super) const ALPHA_MODE: u32 = 0x53C0;
+/// What a number stands for under which blocks have more to them.
 pub(super) const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+const BLOCK_ADD_ID_VALUE: u32 = 0x41F0;
+const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
 pub(super) const DISPLAY_UNIT: u32 = 0x54B2;
 pub(super) const PROJECTION: u32 = 0x7670;
 pub(super) const PROJECTION_TYPE: u32 = 0x7671;
 pub(super) const PROJECTION_POSE_YAW: u32 = 0x7673;
 pub(super) const PROJECTION_POSE_PITCH: u32 = 0x7674;
 pub(super) const PROJECTION_POSE_ROLL: u32 = 0x7675;
+
+/// The number under which a block of VP9 in a WebM has what ITU-T T.35 wraps:
+/// the light of HDR10+, picture by picture. It is the same in every such file,
+/// so none says it. The type that Matroska has for this is also 4.
+pub(super) const T35: u64 = 4;
+
+/// The contents of the mapping that says so.
+pub(super) fn t35() -> Vec<u8> {
+    let mut mapping = Vec::new();
+    put_uint(&mut mapping, BLOCK_ADD_ID_TYPE, T35);
+    put_uint(&mut mapping, BLOCK_ADD_ID_VALUE, T35);
+    mapping
+}
+
+/// Whether the contents of a mapping are about this number.
+pub(super) fn maps(mapping: &[u8], number: u64) -> bool {
+    let mut parts = Children::new(mapping).flatten();
+    parts.any(|part| part.id == BLOCK_ADD_ID_VALUE && ebml::uint(part.id, part.data) == Ok(number))
+}
 
 /// Whether a file of this kind may hold the codec and Cutlass writes it there.
 /// A video codec without a name is VP8.

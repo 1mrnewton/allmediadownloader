@@ -80,6 +80,56 @@ struct Copied {
     last: Option<(i64, i64)>,
     /// The last block of sound, kept back to see if there is another.
     held: Option<Block>,
+    beside: Beside,
+}
+
+/// What a track's blocks have beside their media, each under a number: how
+/// see-through a picture is, or its light in HDR10+.
+///
+/// WebM has no place to say in front that there is any, and Matroska takes it
+/// that there is none unless it is said there. So it is seen in the blocks.
+struct Beside {
+    /// The highest number, as the input states it or as the blocks have it.
+    most: u64,
+    /// Whether 4 is the light of HDR10+ here, though the input does not say so.
+    is_light_unsaid: bool,
+    has_light: bool,
+}
+
+impl Beside {
+    fn of(raw: &[u8], is_webm: bool, codec: Codec) -> Self {
+        let parts = || Children::new(raw).flatten();
+        let most = parts().find(|part| part.id == names::MAX_BLOCK_ADDITION_ID);
+        let most = most.and_then(|most| ebml::uint(most.id, most.data).ok());
+        let mut mappings = parts().filter(|part| part.id == names::BLOCK_ADDITION_MAPPING);
+        Self {
+            most: most.unwrap_or(0),
+            is_light_unsaid: is_webm
+                && codec == VideoCodec::Vp9.into()
+                && !mappings.any(|part| names::maps(part.data, names::T35)),
+            has_light: false,
+        }
+    }
+
+    fn see(&mut self, packet: &Packet) {
+        for addition in packet.additions() {
+            self.most = self.most.max(addition.id);
+            self.has_light |= addition.id == names::T35;
+        }
+    }
+
+    /// What an MKV has to say of it.
+    fn said(&self) -> Elements {
+        let mut elements = Elements::new();
+        if self.most > 0 {
+            let most = self.most.to_be_bytes()[8 - ebml::uint_width(self.most)..].to_vec();
+            elements.push((names::MAX_BLOCK_ADDITION_ID, most));
+        }
+        if self.has_light && self.is_light_unsaid {
+            elements.push((names::BLOCK_ADDITION_MAPPING, names::t35()));
+        }
+        elements
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +174,7 @@ pub(super) struct Webm<'a> {
     ahead: VecDeque<Timed>,
     tracks: Vec<Copied>,
     clock: Clock,
+    out: Container,
     watch: &'a Watch<'a>,
 }
 
@@ -226,6 +277,7 @@ pub(super) fn open<'a>(
         ahead: VecDeque::new(),
         tracks: Vec::new(),
         clock: Clock::new([]),
+        out,
         watch,
     };
     let piece = webm.open_piece(0, clusters)?;
@@ -302,6 +354,7 @@ pub(super) fn open<'a>(
             latest: None,
             last: None,
             held: None,
+            beside: Beside::of(raw, container == Container::WebM, codec),
         });
         let mut wrote = StreamDesc::new(codec);
         wrote.language = language;
@@ -371,6 +424,11 @@ impl Blocks for Webm<'_> {
     fn path(&self) -> &Path {
         let last = self.paths.last().map_or(Path::new(""), PathBuf::as_path);
         self.paths.get(self.file).map_or(last, PathBuf::as_path)
+    }
+
+    fn found(&self) -> Vec<Elements> {
+        let tracks = self.tracks.iter().filter(|_| self.out == Container::Mkv);
+        tracks.map(|track| track.beside.said()).collect()
     }
 }
 
@@ -482,6 +540,7 @@ impl<'a> Webm<'a> {
             let Some(track) = self.tracks.iter().position(|track| track.number == number) else {
                 continue;
             };
+            self.tracks[track].beside.see(&packet);
             let path = &self.paths[self.file];
             return Ok(Some(self.tracks[track].timed(track, packet, path)?));
         }
@@ -804,7 +863,7 @@ fn own_elements(raw: &[u8], out: Container) -> Elements {
         ids::CODEC_PRIVATE | ids::CODEC_DELAY | ids::SEEK_PRE_ROLL | ids::VIDEO | ids::AUDIO => {
             true
         }
-        names::MAX_BLOCK_ADDITION_ID | names::BLOCK_ADDITION_MAPPING => out == Container::Mkv,
+        names::BLOCK_ADDITION_MAPPING => out == Container::Mkv,
         _ => false,
     };
     let mut elements = Vec::new();
@@ -824,26 +883,7 @@ fn own_elements(raw: &[u8], out: Container) -> Elements {
         };
         elements.push((part.id, contents));
     }
-    // WebM has no place to say that blocks have more to them, as those of a
-    // see-through picture do. Matroska takes it that they have not.
-    if out == Container::Mkv && is_see_through(&elements) {
-        let id = names::MAX_BLOCK_ADDITION_ID;
-        let is_more = |(_, most): &(u32, Vec<u8>)| ebml::uint(id, most).is_ok_and(|most| most > 0);
-        if !elements.iter().any(|said| said.0 == id && is_more(said)) {
-            elements.retain(|said| said.0 != id);
-            elements.push((id, vec![1]));
-        }
-    }
     elements
-}
-
-fn is_see_through(elements: &Elements) -> bool {
-    let mut video = elements.iter().filter(|(id, _)| *id == ids::VIDEO);
-    video.any(|(_, contents)| {
-        Children::new(contents).flatten().any(|part| {
-            part.id == names::ALPHA_MODE && ebml::uint(part.id, part.data).is_ok_and(|on| on > 0)
-        })
-    })
 }
 
 /// What Cutlass says of a failed read, whether it came at the start or later.

@@ -125,27 +125,31 @@ fn same_blocks(got: &Track, want: &Track, later: i64) {
     assert_eq!(usual(got), usual(want));
 }
 
+/// What the blocks of a file have beside their media, for each that has any.
+fn additions(path: &Path) -> Vec<Vec<u8>> {
+    let segment = Segment::of(&fs::read(path).expect("read"));
+    let mut all = Vec::new();
+    for cluster in segment.clusters() {
+        let groups = Children::new(cluster).flatten();
+        for group in groups.filter(|part| part.id == ids::BLOCK_GROUP) {
+            let found = Children::new(group.data).flatten();
+            let mut found = found.filter(|part| part.id == ids::BLOCK_ADDITIONS);
+            all.extend(found.next().map(|part| part.data.to_vec()));
+        }
+    }
+    all
+}
+
+const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
+const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+
 /// How see-through a picture is lies beside each block. Only Matroska wants to
 /// be told so in front.
 #[test]
 fn a_picture_that_is_see_through_stays_so() {
-    const MAX_BLOCK_ADDITION_ID: u32 = 0x55EE;
     let dir = support::scratch("webm-alpha");
     let mut segment = Segment::fixture("webm/alpha.webm");
     let from = dir.join("in.webm");
-    let additions = |path: &Path| -> Vec<Vec<u8>> {
-        let segment = Segment::of(&fs::read(path).expect("read"));
-        let mut all = Vec::new();
-        for cluster in segment.clusters() {
-            let groups = Children::new(cluster).flatten();
-            for group in groups.filter(|part| part.id == ids::BLOCK_GROUP) {
-                let found = Children::new(group.data).flatten();
-                let mut found = found.filter(|part| part.id == ids::BLOCK_ADDITIONS);
-                all.extend(found.next().map(|part| part.data.to_vec()));
-            }
-        }
-        all
-    };
     for stated in [None, Some(0), Some(4)] {
         segment.change_tracks(|entry| {
             let mut changed = Vec::new();
@@ -219,6 +223,88 @@ fn a_picture_in_hdr10_keeps_what_is_said_of_it() {
     let sound = (fixture("aac.m4a"), aac(Container::M4a));
     run(merge((&from, vp9()), sound, &out, Container::Mkv)).expect("merged");
     same_blocks(&read(&out)[0], want, 0);
+}
+
+/// The fixture in HDR10 with the light of HDR10+ beside every picture, as a
+/// WebM has it: under the number 4, and nothing said of it in front.
+fn hdr10_plus() -> Segment {
+    // The United States, SMPTE, its standard 2094-40, version 1 of it, and one
+    // window. What the light in there is like is all zero.
+    let light = [&[0xB5, 0, 0x3C, 0, 1, 4, 1, 0x40][..], &[0; 14]].concat();
+    let mut more = Vec::new();
+    put_uint(&mut more, ids::BLOCK_ADD_ID, 4);
+    put_bytes(&mut more, ids::BLOCK_ADDITIONAL, &light);
+    let mut beside = Vec::new();
+    put_master(&mut beside, ids::BLOCK_MORE, &more);
+    let mut segment = Segment::fixture("webm/hdr10.webm");
+    for (_, cluster) in segment
+        .parts
+        .iter_mut()
+        .filter(|(id, _)| *id == ids::CLUSTER)
+    {
+        let mut inside = Vec::new();
+        for part in Children::new(cluster).flatten() {
+            let mut group = Vec::new();
+            match part.id {
+                ids::SIMPLE_BLOCK => {
+                    let mut block = part.data.to_vec();
+                    let is_key = block[3] & 0x80 != 0;
+                    block[3] &= 0x7F;
+                    put_bytes(&mut group, ids::BLOCK, &block);
+                    if !is_key {
+                        put_bytes(&mut group, ids::REFERENCE_BLOCK, &[0xFF]);
+                    }
+                }
+                ids::BLOCK_GROUP => group = part.data.to_vec(),
+                _ => {
+                    put_bytes(&mut inside, part.id, part.data);
+                    continue;
+                }
+            }
+            put_master(&mut group, ids::BLOCK_ADDITIONS, &beside);
+            put_master(&mut inside, ids::BLOCK_GROUP, &group);
+        }
+        *cluster = inside;
+    }
+    segment
+}
+
+/// Matroska wants to be told what the number 4 stands for.
+#[test]
+fn the_light_of_each_picture_in_hdr10_plus_is_announced() {
+    let dir = support::scratch("webm-hdr10-plus");
+    let (from, out) = (dir.join("in.webm"), dir.join("out"));
+    let mut segment = hdr10_plus();
+    fs::write(&from, segment.whole()).expect("write");
+    let want = additions(&from);
+    assert_eq!(want.len(), 25);
+    let mapping = vec![0x41, 0xE7, 0x81, 4, 0x41, 0xF0, 0x81, 4];
+    let mkv = Container::Mkv;
+    let look = |most: Option<u8>, mapping: Option<&Vec<u8>>| {
+        assert_eq!(additions(&out), want);
+        let got = &read(&out)[0];
+        let said = got.element(&[MAX_BLOCK_ADDITION_ID]);
+        assert_eq!(said, most.map(|most| vec![most]));
+        assert_eq!(got.element(&[BLOCK_ADDITION_MAPPING]).as_ref(), mapping);
+    };
+    run(remux(&from, vec![vp9()], &out, Container::WebM)).expect("remuxed");
+    look(None, None);
+    run(remux(&from, vec![vp9()], &out, mkv)).expect("remuxed");
+    look(Some(4), Some(&mapping));
+    let sound = (fixture("aac.m4a"), aac(Container::M4a));
+    run(merge((&from, vp9()), sound, &out, mkv)).expect("merged");
+    look(Some(4), Some(&mapping));
+
+    // What says it itself keeps its own words, and says it once.
+    let named = [&mapping[..], &[0x41, 0xA4, 0x81, b'x']].concat();
+    segment.change_tracks(|entry| put_bytes(entry, BLOCK_ADDITION_MAPPING, &named));
+    fs::write(&from, segment.whole()).expect("write");
+    run(remux(&from, vec![vp9()], &out, mkv)).expect("remuxed");
+    look(Some(4), Some(&named));
+    let raw = &read(&out)[0].raw;
+    let parts = Children::new(raw).flatten();
+    let said = parts.filter(|part| part.id == BLOCK_ADDITION_MAPPING);
+    assert_eq!(said.count(), 1);
 }
 
 /// Adds an element with these contents to what is said of a picture or a sound.
@@ -1401,6 +1487,23 @@ mod ffmpeg {
             assert!(want.contains("smpte2084") && want.contains("3:2"), "{want}");
             assert_eq!(entries(&out, "v", shown), want, "{name}");
         }
+
+        // The light of every picture in HDR10+.
+        let (from, out) = (dir.join("plus.webm"), dir.join("plus"));
+        fs::write(&from, hdr10_plus().whole()).expect("write");
+        let light = |path: &Path| {
+            let entry = "frame_side_data=side_data_type";
+            let text = entries(path, "v", entry);
+            text.matches("HDR10+").count()
+        };
+        assert_eq!(light(&from), 25);
+        for container in [Container::WebM, Container::Mkv] {
+            run(remux(&from, vec![vp9()], &out, container)).expect("remuxed");
+            assert_eq!(light(&out), 25, "{container}");
+        }
+        let sound = (fixture("aac.m4a"), aac(Container::M4a));
+        run(merge((&from, vp9()), sound, &out, Container::Mkv)).expect("merged");
+        assert_eq!(light(&out), 25);
 
         // One that is see-through, which the decoder has to be asked for.
         for container in [Container::WebM, Container::Mkv] {
