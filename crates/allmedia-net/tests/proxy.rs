@@ -113,11 +113,18 @@ fn assert_proxy_failed(err: &NetError, failure: ProxyFailure, message: &str) {
 async fn a_proxy_that_refuses_the_connection() {
     for link in LINKS {
         // Port 1 is reserved and unused.
+        let err = failure(&through("http://127.0.0.1:1"), link).await;
         assert_proxy_failed(
-            &failure(&through("http://127.0.0.1:1"), link).await,
+            &err,
             ProxyFailure::Unreachable,
             "network error: the proxy 127.0.0.1:1 could not be reached: connection refused",
         );
+        let proxy = err.unreached().unwrap();
+        assert_eq!(
+            (proxy.host_str(), proxy.port()),
+            (Some("127.0.0.1"), Some(1))
+        );
+        assert!(err.is_refused_connection());
     }
 }
 
@@ -147,7 +154,26 @@ async fn a_proxy_without_a_secure_connection() {
             assert!(text.starts_with(&start), "{text}");
             assert!(!text.contains("server"), "{text}");
             assert_proxy_failed(&err, ProxyFailure::Unreachable, &text);
+            assert_eq!(err.unreached(), None, "somebody was there");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_that_resets_the_secure_connection_was_reached() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_message(&mut socket).await;
+            socket.set_zero_linger().unwrap();
+        }
+    });
+    for link in LINKS {
+        let err = failure(&through(&format!("https://{addr}")), link).await;
+        assert_eq!(err.proxy_failure(), Some(ProxyFailure::Unreachable));
+        assert_eq!(err.unreached(), None, "somebody was there: {err:?}");
     }
 }
 
@@ -227,11 +253,13 @@ async fn a_proxy_that_never_opens_the_tunnel() {
         connect_timeout: Duration::from_millis(100),
         ..through(&format!("http://{addr}"))
     };
+    let err = failure(&config, LINKS[1]).await;
     assert_proxy_failed(
-        &failure(&config, LINKS[1]).await,
+        &err,
         ProxyFailure::TimedOut,
         &format!("network error: timed out while connecting through the proxy {addr}"),
     );
+    assert_eq!(err.unreached(), None);
 }
 
 /// The proxy did its part. What is wrong behind it is the site's.

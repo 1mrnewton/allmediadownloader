@@ -1,7 +1,10 @@
 use std::{
     fmt,
     net::IpAddr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -38,6 +41,8 @@ pub struct Net {
     proxies: Proxies,
     limiter: HostLimiter,
     retry: RetryPolicy,
+    /// See [`Net::answers`].
+    answers: Arc<AtomicU64>,
 }
 
 impl Net {
@@ -56,6 +61,7 @@ impl Net {
             proxies: Proxies::new(config.proxy.as_ref()),
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
+            answers: Arc::default(),
         })
     }
 
@@ -71,6 +77,19 @@ impl Net {
 
     pub fn limiter(&self) -> &HostLimiter {
         &self.limiter
+    }
+
+    /// How many replies have come in by now, whatever they said, redirects and
+    /// refusals included. All clones count together. If the number has grown,
+    /// there was a server to talk to.
+    ///
+    /// Not counted is what [`Net::client`] is sent with.
+    pub fn answers(&self) -> u64 {
+        self.answers.load(Ordering::Relaxed)
+    }
+
+    fn count_answer(&self) {
+        self.answers.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
@@ -228,12 +247,15 @@ impl Net {
         match reply {
             Ok(response) => match self.proxy_login_error(&response) {
                 Some(err) => Err(err),
-                None => Ok(NetResponse {
-                    response,
-                    url,
-                    left_origin: false,
-                    _permit: permit,
-                }),
+                None => {
+                    self.count_answer();
+                    Ok(NetResponse {
+                        response,
+                        url,
+                        left_origin: false,
+                        _permit: permit,
+                    })
+                }
             },
             Err(e) if address::is_refusal(&e) => Err(NetError::AddressNotAllowed { url }),
             Err(e) => Err(self.transport_error(e)),
@@ -263,6 +285,7 @@ impl Net {
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);
             }
+            self.count_answer();
             let to = redirect::target(&response, &link);
             let reply = Followed {
                 response,

@@ -122,6 +122,7 @@ impl Actor {
         } else if let Some(v) = self.view_to_send(id) {
             self.emit(CoreEvent::Added(v));
         }
+        self.look_for_network_of(id);
         Ok(id)
     }
 
@@ -130,6 +131,11 @@ impl Actor {
     /// would otherwise start the next queued job only to pause it.
     pub(super) async fn pause(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
+        if entry.waits_for_network() {
+            self.forget_start_now(id).await;
+            self.end_wait(id, JobState::Paused).await;
+            return Ok(());
+        }
         if !entry.rec.state.can_pause() {
             return Err(CoreError::NotAllowed("this download can't be paused now"));
         }
@@ -176,11 +182,14 @@ impl Actor {
         // A new try: the last failure is history.
         let failure = entry.meta.failure.take();
         entry.meta.facts = FailureFacts::default();
+        entry.meta.waits_for_network = false;
+        entry.row.was_sent_on = false;
         if failure == Some(FailureKind::NeedsFfmpeg) {
             self.look_for_ffmpeg();
         }
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
+        self.look_for_network_of(id);
         Ok(())
     }
 
@@ -248,6 +257,7 @@ impl Actor {
         entry.offer = Offer::default();
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
+        self.look_for_network_of(id);
         Ok(())
     }
 
@@ -281,6 +291,7 @@ impl Actor {
         // The number it has here says nothing about the other folder.
         let name = (entry.meta.wanted_name.clone()).or(entry.rec.filename.clone());
         (self.store.set_folder(id, folder.clone(), name.clone())).await?;
+        self.row_facts.disks.look_soon();
         let entry = self.visible_mut(id)?;
         entry.rec.dir = folder;
         entry.rec.filename = name;
@@ -311,6 +322,8 @@ impl Actor {
         id: JobId,
         delete_files: bool,
     ) -> Result<Removed, CoreError> {
+        self.visible_mut(id)?;
+        self.row_facts.pictures.forget(id);
         let entry = self.visible_mut(id)?;
         match &mut entry.run {
             None => {}

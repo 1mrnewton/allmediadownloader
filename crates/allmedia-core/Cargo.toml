@@ -33,6 +33,8 @@ allmedia-store.workspace = true
 idna = "1"
 # Reading a stream's playlist before it is chosen, and its AES-128 keys.
 allmedia-stream = { path = "../allmedia-stream" }
+# The small picture of each download, fetched safely and kept in a folder.
+allmedia-thumbs = { path = "../allmedia-thumbs" }
 # Undoes the %XX of a link for the name a job shows until its server has
 # named the file. Already in the tree through `url`.
 percent-encoding = "2"
@@ -40,7 +42,7 @@ percent-encoding = "2"
 # its own JSON in the store's `meta` column.
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

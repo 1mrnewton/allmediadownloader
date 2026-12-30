@@ -8,6 +8,7 @@
 //! - `expand`: a link to several items becomes several jobs
 //! - `schedule`: the queue, and a run from its start to its result
 //! - `progress`: progress events and the periodic save
+//! - `row_facts`: what the rows show beside the jobs, such as their pictures
 //! - `save`: writing jobs to the database, and what did not get there
 //! - `shutdown`: stopping without losing progress
 //! - `timetable`: the user's schedule, categories, and what follows a
@@ -18,8 +19,8 @@
 //! 1. Only the actor changes job state or calls the store. A job's task
 //!    sends [`Internal`] messages and never sees an [`Entry`].
 //! 2. Every `Internal` message carries the generation of its run; a message
-//!    from an earlier run is ignored. Only [`Internal::Tried`] and
-//!    [`Internal::CannotOffer`] are of no run.
+//!    from an earlier run is ignored. Only [`Internal::Tried`],
+//!    [`Internal::Answered`] and [`Internal::CannotOffer`] are of no run.
 //! 3. State changes go through `set_state`, which updates memory, saves and
 //!    tells the UIs. What is written about a job after it was added goes
 //!    through `save`, which remembers what failed. Only `save` knows when
@@ -64,6 +65,7 @@
 mod expand;
 mod jobs;
 mod progress;
+mod row_facts;
 mod save;
 mod schedule;
 mod shutdown;
@@ -97,9 +99,9 @@ use shutdown::{Closing, SHUTDOWN_GRACE};
 use timetable::{expected_name, known_name, sort};
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, Failure, FailureFacts, FailureKind, Inspection,
-    JobDetails, JobRange, JobView, Offers, PlaylistPlace,
-    choice::Offer,
+    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
+    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace,
+    choice::{Found, Offer},
     failure::RunFailure,
     live::Sites,
     media::{Media, link_request, parse_selector},
@@ -107,6 +109,7 @@ use crate::{
     naming::name_from_url,
     preferences::{Preferences, selector_for},
     ranges::{held, share},
+    row_facts::{OfJob, RowFacts},
     saved::{Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
@@ -152,6 +155,8 @@ struct Entry {
     has_looked: bool,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
+    /// What its row shows beside the job.
+    row: OfJob,
 }
 
 impl Entry {
@@ -171,6 +176,7 @@ impl Entry {
             asked: AskQuality::Never,
             has_looked: false,
             is_told: true,
+            row: OfJob::default(),
         };
         entry.read_ranges();
         entry
@@ -265,6 +271,17 @@ impl Entry {
         Some(saved.downloaded()).filter(|bytes| *bytes > 0)
     }
 
+    /// It has failed for want of a network, and goes on when that is back.
+    fn waits_for_network(&self) -> bool {
+        self.meta.waits_for_network && matches!(self.rec.state, JobState::Failed { .. })
+    }
+
+    /// It has failed because its disk was full.
+    fn lacked_room(&self) -> bool {
+        matches!(self.rec.state, JobState::Failed { .. })
+            && matches!(self.meta.facts.disk, Some(DiskProblem::Full { .. }))
+    }
+
     /// Told to pause, and its download has not stopped yet.
     fn is_stopping(&self) -> bool {
         self.run.as_ref().is_some_and(|r| r.pause_requested)
@@ -319,6 +336,8 @@ pub(crate) struct Actor {
     shutdown: Option<Closing>,
     /// How long a shutdown waits: [`SHUTDOWN_GRACE`], less in tests.
     grace: Duration,
+    /// What the rows show beside the jobs.
+    row_facts: RowFacts,
     /// What the database lacks because writing it failed.
     unsaved: Unsaved,
     /// Raised when a shutdown is asked for: it ends the looks at links that
@@ -343,6 +362,7 @@ impl Actor {
         let per_host = &mut config.net.max_connections_per_host;
         *per_host = usize::from(preferences.connections()).max(*per_host);
         let net = Net::new(&config.net)?;
+        let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
         let clock = config.timetable.then(|| config.clock.clone());
         let timetable = Timetable::new(clock, preferences.saved().clone());
@@ -429,6 +449,7 @@ impl Actor {
             irx,
             shutdown: None,
             grace: SHUTDOWN_GRACE,
+            row_facts,
             unsaved,
             closing: watch::Sender::new(false),
             done: false,
@@ -440,6 +461,18 @@ impl Actor {
         actor.recover_parts().await;
         for id in actor.order.clone() {
             actor.drop_work(id).await;
+        }
+        // Whether there is a network now is for a try to say.
+        let next = match actor.config.resume_on_start {
+            true => JobState::Queued,
+            false => JobState::Paused,
+        };
+        for id in actor.visible_where(Entry::waits_for_network) {
+            actor.end_wait(id, next.clone()).await;
+        }
+        // The newest first: those are looked at.
+        for id in actor.order.clone().into_iter().rev() {
+            actor.find_picture(id, false);
         }
         actor.timetable.ends().forget();
         // The first `list` tells these places; only later moves are news.
@@ -554,11 +587,15 @@ impl Actor {
             Command::List(reply) => {
                 let _ = reply.send(self.views());
             }
+            Command::Conditions(reply) => {
+                let _ = reply.send(self.row_facts.conditions.clone());
+            }
             Command::Inspect {
                 url,
                 headers,
                 reply,
             } => self.inspect(&url, &headers, reply),
+            Command::Picture { link, page, reply } => self.picture(&link, &page, reply),
             Command::Choices(id, reply) => self.choices(id, reply),
             Command::Offers(id, qualities, reply) => self.offers(id, &qualities, reply),
             Command::Choose(id, choice, reply) => {
@@ -591,7 +628,8 @@ impl Actor {
                 // it can be paused at this moment: one that can't is told
                 // to the caller, not skipped.
                 let ids = self.visible_where(|e| {
-                    !e.rec.state.is_terminal() && e.rec.state != JobState::Paused
+                    (!e.rec.state.is_terminal() && e.rec.state != JobState::Paused)
+                        || e.waits_for_network()
                 });
                 let mut refused = 0;
                 for id in &ids {
@@ -639,6 +677,7 @@ impl Actor {
                 self.max_active = self.preferences.max_active();
                 self.schedule().await;
             }
+            Field::SaveTo => self.row_facts.disks.look_soon(),
             Field::DefaultQuality => self.media.set_selector(self.preferences.selector()?),
             Field::Ffmpeg => {
                 let ffmpeg = self.preferences.ffmpeg().map(Path::to_owned);
@@ -675,7 +714,11 @@ impl Actor {
         let (media, engine) = (self.media.clone(), self.engine.clone());
         let selector = media.default_selector();
         self.look(None, reply, async move {
-            media.inspect(&engine, link, &selector).await
+            let what = media.inspect(&engine, link, &selector).await?;
+            Ok(Found {
+                what,
+                was_asked: true,
+            })
         });
     }
 
@@ -745,15 +788,18 @@ impl Actor {
     /// site may take seconds, and the actor has jobs to mind.
     ///
     /// `of` is the job that waits for a choice, with what it had to offer. If
-    /// the look fails, so does the job, before the answer is sent.
+    /// the look fails, so does the job, before the answer is sent. If a server
+    /// has answered, there is a network, and the actor hears of that too.
     fn look<T: Send + Sync + 'static>(
         &self,
         of: Option<(JobId, Offer)>,
         mut reply: oneshot::Sender<Result<T, CoreError>>,
-        look: impl Future<Output = Result<T, Failure>> + Send + 'static,
+        look: impl Future<Output = Result<Found<T>, Failure>> + Send + 'static,
     ) {
         let mut closing = self.closing.subscribe();
         let itx = self.itx.clone();
+        let net = self.row_facts.net.clone();
+        let answers_before = net.answers();
         tokio::spawn(async move {
             // A second task, so that an extractor's crash is an answer too.
             let look = tokio::spawn(look);
@@ -772,16 +818,28 @@ impl Actor {
                     "the app hit an internal error with this link; try again",
                 ))
             });
+            // Some links alone tell what is behind them, or that nothing is to
+            // be had.
+            let was_answered = net.answers() > answers_before;
+            let is_an_answer = match &result {
+                Ok(found) => was_answered && found.was_asked,
+                Err(failure) => failure.is_an_answer(was_answered),
+            };
+            if is_an_answer {
+                let _ = itx.send(Internal::Answered);
+            }
             if let (Err(failure), Some((id, offer))) = (&result, of) {
                 let (done, has_failed) = oneshot::channel();
                 let _ = itx.send(Internal::CannotOffer {
                     id,
                     offer,
                     failure: failure.clone(),
+                    was_answered,
                     done,
                 });
                 let _ = has_failed.await;
             }
+            let result = result.map(|found| found.what);
             let _ = reply.send(result.map_err(CoreError::Failed));
         });
     }
@@ -899,12 +957,14 @@ impl Actor {
     /// Ends a job as failed: the kind goes into its details, the words into
     /// its state.
     async fn fail(&mut self, id: JobId, failure: impl Into<RunFailure>) {
-        let RunFailure { failure, .. } = failure.into();
+        let failure = *failure.into().failure;
         if let Some(entry) = self.jobs.get_mut(&id) {
             let mut facts = failure.facts;
             facts.disk = facts.disk.map(|problem| problem.of_folder(entry.folder()));
             entry.meta.failure = Some(failure.kind);
             entry.meta.facts = facts;
+            entry.meta.waits_for_network = std::mem::take(&mut entry.row.is_to_wait);
+            entry.row.has_room = false;
         }
         self.save_meta(id).await;
         let reason = failure.message;
@@ -988,6 +1048,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             site: meta.site.clone(),
             host: host_of(&rec.url),
             thumbnail: meta.thumbnail.clone(),
+            picture: entry.row.picture.clone(),
             duration_ms: meta.duration_ms,
             format: meta
                 .format
@@ -999,6 +1060,8 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
                 true => meta.facts.clone(),
                 false => FailureFacts::default(),
             },
+            has_room: entry.row.has_room && entry.lacked_room(),
+            waits_for_network: entry.waits_for_network(),
             out_of_reach: entry.out_of_reach(),
             ranges: entry.ranges(),
             queue_position,
