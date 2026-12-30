@@ -12,7 +12,10 @@ A multi-connection HTTP download engine ("download accelerator") for tokio apps.
   path are another download's, or were edited, that file is left alone and the
   download starts over in a new one beside it. A copy that is put back is gone
   on with. An edit of a few bytes between the marked blocks is not noticed. A
-  state without a byte takes only a file without data for its own. It
+  state without a byte takes only a file without data for its own, so after a
+  crash within the first seconds the download starts over beside its old file.
+  If the path is yours alone, ask `ResumeState::is_in` first and start without
+  the state where it says no: that writes over the old file. It
   also starts over when nothing but the size could tell (see
   [Servers that answer oddly](#servers-that-answer-oddly)).
 - **Link refresh**: implement `Source::refresh` and an expired signed URL

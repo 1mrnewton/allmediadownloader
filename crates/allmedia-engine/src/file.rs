@@ -21,7 +21,7 @@
 
 use std::{
     fs::{File, Metadata, OpenOptions, TryLockError},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
@@ -288,9 +288,11 @@ fn try_lock(_file: &File, _path: &Path) -> Result<(), TryLockError> {
     Ok(())
 }
 
-/// Whether there is something to read at `path` for one who opens it anew.
+/// Whether one who opens the file at `path` anew can read it.
 fn can_be_read(path: &Path) -> bool {
-    File::open(path).is_ok_and(|file| read_exact_at(&file, &mut [0], 0).is_ok())
+    File::open(path)
+        .and_then(|mut file| file.read(&mut [0]))
+        .is_ok()
 }
 
 /// `e`, or the reason behind it: the partial file is not at `path` any more.

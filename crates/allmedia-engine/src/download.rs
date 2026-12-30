@@ -176,7 +176,10 @@ impl ResumeState {
     /// file of the same length is not, and neither is this one if somebody
     /// has written to it. That is checked in some places all over the file
     /// and not everywhere. If the state has no bytes, the file has none
-    /// either, only the room for them.
+    /// either, only the room for them. So a file that was written to, on a disk
+    /// that went before the first sync, is not known again. Whoever is sure
+    /// that nobody else uses the path starts over in it without a state, and
+    /// saves the room for a second file.
     ///
     /// A state from an older version knows only the length. Reads a few
     /// megabytes at most, and blocks for that long.
@@ -924,7 +927,12 @@ async fn run(
     if shared.is_cancelled() && !matches!(ended, Ok(Outcome::Completed { .. })) {
         // It is not unlocked: a write can still be under way, and the lock
         // goes when that is done.
-        if is_beside {
+        let is_anothers = match &ended {
+            Err(EngineError::PartialInUse(_)) => true,
+            Err(e) => e.is_partial_file_gone(),
+            Ok(_) => false,
+        };
+        if is_beside && !is_anothers {
             let delete = tokio::task::spawn_blocking(move || match held {
                 Some(file) => file.discard(false),
                 // It was not opened yet.
@@ -1281,8 +1289,8 @@ async fn run_segmented(
         if let Err(EngineError::Io(_) | EngineError::DiskFull { .. }) = fetched {
             shared.synced.distrust();
         }
-        // This one has everything. If it fails,
-        // the state says less. A file that is not there any more needs none.
+        // This one has everything. If it fails, the state says less. A file
+        // that is not there any more needs none.
         if !broken.as_ref().is_some_and(PartFileGone::is_in) {
             tokio::select! {
                 biased;
