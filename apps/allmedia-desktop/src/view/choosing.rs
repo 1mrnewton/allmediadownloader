@@ -411,11 +411,7 @@ impl MainView {
         let text = self.input.read(cx).text();
         Around {
             in_front: window.is_window_active(),
-            is_occupied: self.choosing.is_open()
-                || self.asking.is_some()
-                || self.crashed.is_some()
-                || self.asks_for_cookies(cx)
-                || self.linking.is_some()
+            is_occupied: self.has_panel(cx)
                 || self.logins.importer.read(cx).is_working()
                 || self.row_menu.is_some(),
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
@@ -895,14 +891,25 @@ impl MainView {
     /// answered for: the core is still told of that.
     pub(super) fn leave_sheets(&mut self, cx: &mut Context<Self>) {
         self.leave_torrent(cx);
-        let choosing = &mut self.choosing;
-        let answer = choosing.open.take().and_then(|open| open.answer);
-        if let Some(answer) = answer {
+        let Choosing {
+            questions,
+            reading,
+            open,
+            back,
+            // Done above.
+            torrent: _,
+            // The core is asked before anybody is, with or without a window.
+            looks: _,
+            found: _,
+            // Drawn in each window that has the banner.
+            banner_button: _,
+        } = &mut self.choosing;
+        if let Some(answer) = open.take().and_then(|open| open.answer) {
             answer.detach();
         }
-        choosing.reading = None;
-        choosing.back = None;
-        choosing.questions.stop();
+        *reading = None;
+        *back = None;
+        questions.stop();
     }
 
     /// The downloads of the open sheet that are no longer there to choose

@@ -79,6 +79,11 @@ pub(crate) use messages::can_write;
 use model::{Columns, Downloads, Filter, Selection, Toggle};
 pub(crate) use words::error_text;
 
+/// The view outlives its window: the app can go on without one, and show
+/// this in another later. So a new field belongs on one of the lists in
+/// [`MainView::leave_window`], which does not compile without it: what goes
+/// with the window is let go of there. A dialog or a sheet also counts in
+/// [`MainView::has_panel`].
 pub(crate) struct MainView {
     core: CoreHandle,
     /// `None` while the app goes on without it.

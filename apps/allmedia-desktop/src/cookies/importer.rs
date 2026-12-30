@@ -58,6 +58,20 @@ impl Importer {
         self.working.is_some()
     }
 
+    /// Lets go of what is asked in the window, because that goes. Nobody waits
+    /// for the picker any more, and the dialog is gone without an import. One
+    /// that was confirmed is with [`Cookies`], and goes on.
+    pub(crate) fn leave_window(&mut self, cx: &mut Context<Self>) {
+        let Self {
+            cookies: _,
+            place: _,
+            working,
+            asking,
+        } = self;
+        (*working, *asking) = (None, None);
+        cx.notify();
+    }
+
     pub(super) fn is_busy(&self) -> bool {
         self.is_open() || self.is_working()
     }

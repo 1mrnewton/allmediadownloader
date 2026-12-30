@@ -54,6 +54,18 @@ impl Logins {
         logins
     }
 
+    /// Lets go of what belongs to the window, because that goes.
+    pub(super) fn leave_window(&mut self, cx: &mut Context<MainView>) {
+        let Self {
+            importer,
+            // The app's, whatever window shows them.
+            saved: _,
+            seen: _,
+            _events: _,
+        } = self;
+        importer.update(cx, |importer, cx| importer.leave_window(cx));
+    }
+
     fn follow(&mut self, saved: &Entity<Cookies>, cx: &Context<MainView>) {
         self.seen.follow(saved.read(cx).sites().unwrap_or_default());
     }
