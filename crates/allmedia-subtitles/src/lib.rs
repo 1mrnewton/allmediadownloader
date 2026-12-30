@@ -4,6 +4,7 @@ mod error;
 mod model;
 mod scan;
 mod sink;
+mod srt;
 mod webvtt;
 
 pub use error::{At, Error, ErrorKind, Place};
@@ -46,6 +47,25 @@ pub fn read_webvtt(text: &str) -> Result<Subtitles, Error> {
 /// As [`read_webvtt`].
 pub fn read_webvtt_with(text: &str, limits: &Limits) -> Result<Subtitles, Error> {
     read(limits, |sink| webvtt::read(text, sink).map(|_| ()))
+}
+
+/// Reads an SRT file with the default [`Limits`].
+///
+/// # Errors
+///
+/// When the text has words but nowhere two times, or a limit is passed. An
+/// empty text is an empty track.
+pub fn read_srt(text: &str) -> Result<Subtitles, Error> {
+    read_srt_with(text, &Limits::default())
+}
+
+/// [`read_srt`] with limits of the caller's choosing.
+///
+/// # Errors
+///
+/// As [`read_srt`].
+pub fn read_srt_with(text: &str, limits: &Limits) -> Result<Subtitles, Error> {
+    read(limits, |sink| srt::read(text, sink))
 }
 
 fn read(
