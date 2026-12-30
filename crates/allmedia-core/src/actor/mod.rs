@@ -606,12 +606,9 @@ impl Actor {
                 delete_files,
                 reply,
             } => {
+                let reply = self.answer_when_gone(id, delete_files, reply);
                 let r = self.remove(id, delete_files).await;
                 self.schedule().await;
-                let reply = match r {
-                    Ok(_) => self.answer_when_gone(id, reply),
-                    Err(_) => Some(reply),
-                };
                 if let Some(reply) = reply {
                     let _ = reply.send(r);
                 }

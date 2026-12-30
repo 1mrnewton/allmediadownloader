@@ -294,6 +294,42 @@ async fn a_torrent_is_removed_once() {
     assert_eq!(removed, 1);
 }
 
+/// The look at the files can take longer than the actor waits, and so it can't
+/// be the one to say which file stays.
+#[tokio::test]
+async fn who_removes_a_torrent_that_does_not_run_hears_from_the_one_who_looks() {
+    let mut stage = Stage::new("removed-at-rest").await;
+    let id = stage.id;
+    let (reply, _hears) = oneshot::channel();
+    // It runs, and is only told to stop.
+    let reply = stage.actor.answer_when_gone(id, true, reply).unwrap();
+    stage.actor.pause(id).await.unwrap();
+    stage.complete().await;
+    stage.end(End::Stopped).await;
+    assert!(!stage.actor.has_live_torrents());
+    // Nothing is deleted, so nothing is left either.
+    let reply = stage.actor.answer_when_gone(id, false, reply);
+    assert!(reply.is_some());
+
+    let dest = stage.config.download_dir.join("Test");
+    let changed = dest.join("a");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(&changed, b"mine").unwrap();
+    stage.actor.jobs.get_mut(&id).unwrap().rec.dest = Some(dest);
+    let torrent = stage.actor.torrent_mut(id).unwrap();
+    torrent.origins.set(0, Origin::Whole);
+    let (reply, answer) = oneshot::channel();
+    assert!(stage.actor.answer_when_gone(id, true, reply).is_none());
+    stage.actor.remove(id, true).await.unwrap();
+    let left = answer.await.unwrap().unwrap().left;
+    assert_eq!(left, Some(changed.clone()));
+    assert!(changed.exists());
+
+    // There is nobody to answer for one that has gone.
+    let (reply, _hears) = oneshot::channel();
+    assert!(stage.actor.answer_when_gone(id, true, reply).is_some());
+}
+
 #[tokio::test]
 async fn one_that_is_added_again_waits_until_the_first_has_gone() {
     let mut stage = Stage::new("again").await;

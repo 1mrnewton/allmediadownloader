@@ -81,8 +81,8 @@ pub(super) struct Torrents {
     looks: HashMap<JobId, VecDeque<FileChoice>>,
     /// Complete torrents that go on sending when it is time for that.
     held: HashSet<JobId>,
-    /// Who waits to hear which file of a complete torrent stays. That is only
-    /// known when the session has closed them.
+    /// Who waits to hear which file of a torrent stays. That is only known
+    /// when the session has closed them and somebody has looked at them.
     leaving: HashMap<JobId, Answer>,
     /// Raised when the core has ended, for whoever still reads files.
     ending: Arc<AtomicBool>,
@@ -1380,15 +1380,24 @@ impl Actor {
         true
     }
 
-    /// Has this removal answered when its files have gone, if that is what is
-    /// to be done and it takes a while. Or gives the answer back.
-    pub(super) fn answer_when_gone(&mut self, id: JobId, answer: Answer) -> Option<Answer> {
-        let entry = self.jobs.get(&id);
+    /// Has the removal that comes next answered when the files have gone, if
+    /// that is what is to be done: to find out which ones stay can take longer
+    /// than the actor waits. Or gives the answer back. So it does for a
+    /// download that runs: it is only told to stop.
+    pub(super) fn answer_when_gone(
+        &mut self,
+        id: JobId,
+        delete_files: bool,
+        answer: Answer,
+    ) -> Option<Answer> {
+        // For one that is being removed already there is an error.
+        let entry = self.jobs.get(&id).filter(|entry| entry.removing.is_none());
         let is_leaving = entry.is_some_and(|entry| {
             let is_complete = entry.rec.state == JobState::Completed;
-            is_complete && entry.meta.torrent.is_some() && entry.removing == Some(true)
+            let is_live = entry.run.is_some() || self.torrents.live.contains_key(&id);
+            entry.meta.torrent.is_some() && (is_complete || !is_live)
         });
-        if !is_leaving {
+        if !delete_files || !is_leaving {
             return Some(answer);
         }
         self.torrents.leaving.insert(id, answer);
@@ -1442,18 +1451,18 @@ impl Actor {
                 left = run.await.ok().flatten();
             }
             hub.kept.forget(id).await;
+            if let Some(left) = &left {
+                info!(%id, "{} is not as the torrent has left it: it stays", left.display());
+            }
             if let Some(answer) = answer {
                 let _ = answer.send(Ok(Removed { left: left.clone() }));
             }
             left
         });
-        // It goes on by itself if it takes longer.
+        // It goes on by itself if it takes longer. Until then nobody adds the
+        // same torrent again, which would find files that are about to go.
         let removal = tokio::time::timeout(REMOVAL, removal).await;
-        let left = removal.ok().and_then(Result::ok).flatten();
-        if let Some(left) = &left {
-            info!(%id, "{} is not as the torrent has left it: it stays", left.display());
-        }
-        left
+        removal.ok().and_then(Result::ok).flatten()
     }
 
     /// Tells all torrents to stop.
