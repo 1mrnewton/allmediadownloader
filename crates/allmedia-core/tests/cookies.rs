@@ -335,6 +335,53 @@ async fn a_server_that_got_no_cookies_says_nothing_about_them() {
     log_hides();
 }
 
+/// A site can show what the file is to anybody it knows, and give it only to
+/// some: the look goes through, and the torrent file is refused after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_file_that_is_refused_tells_of_the_cookies_too() {
+    LazyLock::force(&LOG);
+    for (host, status, was_sent) in [
+        ("127.0.0.1", 403, true),
+        ("127.0.0.1", 401, true),
+        // This one has got none.
+        ("localhost", 403, false),
+        // And this has nothing to do with a login.
+        ("127.0.0.1", 500, false),
+    ] {
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let log = asked.clone();
+        let base = answering(move |request| {
+            // One asks for a page, and the engine for a part of the file.
+            let asked = request.to_lowercase();
+            let is_look = asked.contains("text/html") || asked.contains("\r\nrange:");
+            log.lock().unwrap().push(request);
+            std::future::ready(match is_look {
+                true => (200, "d4:infode".into()),
+                false => (status, "sign in".into()),
+            })
+        })
+        .await;
+        let dir = temp_dir("cookies-torrent");
+        let core = Core::spawn(with_database(&dir)).await.unwrap();
+        let file = cookies_txt(&dir, "c.txt", &[("127.0.0.1", "sid", "saved")]);
+        import(&core, &file, "127.0.0.1").await;
+        let base = base.replace("127.0.0.1", host);
+        let link = AddRequest::new(format!("{base}/a.torrent"));
+        let id = core.add(link).await.unwrap();
+        expect_failure(&core, id, FailureKind::Server).await;
+        let facts = job(&core, id).await.details.facts;
+        assert_eq!(
+            (facts.status, facts.cookies_sent),
+            (Some(status), was_sent),
+            "{host}"
+        );
+        let asked = asked.lock().unwrap();
+        assert!(asked.len() >= 3, "{asked:?}");
+        core.shutdown().await.unwrap();
+    }
+    log_hides();
+}
+
 /// The picture and the sound come from two servers at the same time. One
 /// refuses while the other is still being asked: only the one that refused
 /// counts, whichever was asked last.
