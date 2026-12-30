@@ -9,6 +9,7 @@ mod support;
 use std::{
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
 use std::{path::PathBuf, sync::atomic::Ordering};
 
@@ -645,12 +646,23 @@ async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
             make_disk(&image, "APFS");
             let mounted = Mounted::new(&image, &s.downloads());
             let id = s.half_way(path).await;
-            drop(mounted);
             if by_pause {
+                // It goes on, and neither writes nor saves anything until it
+                // is told to stop. So it can't notice by itself before that.
+                s.pauses(id).await;
+                s.cfg.save_interval = Duration::from_secs(3600);
+                s.restart().await;
+                let_through(&s.server);
+                let file = if path == "/file.bin" { path } else { "/v.mp4" };
+                let gate = s.server.hold(file, 0);
+                s.core.resume(id).await.unwrap();
+                gate.holds(1).await;
+                drop(mounted);
                 s.core.pause(id).await.unwrap();
                 wait_for(&s.core, id, "pause", is(JobState::Paused)).await;
-                let_through(&s.server);
+                gate.open();
             } else {
+                drop(mounted);
                 let_through(&s.server);
                 expect_failure(&s.core, id, FailureKind::Disk).await;
             }
@@ -691,8 +703,6 @@ async fn a_disk_that_goes_away_under_its_folder_costs_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "makes and mounts disk images"]
 async fn a_real_disk_that_is_pulled_out_leaves_no_holes() {
-    use std::time::Duration;
-
     const LEN: usize = 24 * 1024 * KIB;
     const HELD: u64 = 6 * 1024 * KIB as u64;
 
