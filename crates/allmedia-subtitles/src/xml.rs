@@ -68,8 +68,11 @@ impl<'a> Iterator for Attributes<'a> {
             };
             let value = value.trim_ascii_start();
             let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-                self.rest = value;
-                continue;
+                // Against the rules, but there is no doubt what is meant.
+                let length = value.find(|c: char| c.is_ascii_whitespace());
+                let (value, rest) = value.split_at(length.unwrap_or(value.len()));
+                self.rest = rest;
+                return Some((name, value));
             };
             let inside = &value[1..];
             let length = inside.find(quote).unwrap_or(inside.len());
@@ -269,7 +272,7 @@ mod tests {
                 "<p a=\"1<b>x</b>",
                 vec!["<p BROKEN>", "<b>", "text x", "</b>"],
             ),
-            ("<p a=1 b c='2'>", vec!["<p c=2>"]),
+            ("<p a=1 b c='2'>", vec!["<p a=1 c=2>"]),
             ("<p a=", vec!["<p BROKEN>"]),
             ("1 < 2 <", vec!["text 1 ", "text <", "text  2 ", "text <"]),
             ("</p", vec!["</p>"]),
