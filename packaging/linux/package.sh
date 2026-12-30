@@ -111,6 +111,8 @@ for program in allmedia allmedia-native-host; do
     chmod 755 "$files/usr/lib/$name/$program"
 done
 ln -s "../lib/$name/allmedia" "$files/usr/bin/allmedia"
+# "Set up..." in the settings shows it to the user, who shows it to a browser.
+python3 packaging/extension.py "$files/usr/lib/$name/browser-extension"
 
 python3 packaging/licences.py --target "$target" allmedia-desktop allmedia-native-host \
     >"$share/doc/$name/copyright"

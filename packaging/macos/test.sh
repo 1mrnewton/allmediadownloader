@@ -180,6 +180,15 @@ says() {
 what="no links and no files, unless they are asked for"
 if says CFBundleURLTypes || says CFBundleDocumentTypes; then wrong "it claims some"; else ok; fi
 
+what="the extension for both kinds of browsers"
+python3 packaging/extension.py "$tests/extension"
+if said=$(diff -r "$tests/extension" \
+    "$result/All Media Downloader.app/Contents/Resources/browser-extension" 2>&1); then
+    ok
+else
+    wrong "$said"
+fi
+
 export OPENS="magnet torrent amd"
 small
 works "links and files that the app can open"
