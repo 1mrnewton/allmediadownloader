@@ -347,6 +347,19 @@ async fn however_many_trickle_the_bound_holds() {
     }
 }
 
+#[test]
+fn a_megabyte_from_one_that_is_just_not_slow_takes_half_an_hour_at_most() {
+    // Sixteen times what has to come in a minute, a little at a time.
+    let mut answers = vec![Server::Steady(LEAST / 120 + 1); 2];
+    answers.push(Server::Good);
+    let mut scene = Scene::new(MIB, &[(MIB, true)], &answers);
+    scene.finish(Timing::default().request * 32);
+    // Nobody was sent away.
+    let infos = scene.seeds.infos(scene.now);
+    let is_resting = |info: &WebSeedInfo| matches!(info.state, WebSeedState::Resting { .. });
+    assert!(!infos.iter().any(is_resting), "{infos:#?}");
+}
+
 /// A little less than has to come in a minute.
 const SLOW: Server = Server::Steady(500);
 
