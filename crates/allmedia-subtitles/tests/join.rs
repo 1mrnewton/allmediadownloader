@@ -1,0 +1,630 @@
+//! Joining the pieces of a track, for each clock that they can have.
+
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use allmedia_subtitles::{
+    At, Clock, Cue, ErrorKind, Joiner, Limits, Mp4Track, Subtitles, Text, Track, read_webvtt,
+};
+use support::{Random, mp4, random_track, show};
+
+/// Ticks until the clock of MPEG-2 starts again.
+const WRAP: u64 = 1 << 33;
+
+fn time(millis: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        millis / 3_600_000,
+        millis / 60_000 % 60,
+        millis / 1000 % 60,
+        millis % 1000
+    )
+}
+
+/// The words of every cue as WebVTT has them, marks included.
+fn payloads(track: &Track) -> Vec<String> {
+    track
+        .cues
+        .iter()
+        .map(|cue| {
+            let one = Track {
+                cues: vec![cue.clone()],
+            };
+            let file = one.to_webvtt();
+            let (_, words) = file.split_once(" --> ").unwrap();
+            words.split_once('\n').unwrap().1.trim_end().to_owned()
+        })
+        .collect()
+}
+
+/// A track of 100 seconds, where many cues are on the screen at a border.
+fn unsplit() -> Track {
+    let mut cues = Vec::new();
+    for number in 0..48_u64 {
+        let start = number * 2050 + 300;
+        cues.push(Cue {
+            start,
+            end: start + 1900,
+            text: Text::plain(&format!("line {number}\nsecond")),
+        });
+        // One that is there for three pieces.
+        if number == 11 {
+            cues.push(Cue {
+                start,
+                end: start + 25_000,
+                text: Text::plain("a sign"),
+            });
+        }
+        // The same words again and again, and never at once.
+        cues.push(Cue {
+            start: start + 1000,
+            end: start + 1500,
+            text: Text::plain("- No!"),
+        });
+    }
+    let track = Track { cues };
+    // As a file of its own gives it.
+    let read = read_webvtt(&track.to_webvtt()).unwrap();
+    assert_eq!(read.track.cues.len(), 97);
+    read.track
+}
+
+/// The cues that are on the screen from `from` to `to`.
+fn shown(track: &Track, from: u64, to: u64) -> impl Iterator<Item = (usize, &Cue)> {
+    track
+        .cues
+        .iter()
+        .enumerate()
+        .filter(move |(_, cue)| cue.start < to && cue.end > from)
+}
+
+/// How a packager writes a cue that is on the screen at a border.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cut {
+    /// Whole, in every piece.
+    Repeated,
+    /// Only the part that is in the piece.
+    Parted,
+}
+
+/// A WebVTT piece. `local` gives a time in it for one in the track.
+fn webvtt_piece(
+    track: &Track,
+    (from, to): (u64, u64),
+    cut: Cut,
+    map: &str,
+    local: impl Fn(u64) -> u64,
+) -> String {
+    let words = payloads(track);
+    let mut out = format!("WEBVTT\n{map}\n");
+    for (number, cue) in shown(track, from, to) {
+        let (start, end) = match cut {
+            Cut::Repeated => (cue.start, cue.end),
+            Cut::Parted => (cue.start.max(from), cue.end.min(to)),
+        };
+        out += &format!(
+            "{number}\n{} --> {}\n{}\n\n",
+            time(local(start)),
+            time(local(end)),
+            words[number]
+        );
+    }
+    out
+}
+
+/// The samples of `wvtt` from `from` to `to`: a new one whenever the cues on
+/// the screen change.
+fn wvtt_samples(track: &Track, from: u64, to: u64, timescale: u64) -> Vec<(u32, Vec<u8>)> {
+    let words = payloads(track);
+    let mut borders = vec![from, to];
+    for (_, cue) in shown(track, from, to) {
+        borders.extend(
+            [cue.start, cue.end]
+                .iter()
+                .filter(|t| (from..to).contains(t)),
+        );
+    }
+    borders.sort_unstable();
+    borders.dedup();
+    let ticks = |millis: u64| (millis * timescale + 500) / 1000;
+    borders
+        .windows(2)
+        .map(|border| {
+            let cues: Vec<_> = shown(track, border[0], border[1])
+                .map(|(number, _)| words[number].clone())
+                .collect();
+            let duration = ticks(border[1]) - ticks(border[0]);
+            (duration as u32, mp4::wvtt(&cues))
+        })
+        .collect()
+}
+
+/// A TTML document with the cues of a piece.
+fn ttml(track: &Track, (from, to): (u64, u64), cut: Cut, local: impl Fn(u64) -> u64) -> String {
+    let mut out =
+        "<?xml version='1.0'?><tt xmlns='http://www.w3.org/ns/ttml'><body><div>".to_owned();
+    for (_, cue) in shown(track, from, to) {
+        let (start, end) = match cut {
+            Cut::Repeated => (cue.start, cue.end),
+            Cut::Parted => (cue.start.max(from), cue.end.min(to)),
+        };
+        let words = cue.text.words().replace('\n', "<br/>");
+        out += &format!(
+            "<p begin='{}' end='{}'>{words}</p>",
+            time(local(start)),
+            time(local(end))
+        );
+    }
+    out + "</div></body></tt>"
+}
+
+const TEN: std::ops::Range<u64> = 0..10;
+const LENGTH: u64 = 10_000;
+
+fn whole(subtitles: &Subtitles) -> &Track {
+    assert_eq!((subtitles.left_out, subtitles.before_start), (0, 0));
+    &subtitles.track
+}
+
+/// Every piece counts from its own beginning, and its map says when that is.
+/// The clock starts again in the middle of the track.
+#[test]
+fn ten_webvtt_pieces_with_a_map_that_wraps_around() {
+    let track = unsplit();
+    let first_picture = WRAP - 47 * 90_000;
+    for cut in [Cut::Repeated, Cut::Parted] {
+        for known in [Some(first_picture), None] {
+            let mut joiner = Joiner::new(Clock::Hls {
+                first_picture: known,
+            });
+            let mut wrapped = false;
+            for number in TEN {
+                let start = number * LENGTH;
+                // Cues that began in the piece before need times in front of
+                // the piece, so the time that is mapped is not 0.
+                let local = |time: u64| time + 100_000 - start;
+                let mpegts = (first_picture + start * 90) % WRAP;
+                wrapped |= mpegts < first_picture;
+                let map = format!("X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:{}\n", time(100_000));
+                let piece = webvtt_piece(&track, (start, start + LENGTH), cut, &map, local);
+                joiner.push_webvtt(&piece, start).unwrap();
+            }
+            assert!(wrapped);
+            assert_eq!(whole(&joiner.finish()), &track, "{cut:?} {known:?}");
+        }
+    }
+}
+
+/// One map for all pieces, and times that go on: the other way HLS has it.
+/// After the clock has started again, the map still names the first round.
+#[test]
+fn a_map_that_never_changes() {
+    let track = unsplit();
+    for first in [900_000, WRAP - 1] {
+        for late in [0, 30 * 3_600_000] {
+            let later = Track {
+                cues: track
+                    .cues
+                    .iter()
+                    .map(|cue| Cue {
+                        start: cue.start + late,
+                        end: cue.end + late,
+                        ..cue.clone()
+                    })
+                    .collect(),
+            };
+            let mut joiner = Joiner::new(Clock::Hls {
+                first_picture: Some(first),
+            });
+            let map = format!("X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:{first}\n");
+            for number in TEN {
+                let start = late + number * LENGTH;
+                let range = (start, start + LENGTH);
+                let piece = webvtt_piece(&later, range, Cut::Repeated, &map, |time| time);
+                joiner.push_webvtt(&piece, start).unwrap();
+            }
+            assert_eq!(whole(&joiner.finish()), &later);
+        }
+    }
+}
+
+/// RFC 8216, 3.5: without a map, 0 is the 0 of the clock.
+#[test]
+fn hls_pieces_without_a_map() {
+    let track = unsplit();
+    for (first_picture, shift) in [(Some(900_000), 10_000), (None, 0)] {
+        let mut joiner = Joiner::new(Clock::Hls { first_picture });
+        for number in TEN {
+            let range = (number * LENGTH, (number + 1) * LENGTH);
+            let piece = webvtt_piece(&track, range, Cut::Repeated, "", |time| time + shift);
+            joiner.push_webvtt(&piece, range.0).unwrap();
+        }
+        assert_eq!(whole(&joiner.finish()), &track);
+    }
+}
+
+/// All the clocks that a DASH track can have, with the caller who knows which
+/// it is and the one who does not.
+fn dash_clocks(first_picture: u64) -> [(Clock, bool); 4] {
+    [
+        (Clock::Stream { first_picture }, false),
+        (Clock::Piece, true),
+        (Clock::StreamOrPiece { first_picture }, false),
+        (Clock::StreamOrPiece { first_picture }, true),
+    ]
+}
+
+#[test]
+fn ten_dash_pieces_of_wvtt() {
+    let track = unsplit();
+    for timescale in [1000, 90_000, 10_000_000] {
+        let init = Mp4Track::read(&mp4::init(b"wvtt", timescale as u32)).unwrap();
+        for (clock, in_piece) in dash_clocks(7_200_000) {
+            let mut joiner = Joiner::new(clock);
+            for number in TEN {
+                let (from, to) = (number * LENGTH, (number + 1) * LENGTH);
+                let begins = if in_piece { 0 } else { 7_200_000 + from };
+                let samples = wvtt_samples(&track, from, to, timescale);
+                let piece = mp4::piece(begins * timescale / 1000, &samples);
+                joiner.push_mp4(&init, &piece, from).unwrap();
+            }
+            assert_eq!(whole(&joiner.finish()), &track, "{timescale} {clock:?}");
+        }
+    }
+}
+
+#[test]
+fn ten_dash_pieces_of_stpp() {
+    let track = unsplit();
+    let init = Mp4Track::read(&mp4::init(b"stpp", 1000)).unwrap();
+    for (clock, in_piece) in dash_clocks(7_200_000) {
+        // A time in front of the piece cannot be written when it is 0 there.
+        let cuts: &[Cut] = if in_piece {
+            &[Cut::Parted]
+        } else {
+            &[Cut::Repeated, Cut::Parted]
+        };
+        for cut in cuts {
+            for samples_in_piece in [1, 4] {
+                let mut joiner = Joiner::new(clock);
+                for number in TEN {
+                    let from = number * LENGTH;
+                    let length = LENGTH / samples_in_piece;
+                    let samples: Vec<_> = (0..samples_in_piece)
+                        .map(|sample| {
+                            let from = from + sample * length;
+                            let zero = |time: u64| {
+                                if in_piece {
+                                    time - from
+                                } else {
+                                    time + 7_200_000
+                                }
+                            };
+                            let text = ttml(&track, (from, from + length), *cut, zero);
+                            (length as u32, text.into_bytes())
+                        })
+                        .collect();
+                    let piece = mp4::piece(7_200_000 + from, &samples);
+                    joiner.push_mp4(&init, &piece, from).unwrap();
+                }
+                assert_eq!(whole(&joiner.finish()), &track, "{clock:?} {cut:?}");
+            }
+        }
+    }
+}
+
+/// Pieces that are text and not MP4, on the same clocks.
+#[test]
+fn ten_dash_pieces_of_text() {
+    let track = unsplit();
+    for (clock, in_piece) in dash_clocks(7_200_000) {
+        let mut webvtt = Joiner::new(clock);
+        let mut documents = Joiner::new(clock);
+        for number in TEN {
+            let range = (number * LENGTH, (number + 1) * LENGTH);
+            let zero = |time: u64| {
+                if in_piece {
+                    time - range.0
+                } else {
+                    time + 7_200_000
+                }
+            };
+            let piece = webvtt_piece(&track, range, Cut::Parted, "", zero);
+            webvtt.push_webvtt(&piece, range.0).unwrap();
+            let piece = ttml(&track, range, Cut::Parted, zero);
+            documents.push_ttml(&piece, range.0).unwrap();
+        }
+        assert_eq!(whole(&webvtt.finish()), &track, "{clock:?}");
+        assert_eq!(whole(&documents.finish()), &track, "{clock:?}");
+    }
+}
+
+/// Tracks with everything in them, in pieces of any length.
+#[test]
+fn random_tracks_in_random_pieces() {
+    let mut random = Random(0x5eed_0004);
+    let init = Mp4Track::read(&mp4::init(b"wvtt", 90_000)).unwrap();
+    for number in 0..300 {
+        let track = random_track(&mut random, true);
+        let end = track.cues.iter().map(|cue| cue.end).max().unwrap_or(0);
+        // The clock starts again somewhere in the track.
+        let first = (WRAP - random.next() % (end * 90 + 1)) % WRAP;
+        let mut hls = Joiner::new(Clock::Hls {
+            first_picture: Some(first),
+        });
+        let mut dash = Joiner::new(Clock::Stream { first_picture: 0 });
+        let length = (end / 40).max(500) + random.next() % 5000;
+        let mut from = 0;
+        while from < end {
+            let to = from + length;
+            let mpegts = (first + from * 90) % WRAP;
+            let map = format!("X-TIMESTAMP-MAP=LOCAL:{},MPEGTS:{mpegts}\n", time(from));
+            let cut = *random.pick(&[Cut::Repeated, Cut::Parted]);
+            let piece = webvtt_piece(&track, (from, to), cut, &map, |time| time);
+            hls.push_webvtt(&piece, from).unwrap();
+            let samples = wvtt_samples(&track, from, to, 90_000);
+            dash.push_mp4(&init, &mp4::piece(from * 90, &samples), from)
+                .unwrap();
+            from = to;
+        }
+        assert_eq!(
+            show(&hls.finish().track),
+            show(&track),
+            "track {number}, HLS"
+        );
+        // Samples have the cues in the order they stand in the track.
+        assert_eq!(
+            show(&dash.finish().track),
+            show(&track),
+            "track {number}, DASH"
+        );
+    }
+}
+
+/// Joins pieces that begin at 0, 10, 20 seconds and so on, with times that
+/// go on.
+fn join(pieces: &[&str]) -> Vec<String> {
+    let mut joiner = Joiner::new(Clock::Stream { first_picture: 0 });
+    for (number, cues) in pieces.iter().enumerate() {
+        let piece = format!("WEBVTT\n\n{cues}");
+        joiner.push_webvtt(&piece, number as u64 * 10_000).unwrap();
+    }
+    show(&joiner.finish().track)
+}
+
+#[test]
+fn what_is_one_cue() {
+    for (name, pieces, wanted) in [
+        (
+            "the same in two pieces",
+            vec![
+                "00:08.000 --> 00:12.000\na\n",
+                "00:08.000 --> 00:12.000\na\n",
+            ],
+            vec!["8000-12000 a"],
+        ),
+        (
+            "two parts that touch",
+            vec![
+                "00:08.000 --> 00:10.000\na\n",
+                "00:10.000 --> 00:12.000\na\n",
+            ],
+            vec!["8000-12000 a"],
+        ),
+        (
+            "two parts, rounded",
+            vec![
+                "00:08.000 --> 00:09.999\na\n",
+                "00:10.001 --> 00:12.000\na\n",
+            ],
+            vec!["8000-12000 a"],
+        ),
+        (
+            "the same, rounded",
+            vec![
+                "00:08.000 --> 00:12.000\na\n",
+                "00:07.999 --> 00:12.001\na\n",
+            ],
+            vec!["7999-12001 a"],
+        ),
+        (
+            "two parts that overlap",
+            vec![
+                "00:08.000 --> 00:11.000\na\n",
+                "00:09.000 --> 00:12.000\na\n",
+            ],
+            vec!["8000-12000 a"],
+        ),
+        (
+            "over four pieces",
+            vec![
+                "00:08.000 --> 00:10.000\na\n",
+                "00:10.000 --> 00:20.000\na\n",
+                "00:20.000 --> 00:30.000\na\n",
+                "00:30.000 --> 00:31.000\na\n",
+            ],
+            vec!["8000-31000 a"],
+        ),
+        (
+            "two at once with the same words, in both pieces",
+            vec![
+                "00:08.000 --> 00:12.000\na\n\n00:08.000 --> 00:12.000\na\n",
+                "00:08.000 --> 00:12.000\na\n\n00:08.000 --> 00:12.000\na\n",
+            ],
+            vec!["8000-12000 a", "8000-12000 a"],
+        ),
+        (
+            "one after the other in one piece, and the second repeated",
+            vec![
+                "00:07.000 --> 00:08.000\na\n\n00:08.000 --> 00:12.000\na\n",
+                "00:08.000 --> 00:12.000\na\n",
+            ],
+            vec!["7000-8000 a", "8000-12000 a"],
+        ),
+        (
+            "all of the last piece repeated",
+            vec![
+                "00:01.000 --> 00:02.000\na\n\n00:03.000 --> 00:04.000\na\n",
+                "00:01.000 --> 00:02.000\na\n\n00:03.000 --> 00:04.000\na\n\n00:11.000 --> 00:12.000\na\n",
+            ],
+            vec!["1000-2000 a", "3000-4000 a", "11000-12000 a"],
+        ),
+        (
+            "other words, other marks, or a while between",
+            vec![
+                "00:08.000 --> 00:10.000\na\n\n00:08.000 --> 00:10.000\nb\n",
+                "00:10.000 --> 00:12.000\n<i>a</i>\n\n00:10.010 --> 00:12.000\nb\n",
+            ],
+            vec![
+                "8000-10000 a",
+                "8000-10000 b",
+                "10000-12000 [i|a]",
+                "10010-12000 b",
+            ],
+        ),
+    ] {
+        assert_eq!(join(&pieces), wanted, "{name}");
+    }
+}
+
+#[test]
+fn what_is_before_the_first_picture() {
+    let mut joiner = Joiner::new(Clock::Stream {
+        first_picture: 5000,
+    });
+    let piece = "WEBVTT\n\n00:01.000 --> 00:02.000\na\n\n00:04.000 --> 00:06.000\nb\n";
+    joiner.push_webvtt(piece, 0).unwrap();
+    let subtitles = joiner.finish();
+    assert_eq!(show(&subtitles.track), ["0-1000 b"]);
+    assert_eq!((subtitles.before_start, subtitles.left_out), (1, 0));
+}
+
+/// Behind a discontinuity the pictures have another clock.
+#[test]
+fn another_clock_from_here_on() {
+    let map = |mpegts: u64| format!("X-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n");
+    let piece = |mpegts, words| {
+        let map = map(mpegts);
+        format!("WEBVTT\n{map}\n00:01.000 --> 00:02.000\n{words}\n")
+    };
+    let mut joiner = Joiner::new(Clock::Hls {
+        first_picture: Some(900_000),
+    });
+    joiner.push_webvtt(&piece(900_000, "a"), 0).unwrap();
+    // Ten seconds on, the pictures begin at 50 000 ticks.
+    joiner.set_clock(Clock::Hls {
+        first_picture: Some((50_000 + WRAP - 10 * 90_000) % WRAP),
+    });
+    joiner.push_webvtt(&piece(50_000, "b"), 10_000).unwrap();
+    let track = joiner.finish().track;
+    assert_eq!(show(&track), ["1000-2000 a", "11000-12000 b"]);
+}
+
+/// A document in a sample need not say what the sample says already.
+#[test]
+fn a_sample_gives_its_times_to_a_document_without() {
+    let init = Mp4Track::read(&mp4::init(b"stpp", 1000)).unwrap();
+    for clock in [
+        Clock::Stream { first_picture: 500 },
+        Clock::Piece,
+        Clock::StreamOrPiece { first_picture: 500 },
+    ] {
+        let mut joiner = Joiner::new(clock);
+        for (number, words) in ["a", "b"].into_iter().enumerate() {
+            let text = format!("<tt><body><div><p>{words}</p></div></body></tt>");
+            let samples = [
+                (1000, text.clone().into_bytes()),
+                (1000, text.into_bytes()),
+                (500, Vec::new()),
+                (500, b"no document".to_vec()),
+            ];
+            let start = number as u64 * 3000;
+            joiner
+                .push_mp4(&init, &mp4::piece(500 + start, &samples), start)
+                .unwrap();
+        }
+        let subtitles = joiner.finish();
+        assert_eq!(
+            show(&subtitles.track),
+            ["0-2000 a", "3000-5000 b"],
+            "{clock:?}"
+        );
+        assert_eq!(subtitles.left_out, 2);
+    }
+}
+
+#[test]
+fn an_error_says_which_piece_and_where() {
+    let limits = Limits {
+        max_cues: 3,
+        ..Limits::default()
+    };
+    let hls = Clock::Hls {
+        first_picture: None,
+    };
+    let cue = "00:01.000 --> 00:02.000\na\n\n";
+    let mut joiner = Joiner::with_limits(hls, &limits);
+    joiner
+        .push_webvtt(&format!("WEBVTT\n\n{cue}00:0x.000 --> 1\nx\n"), 0)
+        .unwrap();
+    for (piece, message) in [
+        (
+            "<html>".to_owned(),
+            "piece 1, line 1: not WebVTT: it does not begin with WEBVTT",
+        ),
+        (
+            format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:x\n\n{cue}"),
+            "piece 2, line 2: X-TIMESTAMP-MAP cannot be read",
+        ),
+        (
+            format!("WEBVTT\n\n{cue}00:0x.000 --> 1\nx\n\n{cue}{cue}"),
+            "piece 3, line 12: more than 3 cues",
+        ),
+    ] {
+        let error = joiner.push_webvtt(&piece, 0).unwrap_err();
+        assert_eq!(error.to_string(), message);
+    }
+    let init = Mp4Track::read(&mp4::init(b"wvtt", 1000)).unwrap();
+    let error = joiner.push_mp4(&init, b"junk", 0).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "piece 4, byte 0: not readable as MP4: it has no moof box"
+    );
+
+    // Nothing is left of the pieces that were refused, and the next is read.
+    let last = format!("WEBVTT\n\n{}", cue.replace("\na", "\nb").repeat(2));
+    joiner.push_webvtt(&last, 0).unwrap();
+    let subtitles = joiner.finish();
+    assert_eq!(
+        show(&subtitles.track),
+        ["1000-2000 a", "1000-2000 b", "1000-2000 b"]
+    );
+    assert_eq!(subtitles.left_out, 1);
+    let place = subtitles.first_left_out.unwrap();
+    assert_eq!((place.piece, place.at), (Some(0), At::Line(6)));
+}
+
+#[test]
+fn initialization_sections() {
+    for kind in [b"wvtt", b"stpp"] {
+        assert!(Mp4Track::read(&mp4::init(kind, 90_000)).is_ok());
+    }
+    for (kind, wanted) in [
+        (b"mp4a", ErrorKind::OtherTrack(*b"mp4a")),
+        (b"enct", ErrorKind::Encrypted),
+    ] {
+        let error = Mp4Track::read(&mp4::init(kind, 90_000)).unwrap_err();
+        assert_eq!(error.kind, wanted);
+    }
+    assert_eq!(
+        Mp4Track::read(&mp4::init(b"tx3g", 0))
+            .unwrap_err()
+            .to_string(),
+        "byte 136: not a subtitle track: tx3g"
+    );
+    for section in [&mp4::init(b"wvtt", 0)[..], b"", b"WEBVTT\n\nx"] {
+        let error = Mp4Track::read(section).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::InvalidMp4(_)), "{error}");
+    }
+}
