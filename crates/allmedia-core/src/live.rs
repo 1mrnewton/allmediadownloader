@@ -71,6 +71,7 @@ pub struct LiveSources {
 }
 
 /// The key and the addresses that are built into the app.
+#[cfg_attr(feature = "stand-in", allow(dead_code, reason = "not for a test"))]
 struct BuiltIn {
     /// Public halves, as `allmedia-sign public` prints them.
     keys: &'static [&'static str],
@@ -94,7 +95,42 @@ struct BuiltIn {
 ///
 /// Nothing else is to be done. The apps have it switched on already, and an
 /// address where there is no file yet does no harm.
+#[cfg_attr(feature = "stand-in", allow(dead_code, reason = "not for a test"))]
 const BUILT_IN: Option<BuiltIn> = None;
+
+/// What takes the place of [`BUILT_IN`] in the tests of the apps. They start
+/// the real programs hundreds of times, and must not ask the real address.
+#[cfg(feature = "stand-in")]
+mod stand_in {
+    use std::cell::RefCell;
+
+    use super::{LiveFixes, LiveSources, PublicKey};
+
+    thread_local! {
+        static STAND_IN: RefCell<Option<(Vec<PublicKey>, LiveSources)>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<(Vec<PublicKey>, LiveSources)> {
+        STAND_IN.with_borrow(Clone::clone)
+    }
+
+    impl LiveFixes {
+        /// For tests: as long as `run` runs, and on this thread only,
+        /// [`LiveFixes::built_in`] finds this key and these addresses. Without
+        /// them it finds nothing, whatever is built in.
+        pub fn with_stand_in<T>(
+            keys: Vec<PublicKey>,
+            sources: LiveSources,
+            run: impl FnOnce() -> T,
+        ) -> T {
+            STAND_IN.set(Some((keys, sources)));
+            let result = run();
+            STAND_IN.set(None);
+            result
+        }
+    }
+}
 
 impl LiveFixes {
     /// Looks every six hours, and at a page that isn't understood if the last
@@ -112,19 +148,26 @@ impl LiveFixes {
     /// What is built into the app, with the cache in `data`, its data folder.
     /// `None` until the project has a key and an address.
     pub fn built_in(data: &Path) -> Option<Self> {
-        Self::of(&BUILT_IN?, data)
+        #[cfg(not(feature = "stand-in"))]
+        let built_in = BUILT_IN.and_then(|built_in| built_in.read());
+        #[cfg(feature = "stand-in")]
+        let built_in = stand_in::get();
+        let (keys, sources) = built_in?;
+        Some(Self::new(keys, sources, data.join("live-fixes")))
     }
+}
 
+#[cfg_attr(feature = "stand-in", allow(dead_code, reason = "not for a test"))]
+impl BuiltIn {
     /// `None` if one of the texts can't be read. A test sees to that.
-    fn of(built_in: &BuiltIn, data: &Path) -> Option<Self> {
-        let keys = built_in.keys.iter().map(|key| key.parse().ok());
+    fn read(&self) -> Option<(Vec<PublicKey>, LiveSources)> {
+        let keys = self.keys.iter().map(|key| key.parse().ok());
         let source = |link: Option<&str>| link.map(str::parse).transpose().ok();
         let sources = LiveSources {
-            patches: source(built_in.patches)?,
-            scripts: source(built_in.scripts)?,
+            patches: source(self.patches)?,
+            scripts: source(self.scripts)?,
         };
-        let folder = data.join("live-fixes");
-        Some(Self::new(keys.collect::<Option<_>>()?, sources, folder))
+        Some((keys.collect::<Option<_>>()?, sources))
     }
 }
 
@@ -402,37 +445,35 @@ mod tests {
         let Some(built_in) = &BUILT_IN else {
             return;
         };
-        let live = LiveFixes::of(built_in, Path::new("/data")).expect("every text can be read");
-        assert!(!live.keys.is_empty(), "nothing is fetched without a key");
-        let sources = [live.sources.patches, live.sources.scripts];
+        let (keys, sources) = built_in.read().expect("every text can be read");
+        assert!(!keys.is_empty(), "nothing is fetched without a key");
+        let sources = [sources.patches, sources.scripts];
         let sources: Vec<Url> = sources.into_iter().flatten().collect();
         assert!(!sources.is_empty(), "there is nowhere to look");
         assert!(sources.iter().all(|source| source.scheme() == "https"));
         let example: PublicKey = EXAMPLE.keys[0].parse().unwrap();
-        assert!(!live.keys.contains(&example), "its secret half is public");
+        assert!(!keys.contains(&example), "its secret half is public");
     }
 
     #[test]
     fn a_built_in_key_and_its_addresses_arrive() {
-        let data = Path::new("/data");
-        let live = LiveFixes::of(&EXAMPLE, data).unwrap();
-        assert_eq!(live.keys.len(), 1);
-        assert_eq!(live.keys[0].to_string(), EXAMPLE.keys[0]);
+        let (keys, sources) = EXAMPLE.read().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].to_string(), EXAMPLE.keys[0]);
         let link = |source: &Option<Url>| source.as_ref().map(Url::to_string);
-        assert_eq!(link(&live.sources.patches).as_deref(), EXAMPLE.patches);
-        assert_eq!(link(&live.sources.scripts).as_deref(), EXAMPLE.scripts);
-        assert_eq!(live.folder, data.join("live-fixes"));
+        assert_eq!(link(&sources.patches).as_deref(), EXAMPLE.patches);
+        assert_eq!(link(&sources.scripts).as_deref(), EXAMPLE.scripts);
 
         // Only one kind of file is published.
         let scripts = None;
-        let live = LiveFixes::of(&BuiltIn { scripts, ..EXAMPLE }, data).unwrap();
-        assert!(live.sources.patches.is_some() && live.sources.scripts.is_none());
+        let (_, sources) = BuiltIn { scripts, ..EXAMPLE }.read().unwrap();
+        assert!(sources.patches.is_some() && sources.scripts.is_none());
 
         for keys in [&["d75a"], &["not hexadecimal"]] {
-            assert!(LiveFixes::of(&BuiltIn { keys, ..EXAMPLE }, data).is_none());
+            assert!(BuiltIn { keys, ..EXAMPLE }.read().is_none());
         }
         let patches = Some("no address");
-        assert!(LiveFixes::of(&BuiltIn { patches, ..EXAMPLE }, data).is_none());
+        assert!(BuiltIn { patches, ..EXAMPLE }.read().is_none());
     }
 
     #[test]

@@ -15,7 +15,8 @@
 use std::path::Path;
 
 use allmedia_core::{
-    AddRequest, CoreConfig, CoreEvent, DEFAULT_FORMAT, JobProgress, JobState, JobView, Url,
+    AddRequest, CoreConfig, CoreEvent, DEFAULT_FORMAT, JobProgress, JobState, JobView, LiveFixes,
+    Url,
 };
 
 use crate::{
@@ -94,6 +95,8 @@ impl Command {
     fn config(&self) -> CoreConfig {
         let mut config = CoreConfig::new(self.dest.folder());
         config.database = Some(self.record.database().to_owned());
+        // In the folder that all commands share, and the desktop app too.
+        config.live_fixes = LiveFixes::built_in(&paths::data());
         // Everything there is a setting for is given, so that none are looked
         // for or kept in a database that is for one command.
         config.format = Some(self.format().to_owned());
@@ -495,7 +498,63 @@ pub(crate) fn of_total(job: &JobView) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use std::{fs, time::Duration};
+
+    use allmedia_core::{Core, LiveSources, PublicKey};
+    use allmedia_testkit::{ServerConfig, serve};
+
     use super::*;
+    use crate::info;
+
+    /// The whole difference between `amd` now and with a key and an address
+    /// built in. Here for both commands, which share a folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_fixes_are_fetched_as_soon_as_there_is_a_key() {
+        const FILES: [&str; 2] = ["/patches.signed", "/scripts.signed"];
+        // The public key of the first test in RFC 8032: nobody's.
+        let key: PublicKey = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            .parse()
+            .unwrap();
+        let server = serve(ServerConfig::new(1)).await;
+        let sources = || LiveSources {
+            patches: Some(server.url_for(FILES[0])),
+            scripts: Some(server.url_for(FILES[1])),
+        };
+        let asked = || FILES.map(|file| server.state.requests_to(file).len());
+        // Shared with the rest of the commands, not of this download only.
+        let folder = paths::data().join("live-fixes");
+        let get = || {
+            let command = Command {
+                url: server.url(),
+                args: GetArgs::default(),
+                dest: Dest::new(&GetArgs::default(), &paths::data()).unwrap(),
+                record: Record::new("live-fixes").unwrap(),
+            };
+            command.config()
+        };
+        for (n, config) in (1..).zip([&get as &(dyn Fn() -> CoreConfig + Sync), &info::config]) {
+            let _ = fs::remove_dir_all(&folder);
+            let without_a_key = [
+                config(),
+                LiveFixes::with_stand_in(Vec::new(), sources(), config),
+            ];
+            for config in without_a_key {
+                let core = Core::spawn(config).await.unwrap();
+                core.inspect(server.url().as_str()).await.unwrap();
+                core.shutdown().await.unwrap();
+                assert_eq!(asked(), [n - 1; 2], "there is no key");
+                assert!(!folder.exists());
+            }
+            let config = LiveFixes::with_stand_in(vec![key], sources(), config);
+            assert_eq!(config.live_fixes.as_ref().unwrap().folder, folder);
+            let core = Core::spawn(config).await.unwrap();
+            while core.live_fixes().looked_at.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            core.shutdown().await.unwrap();
+            assert_eq!(asked(), [n; 2]);
+        }
+    }
 
     #[test]
     fn a_picture_alone_is_told_with_the_way_to_the_sound() {
