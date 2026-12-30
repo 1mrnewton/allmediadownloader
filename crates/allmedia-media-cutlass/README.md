@@ -269,10 +269,13 @@ of its own for it, `avc3`, but Apple's players refuse files that have it, and
 play this one under the usual name. HEVC goes by the rule below.
 
 **Times.** They have 33 bits and start again from zero after 26.5 hours; a
-turn is no break. Between pieces the rule above holds. A frame that starts in
-one piece and ends in the next belongs to the first. A picture without a time
-follows the one before it by the same step; when pictures are shown in another
-order than they are stored in, that can't be told, and the input is refused.
+turn is no break. Which turn a time is of is told by the times of its own piece,
+of picture and sound alike, and only for the first of a piece by the piece
+before: clips on several clocks may go round the whole circle together. Between
+pieces the rule above holds. A frame that starts in one piece and ends in the
+next belongs to the first. A picture without a time follows the one before it by
+the same step; when pictures are shown in another order than they are stored in,
+that can't be told, and the input is refused.
 
 **A time that is wrong**, by a damaged bit for instance, moves nothing but the
 picture or the sound it is of. Every PES packet waits for the next one of its
@@ -686,6 +689,7 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   sound that is written up to a whole clip before its pictures, first pictures
   that are decoded early, 1500 mixtures of clips at any pace on clocks that
   break anywhere, 1500 of clips with all sound of a piece in one PES packet,
+  clips whose clocks go round the whole circle,
   pictures without sound, and single bits changed in the times of pictures and
   sound, also of slides, of a still that opens a clip, of a piece's only
   sound, and of the last pictures before a clock that is far ahead.

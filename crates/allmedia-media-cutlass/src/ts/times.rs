@@ -132,8 +132,10 @@ pub(crate) enum Part<P> {
 /// The one line all times of a program are put on.
 #[derive(Default)]
 pub(crate) struct Line {
-    /// Where the last time that holds is.
-    at: Option<i64>,
+    /// Where the last time that holds is, for each of the last files that has
+    /// one. The two streams are not settled side by side, so one may still be
+    /// in a file when the other is two clocks on.
+    at: VecDeque<(u64, i64)>,
     /// The last time each of the two streams had, whether it holds or not.
     heard: [Option<Heard>; 2],
     /// The first time each had since a PES packet of the other started.
@@ -429,14 +431,29 @@ impl Line {
         })
     }
 
-    /// Puts a time on the line, at the place that is nearest to the last.
-    fn place(&mut self, raw: u64) -> i64 {
+    /// Puts a time on the line, at the place that is nearest to the last of its
+    /// file. That may be of the other stream, and what is in one file is by one
+    /// clock. The first of a file goes where it is nearest to the file before.
+    fn place(&mut self, raw: u64, file: u64) -> i64 {
         // The line starts one turn in, so that what comes a little before
         // the first time is not below zero.
         let first = time::WRAP.saturating_add(i64::try_from(raw).unwrap_or(0));
-        let at = time::unwrap(raw, self.at.unwrap_or(first));
-        self.at = Some(at);
+        let at = time::unwrap(raw, self.near(file).unwrap_or(first));
+        let after = self.at.partition_point(|(other, _)| *other < file);
+        match self.at.get_mut(after) {
+            Some((other, last)) if *other == file => *last = at,
+            _ => self.at.insert(after, (file, at)),
+        }
+        if self.at.len() > FILES {
+            self.at.pop_front();
+        }
         at
+    }
+
+    /// The last time that holds in a file, or in the nearest that has one.
+    fn near(&self, file: u64) -> Option<i64> {
+        let before = self.at.iter().rev().find(|(other, _)| *other <= file);
+        Some(before.or(self.at.front())?.1)
     }
 
     /// When one of the streams ends that goes on in this file, in the times of
@@ -502,7 +519,7 @@ impl Line {
     /// When the last that one of the streams had ends.
     pub(crate) fn reached(&self, which: Which) -> Option<i64> {
         let last = self.spans[which as usize].back()?;
-        Some(time::unwrap(last.ends(), self.at?))
+        Some(time::unwrap(last.ends(), self.near(last.file)?))
     }
 }
 
@@ -722,7 +739,7 @@ impl Times {
                 Which::Picture => stepped.or(self.step),
                 Which::Sound => around.lasts,
             };
-            let decode = line.place(time);
+            let decode = line.place(time, pes.position);
             let shown = match self.which {
                 Which::Picture => self.shown_with_sound(&around, line),
                 Which::Sound => None,
@@ -1545,11 +1562,11 @@ impl Times {
         if self.which == Which::Sound {
             self.step = around.lasts;
             // Without a time it follows on from the sound before it.
-            let at = is_told.then(|| line.place(time));
+            let at = is_told.then(|| line.place(time, pes.position));
             let pes = with(pes, at, at);
             return Part::Pes { pes, short };
         }
-        let decode = line.place(time);
+        let decode = line.place(time, pes.position);
         // The time it is shown at may be right.
         let show = pes.pts.filter(|_| pes.dts.is_some());
         let show = show.map_or(decode, |raw| time::unwrap(raw, decode));
