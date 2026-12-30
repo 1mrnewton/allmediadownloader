@@ -14,21 +14,25 @@ use std::{
 use allmedia_extract::ExtractError;
 use gpui::Task;
 
-use super::{super::commands::Command as Act, choosing::Site, *};
+use super::{super::commands::Command as Act, choosing::Site, hand_over, *};
 use crate::cookies::tests::{SECRET, VALID, cookies_txt};
 
 const FILM: &str = "what is in the film";
 
 /// A server with one file, for whoever sends the right cookie. All others get
-/// a 401.
-struct Members {
-    base: String,
+/// a 401, or what it was started with.
+pub(super) struct Members {
+    pub(super) base: String,
     /// The requests, and whether each had a cookie.
     requests: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Members {
-    fn start(cookie: String) -> Self {
+    pub(super) fn start(cookie: String) -> Self {
+        Self::refusing(cookie, "401 Unauthorized")
+    }
+
+    fn refusing(cookie: String, status: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::<Mutex<Vec<bool>>>::default();
@@ -37,18 +41,18 @@ impl Members {
         thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 let (cookie, log) = (cookie.clone(), log.clone());
-                thread::spawn(move || answer(socket, &cookie, &log));
+                thread::spawn(move || answer(socket, &cookie, status, &log));
             }
         });
         Self { base, requests }
     }
 
-    fn asked(&self) -> Vec<bool> {
+    pub(super) fn asked(&self) -> Vec<bool> {
         self.requests.lock().unwrap().clone()
     }
 }
 
-fn answer(mut socket: TcpStream, cookie: &str, log: &Mutex<Vec<bool>>) {
+fn answer(mut socket: TcpStream, cookie: &str, refusal: &str, log: &Mutex<Vec<bool>>) {
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -62,7 +66,7 @@ fn answer(mut socket: TcpStream, cookie: &str, log: &Mutex<Vec<bool>>) {
     log.lock().unwrap().push(has_some);
     let (status, body) = match request.contains(cookie) {
         true => ("200 OK", FILM),
-        false => ("401 Unauthorized", "sign in"),
+        false => (refusal, "sign in"),
     };
     let _ = write!(
         socket,
@@ -110,7 +114,7 @@ impl Screen<'_> {
         })
     }
 
-    fn until_failed(&mut self, id: JobId, sentence: &str) {
+    pub(super) fn until_failed(&mut self, id: JobId, sentence: &str) {
         self.until(sentence, |view| {
             let row = view.list.get(id);
             let said = row.and_then(|row| row.failure_message(&view.surroundings()));
@@ -119,7 +123,7 @@ impl Screen<'_> {
     }
 
     /// Lets it work until there is a toast with this sentence.
-    fn until_it_says(&mut self, sentence: &str) {
+    pub(super) fn until_it_says(&mut self, sentence: &str) {
         let end = Instant::now() + PATIENCE;
         while !self.told().iter().any(|text| text == sentence) {
             assert!(Instant::now() < end, "timed out waiting for: {sentence}");
@@ -129,7 +133,7 @@ impl Screen<'_> {
     }
 
     /// What the dialog says, once it is open.
-    fn until_asked(&mut self) -> Vec<String> {
+    pub(super) fn until_asked(&mut self) -> Vec<String> {
         let end = Instant::now() + PATIENCE;
         loop {
             self.cx.run_until_parked();
@@ -143,7 +147,7 @@ impl Screen<'_> {
         }
     }
 
-    fn is_asking(&mut self) -> bool {
+    pub(super) fn is_asking(&mut self) -> bool {
         self.view
             .read_with(self.cx, |view, cx| view.asks_for_cookies(cx))
     }
@@ -307,6 +311,48 @@ fn a_private_post_offers_the_import_in_its_menu_too(cx: &mut TestAppContext) {
     });
 }
 
+/// A 403 can mean anything. The row says that the login was sent, and leaves
+/// the import to its menu.
+#[gpui::test]
+fn a_403_with_a_saved_login_does_not_say_that_it_is_dead(cx: &mut TestAppContext) {
+    let members = Members::refusing(format!("=right-{SECRET}"), "403 Forbidden");
+    let mut screen = open("login-403", cx);
+    let link = format!("{}/film.bin", members.base);
+    let core = screen.read(|view| view.core.clone());
+    let id = wait_for(core.add(AddRequest::new(link)), PATIENCE)
+        .unwrap()
+        .unwrap();
+    screen.until_failed(
+        id,
+        "127.0.0.1 refused the download (403). The link may have expired or need a login.",
+    );
+    assert!(!screen.offers_import(id));
+
+    let import = |screen: &mut Screen, value: &str| {
+        let cookies = file(&screen.data(), &format!("{value}.txt"), value);
+        screen.picks(cookies);
+        screen.press("row film.bin", MouseButton::Right);
+        screen.click("item Import cookies…");
+        screen.until_asked();
+        screen.keys("enter");
+        screen.until_it_says("Cookies for 127.0.0.1 imported.");
+    };
+    import(&mut screen, "ended");
+    screen.click("retry film.bin");
+    let sentence = "127.0.0.1 refused the download (403), with your saved login too. Retry, or \
+                    import new cookies.";
+    screen.until_failed(id, sentence);
+    assert!(!screen.offers_import(id));
+
+    import(&mut screen, "right");
+    screen.until_failed(
+        id,
+        "There are cookies for this site now. Retry to use them.",
+    );
+    screen.click("retry film.bin");
+    screen.until_state(id, "Done");
+}
+
 /// A file that is of no use says so in the window it was picked in.
 #[gpui::test]
 fn a_file_without_cookies_is_said_in_a_toast(cx: &mut TestAppContext) {
@@ -333,13 +379,14 @@ fn role() {
     let mut cx = TestAppContext::single();
     let mut screen = open("login-log", &mut cx);
     let log = crate::log::start(&screen.data()).unwrap();
-    let said = get_past_the_login(&mut screen, &members);
+    let mut said = get_past_the_login(&mut screen, &members);
     let empty = write_letter(&screen.data());
     screen.picks(empty);
     let id = screen.show_needing("post.mp4");
     screen.click("cookies post.mp4");
     let refused = "This isn’t a cookies.txt file.";
     screen.until_it_says(refused);
+    said.extend(hand_over::from_click_to_download(&mut screen));
     let said = said.join("\n") + &screen.told().join("\n") + &screen.message(id);
     println!("says: {}", said.replace('\n', "\nsays: "));
     let log = fs::read_to_string(log).unwrap();
@@ -361,6 +408,7 @@ fn no_cookie_is_ever_shown_or_logged() {
         .args(["--exact", "view::tests::logins::role", "--ignored"])
         .arg("--nocapture")
         .env(ROLE, "1")
+        .env(hand_over::HOST, hand_over::host())
         .env("ALLMEDIA_LOG", "debug")
         .output()
         .unwrap();
@@ -370,6 +418,8 @@ fn no_cookie_is_ever_shown_or_logged() {
     // It does listen.
     for part in [
         "says: Cookies for 127.0.0.1 imported.",
+        "says: Import cookies for example.com?",
+        "cookies of a site",
         "logs: ",
         "401",
         "DEBUG",

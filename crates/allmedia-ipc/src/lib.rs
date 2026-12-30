@@ -33,6 +33,7 @@
 
 mod claim;
 mod client;
+mod cookie;
 mod endpoint;
 mod error;
 mod extension;
@@ -47,6 +48,7 @@ mod sys;
 
 pub use claim::{Claim, claim};
 pub use client::Client;
+pub use cookie::{Cookie, MAX_COOKIE, MAX_COOKIE_PATH, MAX_COOKIES, MAX_HOST, PartitionKey};
 pub use endpoint::Endpoint;
 pub use error::{ClientError, Error, FolderProblem};
 pub use extension::{Browser, Extension, MAX_VERSION};

@@ -32,5 +32,6 @@
     }
   ],
   "permissions": ["contextMenus", "downloads", "nativeMessaging", "storage", "webNavigation", "webRequest"],
+  "optional_permissions": ["cookies"],
   "host_permissions": ["http://*/*", "https://*/*"]
 }
