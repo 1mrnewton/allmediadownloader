@@ -113,6 +113,12 @@ impl CoreError {
     pub fn is_in_use(&self) -> bool {
         matches!(self, Self::Store(StoreError::InUse { .. }))
     }
+
+    /// Whether the core can't use its database because the file is damaged or
+    /// is no database. It fails every time, until the file is moved away.
+    pub fn is_damaged(&self) -> bool {
+        matches!(self, Self::Store(e) if e.is_damaged())
+    }
 }
 
 impl From<StoreError> for CoreError {
