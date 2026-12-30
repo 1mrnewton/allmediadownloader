@@ -268,9 +268,10 @@ fn open_main(
         app_id: Some(APP_ID.into()),
         ..Default::default()
     };
+    // Both windows show them, and either can change them.
     let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
     let opened = cx.open_window(options, {
-        let core = core.clone();
+        let (core, cookies) = (core.clone(), cookies.clone());
         let downloads = paths.downloads.clone();
         move |window, cx| {
             settings_window::follow_appearance(window, cx);
@@ -292,6 +293,7 @@ fn open_main(
     };
     let setup = settings_window::Setup {
         core: core.clone(),
+        cookies,
         font,
         data: paths.data.clone(),
         downloads: paths.downloads.clone(),

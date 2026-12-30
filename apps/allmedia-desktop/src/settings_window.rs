@@ -30,6 +30,7 @@ use tracing::{error, warn};
 
 use crate::{
     APP_ID,
+    cookies::Cookies,
     paths::SaveFolder,
     settings::{
         ChangeId, Facts, Ffmpeg, NO_UPDATES, Options, PickPath, Row, SettingsEvent, SettingsView,
@@ -49,6 +50,8 @@ pub(crate) type OpenPath = Rc<dyn Fn(&Path, &mut App)>;
 /// What the settings need of the app.
 pub(crate) struct Setup {
     pub(crate) core: CoreHandle,
+    /// The same list as in the main window.
+    pub(crate) cookies: Entity<Cookies>,
     pub(crate) font: &'static str,
     /// The data folder.
     pub(crate) data: PathBuf,
@@ -217,6 +220,7 @@ fn open_anew(keeper: &Entity<Keeper>, row: Option<Row>, cx: &mut App) -> gpui::R
         font,
         downloads: this.setup.downloads.clone(),
         hidden: WAITING.iter().map(|(row, _)| *row).collect(),
+        cookies: Some(this.setup.cookies.clone()),
         pick_path: this.setup.pick_path.clone(),
     };
     let window_options = WindowOptions {
