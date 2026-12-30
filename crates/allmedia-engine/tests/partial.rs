@@ -249,9 +249,12 @@ async fn a_download_that_is_cancelled_leaves_the_file_it_was_given_and_no_other(
 }
 
 /// A download that has begun in `out.bin (1).part`, because a file of someone
-/// else is at `out.bin.part`. It has some bytes, never gets the last ones, and
-/// doesn't look for its file by itself.
-async fn beside_another_file(ranges: bool, dir: &TempDir) -> (DownloadHandle, Server) {
+/// else is at `out.bin.part`. It has some bytes and never gets the last ones.
+async fn beside_another_file(
+    ranges: bool,
+    dir: &TempDir,
+    sync_every: Duration,
+) -> (DownloadHandle, Server) {
     let first = serve(ServerConfig::new(MIB)).await;
     first.hold("/file.bin", 100 * KIB as u64);
     let handle = engine().start(request(first.url(), &dir.path("out.bin")));
@@ -267,25 +270,67 @@ async fn beside_another_file(ranges: bool, dir: &TempDir) -> (DownloadHandle, Se
     server.hold("/file.bin", 100 * KIB as u64);
     let mut r = request(server.url(), &dir.path("out.bin"));
     r.resume = Some(state);
-    r.options.sync_every = Duration::from_secs(3600);
+    r.options.sync_every = sync_every;
     let handle = engine().start(r);
     until(|| handle.progress().downloaded > 0).await;
     assert_eq!(dir.names(), ["out.bin (1).part", "out.bin.part"]);
     (handle, server)
 }
 
+/// So long that no test sees a download look for its file by itself.
+const NEVER: Duration = Duration::from_secs(3600);
+
+/// The empty file is what another download has just reserved.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_file_in_the_place_of_the_one_beside_stays() {
+    for ranges in [true, false] {
+        for is_paused in [true, false] {
+            let dir = TempDir::new();
+            let often = Duration::from_millis(20);
+            let sync_every = if is_paused { NEVER } else { often };
+            let (handle, _server) = beside_another_file(ranges, &dir, sync_every).await;
+            let beside = dir.path("out.bin (1).part");
+            // At once, so that the path is never free in between.
+            let reserved = reserve(dir.path("new")).unwrap().keep();
+            std::fs::rename(reserved, &beside).unwrap();
+            if is_paused {
+                handle.pause();
+            }
+            let limit = Duration::from_secs(120);
+            let ended = tokio::time::timeout(limit, handle.wait()).await;
+            match ended.expect("it goes on") {
+                Ok(Outcome::Paused(_)) => assert!(is_paused),
+                Err(e) => assert!(!is_paused && e.is_partial_file_gone(), "{e:?}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(std::fs::read(&beside).unwrap(), [0; 0], "{ranges}");
+        }
+    }
+}
+
+/// One without ranges has nothing to go on with after a pause.
+#[tokio::test]
+async fn a_file_beside_that_holds_nothing_does_not_outlive_a_pause() {
+    let dir = TempDir::new();
+    let (handle, _server) = beside_another_file(false, &dir, NEVER).await;
+    handle.pause();
+    assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
+    assert_eq!(dir.names(), ["out.bin.part"]);
+}
+
 #[tokio::test]
 async fn a_download_that_is_cancelled_deletes_only_its_own_file_beside() {
     for ranges in [true, false] {
         let dir = TempDir::new();
-        let (handle, _server) = beside_another_file(ranges, &dir).await;
+        let (handle, _server) = beside_another_file(ranges, &dir, NEVER).await;
         handle.cancel();
         assert_eq!(handle.wait().await.unwrap(), Outcome::Paused(None));
         assert_eq!(dir.names(), ["out.bin.part"], "ranges: {ranges}");
 
         // Another one has the place of its own.
         let dir = TempDir::new();
-        let (handle, _server) = beside_another_file(ranges, &dir).await;
+        let (handle, _server) = beside_another_file(ranges, &dir, NEVER).await;
         let beside = dir.path("out.bin (1).part");
         std::fs::remove_file(&beside).unwrap();
         std::fs::write(&beside, [7; 500]).unwrap();

@@ -23,7 +23,7 @@ use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
     error::PartFileGone,
-    file::{PartFile, create_beside, remove_if_empty},
+    file::{PartFile, create_beside},
     marks::{Found, KnownBy, Marks},
     packed::Encoding,
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
@@ -934,11 +934,16 @@ async fn run(
         return Ok(Outcome::Paused(None));
     }
     if let Some(file) = held {
-        file.unlock().await;
-    }
-    if is_beside && !matches!(ended, Err(EngineError::PartialInUse(_))) {
         // It is empty if there is nothing to go on with.
-        remove_if_empty(&path);
+        if is_beside {
+            let delete = file.blocking(PartFile::delete_if_empty);
+            if tokio::time::timeout(CLEAN_UP, delete).await.is_err() {
+                // Still locked, so that nobody begins to write to it before
+                // the disk has got that far.
+                return ended;
+            }
+        }
+        file.unlock().await;
     }
     ended
 }

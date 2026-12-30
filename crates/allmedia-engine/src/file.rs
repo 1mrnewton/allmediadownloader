@@ -203,6 +203,15 @@ impl PartFile {
         }
     }
 
+    /// Deletes the file if nothing is in it. Another one that has the path by
+    /// now is left alone, empty or not: it may be a reservation. Blocks.
+    pub(crate) fn delete_if_empty(&self) -> io::Result<()> {
+        if self.file.metadata()?.len() == 0 && self.is_in_place(false)? {
+            std::fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+
     /// Whether the file is still where it was opened: it was not deleted, and
     /// no other one has its name. An error says nothing about that, only that
     /// the disk doesn't tell. Blocks: a disk on the network that has gone may
@@ -490,7 +499,7 @@ fn is_taken(e: &io::Error, path: &Path) -> bool {
 
 /// Takes back a file made with [`create_new`]. One that has content by now
 /// is somebody's data, however it got there, and stays.
-pub(crate) fn remove_if_empty(path: &Path) {
+fn remove_if_empty(path: &Path) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let _ = std::fs::remove_file(path);
     }
