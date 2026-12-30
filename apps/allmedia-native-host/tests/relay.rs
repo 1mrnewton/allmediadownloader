@@ -17,7 +17,7 @@ use allmedia_ipc::{
     MAX_FILE_NAME, MAX_TITLE, Reply, Request, claim,
 };
 use serde_json::{Value, json};
-use support::{Folder, Host, LIMIT, add, assert_failed};
+use support::{Folder, Host, LIMIT, add, assert_failed, cookies};
 use tokio::{sync::mpsc, time::timeout};
 
 /// What the helper does after it was started.
@@ -114,6 +114,9 @@ fn accept_all(mut listener: Listener) -> mpsc::UnboundedReceiver<Request> {
 /// one of its tests fails when the file is behind. The app's tests take the
 /// same links on, into its core.
 const FROM_EXTENSION: &str = include_str!("from-extension.json");
+
+/// The same for the login of a site.
+const LOGIN_FROM_EXTENSION: &str = include_str!("cookies-from-extension.json");
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_extension_writes_arrives_as_it_is() {
@@ -297,6 +300,57 @@ async fn the_links_that_were_left_out_are_in_the_answer() {
     );
     // The log says how many, and nothing about them.
     assert_eq!(host.finish().lines().count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cookies_arrive_as_they_were_sent_and_the_answer_is_the_apps() {
+    let folder = Folder::new();
+    let mut listener = folder.listen().await;
+    let mut host = Host::start(&folder);
+    let message: Value = serde_json::from_str(LOGIN_FROM_EXTENSION).unwrap();
+    let id = &message["id"];
+    for no in [
+        None,
+        Some("Finish the import that is open in the app first."),
+    ] {
+        host.send_text(LOGIN_FROM_EXTENSION);
+        let Some(Event::Heard(from)) = listener.next().await else {
+            panic!("it does not say who sent it");
+        };
+        assert_eq!(Some(from), Extension::new(Browser::Edge, "0.1.0"));
+        let Some(Event::Request {
+            request: Request::Cookies { site, cookies },
+            answer,
+        }) = listener.next().await
+        else {
+            panic!("no cookies");
+        };
+        assert_eq!(site, "www.example.com");
+        assert_eq!(serde_json::to_value(cookies).unwrap(), message["cookies"]);
+        match no {
+            None => {
+                answer.accept();
+                assert_eq!(host.answer(), json!({"id": id, "ok": true}));
+            }
+            Some(why) => {
+                answer.refuse_with(why);
+                let expected = json!({"id": id, "ok": false, "error": "refused", "message": why});
+                assert_eq!(host.answer(), expected);
+            }
+        }
+    }
+    host.finish();
+}
+
+/// They are for a user who has the app before them. Nothing is kept for later.
+#[tokio::test(flavor = "multi_thread")]
+async fn cookies_do_not_start_the_app() {
+    let folder = Folder::new();
+    let mut host = Host::run(with_helper(&folder, APP));
+    assert_failed(&host.ask(&cookies(5, "")), 5, "not_running");
+    assert_eq!(host.ask(&ping(6)), pong(6, false));
+    assert_eq!(host.finish().lines().count(), 1);
+    assert!(folder.lines("started").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

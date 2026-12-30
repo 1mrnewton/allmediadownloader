@@ -7,7 +7,7 @@ use std::{error::Error, fmt};
 
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
-use crate::{link, message::LeftOut};
+use crate::{Cookie, cookie, link, message::LeftOut};
 
 /// The most links in one [`Request::Add`].
 pub const MAX_LINKS: usize = 1000;
@@ -33,6 +33,14 @@ pub enum Request {
     Show,
     /// Take these links.
     Add { links: Vec<Link> },
+    /// Ask the user whether to keep these cookies of one site. They come from
+    /// the browser extension, whose user has asked it to hand them over. From
+    /// anybody else the listener refuses them.
+    Cookies {
+        /// The host of the page that the user was on.
+        site: String,
+        cookies: Vec<Cookie>,
+    },
     /// Is anybody there? The listener answers this one itself.
     Ping,
 }
@@ -50,8 +58,10 @@ impl Request {
     /// it trusts nobody. What is wrong with single links is in the reply
     /// ([`crate::Reply::AcceptedWithout`]).
     pub fn check(&self) -> Result<(), Problem> {
-        let Self::Add { links } = self else {
-            return Ok(());
+        let links = match self {
+            Self::Add { links } => links,
+            Self::Cookies { site, cookies } => return cookie::check(site, cookies),
+            Self::Show | Self::Ping => return Ok(()),
         };
         if links.is_empty() {
             return Err(Problem::NoLinks);
@@ -98,6 +108,7 @@ impl Request {
         match self {
             Self::Show => "show",
             Self::Add { .. } => "add",
+            Self::Cookies { .. } => "cookies",
             Self::Ping => "ping",
         }
     }
@@ -280,7 +291,7 @@ fn is_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn check_text(
+pub(crate) fn check_text(
     what: &'static str,
     text: &str,
     max: usize,
@@ -302,6 +313,8 @@ fn check_text(
 pub enum Problem {
     /// An `Add` without a link.
     NoLinks,
+    /// A [`Request::Cookies`] without a cookie.
+    NoCookies,
     TooMany {
         what: &'static str,
         max: usize,
@@ -323,6 +336,7 @@ impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoLinks => f.write_str("there is no link in the request"),
+            Self::NoCookies => f.write_str("there is no cookie in the request"),
             Self::TooMany { what, max } => write!(f, "more than {max} {what}"),
             Self::TooLong { what, max } => write!(f, "{what} is longer than {max} bytes"),
             Self::TooLarge => f.write_str("the request is too large"),

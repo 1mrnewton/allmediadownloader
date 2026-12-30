@@ -2,7 +2,7 @@ import { facts } from "./lib/facts.js";
 
 /** Fills the popup for the tab in front. Everything from a page is set as text. */
 export async function open(document, api) {
-  const { icon, outcome, words } = globalThis.AllMedia;
+  const { aboutLogin, icon, outcome, words } = globalThis.AllMedia;
   const window = document.defaultView;
   const part = (id) => document.getElementById(id);
   const ask = (message) => api.runtime.sendMessage({ ...message, tabId });
@@ -63,15 +63,22 @@ export async function open(document, api) {
     button.disabled = busy.has(id);
     button.addEventListener("click", async () => {
       busy.add(id);
-      notes.delete(id);
       button.disabled = true;
+      // The last answer goes at once: the app may take its time for this one.
+      if (notes.delete(id)) fill();
       const result = await ask({ type: "download", id });
       busy.delete(id);
       button.disabled = false;
       // With several rows only the row itself says which one it is about.
-      if (result?.state === "not_added") note(id, outcome(result));
+      const inRow = result?.state === "not_added";
+      if (inRow) note(id, outcome(result));
       else say(outcome(result));
       await fill();
+      // The page may have gone on meanwhile, and the row with it.
+      if (inRow && !listed.has(id)) {
+        notes.delete(id);
+        say(outcome(result));
+      }
     });
     item.append(text, button);
     return item;
@@ -95,10 +102,34 @@ export async function open(document, api) {
     return line;
   }
 
+  /** The site whose login the button sends: the one that is named beside it. */
+  let loginSite = null;
+  part("send").textContent = words.sendLogin;
+  part("send").addEventListener("click", async () => {
+    const site = loginSite;
+    // At once: a browser hears this only from the click itself. It is kept, so
+    // from the second time on nobody is asked.
+    const asked = (async () => api.permissions.request({ permissions: ["cookies"] }))();
+    part("send").disabled = true;
+    const allowed = await asked.catch(() => false);
+    const result = allowed ? await ask({ type: "login", site }) : { state: "not_allowed" };
+    part("send").disabled = false;
+    say(outcome(result ?? { state: "unreadable" }));
+  });
+
+  function login(site) {
+    loginSite = site;
+    part("login").hidden = !site;
+    if (site) part("about").textContent = aboutLogin(site, tab.incognito === true);
+  }
+
+  /** The videos that have a row. */
+  let listed = new Set();
   let shown = "";
   async function fill() {
     const view = await ask({ type: "view" });
     if (!view) return;
+    listed = new Set(view.rows.map(({ id }) => id));
     const now = JSON.stringify([view, [...busy], [...notes]]);
     // Only what is new is drawn, so that the focus stays where it is.
     if (now === shown) return;
@@ -109,6 +140,7 @@ export async function open(document, api) {
 
     part("videos").replaceChildren(...view.rows.map(row));
     part("empty").hidden = view.rows.length > 0;
+    login(view.site);
     part("switches").replaceChildren(
       ...(view.site ? [check(`Catch videos on ${view.site}`, "site", view.siteOn && view.catchVideos, view.catchVideos)] : []),
       check("Catch videos on all sites", "catchVideos", view.catchVideos),

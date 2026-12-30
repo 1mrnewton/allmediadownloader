@@ -207,6 +207,17 @@ pub(crate) fn assert_failed(answer: &Value, id: impl Into<Value>, code: &str) {
     assert!(!message.is_empty() && !message.contains(SECRET), "{answer}");
 }
 
+/// Made up. The value has a line break where `end` has one.
+pub(crate) fn cookies(id: i64, end: &str) -> Value {
+    json!({"v": 1, "id": id, "type": "cookies", "site": "www.example.com",
+    "from": {"browser": "edge", "version": "0.1.0"},
+    "cookies": [{
+        "name": "sid", "value": format!("s3cr3t{end}"), "domain": ".example.com",
+        "hostOnly": false, "path": "/", "secure": true, "httpOnly": true,
+        "session": false, "expirationDate": 1_999_999_999.25,
+    }]})
+}
+
 pub(crate) fn add(id: i64) -> Value {
     json!({"v": 1, "id": id, "type": "add", "links": [{
         "url": "https://user:s3cr3t@files.example/s3cr3t-path/f.zip?sig=s3cr3t-query",
