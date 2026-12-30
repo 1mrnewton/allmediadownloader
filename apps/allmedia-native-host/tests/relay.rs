@@ -110,8 +110,9 @@ fn accept_all(mut listener: Listener) -> mpsc::UnboundedReceiver<Request> {
 }
 
 /// What the extension writes, letter for letter: for a stream and a file that
-/// were caught, a download of the browser, and a link from the menu. The
-/// app's tests take the same links on, into its core.
+/// were caught, a download of the browser, a link from the menu, and a
+/// download that the browser has no name for yet. The app's tests take the
+/// same links on, into its core.
 const FROM_EXTENSION: &str = include_str!("from-extension.json");
 
 #[tokio::test(flavor = "multi_thread")]
@@ -120,7 +121,7 @@ async fn what_the_extension_writes_arrives_as_it_is() {
     let mut requests = accept_all(folder.listen().await);
     let mut host = Host::start(&folder);
     let messages: Vec<Value> = serde_json::from_str(FROM_EXTENSION).unwrap();
-    assert_eq!(messages.len(), 4);
+    assert_eq!(messages.len(), 5);
     for message in messages {
         assert_eq!(host.ask(&message), json!({"id": message["id"], "ok": true}));
         let Some(Request::Add { links }) = requests.recv().await else {

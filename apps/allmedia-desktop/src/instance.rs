@@ -416,10 +416,10 @@ fn tell_of(refused: Vec<NotAdded>, left_out: usize, of: usize) -> Option<Refused
 /// and its page is downloaded is for the core to decide.
 fn request_for(link: Link) -> AddRequest {
     let headers = link.headers.into_iter();
-    // The browser's own download comes with the name it gave the file, and
-    // with where it was started instead of a page that somebody looked at:
-    // that has no title. The user has chosen this very file.
-    let wants_link = link.file_name.is_some() && link.page_title.is_none();
+    // What was caught or picked from the menu has the title of its tab. The
+    // browser's own download only has the link of the page it was started on,
+    // and often no name yet. The user has chosen this very file.
+    let wants_link = link.page_url.is_some() && link.page_title.is_none();
     // A page that has no address on the web can still have a title.
     let has_page = link.page_url.is_some() || link.page_title.is_some();
     let page = has_page.then(|| CaughtPage {
@@ -460,7 +460,11 @@ fn hosts(links: &[Link]) -> String {
 mod tests {
     use std::{env, fs, thread};
 
-    use allmedia_core::{JobState, JobView};
+    use allmedia_core::{
+        AskQuality, Change, Core, CoreConfig, Format, FormatKind, Headers, JobState, JobView,
+        MediaInfo, Protocol, Registry, Url,
+    };
+    use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic};
     use allmedia_ipc::{Header, Refusal};
     use allmedia_testkit::{Server, ServerConfig, serve};
 
@@ -770,9 +774,10 @@ mod tests {
         };
         assert_eq!(caught(Some("A"), None), page(Some("A"), false));
         assert_eq!(caught(Some("A"), Some("v.mp4")), page(Some("A"), false));
-        assert_eq!(caught(None, None), page(None, false));
-        // What the browser was about to download itself.
+        // What the browser was about to download itself. It can have no name
+        // for the file yet.
         assert_eq!(caught(None, Some("v.mp4")), page(None, true));
+        assert_eq!(caught(None, None), page(None, true));
         let bare = || Link::new("https://a.example/");
         assert!(request_for(bare()).page.is_none());
         // The extension leaves out an address that is not of the web.
@@ -788,6 +793,16 @@ mod tests {
     const FROM_EXTENSION: &str =
         include_str!("../../allmedia-native-host/tests/from-extension.json");
 
+    /// The links of each of them, which this server has.
+    fn from_extension(server: &Server) -> Vec<Vec<Link>> {
+        let here = FROM_EXTENSION
+            .replace("https://cdn.test", &server.base)
+            .replace("https://files.test", &server.base);
+        let messages: Vec<serde_json::Value> = serde_json::from_str(&here).unwrap();
+        let links = messages.into_iter().map(|mut m| m["links"].take());
+        links.map(|m| serde_json::from_value(m).unwrap()).collect()
+    }
+
     #[test]
     fn what_the_extension_sends_is_in_the_core_with_everything() {
         let folders = Folders::new("from-extension");
@@ -799,14 +814,12 @@ mod tests {
             ("/v/The%20clip.mp4?sig=s3cr3t", vec![2; 2000]),
             ("/get/7?sig=s3cr3t", vec![3; 3000]),
             ("/Report.pdf?sig=s3cr3t", vec![4; 4000]),
+            ("/get/8?sig=s3cr3t", vec![5; 5000]),
         ];
         for (path, body) in &bodies {
             server.add_body(path, body.clone(), path);
         }
-        let here = FROM_EXTENSION
-            .replace("https://cdn.test", &server.base)
-            .replace("https://files.test", &server.base);
-        let messages: Vec<serde_json::Value> = serde_json::from_str(&here).unwrap();
+        let messages = from_extension(&server);
         let secret = "session=s3cr3t";
         let (site, watch) = ("https://site.test/", "https://site.test/watch?v=7");
         let expected = [
@@ -814,12 +827,12 @@ mod tests {
             ("The clip.mp4", Some(secret), Some(site)),
             ("Slides (1).zip", None, Some(watch)),
             ("Report.pdf", None, None),
+            ("8", None, Some(watch)),
         ];
         assert_eq!(messages.len(), expected.len());
-        for ((message, (path, body)), (name, cookie, referer)) in
-            messages.iter().zip(&bodies).zip(expected)
+        for ((links, (path, body)), (name, cookie, referer)) in
+            messages.into_iter().zip(&bodies).zip(expected)
         {
-            let links: Vec<Link> = serde_json::from_value(message["links"].clone()).unwrap();
             let url = links[0].url.clone();
             assert_eq!(send(&folders, links).unwrap(), Reply::Accepted);
             let job = || app.jobs().into_iter().find(|job| job.url == url).unwrap();
@@ -841,6 +854,113 @@ mod tests {
                 assert_eq!(request.header("referer"), referer, "{path}");
             }
         }
+    }
+
+    /// The site of the page that all of the messages name. Every page of it
+    /// has this one video.
+    struct Site(Url);
+
+    impl Extractor for Site {
+        fn id(&self) -> &'static str {
+            "testsite"
+        }
+
+        fn matches(&self, url: &Url) -> bool {
+            url.host_str() == Some("site.test")
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            url: &'a Url,
+        ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+            let format = Format {
+                id: "720".into(),
+                kind: FormatKind::Muxed,
+                protocol: Protocol::Http,
+                url: self.0.clone(),
+                track: None,
+                ext: "mp4".into(),
+                vcodec: None,
+                acodec: None,
+                width: None,
+                height: Some(720),
+                fps: None,
+                tbr_kbps: None,
+                filesize: None,
+                language: None,
+                note: None,
+                http_headers: Headers::default(),
+            };
+            let info = MediaInfo {
+                extractor: "testsite".into(),
+                id: "7".into(),
+                title: "Sunset".into(),
+                webpage_url: url.clone(),
+                description: None,
+                uploader: None,
+                timestamp: None,
+                duration_ms: None,
+                thumbnails: vec![],
+                formats: vec![format],
+                subtitles: vec![],
+                http_headers: Headers::default(),
+                is_live: false,
+                drm: false,
+            };
+            Box::pin(async { Ok(Extraction::Media(Box::new(info))) })
+        }
+    }
+
+    #[test]
+    fn a_page_of_a_site_replaces_what_was_caught_and_not_what_was_chosen() {
+        let folders = Folders::new("from-site");
+        let (runtime, server) = file_server();
+        let own = "/own.mp4";
+        server.add_body(own, vec![9; 9000], own);
+        let mut extractors = Registry::new();
+        extractors.add(Site(server.url_for(own)));
+        extractors.set_fallback(Generic);
+        let config = CoreConfig {
+            extractors,
+            ..CoreConfig::new(&folders.0.downloads)
+        };
+        let core = Core::start(config).unwrap();
+        let ask = Change::AskQuality(AskQuality::Never);
+        runtime.block_on(core.change_setting(ask)).unwrap();
+
+        // Caught: a stream and a file. Chosen: a download of the browser, a
+        // link from the menu, and a download without a name.
+        let paths = [
+            None,
+            None,
+            Some("/get/7?sig=s3cr3t"),
+            Some("/Report.pdf?sig=s3cr3t"),
+            Some("/get/8?sig=s3cr3t"),
+        ];
+        let messages = from_extension(&server);
+        assert_eq!(messages.len(), paths.len());
+        for (n, (links, path)) in messages.into_iter().zip(paths).enumerate() {
+            let body = vec![n as u8; 1000];
+            if let Some(path) = path {
+                server.add_body(path, body.clone(), path);
+            }
+            let caught = links[0].url.clone();
+            assert!(runtime.block_on(add_each(&core, links)).is_none());
+            let job = || {
+                let jobs = wait_for(core.list(), PATIENCE).unwrap().unwrap();
+                jobs.into_iter().find(|job| job.url == caught).unwrap()
+            };
+            wait_until("the download to end", || {
+                let job = job();
+                assert!(!matches!(job.state, JobState::Failed { .. }), "{job:?}");
+                job.state == JobState::Completed
+            });
+            let expected = if path.is_some() { body } else { vec![9; 9000] };
+            let saved = fs::read(job().dest.unwrap()).unwrap();
+            assert!(saved == expected, "{caught}");
+        }
+        wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
     }
 
     #[test]
