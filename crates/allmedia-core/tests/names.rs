@@ -5,11 +5,13 @@
 
 mod support;
 
-use std::{path::PathBuf, sync::atomic::Ordering};
+use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 
-use allmedia_core::{AddRequest, Core, CoreConfig, CoreHandle, JobId, JobState, JobView};
+use allmedia_core::{
+    AddRequest, Core, CoreConfig, CoreHandle, DiskProblem, JobId, JobState, JobView,
+};
 use allmedia_extract::ExtractError;
-use allmedia_testkit::{Page, Server, ServerConfig, body_salted, serve, serve_pages};
+use allmedia_testkit::{Gate, Page, Server, ServerConfig, body_salted, serve, serve_pages};
 use support::{av::*, *};
 
 /// Long enough for [`hold_back`] with one connection.
@@ -32,6 +34,7 @@ impl Setup {
         let mut cfg = config(&dir);
         cfg.connections = Some(1);
         cfg.database = Some(dir.join("amd.sqlite3"));
+        cfg.waits.looks = [10, 20, 40].map(Duration::from_millis);
         let core = Core::spawn(cfg.clone()).await.unwrap();
         Self {
             dir,
@@ -61,6 +64,15 @@ impl Setup {
         let video = padded(fixture("h264.mp4"), 4 * LONG);
         self.server.add_body("/v.mp4", video, "\"v\"");
         self.server.add_body("/a.m4a", fixture("aac.m4a"), "\"a\"");
+    }
+
+    /// From here on a request that fails is repeated at once, for a download
+    /// that is to fail. [`hold_back`] is no way to catch one of these: a
+    /// [`Gate`] is.
+    async fn repeats_at_once(&mut self) {
+        self.cfg.waits.retry = Some(Duration::from_millis(10));
+        self.core.shutdown().await.unwrap();
+        self.core = Core::spawn(self.cfg.clone()).await.unwrap();
     }
 
     async fn half_way_of_parts(&self) -> JobId {
@@ -470,17 +482,27 @@ enum At {
 }
 
 impl At {
-    /// A core with a job that stays at this point.
-    async fn catch(self, name: &str) -> (Setup, JobId) {
-        let s = Setup::new(name).await;
+    /// A core with a job that stays at this point. One that is `to_fail` does
+    /// so soon after its server changed, and after the gate was opened.
+    async fn catch(self, name: &str, to_fail: bool) -> (Setup, JobId, Option<Gate>) {
+        let mut s = Setup::new(name).await;
+        if to_fail {
+            s.repeats_at_once().await;
+        }
+        let gate = match self {
+            Self::Look => None,
+            // Every answer ends after its headers, for some 15 s.
+            Self::Start if !to_fail => None,
+            Self::Start | Self::StartUnranged => Some(s.server.hold("/file.bin", 0)),
+            // More than the engine gathers before it writes.
+            Self::Data => Some(s.server.hold("/file.bin", 300 * KIB as u64)),
+        };
         let state = &s.server.state;
         state.ranges.store(self == Self::Start, Ordering::SeqCst);
         match self {
             Self::Look => state.header_delay_ms.store(60_000, Ordering::SeqCst),
-            // Every answer ends after its headers.
-            Self::Start => state.drops_left.store(usize::MAX, Ordering::SeqCst),
-            Self::StartUnranged => state.chunk_delay_ms.store(500, Ordering::SeqCst),
-            Self::Data => state.chunk_delay_ms.store(5, Ordering::SeqCst),
+            _ if gate.is_none() => state.drops_left.store(usize::MAX, Ordering::SeqCst),
+            _ => {}
         }
         let id = s.add("/file.bin").await;
         let size = || std::fs::metadata(s.path("file.bin.amdpart")).map(|m| m.len());
@@ -489,7 +511,7 @@ impl At {
             Self::Data => wait_until("some data", || size().is_ok_and(|len| len > 0)).await,
             _ => wait_until("the name", || size().is_ok()).await,
         }
-        (s, id)
+        (s, id, gate)
     }
 }
 
@@ -502,7 +524,8 @@ async fn a_job_that_stops_with_nothing_leaves_no_file() {
     for at in [At::Look, At::Start, At::StartUnranged, At::Data] {
         for end in ["remove", "pause", "failure", "shutdown"] {
             let what = format!("{at:?}-{end}");
-            let (mut s, id) = at.catch(&format!("names-left-{what}")).await;
+            let name = format!("names-left-{what}");
+            let (mut s, id, gate) = at.catch(&name, end == "failure").await;
             match end {
                 "remove" => {
                     s.core.remove(id, false).await.unwrap();
@@ -512,6 +535,9 @@ async fn a_job_that_stops_with_nothing_leaves_no_file() {
                 "failure" => {
                     *s.server.state.valid_path.lock().unwrap() = "/gone".into();
                     s.server.cut_connections();
+                    if let Some(gate) = gate {
+                        gate.open();
+                    }
                     if at == At::Look {
                         // One that never gets past the first look.
                         s.core.remove(id, false).await.unwrap();
@@ -571,52 +597,82 @@ async fn the_name_of_a_file_made_of_parts_is_reserved_while_it_runs() {
 /// with something in it is never its own, however the download ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partial_file_with_data_is_not_that_of_a_download_made_of_parts() {
-    let name = "Sunset.mp4.amdpart";
-    for without_folder in [false, true] {
-        for end in ["remove", "pause", "failure", "shutdown"] {
-            let what = format!("{end}, folder deleted: {without_folder}");
-            let (mut s, site) = Setup::with_parts("names-parts-swapped").await;
-            let id = s.half_way_of_parts().await;
-            if without_folder {
-                // In one step, because the download goes on writing.
-                let deleted = s.dir.join("deleted");
-                std::fs::rename(s.dir.join("downloads"), &deleted).unwrap();
-                std::fs::remove_dir_all(deleted).unwrap();
-                std::fs::create_dir(s.dir.join("downloads")).unwrap();
-            } else {
-                std::fs::remove_file(s.path(name)).unwrap();
-            }
-            std::fs::write(s.path(name), "theirs").unwrap();
-            match end {
-                "remove" => drop(s.core.remove(id, true).await.unwrap()),
-                "pause" => drop(s.pauses(id).await),
-                "failure" => {
-                    site.set(|_| Err(ExtractError::NotFound));
-                    s.server.expire("/v.mp4");
-                    s.server.cut_connections();
-                    wait_for_failure(&s.core, id).await;
-                }
-                _ => {}
-            }
-            // By then a removal is through as well.
-            s.core.shutdown().await.unwrap();
-            assert_eq!(s.read(name), b"theirs", "{what}");
-            if end == "remove" {
-                assert_eq!(s.files(), [name], "{what}");
-                continue;
-            }
+    ends_beside_a_file_of_another("names-parts-swapped", false).await;
+}
 
-            let_through(&s.server);
-            s.serve_parts(&site);
-            s.cfg.resume_on_start = false;
-            s.core = Core::spawn(s.cfg.clone()).await.unwrap();
-            s.core.resume(id).await.unwrap();
-            let done = s.completes(id).await;
-            assert_eq!(done.name, "Sunset (1).mp4", "{what}");
-            assert_eq!(movie(&s.read(&done.name)), joined(), "{what}");
-            assert_eq!(s.files(), ["Sunset (1).mp4", name], "{what}");
+/// The same after the folder was deleted, with what was downloaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn nor_is_one_in_a_folder_that_was_made_anew() {
+    ends_beside_a_file_of_another("names-parts-no-folder", true).await;
+}
+
+async fn ends_beside_a_file_of_another(dir: &str, without_folder: bool) {
+    let name = "Sunset.mp4.amdpart";
+    for end in ["remove", "pause", "failure", "shutdown"] {
+        let what = format!("{end}, folder deleted: {without_folder}");
+        let (mut s, site) = Setup::with_parts(dir).await;
+        let id = s.half_way_of_parts().await;
+        if without_folder {
+            // In one step, because the download goes on writing.
+            let deleted = s.dir.join("deleted");
+            std::fs::rename(s.dir.join("downloads"), &deleted).unwrap();
+            std::fs::remove_dir_all(deleted).unwrap();
+            std::fs::create_dir(s.dir.join("downloads")).unwrap();
+        } else {
+            std::fs::remove_file(s.path(name)).unwrap();
+        }
+        std::fs::write(s.path(name), "theirs").unwrap();
+        match end {
+            "remove" => drop(s.core.remove(id, true).await.unwrap()),
+            // It may see before that its files are gone, and fail.
+            "pause" if without_folder => {
+                let paused = s.core.pause(id).await;
+                let has_ended = |j: &JobView| match j.state {
+                    JobState::Failed { .. } => true,
+                    _ => paused.is_ok() && j.state == JobState::Paused,
+                };
+                wait_for(&s.core, id, "pause or failure", has_ended).await;
+            }
+            "pause" => drop(s.pauses(id).await),
+            "failure" => {
+                site.set(|_| Err(ExtractError::NotFound));
+                s.server.expire("/v.mp4");
+                s.server.cut_connections();
+                wait_for_failure(&s.core, id).await;
+            }
+            _ => {}
+        }
+        // By then a removal is through as well.
+        s.core.shutdown().await.unwrap();
+        assert_eq!(s.read(name), b"theirs", "{what}");
+        if end == "remove" {
+            assert_eq!(s.files(), [name], "{what}");
+            continue;
+        }
+
+        let_through(&s.server);
+        s.serve_parts(&site);
+        s.cfg.resume_on_start = false;
+        s.core = Core::spawn(s.cfg.clone()).await.unwrap();
+        s.core.resume(id).await.unwrap();
+        let has_ended =
+            |j: &JobView| matches!(j.state, JobState::Completed | JobState::Failed { .. });
+        let done = wait_for(&s.core, id, "end", has_ended).await;
+        // One that had saved how far it was does not start over without its
+        // folder. Whether it had is a matter of when the folder went.
+        if without_folder && done.state != JobState::Completed {
+            let problem = done.details.facts.disk;
+            assert_eq!(problem, Some(DiskProblem::Away), "{what}: {done:?}");
+            assert_eq!(s.files(), [name], "{what}");
             assert_eq!(s.read(name), b"theirs", "{what}");
             s.core.shutdown().await.unwrap();
+            continue;
         }
+        assert_eq!(done.state, JobState::Completed, "{what}");
+        assert_eq!(done.name, "Sunset (1).mp4", "{what}");
+        assert_eq!(movie(&s.read(&done.name)), joined(), "{what}");
+        assert_eq!(s.files(), ["Sunset (1).mp4", name], "{what}");
+        assert_eq!(s.read(name), b"theirs", "{what}");
+        s.core.shutdown().await.unwrap();
     }
 }
