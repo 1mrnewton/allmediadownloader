@@ -75,10 +75,10 @@ To the extension:
   `download`. The extension's README has what each means. Any other word, and
   anything that is no word, counts as no kind: then the app goes by what else
   it knows of the link, as it did before there were kinds.
-- `from` says which browser the extension runs in (`chrome`, `edge`, `firefox`
-  or `other`) and the extension's own version: digits and dots, at most 32 of
-  them. The app keeps it with the time. One that is anything else is dropped
-  whole, and never costs the message. It goes on with a ping as well, if the
+- `from` says which browser the extension runs in (`chrome`, `edge`, `chromium`,
+  `firefox` or `other`) and the extension's own version: digits and dots, at
+  most 32 of them. The app keeps it with the time. One that is anything else is
+  dropped whole, and never costs the message. It goes on with a ping as well, if the
   app runs.
 - `left_out` has the links that the app did not take while it took the others,
   each by its place in the message, the first being 1, and why. Sending the
@@ -126,9 +126,15 @@ allmedia-native-host uninstall --browser firefox
 
 `<browser>` is `chrome`, `edge`, `chromium` or `firefox`. `manifest` prints
 the file, `install` writes it for the current user, and `uninstall` removes
-it if it names this host. `--host-path` is the program to start, if not this
+it. A file in its place that does not name this host is somebody else's: both
+leave it as it is and fail. `--host-path` is the program to start, if not this
 one. `--root` replaces the home folder, and on Windows the registry too; tests
 always use it. `uninstall` takes `--id` as well and does not look at it.
+
+The exit code is 0 when that is done. It is 3 when an entry of another program
+is in the way, whose path is then on stdout, and 1 for anything else. Both come
+with a line on stderr that says why. The app's settings start the program with
+these commands and go by that code.
 
 | | macOS, under `~/Library/Application Support/` | Linux, under `~/` |
 |---|---|---|
@@ -154,7 +160,8 @@ default value of a key of the user, under `HKEY_CURRENT_USER\SOFTWARE\`:
   `AllMediaDownloader\NativeMessagingHosts\<Browser>\app.allmedia.host.json` in
   the user's local app data (`%LOCALAPPDATA%`), and its path to the key.
 - A key that leads to any other file is somebody else's. `install` and
-  `uninstall` leave it as it is and fail with an error that names it.
+  `uninstall` leave it as it is and fail with an error that names it. So they
+  do with a file of somebody else in the place of the manifest.
 - `uninstall` removes the file, the key, and of the folders above the file
   those that are empty then. The keys above its own stay.
 - With `--root <folder>` the file `<folder>\HKEY_CURRENT_USER\SOFTWARE\…` stands

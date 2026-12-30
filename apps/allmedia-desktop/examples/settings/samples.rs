@@ -1,12 +1,13 @@
 //! Made-up settings, and what else the window can have to show.
 
-use std::path::PathBuf;
+use std::{env, fs, path::PathBuf};
 
 use allmedia_core::{
     CookiesFrom, Settings,
     settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
 };
 
+use crate::browsers::{self, Browsers, Folders, Host, Machine, Setup};
 use crate::settings::{Facts, Ffmpeg, Row, WAITING, ffmpeg::FfmpegState, view::Update};
 
 /// What the window is opened with.
@@ -71,6 +72,51 @@ pub(crate) fn made_up(site: &str) -> CookiesFrom {
              "secure":true,"httpOnly":true,"session":false,"expirationDate":{until}}}]"#
     );
     CookiesFrom::Extension(json.into_bytes())
+}
+
+/// Three browsers in a folder that stands in for the computer: one that is
+/// connected, one that was heard long ago, and one that is not set up.
+pub(crate) fn some_browsers() -> Setup {
+    let root = env::temp_dir().join("allmedia-settings-example");
+    let places = if cfg!(target_os = "macos") {
+        [
+            "Applications/Google Chrome.app",
+            "Applications/Microsoft Edge.app",
+            "Applications/Firefox.app",
+        ]
+    } else if cfg!(windows) {
+        [
+            "Program Files/Google/Chrome/Application/chrome.exe",
+            "Program Files/Microsoft/Edge/Application/msedge.exe",
+            "Program Files/Mozilla Firefox/firefox.exe",
+        ]
+    } else {
+        [
+            "usr/bin/google-chrome",
+            "usr/bin/microsoft-edge",
+            "usr/bin/firefox",
+        ]
+    };
+    for place in places {
+        if let Err(e) = fs::create_dir_all(root.join(place)) {
+            eprintln!("no {place}: {e}");
+        }
+    }
+    if let Err(e) = fs::write(root.join("browsers"), "firefox 0.1.0 1700000000\n") {
+        eprintln!("nothing was heard: {e}");
+    }
+    let heard = Browsers::of(&root);
+    if let Some(chrome) = allmedia_ipc::Extension::new(allmedia_ipc::Browser::Chrome, "0.1.0") {
+        heard.heard(chrome);
+    }
+    let folders = Folders::here();
+    // The example is in a folder beside the programs.
+    let programs = folders.programs().parent().unwrap_or(folders.programs());
+    Setup {
+        host: Host::beside(programs, Some(&root)),
+        machine: Machine::under(root),
+        ..browsers::Setup::here(heard)
+    }
 }
 
 fn times() -> Vec<Slot> {

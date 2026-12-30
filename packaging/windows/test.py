@@ -18,6 +18,7 @@ import tempfile
 import unittest
 import uuid
 import zlib
+from unittest import mock
 from xml.etree import ElementTree
 
 sys.dont_write_bytecode = True
@@ -37,6 +38,14 @@ UPGRADE_CODE = "50D7EFD5-4CA7-451B-B363-763BCB5D7BE3"
 GUIDS = {
     "App": "9BC81260-F20B-4BFD-A78F-A2CC0BB7664A",
     "Capabilities": "A3BD910A-9D38-492D-B9D7-F6699853D695",
+    "Chromium": "1FB7EEF1-73A4-43BC-84AE-2EFC6B5753D5",
+    "ChromiumContent": "DA001F19-9546-46CA-9C6B-5822CCFDA662",
+    "ChromiumIcons": "36A44021-1532-465B-BD36-B585726BC8C2",
+    "ChromiumLib": "211661A6-4851-4661-83CE-FFA3BF643913",
+    "Firefox": "04313B34-8B39-48CF-B0CB-9694190E8212",
+    "FirefoxContent": "9A315056-4C58-4D75-96FA-8EC6A206B486",
+    "FirefoxIcons": "FC150E64-ED7B-4121-90D6-32AF844B88AF",
+    "FirefoxLib": "0DD41902-6043-4D3C-BB9D-C4E4139404CD",
     "Licences": "AFA0DB3A-52AD-4CBA-8772-AA157310B1E7",
     "NativeHost": "D81CAA13-F69D-44B1-B79D-2D4A7B556ABD",
     "OpensAmd": "62C3977D-E5CA-46B1-90A2-980502DF9978",
@@ -247,10 +256,25 @@ def check_files(tree, names):
         for element in tree
         if element.tag in (SPACE + "File", SPACE + "Icon")
     ]
+    # A folder counts as one, and what is in it is what extension.py makes.
+    shown = [name for name in taken if name.startswith("browser-extension\\")]
+    made = {name.replace("/", "\\") for name in sources.extension.files()}
     for name in taken:
-        need(name in names, "package.ps1 does not make %s", name)
+        need(taken.count(name) == 1, "%s is taken twice", name)
+        need(
+            name.split("\\")[0] in names if name in shown else name in names,
+            "package.ps1 does not make %s",
+            name,
+        )
     for name in names:
-        need(name in taken, "package.ps1 makes %s, and nothing takes it", name)
+        need(
+            name in taken or shown and name == "browser-extension",
+            "package.ps1 makes %s, and nothing takes it",
+            name,
+        )
+    for name in shown:
+        need(name.split("\\", 1)[1] in made, "extension.py does not make %s", name)
+    need(len(shown) == len(made), "%d files are left out", len(made) - len(shown))
     for element in tree:
         for value in element.attrib.values():
             for name in re.findall(r"\[AppFolder\]([\w.-]*)", value):
@@ -498,6 +522,30 @@ class Sources(unittest.TestCase):
         self.assertEqual(folders["allmedia.exe"], "AppFolder")
         self.assertEqual(folders["allmedia-native-host.exe"], "AppFolder")
 
+    def test_the_extension_is_laid_out_as_extension_py_writes_it(self):
+        tree = check_sources(self.plain, installed())
+        above = {e: folder for folder in tree for e in folder}
+        paths = {}
+        for folder in tree:
+            if folder.tag == SPACE + "Directory":
+                path, at = [], folder
+                while at.get("Id") != "AppFolder" and at.tag == SPACE + "Directory":
+                    path.insert(0, at.get("Name"))
+                    at = above[at]
+                paths[folder.get("Id")] = "\\".join(path)
+        files = [e for e in tree if e.tag == SPACE + "File"]
+        shown = [e for e in files if above[e].get("Directory") != "AppFolder"]
+        self.assertEqual(len(shown), len(sources.extension.files()))
+        for file in shown:
+            folder = paths[above[file].get("Directory")]
+            self.assertEqual(file.get("Source").rpartition("\\")[0], folder)
+
+    def test_a_new_folder_of_the_extension_stops_it(self):
+        files = {**sources.extension.files(), "firefox/_locales/en.json": b""}
+        with mock.patch.object(sources.extension, "files", lambda: files):
+            with self.assertRaisesRegex(sources.Problem, "files for Firefox_locales, and"):
+                sources.sources([])
+
     def test_notifications_get_the_id_of_the_app(self):
         tree = check_sources(self.plain, installed())
         (shortcut,) = [e for e in tree if e.tag == SPACE + "Shortcut"]
@@ -515,7 +563,7 @@ class Sources(unittest.TestCase):
 
     def test_the_parts_are_off(self):
         self.assertEqual(re.findall(r"(?m)^\$Opens = '(.*)'$", script()), [""])
-        self.assertEqual(list(self.plain), ["allmedia.wxs"])
+        self.assertEqual(list(self.plain), ["allmedia.wxs", "extension.wxs"])
         for word in ("magnet:", "OpenWith", "RegisteredApplications", "Capabilities"):
             self.assertNotIn(word, self.plain["allmedia.wxs"])
 
@@ -690,6 +738,12 @@ class Broken(unittest.TestCase):
         self.refused(
             "is not in the folder", "[AppFolder]allmedia.exe", "[AppFolder]amd.exe"
         )
+        words = "browser-extension\\chromium\\content\\words.js"
+        self.refused("extension.py does not make", words, words.replace("words", "word"))
+        self.refused("taken twice", words, words.replace("chromium", "firefox"))
+        self.refused("does not make extension", words, words.replace("browser-", ""))
+        whole = '<File Id="chromium.content.words.js" Source="%s" />' % words
+        self.refused("1 files are left out", whole, "")
         _, files = sources.sources([])
         with self.assertRaisesRegex(Wrong, "makes amd.exe, and nothing takes it"):
             check_sources(files, installed() + ["amd.exe"])

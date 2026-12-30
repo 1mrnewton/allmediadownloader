@@ -12,6 +12,9 @@
 //!
 //! What can't be read of the file counts as not there: the next message of the
 //! extension brings it back.
+//!
+//! Only a message says that a browser is connected. That the native host has a
+//! manifest there says nothing: the extension may never have been loaded.
 
 use std::{
     fs,
@@ -22,11 +25,15 @@ use std::{
 };
 
 use allmedia_ipc::{Browser, Extension};
+use tokio::sync::watch;
 use tracing::warn;
 
 const FILE: &str = "browsers";
 /// Far more than the lines of all browsers have.
 const MAX_FILE: u64 = 4096;
+/// For how long after its last message a browser counts as connected. The
+/// extension sends one with each start of the browser.
+const FRESH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A browser with the extension in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +59,16 @@ impl Heard {
     }
 }
 
+/// What is known of a browser's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// It was never heard.
+    NotSetUp,
+    Connected,
+    /// It was heard then, and not for a long time since.
+    Silent(SystemTime),
+}
+
 /// All that were heard. A copy of it knows the same ones.
 #[derive(Debug, Clone)]
 pub(crate) struct Browsers(Arc<Shared>);
@@ -61,6 +78,8 @@ struct Shared {
     known: Mutex<Vec<Heard>>,
     /// Held while it is written.
     file: Mutex<PathBuf>,
+    /// Told of each change.
+    news: watch::Sender<()>,
 }
 
 impl Browsers {
@@ -69,11 +88,16 @@ impl Browsers {
         let path = data.join(FILE);
         let known = Mutex::new(read(&path).unwrap_or_default());
         let file = Mutex::new(path);
-        Self(Arc::new(Shared { known, file }))
+        let (news, _) = watch::channel(());
+        Self(Arc::new(Shared { known, file, news }))
+    }
+
+    /// Changes whenever a browser was heard or forgotten.
+    pub(crate) fn news(&self) -> watch::Receiver<()> {
+        self.0.news.subscribe()
     }
 
     /// Each browser that was ever heard, at most once, in a fixed order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the settings window"))]
     pub(crate) fn known(&self) -> Vec<Heard> {
         let known = locked(&self.0.known);
         let of = |browser| known.iter().find(move |one| one.from.browser() == browser);
@@ -81,13 +105,39 @@ impl Browsers {
         known.cloned().collect()
     }
 
+    /// Whether this browser is connected, at the time `now`.
+    pub(crate) fn standing(&self, browser: Browser, now: SystemTime) -> Standing {
+        let known = self.known().into_iter();
+        let mut of = known.filter(|one| one.from.browser() == browser);
+        let Some(Heard { at, .. }) = of.next() else {
+            return Standing::NotSetUp;
+        };
+        // The clock may have been set back since.
+        let between = now.duration_since(at).unwrap_or_else(|e| e.duration());
+        if between <= FRESH {
+            Standing::Connected
+        } else {
+            Standing::Silent(at)
+        }
+    }
+
     /// The extension has just been heard. [`Browsers::save`] writes it down.
     pub(crate) fn heard(&self, from: Extension) {
         let now = after_epoch(seconds(SystemTime::now()));
         let at = now.unwrap_or(UNIX_EPOCH);
-        let mut known = locked(&self.0.known);
-        known.retain(|one| one.from.browser() != from.browser());
-        known.push(Heard { from, at });
+        {
+            let mut known = locked(&self.0.known);
+            known.retain(|one| one.from.browser() != from.browser());
+            known.push(Heard { from, at });
+        }
+        self.0.news.send_replace(());
+    }
+
+    /// The user has disconnected this browser. It is known again as soon as
+    /// it is heard. [`Browsers::save`] writes it down.
+    pub(crate) fn forget(&self, browser: Browser) {
+        locked(&self.0.known).retain(|one| one.from.browser() != browser);
+        self.0.news.send_replace(());
     }
 
     /// Writes down what is known by now. Blocks for as long as the disk does.
@@ -172,6 +222,45 @@ mod tests {
         assert_eq!(versions(&browsers), expected);
         let later = Browsers::of(&folders.0.data);
         assert_eq!(later.known(), browsers.known());
+    }
+
+    #[test]
+    fn a_browser_is_connected_for_thirty_days_after_its_last_message() {
+        let folders = Folders::new("browsers-days");
+        let path = folders.0.data.join(FILE);
+        fs::write(&path, "chrome 0.1.0 1798618800\n").unwrap();
+        let browsers = Browsers::of(&folders.0.data);
+        let at = after_epoch(1_798_618_800).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let second = Duration::from_secs(1);
+        let last = Standing::Silent(at);
+        for (now, standing) in [
+            (at, Standing::Connected),
+            (at + 30 * day, Standing::Connected),
+            (at + 30 * day + second, last),
+            (at + 400 * day, last),
+            // The clock was set back, a little or by a lot.
+            (at - day, Standing::Connected),
+            (UNIX_EPOCH, last),
+        ] {
+            assert_eq!(browsers.standing(Browser::Chrome, now), standing);
+            assert_eq!(browsers.standing(Browser::Edge, now), Standing::NotSetUp);
+        }
+    }
+
+    #[test]
+    fn who_waits_for_news_hears_of_each_change() {
+        let folders = Folders::new("browsers-news");
+        let browsers = Browsers::of(&folders.0.data);
+        let mut news = browsers.news();
+        assert!(!news.has_changed().unwrap());
+        browsers.heard(extension(Browser::Edge, "1"));
+        assert!(news.has_changed().unwrap());
+        news.mark_unchanged();
+        browsers.clone().forget(Browser::Edge);
+        assert!(news.has_changed().unwrap());
+        browsers.save();
+        assert_eq!(Browsers::of(&folders.0.data).known(), []);
     }
 
     #[test]

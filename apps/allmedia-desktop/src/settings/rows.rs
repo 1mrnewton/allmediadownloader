@@ -270,6 +270,7 @@ impl SettingsView {
                     .kind(ButtonKind::Quiet)
                     .on_press(cx.listener(|view, _, window, cx| view.show_licences(window, cx)))]),
             ),
+            Row::Extension => FormRow::new("Extension", self.browsers(t, cx)),
             // Drawn by themselves.
             Row::Scheduled | Row::Times | Row::Categories | Row::Cookies => FormRow::new("", div()),
             // In no section yet: see `waiting.rs`.

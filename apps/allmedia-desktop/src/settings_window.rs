@@ -29,7 +29,7 @@ use tokio::sync::{
 use tracing::{error, warn};
 
 use crate::{
-    APP_ID,
+    APP_ID, browsers,
     cookies::Cookies,
     paths::SaveFolder,
     settings::{
@@ -50,6 +50,8 @@ pub(crate) type OpenPath = Rc<dyn Fn(&Path, &mut App)>;
 /// What the settings need of the app.
 pub(crate) struct Setup {
     pub(crate) core: CoreHandle,
+    /// The browsers whose extension speaks to the app.
+    pub(crate) browsers: browsers::Setup,
     /// The same list as in the main window.
     pub(crate) cookies: Entity<Cookies>,
     pub(crate) font: &'static str,
@@ -220,6 +222,7 @@ fn open_anew(keeper: &Entity<Keeper>, row: Option<Row>, cx: &mut App) -> gpui::R
         font,
         downloads: this.setup.downloads.clone(),
         hidden: WAITING.iter().map(|(row, _)| *row).collect(),
+        browsers: Some(this.setup.browsers.clone()),
         cookies: Some(this.setup.cookies.clone()),
         pick_path: this.setup.pick_path.clone(),
     };

@@ -10,7 +10,9 @@
 //!
 //! Two changes are refused, to see what that looks like: a folder outside the
 //! home folder, and a command with "missing" in it. Cookies that are imported
-//! are kept in memory for as long as the window is open.
+//! are kept in memory for as long as the window is open. The browsers are
+//! those of a folder that stands in for the computer, and what is set up is
+//! written there.
 //!
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme it starts with.
 //! `ALLMEDIA_WINDOW=min` opens the smallest window.
@@ -28,6 +30,9 @@ use gpui::{
 
 #[path = "../src/assets.rs"]
 mod assets;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/browsers/mod.rs"]
+mod browsers;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/cookies/mod.rs"]
 mod cookies;
@@ -55,7 +60,7 @@ mod theme;
 mod ui;
 
 use cookies::Cookies;
-use samples::{STATES, Sample, found, made_up, not_ffmpeg};
+use samples::{STATES, Sample, found, made_up, not_ffmpeg, some_browsers};
 use settings::{
     Facts, Options, Row, SettingsEvent, SettingsView, system_picker, view::Update, window_options,
 };
@@ -74,7 +79,7 @@ const SECTIONS: [(&str, Row); 8] = [
     ("downloads", Row::SaveTo),
     ("speed", Row::LimitDownload),
     ("media", Row::AskQuality),
-    ("browser", Row::Cookies),
+    ("browser", Row::Extension),
     ("schedule", Row::Scheduled),
     ("categories", Row::Categories),
     ("about", Row::Version),
@@ -317,6 +322,7 @@ fn main() {
                     font,
                     downloads: paths::Paths::detect().downloads,
                     hidden: sample.hidden,
+                    browsers: Some(some_browsers()),
                     cookies: saved_cookies(sample.sites, cx),
                     pick_path: system_picker(),
                 };

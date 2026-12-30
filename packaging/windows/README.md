@@ -11,10 +11,11 @@ The sources of an `.msi` and the script that makes it.
 |---|---|
 | `package.ps1` | Builds the programs and makes the `.msi` |
 | `allmedia.wxs` | What the installer does |
+| `extension.wxs` | The folder of the browser extension in it |
 | `opens/` | Links and files Windows may offer the app for, each a part of its own, none in use yet |
 | `capabilities.wxs` | The app in "Default apps". It goes in with the first part of `opens/` |
 | `resource.rs` | Puts the icon and the version into the two programs, for their `build.rs` |
-| `sources.py` | Fills in the version, name, id and address of the app, and adds the parts that are on |
+| `sources.py` | Fills in the version, name, id and address of the app and the files of the extension, and adds the parts that are on |
 | `icon/` | `AllMedia.ico`, the PNGs in it, and `make.py`, which draws them |
 | `test.py` | What can be checked without Windows: `python3 packaging/windows/test.py` |
 
@@ -24,6 +25,7 @@ The sources of an `.msi` and the script that makes it.
 %LOCALAPPDATA%\Programs\All Media Downloader\
     allmedia.exe                the app
     allmedia-native-host.exe    started by the browser, finds the app beside it
+    browser-extension\          what "Set up…" in the settings shows to the user
     Licences.txt
 Start menu: All Media Downloader
 ```
@@ -146,13 +148,17 @@ administrator.
    - Windows does not ask for an administrator. A copy that came over the
      internet brings a warning of an unknown publisher, as long as it is not
      signed;
-   - the two programs and `Licences.txt` are in the folder above;
+   - the two programs, `Licences.txt` and `browser-extension` with its folders
+     `chromium` and `firefox` are in the folder above;
    - *Settings > Apps > Installed apps* has it once, with its icon and version.
 6. **Start it** from the Start menu. To look at:
    - there is no black window beside the app;
    - it downloads a file, and still has it in the list after a restart;
    - the icon of the window and in the taskbar (see
-     [what the programs need](#what-the-programs-need)).
+     [what the programs need](#what-the-programs-need));
+   - *Settings > Browser* has a line for each browser of this computer that it
+     knows, and "Set up…" for Edge gets to "Connected" with the extension from
+     that folder.
 7. **Notifications.** The first line has to show the app with the id
    `io.github.1mrnewton.allmediadownloader`. The others show a notification
    under the name and icon of the app, in Windows PowerShell and not in
@@ -236,6 +242,9 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
   component are still the first ones;
 - the installer takes the files that `package.ps1` makes and no others, and the
   programs among them are those of the packages that it builds;
+- every file of the browser extension is in it, in the folder that the browser
+  looks for it in. A new folder of the extension stops `sources.py` until it has
+  a component in `extension.wxs`;
 - uninstalling calls the native host once for each browser it knows, while it is
   still there, and a new version does not call it;
 - the version is that of the workspace, in three numbers. The id of the

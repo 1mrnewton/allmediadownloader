@@ -139,8 +139,8 @@ Without a `kind`, as from the first builds of this extension, the app takes a
 link with a page and no page title for a `download` and every other one for
 `caught`.
 
-`from` is the browser (`chrome`, `edge`, `firefox`, or `other` for any other,
-such as Brave or Opera) and the version in this extension's manifest. The app
+`from` is the browser (`chrome`, `edge`, `chromium`, `firefox`, or `other` for
+any other, such as Brave or Opera) and the version in this extension's manifest. The app
 keeps when it last heard from each. So that it does, the extension sends a
 ping when the browser starts, when it was installed or updated, when it was
 switched on again (Chrome says so since version 155), and when the popup opens,
@@ -184,6 +184,18 @@ First the app and its native host, from the repository's folder:
 ```text
 cargo build -p allmedia-desktop -p allmedia-native-host
 ```
+
+The app says how to do the rest: Settings, Browser, "Set up…" beside the
+browser. It shows this folder and puts the host's manifest in place. For
+Firefox do step 1 below first, because this folder is not the add-on for it.
+The line says "Connected" once the browser was heard, for which the popup has
+to be opened once.
+
+With `ALLMEDIA_BROWSER_ROOT` set to a folder, the app looks for browsers in
+there and writes manifests below it, and leaves the real ones alone. That is
+for trying the settings, and no browser reads what they write.
+
+The same without the app's help:
 
 ### Chrome and Edge
 
@@ -458,7 +470,8 @@ Read on 2026-12-25.
   The manifest does not name it yet.
 - The names of the browsers, read on 2026-12-30: Microsoft on
   [detecting Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance),
-  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands)
+  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands),
+  the [made-up brand](https://wicg.github.io/ua-client-hints/#create-arbitrary-brand-section)
   and [user agents](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent).
   When an extension hears that the browser starts:
   [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup)

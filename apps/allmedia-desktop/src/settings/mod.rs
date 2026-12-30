@@ -11,10 +11,11 @@
 mod category_table;
 mod cookie_table;
 mod dialog;
+mod extension;
 pub(crate) mod ffmpeg;
 mod licences;
 pub(crate) mod overlay;
-mod parts;
+pub(crate) mod parts;
 mod pick;
 mod reveal;
 mod rows;

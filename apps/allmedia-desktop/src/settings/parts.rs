@@ -21,7 +21,7 @@ pub(super) fn divider(t: &Theme) -> Div {
 }
 
 /// A sentence under a control, 4 px below it.
-pub(super) fn note(text: impl IntoElement, ink: Hsla) -> Div {
+pub(crate) fn note(text: impl IntoElement, ink: Hsla) -> Div {
     div().mt(px(SP_4)).text(TEXT_SM).text_color(ink).child(text)
 }
 
@@ -33,7 +33,7 @@ pub(super) fn note(text: impl IntoElement, ink: Hsla) -> Div {
 /// only held. So the press that opened a dialog would go on and answer it.
 /// The window tells of its keys here, and whoever has a field asks.
 #[derive(Clone, Default)]
-pub(super) struct ReturnHeld(Rc<Cell<bool>>);
+pub(crate) struct ReturnHeld(Rc<Cell<bool>>);
 
 impl ReturnHeld {
     /// A key went down, and no field took it: another one than Return ends
@@ -55,7 +55,7 @@ impl ReturnHeld {
         self.0.set(false);
     }
 
-    pub(super) fn is_on(&self) -> bool {
+    pub(crate) fn is_on(&self) -> bool {
         self.0.get()
     }
 }

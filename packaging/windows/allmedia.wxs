@@ -32,7 +32,21 @@
          hear of that, would look in the wrong place. -->
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
-        <Directory Id="AppFolder" Name="$(Name)" />
+        <Directory Id="AppFolder" Name="$(Name)">
+          <!-- What lies in them is in extension.wxs. -->
+          <Directory Id="ExtensionFolder" Name="browser-extension">
+            <Directory Id="ChromiumFolder" Name="chromium">
+              <Directory Id="ChromiumContentFolder" Name="content" />
+              <Directory Id="ChromiumIconsFolder" Name="icons" />
+              <Directory Id="ChromiumLibFolder" Name="lib" />
+            </Directory>
+            <Directory Id="FirefoxFolder" Name="firefox">
+              <Directory Id="FirefoxContentFolder" Name="content" />
+              <Directory Id="FirefoxIconsFolder" Name="icons" />
+              <Directory Id="FirefoxLibFolder" Name="lib" />
+            </Directory>
+          </Directory>
+        </Directory>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -41,6 +55,7 @@
       <ComponentRef Id="App" />
       <ComponentRef Id="NativeHost" />
       <ComponentRef Id="Licences" />
+      <ComponentGroupRef Id="Extension" />
       $(Opens)
     </Feature>
 

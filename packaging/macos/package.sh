@@ -205,6 +205,8 @@ for program in $programs; do
         "$new/$program.dSYM/Contents/Resources/DWARF/$symbols"
 done
 cp -X packaging/macos/icon/AllMedia.icns "$app/Contents/Resources/AllMedia.icns"
+# "Set up..." in the settings shows it to the user, who shows it to a browser.
+python3 packaging/extension.py "$app/Contents/Resources/browser-extension"
 
 plist=$app/Contents/Info.plist
 cp -X packaging/macos/Info.plist "$plist"

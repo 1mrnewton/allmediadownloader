@@ -48,6 +48,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::{
+    browsers::Browsers,
     cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
@@ -246,6 +247,11 @@ fn open_main(
         report,
     } = started;
     let (reception, tasks) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
+    let browsers = match &reception {
+        Some(reception) => reception.browsers(),
+        // Nobody can speak to this app, but it knows who did before.
+        None => Browsers::of(&paths.data),
+    };
     let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
     save_on_every_way_out(&last_save, cx);
     let now = quit::wait_for(core.settings(), SETTINGS_WAIT).and_then(Result::ok);
@@ -301,6 +307,7 @@ fn open_main(
     };
     let setup = settings_window::Setup {
         core: core.clone(),
+        browsers: browsers::Setup::here(browsers),
         cookies,
         font,
         data: paths.data.clone(),

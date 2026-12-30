@@ -70,6 +70,10 @@ libc = ">=0.2.186, <0.2.190"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSPasteboard", "NSResponder"] }
 
+# Where a browser is on Windows, the registry says. gpui brings it as well.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.5"
+
 # Puts the icon and the version into the program for Windows: build.rs. gpui
 # brings it as well.
 [target.'cfg(windows)'.build-dependencies]

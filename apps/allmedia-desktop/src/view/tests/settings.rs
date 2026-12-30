@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use super::super::needs::tests::only;
 use super::{super::*, choosing::Site, *};
 use crate::{
+    browsers::{self, Browser, Browsers, Machine},
     clipboard::tests::watch_the_one_of_tests,
     cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
@@ -61,8 +62,17 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
         let picks = picks.clone();
         move |_, _, _| Task::ready(picks.take())
     });
+    let data = screen.folders.0.data.clone();
+    let machine = Machine::under(data.join("computer"));
+    let programs = data.join("programs");
     let setup = Setup {
         core: screen.core(),
+        browsers: browsers::Setup {
+            host: browsers::Host::beside(&programs, machine.root()),
+            machine,
+            folders: browsers::Folders::of(&programs),
+            ..browsers::Setup::here(Browsers::of(&data))
+        },
         cookies: screen.read(|view| view.logins.saved.clone()),
         font: ".SystemUIFont",
         data: screen.folders.0.data.clone(),
@@ -98,6 +108,12 @@ impl Screen<'_> {
 }
 
 impl Desk<'_> {
+    /// Edge is on this computer, for the settings that open from here on.
+    fn has_edge(&self) {
+        let computer = self.screen.folders.0.data.join("computer");
+        Machine::under(computer).add(Browser::Edge);
+    }
+
     /// Lets it read the picked file, until the settings ask about it.
     fn until_asked(&mut self) {
         let end = Instant::now() + PATIENCE;
@@ -268,7 +284,7 @@ impl Pane {
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
-            Row::Cookies => "nav Browser",
+            Row::Extension | Row::Cookies => "nav Browser",
             Row::Scheduled | Row::Times => "nav Schedule",
             Row::Categories => "nav Categories",
             _ => "nav About",
@@ -405,7 +421,10 @@ const DESIGN: [Section; 9] = [
     ),
     (
         "Browser",
-        &[("Extension", None), ("Cookies", Some(Row::Cookies))],
+        &[
+            ("Extension", Some(Row::Extension)),
+            ("Cookies", Some(Row::Cookies)),
+        ],
     ),
     (
         "Torrents",
@@ -466,6 +485,7 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
     let ground = Ground::new("set-rows");
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
+    desk.has_edge();
     let waits = |row| WAITING.iter().find(|(one, _)| *one == row);
     for row in &all {
         if let Some((_, reason)) = waits(*row) {
@@ -553,6 +573,28 @@ impl Desk<'_> {
                     .executor()
                     .advance_clock(Duration::from_secs(60));
                 assert!(before > 0 && reads.get() == before);
+            }
+            Row::Extension => {
+                let lines = |pane: &Pane| {
+                    let lines = |view: &SettingsView, cx: &gpui::App| view.browser_lines(cx);
+                    pane.view.read_with(&pane.cx, lines)
+                };
+                let end = Instant::now() + PATIENCE;
+                while lines(&pane).is_none() {
+                    assert!(Instant::now() < end, "the browsers are not found");
+                    thread::sleep(Duration::from_millis(5));
+                    pane = self.pane().unwrap();
+                }
+                let line = ["Edge", "Not set up", "Set up…"].map(str::to_owned);
+                assert_eq!(lines(&pane).unwrap(), [line]);
+                pane.keys("tab space");
+                let steps = |pane: &Pane| {
+                    let panel = |view: &SettingsView, _: &gpui::App| view.browser_panel();
+                    pane.view.read_with(&pane.cx, panel)
+                };
+                assert!(steps(&pane).is_some());
+                pane.keys("escape");
+                assert!(steps(&pane).is_none());
             }
             Row::SaveTo => {
                 let folder = self.screen.folders.0.data.join("elsewhere");
@@ -702,7 +744,8 @@ impl Desk<'_> {
                 let hosts = [("127.0.0.1", VALID)];
                 let file = cookies_txt(&folder, "cookies.txt", &hosts);
                 self.picks.replace(Some(file));
-                pane.keys("tab enter");
+                // The browser comes first.
+                pane.keys("tab tab enter");
                 self.until_asked();
                 pane.keys("enter");
                 self.until_sites(&["127.0.0.1"]);
@@ -805,6 +848,7 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
     let ground = Ground::new("set-tab");
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
+    desk.has_edge();
     let looks = [Theming::Light, Theming::Dark].into_iter();
     let looks = looks.flat_map(|theme| [SETTINGS_MIN, SETTINGS_DEFAULT].map(|size| (theme, size)));
     for (theme, (width, height)) in looks {
@@ -816,8 +860,8 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
-            // Nothing is saved.
-            (Row::Cookies, 2),
+            // One browser, and no cookies.
+            (Row::Extension, 3),
             // While it is off, its table is.
             (Row::Scheduled, 2),
             // The list, the menu of each row and the button.
