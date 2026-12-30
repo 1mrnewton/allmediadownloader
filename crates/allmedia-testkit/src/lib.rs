@@ -427,7 +427,8 @@ impl Server {
         delays.push((path.to_owned(), delay.as_millis() as u64));
     }
 
-    /// Adds a header to every answer of `path` that has a file in it, such as
+    /// Adds a header to every answer of `path` that has a file in it or
+    /// redirects, such as
     /// a `Content-Type`, or a `Content-Encoding` for a body that is packed.
     pub fn set_header(&self, path: &str, name: &str, value: &str) {
         let mut headers = self.state.headers.lock().unwrap();
@@ -606,9 +607,13 @@ async fn handle(
             .map(|(_, to)| to.clone())
     };
     if let Some(to) = redirect {
-        let resp = format!(
-            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let mut resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n"
         );
+        for (_, name, value) in (state.headers.lock().unwrap().iter()).filter(|h| h.0 == req.path) {
+            resp.push_str(&format!("{name}: {value}\r\n"));
+        }
+        resp.push_str("\r\n");
         return socket.write_all(resp.as_bytes()).await;
     }
     let extra = {

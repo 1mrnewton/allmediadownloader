@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use allmedia_net::{
-    Net, NetError, NetResponse, SendOptions, StatusCode, Url, disposition_names, header,
-    text_of_name,
+    HopCookies, Net, NetError, NetResponse, SendOptions, StatusCode, Url, disposition_names,
+    header, text_of_name,
 };
 use percent_encoding::percent_decode_str;
 use tracing::{debug, warn};
@@ -57,6 +57,9 @@ pub struct ProbeInfo {
     /// known. With [`ProbeInfo::ranges`], a range is known to be one of the
     /// packed bytes.
     pub(crate) encoding: Option<Encoding>,
+    /// What servers set on the way to [`ProbeInfo::url`]. Connections go
+    /// there directly, and the server may want its cookie from each of them.
+    pub(crate) cookies: HopCookies,
 }
 
 impl ProbeInfo {
@@ -77,6 +80,8 @@ pub(crate) struct Target<'a> {
     pub(crate) url: &'a Url,
     /// See [`ProbeInfo::left_origin`].
     pub(crate) left_origin: bool,
+    /// See [`ProbeInfo::cookies`].
+    pub(crate) cookies: &'a HopCookies,
 }
 
 /// Builds a request with the source's headers and no compression, and says
@@ -105,7 +110,10 @@ pub(crate) fn build(
     let mut b = net
         .get(without_login(to.url))
         .header(header::ACCEPT_ENCODING, "identity");
-    let mut options = SendOptions::new().file().each_hop(&req.each_hop);
+    let mut options = SendOptions::new()
+        .file()
+        .each_hop(&req.each_hop)
+        .keep_cookies(to.cookies);
     let mut authorized = false;
     if is_home {
         let is_own = |name: &str| {
@@ -198,9 +206,11 @@ pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, E
 /// bytes as it says. They may be more than one: some servers send the rest of
 /// the file as well.
 async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
+    let cookies = HopCookies::default();
     let to = Target {
         url: &req.url,
         left_origin: false,
+        cookies: &cookies,
     };
     let send = async |range| {
         let (request, options) = build(net, req, to, range);
@@ -216,7 +226,7 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
                 None => has_the_stated_length(&res),
             };
             if is_the_range {
-                return Ok(info);
+                return Ok(ProbeInfo { cookies, ..info });
             }
             debug!("a range doesn't bring its bytes; going on without ranges");
             drop(res);
@@ -232,7 +242,8 @@ async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     EngineError::no_content(res.status())?;
     // Dropping `res` closes the connection, so a server that ignored the range
     // and started sending the whole file costs us nothing more.
-    Ok(info_from_response(&res))
+    let info = info_from_response(&res);
+    Ok(ProbeInfo { cookies, ..info })
 }
 
 /// Whether the body of an answer is a single byte. Reads no more of it than
@@ -315,6 +326,7 @@ pub(crate) fn info_from_response(res: &NetResponse) -> ProbeInfo {
         content_type,
         packed,
         encoding,
+        cookies: HopCookies::default(),
     }
 }
 
@@ -611,6 +623,7 @@ mod tests {
         let to = Target {
             url: &to,
             left_origin,
+            cookies: &HopCookies::default(),
         };
         let (built, _) = build(&net, &req, to, Some("bytes=0-0"));
         let built = built.build().unwrap();
@@ -668,6 +681,7 @@ mod tests {
         let to = Target {
             url: &to,
             left_origin: false,
+            cookies: &HopCookies::default(),
         };
         let built = build(&net, &from, to, None).0.build().unwrap();
         let sent = built

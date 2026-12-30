@@ -9,8 +9,8 @@ use std::{
 };
 
 use allmedia_net::{
-    HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions, StatusCode,
-    Url, header,
+    HopCookies, HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions,
+    StatusCode, Url, header,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -958,6 +958,8 @@ struct Current {
     url: Url,
     /// See [`ProbeInfo::left_origin`].
     left_origin: bool,
+    /// See [`ProbeInfo::cookies`].
+    cookies: HopCookies,
     generation: u64,
     refreshes: u32,
     /// The `If-Range` value of range requests: the strong ETag this run's
@@ -1070,6 +1072,7 @@ async fn run_segmented(
             req,
             url: info.url.clone(),
             left_origin: info.left_origin,
+            cookies: info.cookies.clone(),
             generation: 0,
             refreshes: 0,
             if_range: info
@@ -1637,6 +1640,7 @@ async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError>
     }
     cur.url = fresh.url.clone();
     cur.left_origin = false;
+    cur.cookies = HopCookies::default();
     cur.req = fresh;
     cur.generation += 1;
     cur.refreshes += 1;
@@ -1673,7 +1677,7 @@ async fn fetch_segment(
     // between the grant and here) is given back, and the wait starts again
     // where the download is now. Otherwise the request would take a slot
     // of the new host that isn't counted as this download's.
-    let (req, (url, left_origin), generation, if_range, mut connection, slot) = loop {
+    let (req, (url, left_origin, cookies), generation, if_range, mut connection, slot) = loop {
         // From here to the end of the round the slot is held; a round that
         // doesn't end in a request gives it back.
         let held = match slot.take() {
@@ -1720,7 +1724,7 @@ async fn fetch_segment(
         if let Some(connection) = ctx.shared.traffic.ask(cur.generation, worker) {
             break (
                 cur.req.clone(),
-                (cur.url.clone(), cur.left_origin),
+                (cur.url.clone(), cur.left_origin, cur.cookies.clone()),
                 cur.generation,
                 cur.if_range.clone(),
                 connection,
@@ -1744,6 +1748,7 @@ async fn fetch_segment(
     let to = Target {
         url: &url,
         left_origin,
+        cookies: &cookies,
     };
     let (mut builder, mut options) = probe::build(net, &req, to, Some(&range));
     if ctx.side_by_side {
@@ -2200,6 +2205,7 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
     let to = Target {
         url: &info.url,
         left_origin: info.left_origin,
+        cookies: &info.cookies,
     };
     let (builder, options) = probe::build(net, req, to, None);
     let mut connection = (shared.traffic.ask(0, 0)).expect("it has nobody to wait for");
@@ -2516,6 +2522,7 @@ mod tests {
             left_origin: false,
             packed: None,
             encoding: None,
+            cookies: HopCookies::default(),
             total: Some(1000),
             ranges: true,
             etag: Some("\"new\"".into()),

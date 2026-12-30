@@ -5,7 +5,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Bytes;
@@ -119,6 +119,9 @@ impl Net {
     /// names with [`SendOptions::for_origin`] in [`Net::send_with`]. All
     /// other headers go along. Within the same origin nothing is left behind,
     /// and no `Referer` is added in either case.
+    ///
+    /// A cookie that a redirect sets goes along to the next link if that is on
+    /// the same origin. See [`SendOptions::keep_cookies`] for more than that.
     ///
     /// [`is_credential`]: crate::is_credential
     pub async fn send(&self, request: Request) -> Result<NetResponse, NetError> {
@@ -271,6 +274,7 @@ impl Net {
         followed: &mut usize,
     ) -> Result<Followed, NetError> {
         let mut left_origin = false;
+        let cookies = options.cookies.clone().unwrap_or_default();
         loop {
             let mut link = request.url().clone();
             if options.https_only && link.scheme() != "https" {
@@ -283,6 +287,7 @@ impl Net {
             remove_login(request.url_mut());
             // After the copy for the next link was made, so they stay here.
             options.each_hop.add_to(&mut request);
+            cookies.add_to(&mut request, SystemTime::now());
             let response = self.exchange(request, options.kind, *followed).await?;
             if let Some(err) = self.proxy_login_error(&response) {
                 return Err(err);
@@ -297,6 +302,7 @@ impl Net {
             let Some(to) = to else {
                 return Ok(reply);
             };
+            cookies.learn(&reply.link, reply.response.headers(), SystemTime::now());
             if !matches!(to.scheme(), "http" | "https") {
                 return Err(NetError::BadRedirect { to });
             }

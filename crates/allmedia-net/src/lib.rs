@@ -13,6 +13,8 @@
 //!   of its own.
 //! - [`HopHeaders`] is asked for headers at each link a request goes to, also
 //!   after a redirect: for what depends on the site, such as cookies.
+//! - [`HopCookies`] holds the cookies that servers set on a redirect, for as
+//!   long as one piece of work takes.
 //! - [`NetError`] says what went wrong in words for the user, tells a proxy's
 //!   failure from the site's, and never prints the secret parts of a link.
 //! - [`Net::send_once`] is for links from a source that must not decide where
@@ -30,6 +32,7 @@ mod address;
 mod charset;
 mod client;
 mod config;
+mod cookies;
 mod date;
 mod disposition;
 mod error;
@@ -46,6 +49,7 @@ mod versions;
 pub use charset::{decode_text, names_encoding};
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};
+pub use cookies::HopCookies;
 pub use disposition::{disposition_names, is_attachment, text_of_name};
 pub use error::NetError;
 pub use hop::HopHeaders;

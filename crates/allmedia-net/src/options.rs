@@ -1,6 +1,6 @@
 use reqwest::header::{HeaderName, REFERER};
 
-use crate::HopHeaders;
+use crate::{HopCookies, HopHeaders};
 
 /// What a request asks of [`Net`](crate::Net) beyond its method, link, headers
 /// and body. The default asks for nothing.
@@ -19,6 +19,7 @@ pub struct SendOptions {
     pub(crate) kind: Kind,
     pub(crate) each_hop: HopHeaders,
     pub(crate) once: bool,
+    pub(crate) cookies: Option<HopCookies>,
 }
 
 /// What the reply is, which decides about the connection it comes over.
@@ -62,6 +63,18 @@ impl SendOptions {
     /// request has from the start.
     pub fn each_hop(mut self, headers: &HopHeaders) -> Self {
         self.each_hop = headers.clone();
+        self
+    }
+
+    /// Keeps the cookies that are set on the way in `cookies`, and sends those
+    /// that are there already, each only to the origin that has set it.
+    ///
+    /// Without this they last for the one request: a redirect that sets one
+    /// gets it back at the next link and nobody sees it afterwards. This is
+    /// for work of several requests, of which a later one goes straight to
+    /// the link where the first one ended.
+    pub fn keep_cookies(mut self, cookies: &HopCookies) -> Self {
+        self.cookies = Some(cookies.clone());
         self
     }
 
