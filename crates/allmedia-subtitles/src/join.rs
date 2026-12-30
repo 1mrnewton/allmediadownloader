@@ -7,7 +7,7 @@ use crate::Subtitles;
 use crate::error::{At, Error, Place};
 use crate::model::{Cue, Text, Track};
 use crate::mp4::{self, Format, Mp4Track};
-use crate::sink::{Found, Limits, Sink, Tally};
+use crate::sink::{Found, LATEST, Limits, Sink, Tally};
 use crate::ttml::{self, Within};
 use crate::webvtt::{self, TimestampMap};
 
@@ -38,8 +38,9 @@ pub enum Clock {
     Stream {
         /// What that clock says at the first picture, in milliseconds.
         /// `presentationTimeOffset` in a DASH manifest, turned into
-        /// milliseconds.
-        first_picture: u64,
+        /// milliseconds. Below 0 in a later period whose clock starts again:
+        /// see [`Joiner::set_clock`].
+        first_picture: i64,
     },
     /// The times start again at 0 in every piece.
     Piece,
@@ -51,7 +52,7 @@ pub enum Clock {
     /// [`Joiner::set_clock`] are decided about on their own.
     StreamOrPiece {
         /// As in [`Clock::Stream`].
-        first_picture: u64,
+        first_picture: i64,
     },
 }
 
@@ -157,7 +158,9 @@ impl Joiner {
     /// Behind an `EXT-X-DISCONTINUITY`, or in another DASH period, the clock
     /// is another one. What it would have said at the first picture of the
     /// whole stream is what it says at the first picture behind the change,
-    /// less the time that has passed until there.
+    /// less the time that has passed until there. So a period that begins
+    /// after 100 seconds and counts from 0 has a first picture at -100 000
+    /// milliseconds. The clock of MPEG-2 has nothing below 0: add 2^33 ticks.
     ///
     /// Only for a clock that is another one. With [`Clock::StreamOrPiece`] the
     /// pieces from here on are looked at without those before.
@@ -489,9 +492,7 @@ fn piece_end(begins: &[i64], piece: i64) -> i64 {
 /// A time of the caller's as the others are. One that is too late for any
 /// cue is held at a time that adds up with all others.
 fn whole(time: u64) -> i64 {
-    i64::try_from(time)
-        .unwrap_or(i64::MAX)
-        .min(crate::sink::LATEST)
+    i64::try_from(time).unwrap_or(i64::MAX).min(LATEST)
 }
 
 fn in_one_round(ticks: u64) -> i64 {
@@ -507,10 +508,11 @@ fn own_times(cue: &Found, sample: Option<(i64, i64)>) -> (i64, i64) {
 }
 
 /// The times go on from piece to piece.
-fn stream(cue: &Found, source: Source, first_picture: u64) -> (i64, i64) {
+fn stream(cue: &Found, source: Source, first_picture: i64) -> (i64, i64) {
     let sample = source.sample.map(|(start, end, _)| (start, end));
     let (start, end) = own_times(cue, sample);
-    let first = whole(first_picture);
+    // Held at a time that adds up with all others, as in `whole`.
+    let first = first_picture.clamp(-LATEST, LATEST);
     (start - first, end - first)
 }
 

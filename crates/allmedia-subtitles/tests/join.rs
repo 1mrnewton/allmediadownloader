@@ -247,6 +247,7 @@ fn hls_pieces_without_a_map() {
 /// All the clocks that a DASH track can have, with the caller who knows which
 /// it is and the one who does not.
 fn dash_clocks(first_picture: u64) -> [(Clock, bool); 4] {
+    let first_picture = i64::try_from(first_picture).unwrap();
     [
         (Clock::Stream { first_picture }, false),
         (Clock::Piece, true),
@@ -691,6 +692,65 @@ fn each_clock_is_found_out_on_its_own() {
             assert_eq!(show(&subtitles.track), wanted, "{kinds:?}, {lengths:?}");
             assert_eq!(subtitles.left_out, 0);
         }
+    }
+}
+
+/// A period that begins after ten seconds, and whose clock says 3 there.
+#[test]
+fn a_period_that_counts_from_its_own_start() {
+    let offset = 3000 - 10_000;
+    for (clock, base) in [
+        (
+            Clock::Stream {
+                first_picture: offset,
+            },
+            3000,
+        ),
+        (
+            Clock::StreamOrPiece {
+                first_picture: offset,
+            },
+            3000,
+        ),
+        (
+            Clock::StreamOrPiece {
+                first_picture: offset,
+            },
+            0,
+        ),
+    ] {
+        let mut joiner = Joiner::new(Clock::Stream { first_picture: 0 });
+        let push = |joiner: &mut Joiner, begin: u64, from: u64| {
+            let (start, end) = (time(begin + 1000), time(begin + 2000));
+            let piece = format!("WEBVTT\n\n{start} --> {end}\nat {from}\n");
+            joiner.push_webvtt(&piece, from).unwrap();
+        };
+        push(&mut joiner, 0, 0);
+        joiner.set_clock(clock);
+        push(&mut joiner, base, 10_000);
+        // Times that go on, or that start again.
+        push(
+            &mut joiner,
+            if base > 0 { base + 10_000 } else { 0 },
+            20_000,
+        );
+        assert_eq!(
+            show(&joiner.finish().track),
+            [
+                "1000-2000 at 0",
+                "11000-12000 at 10000",
+                "21000-22000 at 20000"
+            ],
+            "{clock:?}, {base}"
+        );
+    }
+    // As far off as a number can be, and nothing overflows.
+    for first_picture in [i64::MIN, i64::MAX] {
+        let mut joiner = Joiner::new(Clock::StreamOrPiece { first_picture });
+        joiner
+            .push_webvtt("WEBVTT\n\n00:01.000 --> 00:02.000\na\n", u64::MAX)
+            .unwrap();
+        joiner.finish();
     }
 }
 
