@@ -23,6 +23,7 @@ use allmedia_media_cutlass::CutlassBackend;
 
 use support::{
     INIT, Movie, SEGMENTS, Track, aac, fixture, h264, place, read, read_pieces,
+    sound::{Mp3, unframed},
     ts::{self, Pieces},
 };
 
@@ -293,6 +294,26 @@ fn cases() -> Vec<Case> {
                 out: Output::new(dir.join("out.mp3"), Container::Mp3),
                 convert: Some(AudioTarget::new(AudioCodec::Mp3).at_kbps(192)),
             })
+        })
+        .check(|output| match Mp3::read(&output.path) {
+            mp3 if (mp3.rate, mp3.channels, mp3.samples()) == (44_100, 1, 44_100) => Ok(()),
+            _ => Err("it is not one second as the input is".into()),
+        }),
+        Case::new("extract AAC audio from MP4 into raw AAC", move |dir| {
+            Ok(MediaOp::ExtractAudio {
+                input: Input::new(place("av.mp4", dir)?, vec![h264(mp4), aac(mp4)]),
+                out: Output::new(dir.join("out.aac"), Container::Aac),
+                convert: None,
+            })
+        })
+        .check(|output| {
+            let bytes = fs::read(&output.path).map_err(|error| error.to_string())?;
+            let frames = unframed(&bytes).into_iter().map(|(_, frame)| frame);
+            let origin = read(&fixture("av.mp4"))?;
+            let wanted = origin.audio().samples.iter().map(|s| s.payload.clone());
+            let same = frames.eq(wanted);
+            same.then_some(())
+                .ok_or_else(|| "the frames are others".into())
         }),
     ]
 }
@@ -306,13 +327,7 @@ fn the_backend_passes_the_conformance_harness() {
     println!("{report}");
     assert!(report.all_passed(), "\n{report}");
 
-    let refused = [
-        ("merge VP9 + Opus into WebM", "Can't write WebM yet"),
-        (
-            "extract audio and convert it to MP3",
-            "Can't convert audio to MP3 yet",
-        ),
-    ];
+    let refused = [("merge VP9 + Opus into WebM", "Can't write WebM yet")];
     for case in &cases {
         let outcome = report
             .outcome(case.name(), "cutlass")
@@ -331,7 +346,7 @@ fn the_backend_passes_the_conformance_harness() {
     }
     assert_eq!(
         cases.len() - refused.len(),
-        15,
-        "fifteen cases are run for real"
+        17,
+        "seventeen cases are run for real"
     );
 }

@@ -68,6 +68,17 @@ fn it_says_yes_to_what_it_does() {
         OpSpec::new(OpKind::Remux, vec![aac(m4a)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![h264(mp4), aac(mp4)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![aac(m4a)], m4a),
+        OpSpec::new(
+            OpKind::ExtractAudio,
+            vec![h264(mp4), aac(mp4)],
+            Container::Aac,
+        ),
+        OpSpec::new(
+            OpKind::ExtractAudio,
+            vec![h264(mp4), aac(mp4)],
+            Container::Mp3,
+        )
+        .converting_to(AudioTarget::new(AudioCodec::Mp3).at_kbps(192)),
     ];
     for spec in yes {
         assert_eq!(
@@ -93,13 +104,13 @@ fn it_gives_a_readable_reason_for_what_it_does_not_do() {
     );
     assert_eq!(reason(&vp9_opus), "Can't write WebM yet");
 
-    let to_mp3 = OpSpec::new(
+    let to_opus = OpSpec::new(
         OpKind::ExtractAudio,
         vec![h264(mp4), aac(mp4)],
-        Container::Mp3,
+        Container::Ogg,
     )
-    .converting_to(AudioTarget::new(AudioCodec::Mp3).at_kbps(192));
-    assert_eq!(reason(&to_mp3), "Can't convert audio to MP3 yet");
+    .converting_to(AudioTarget::new(AudioCodec::Opus).at_kbps(128));
+    assert_eq!(reason(&to_opus), "Can't convert audio to Opus yet");
 
     let ts_merge = OpSpec::new(OpKind::Merge, vec![h264(ts), aac(ts)], mp4);
     assert_eq!(reason(&ts_merge), "Can't merge MPEG-TS files yet");

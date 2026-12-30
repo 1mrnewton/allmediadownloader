@@ -12,6 +12,7 @@ use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
 use cutlass_isobmff::{Packet, StreamParams};
 
 use crate::{
+    audio::raw,
     entry::Look,
     files::{Pieces, Watch},
     heads::Head,
@@ -145,6 +146,8 @@ pub(crate) fn open<'a>(
             _ => input.take,
         };
         ts::open(pieces, input, take, known, watch.control)?
+    } else if raw::is_one(input) {
+        raw::open(pieces, input, watch.control)?
     } else {
         mp4::open(pieces, input, known, watch.control)?
     };
