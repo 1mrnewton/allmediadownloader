@@ -544,6 +544,87 @@ async fn another_stream_by_hand_is_refused() {
     b.core.shutdown().await.unwrap();
 }
 
+/// Serves the DASH stream of the fixtures in `folder`, with each piece as
+/// `change` makes it. Returns the names and sizes.
+fn serve_film(
+    server: &Server,
+    folder: &str,
+    change: impl Fn(Vec<u8>) -> Vec<u8>,
+) -> BTreeMap<String, u64> {
+    let mut sizes = BTreeMap::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dash");
+    for entry in std::fs::read_dir(fixtures).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let body = std::fs::read(entry.path()).unwrap();
+        let size = body.len() as u64;
+        server.add_body(&format!("{folder}{name}"), change(body), "");
+        sizes.insert(name, size);
+    }
+    sizes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tracks_of_another_manifest_are_known_by_their_bytes_too() {
+    let b = Bench::new("other-films").await;
+    let same = |piece| piece;
+    // What the job has to be in the end.
+    serve_film(&b.server, "/copy/", same);
+    let copy = b.core.add(AddRequest::new(b.link("/copy/film.mpd")));
+    let copy = wait_for(
+        &b.core,
+        copy.await.unwrap(),
+        "a copy",
+        is(JobState::Completed),
+    )
+    .await;
+    let film = samples(&std::fs::read(copy.dest.unwrap()).unwrap());
+    let has_film = async |id| {
+        let done = wait_for(&b.core, id, "completion", is(JobState::Completed)).await;
+        samples(&std::fs::read(done.dest.unwrap()).unwrap()) == film
+    };
+
+    let sizes = serve_film(&b.server, "/1/", same);
+    let gate = b.server.hold("/1/0-4.m4s", 0);
+    let id = b
+        .core
+        .add(caught(&b.link("/1/film.mpd"), WATCH))
+        .await
+        .unwrap();
+    gate.holds(1).await;
+    // All of the sound, and all but the end of the picture.
+    let is_there = |name: &str| {
+        let is_best = !name.starts_with("1-") && name != "init-1.m4s";
+        is_best && name.ends_with(".m4s") && name != "0-4.m4s"
+    };
+    let there = sizes.iter().filter(|(name, _)| is_there(name));
+    let there = there.map(|(_, size)| size).sum::<u64>();
+    wait_for(&b.core, id, "all but one", |j| j.downloaded == there).await;
+    for name in sizes.keys() {
+        b.server.expire(&format!("/1/{name}"));
+    }
+    gate.open();
+    expect_failure(&b.core, id, FailureKind::LinkExpired).await;
+    b.core.wait_for_fresh_link(id).await.unwrap();
+    let before = job(&b.core, id).await;
+
+    serve_film(&b.server, "/2/", of_another);
+    let by_hand = b.core.use_link(id, &b.link("/2/film.mpd")).await;
+    let is_another = matches!(by_hand, Err(CoreError::AnotherFile { .. }));
+    assert!(is_another, "{by_hand:?}");
+    b.still_waits(&before, "by hand").await;
+    let added = b.add("/2/film.mpd", WATCH).await;
+    assert!(!added.goes_on);
+    assert!(!has_film(added.id).await);
+    b.still_waits(&before, "from the browser").await;
+
+    serve_film(&b.server, "/3/", same);
+    let added = b.add("/3/film.mpd", WATCH).await;
+    assert_eq!((added.id, added.goes_on), (id, true));
+    assert!(has_film(id).await);
+    b.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_never_worked_is_replaced_by_one_of_the_same_name() {
     let b = Bench::new("never").await;
