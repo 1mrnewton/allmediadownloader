@@ -21,6 +21,16 @@
 //!   nothing and nobody is told, so nothing is read then. Whether the system
 //!   asks without that switch was not tried: it would have meant to read the
 //!   clipboard of whoever sits there.
+//! - Nobody has to choose "ask" for that. "The default behavior for the General
+//!   pasteboard is to ask upon programmatic access", says Apple of an app that
+//!   has not come to the system's notice yet ([`default`]). With the first
+//!   question the app becomes one that is set to ask, and is listed in the
+//!   System Settings from then on.
+//! - Where the system asks, it can do so after any copy, and not only after
+//!   that of a link: a text has to be read before it is known to be none. Only
+//!   what has no text or is marked as a secret is told apart before. This is
+//!   what a user of this setting meets when a macOS asks by itself, or when
+//!   the preview is switched on for the app.
 //! - `detectPatterns` tells whether there is a link without reading it and
 //!   without such a question. It is of no use here: it knows no magnet links,
 //!   can't tell a page from a file, and its answer can't be read without
@@ -33,6 +43,7 @@
 //! [`changeCount`]: https://developer.apple.com/documentation/appkit/nspasteboard/changecount
 //! [AppKit updates]: https://developer.apple.com/documentation/updates/appkit
 //! [`NSPasteboard.AccessBehavior`]: https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum
+//! [`default`]: https://developer.apple.com/documentation/appkit/nspasteboard/accessbehavior-swift.enum/default
 //!
 //! # The other systems
 //!
