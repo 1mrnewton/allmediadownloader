@@ -6,19 +6,14 @@
 //! comes before its media, so nothing can be added to it once the media is
 //! written, and what it has is written before the first block.
 //!
-//! So Cutlass is given more to write than there is to say: settings with
-//! nothing behind them ([`settings`]) or colours that take the most room
-//! ([`colour`]). When the file is whole, [`rewrite`] puts the true description
-//! in the place of that one, and free space behind it. Nothing after it moves,
-//! so the index stays right.
+//! So Cutlass is given settings to write that are longer than all there is to
+//! say of the track together ([`told`]). When the file is whole, [`rewrite`]
+//! puts the true description in the place of that one, and free space behind it.
+//! Nothing after it moves, so the index stays right.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use cutlass_codec::{
-    StreamColor, StreamParams,
-    access::{ColorRange, ContentLight, MasteringDisplay},
-};
-use cutlass_container::Language;
+use cutlass_codec::{CodecId, StreamCodec, StreamParams};
 use cutlass_matroska::{
     ebml::{Children, put_bytes, put_id, put_size_width, put_void, size_width},
     ids,
@@ -26,62 +21,60 @@ use cutlass_matroska::{
 
 use super::{disk::size, outline::Outline};
 
-/// Bytes put behind the settings of a codec. What Cutlass does not write of a
-/// track is rarely more than fifty.
-const ROOM: usize = 512;
+/// Bytes that are left over, for settings that turn out longer when all
+/// pictures have been read. Sets of parameters rarely have more than a hundred.
+const SPARE: usize = 512;
 
-/// A track as Cutlass is told about it: with room behind its settings.
-pub(super) fn settings(params: &StreamParams) -> StreamParams {
-    let mut longer = params.extradata().to_vec();
-    longer.resize(longer.len() + ROOM, 0);
-    let codec = params.codec().clone();
+/// The most a name and a size of an element take.
+const HEADER: usize = 12;
+
+/// The most that is written about the tracks of a file. A reader looks at all
+/// of it before the first picture.
+pub(super) const MOST: usize = 4 << 20;
+
+/// What is said of a track: whole elements, each with its contents.
+pub(super) type Elements = Vec<(u32, Vec<u8>)>;
+
+/// A track as Cutlass is told about it: with settings that are longer than all
+/// of `elements`.
+///
+/// Cutlass writes no settings for VP8 and VP9 and looks into those of AAC, so
+/// nothing could be put behind them. It takes those of Vorbis as they are, and
+/// asks nothing of a Vorbis packet. So such a track is called Vorbis while the
+/// file is written, and its true name goes into `elements`.
+pub(super) fn told(params: &StreamParams, elements: &mut Elements) -> StreamParams {
+    let name = match params.codec() {
+        StreamCodec::Known(CodecId::Vp8) => Some(("V_VP8", 1)),
+        StreamCodec::Known(CodecId::Vp9) => Some(("V_VP9", 1)),
+        StreamCodec::Known(CodecId::Aac) => Some(("A_AAC", 2)),
+        _ => None,
+    };
+    let codec = match name {
+        Some((name, kind)) => {
+            elements.push((ids::CODEC_ID, name.into()));
+            elements.push((ids::TRACK_TYPE, vec![kind]));
+            StreamCodec::Known(CodecId::Vorbis)
+        }
+        None => params.codec().clone(),
+    };
+    let sizes = elements.iter().map(|(_, contents)| contents.len() + HEADER);
+    let mut settings = params.extradata().to_vec();
+    settings.resize(settings.len().max(sizes.sum()) + SPARE, 0);
     match (params.size(), params.sample_rate(), params.channels()) {
-        (Some(size), ..) => StreamParams::video(codec, size, longer).with_color(params.color()),
+        (Some(size), ..) => StreamParams::video(codec, size, settings),
         (None, Some(rate), Some(channels)) => {
-            StreamParams::try_audio(codec, rate, channels, longer)
+            StreamParams::try_audio(codec, rate, channels, settings)
                 .unwrap_or_else(|_| params.clone())
         }
         _ => params.clone(),
     }
 }
 
-/// Colours with everything in them that Cutlass writes, for a track that has
-/// no settings: some 140 bytes.
-pub(super) fn colour() -> StreamColor {
-    StreamColor {
-        primaries: Some(1),
-        transfer: Some(1),
-        matrix: Some(1),
-        range: ColorRange::Limited,
-        content_light: Some(ContentLight {
-            max_cll: u16::MAX,
-            max_fall: u16::MAX,
-        }),
-        mastering_display: Some(MasteringDisplay {
-            primaries: [[1; 2]; 3],
-            white_point: [1; 2],
-            max_luminance: u32::MAX,
-            min_luminance: 1,
-        }),
-    }
-}
-
-/// A language that takes the most room, for sound whose settings Cutlass
-/// checks, so that nothing can be put behind them.
-pub(super) fn language() -> Option<Language> {
-    Language::new("x".repeat(Language::MAX_LEN)).ok()
-}
-
-/// A delay, in samples, that takes the most room.
-pub(super) fn delay(rate: u32) -> u64 {
-    u64::from(rate) << 32
-}
-
 /// What the output is to say of a track.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Entry {
-    /// Whole elements. They take the place of Cutlass's own.
-    pub(super) elements: Vec<(u32, Vec<u8>)>,
+    /// They take the place of Cutlass's own.
+    pub(super) elements: Elements,
     /// Whether Cutlass was told a length for its blocks that nobody knows.
     pub(super) is_length_made_up: bool,
 }
@@ -158,14 +151,9 @@ impl Entry {
         for part in Children::new(theirs).flatten() {
             let stays = match part.id {
                 ids::DEFAULT_DURATION => !self.is_length_made_up,
-                ids::CODEC_PRIVATE | ids::VIDEO | ids::AUDIO => {
-                    !self.elements.iter().any(|(id, _)| *id == part.id)
-                }
                 // Whatever is true of these is in the elements.
-                ids::LANGUAGE | ids::LANGUAGE_BCP47 | ids::CODEC_DELAY | ids::SEEK_PRE_ROLL => {
-                    false
-                }
-                _ => true,
+                ids::CODEC_PRIVATE | ids::CODEC_DELAY | ids::SEEK_PRE_ROLL => false,
+                id => !self.elements.iter().any(|(ours, _)| *ours == id),
             };
             if stays {
                 put_bytes(&mut out, part.id, part.data);

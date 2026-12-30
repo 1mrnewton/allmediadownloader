@@ -22,7 +22,7 @@ use allmedia_media::{
 };
 use allmedia_media_cutlass::CutlassBackend;
 use cutlass_matroska::{
-    ebml::{UNKNOWN_SIZE, put_bytes, put_id, put_master, put_uint},
+    ebml::{Children, UNKNOWN_SIZE, put_bytes, put_id, put_master, put_uint},
     ids,
 };
 
@@ -123,6 +123,106 @@ fn same_blocks(got: &Track, want: &Track, later: i64) {
     }
     let usual = |track: &Track| track.entry.default_duration.filter(|_| !is_opus);
     assert_eq!(usual(got), usual(want));
+}
+
+/// All that the file of a real encoder says of a picture in HDR10. VP9 has no
+/// settings of its own that would make room for it.
+#[test]
+fn a_picture_in_hdr10_keeps_what_is_said_of_it() {
+    let dir = support::scratch("webm-hdr10");
+    let from = webm("hdr10.webm");
+    let want = &read(&from)[0];
+    // Cutlass has no name for the place where colours are sampled.
+    for id in [ids::MASTERING_METADATA, ids::MAX_CLL, 0x55B7] {
+        let path = [ids::VIDEO, ids::COLOUR, id];
+        assert!(want.element(&path).is_some(), "{id:x} is in the fixture");
+    }
+    for container in [Container::WebM, Container::Mkv] {
+        let out = dir.join("alone");
+        run(remux(&from, vec![vp9()], &out, container)).expect("remuxed");
+        same_blocks(&read(&out)[0], want, 0);
+    }
+
+    let segment = Segment::fixture("webm/hdr10.webm");
+    let mut pieces = vec![segment.init()];
+    pieces.extend(segment.clusters().iter().map(|cluster| piece(cluster, 0)));
+    assert!(pieces.len() > 3);
+    let paths: Vec<_> = (0..pieces.len()).map(|n| dir.join(n.to_string())).collect();
+    for (path, bytes) in paths.iter().zip(&pieces) {
+        fs::write(path, bytes).expect("write");
+    }
+    let out = dir.join("joined");
+    run(MediaOp::JoinSegments {
+        init: Some(paths[0].clone()),
+        segments: paths[1..].to_vec(),
+        streams: vec![vp9()],
+        out: Output::new(&out, Container::WebM),
+    })
+    .expect("joined");
+    same_blocks(&read(&out)[0], want, 0);
+
+    let out = dir.join("merged");
+    let sound = (fixture("aac.m4a"), aac(Container::M4a));
+    run(merge((&from, vp9()), sound, &out, Container::Mkv)).expect("merged");
+    same_blocks(&read(&out)[0], want, 0);
+}
+
+/// Adds an element with these contents to what is said of a picture or a sound.
+fn with_more(name: &str, about: u32, id: u32, contents: &[u8]) -> Vec<u8> {
+    let mut segment = Segment::fixture(name);
+    segment.change_tracks(|entry| {
+        let mut more = Vec::new();
+        for part in Children::new(entry).flatten() {
+            let mut inside = part.data.to_vec();
+            if part.id == about {
+                put_bytes(&mut inside, id, contents);
+            }
+            put_bytes(&mut more, part.id, &inside);
+        }
+        *entry = more;
+    });
+    segment.whole()
+}
+
+/// The mesh a round picture is laid on may take kilobytes. So may what nobody
+/// has heard of.
+#[test]
+fn there_is_room_for_whatever_is_said_of_a_track() {
+    const PRIVATE: u32 = 0x7672;
+    let dir = support::scratch("webm-room");
+    let (path, out) = (dir.join("in"), dir.join("out"));
+    for size in [600, 2_000, 300_000] {
+        let mut mesh = Vec::new();
+        put_bytes(&mut mesh, PRIVATE, &vec![7; size]);
+        fs::write(&path, with_more("webm/vp9.webm", ids::VIDEO, 0x7670, &mesh)).expect("write");
+        let want = &read(&path)[0];
+        for container in [Container::WebM, Container::Mkv] {
+            run(remux(&path, vec![vp9()], &out, container)).expect("remuxed");
+            same_blocks(&read(&out)[0], want, 0);
+            let sound = (webm("opus.webm"), opus());
+            run(merge((&path, vp9()), sound, &out, container)).expect("merged");
+            same_blocks(&read(&out)[0], want, 0);
+        }
+        let more = with_more("webm/av.mkv", ids::AUDIO, 0x4ABC, &vec![7; size]);
+        fs::write(&path, more).expect("write");
+        let sound = MediaOp::ExtractAudio {
+            input: Input::new(&path, vec![h264(Container::Mkv), aac(Container::Mkv)]),
+            out: Output::new(&out, Container::Mkv),
+            convert: None,
+        };
+        run(sound).expect("taken out");
+        same_blocks(&read(&out)[0], &read(&path)[1], 0);
+    }
+
+    // Megabytes of it are no description.
+    let mesh = vec![7; 5 << 20];
+    let error = refused(
+        &dir,
+        "vast",
+        &with_more("webm/av.webm", ids::VIDEO, 0x7670, &mesh),
+    );
+    assert!(matches!(error, MediaError::InputUnfit { .. }), "{error}");
+    assert!(error.to_string().contains("more to say"), "{error}");
 }
 
 fn webm(name: &str) -> PathBuf {
@@ -439,7 +539,7 @@ fn a_clock_that_breaks_between_pieces_is_mended_for_both_tracks() {
 }
 
 fn cluster_time(cluster: &[u8]) -> i64 {
-    let mut parts = cutlass_matroska::ebml::Children::new(cluster).flatten();
+    let mut parts = Children::new(cluster).flatten();
     let time = parts
         .find(|part| part.id == ids::TIMESTAMP)
         .expect("a time");
@@ -662,7 +762,7 @@ fn a_length_nobody_states_is_not_made_up() {
     let mut segment = Segment::fixture("webm/vp9.webm");
     segment.change_tracks(|entry| {
         let mut without = Vec::new();
-        for part in cutlass_matroska::ebml::Children::new(entry).flatten() {
+        for part in Children::new(entry).flatten() {
             if part.id != ids::DEFAULT_DURATION {
                 put_bytes(&mut without, part.id, part.data);
             }

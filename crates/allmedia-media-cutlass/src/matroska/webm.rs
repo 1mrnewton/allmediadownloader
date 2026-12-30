@@ -29,7 +29,8 @@ use super::{
     disk::{Fault, Stitched, size},
     names,
     outline::{MAGIC, Outline},
-    room, starts_again,
+    room::Elements,
+    starts_again,
 };
 use crate::{
     clock::Clock,
@@ -283,7 +284,7 @@ pub(super) fn open<'a>(
         let mut wrote = StreamDesc::new(codec);
         wrote.language = language;
         tracks.push(Track {
-            params: with_room(stream.params(), entry),
+            params: stream.params().clone(),
             padding: stream.trim().trailing_padding().filter(|_| !webm.in_pieces),
             elements,
             is_reordered: copied == Copyable::Reordered,
@@ -666,22 +667,11 @@ fn described_as(entry: &TrackEntry, container: Container) -> Option<StreamDesc> 
     Some(desc.in_container(container))
 }
 
-/// The track as Cutlass is told about it: with more in it than there is, so
-/// that the description gets room for what Cutlass does not write. All of it
-/// is replaced at the end.
-fn with_room(params: &StreamParams, entry: &TrackEntry) -> StreamParams {
-    match entry.codec_id.as_slice() {
-        b"V_VP8" | b"V_VP9" => params.clone().with_color(room::colour()),
-        b"A_AAC" => params.clone(),
-        _ => room::settings(params),
-    }
-}
-
 /// The language a track of the input states, and how the output states it.
 ///
 /// A track that states none is said to be English by the format. It is left as
 /// it is, and nothing is claimed for it.
-fn own_language(raw: &[u8], out: Container) -> (Option<String>, Vec<(u32, Vec<u8>)>) {
+fn own_language(raw: &[u8], out: Container) -> (Option<String>, Elements) {
     let find = |id| {
         let mut parts = Children::new(raw).flatten();
         let part = parts.find(|part| part.id == id)?;
@@ -701,7 +691,7 @@ fn own_language(raw: &[u8], out: Container) -> (Option<String>, Vec<(u32, Vec<u8
 }
 
 /// What the output says of a track in the very words of the input.
-fn own_elements(raw: &[u8], out: Container) -> Vec<(u32, Vec<u8>)> {
+fn own_elements(raw: &[u8], out: Container) -> Elements {
     let taken = |id| match id {
         ids::CODEC_PRIVATE | ids::CODEC_DELAY | ids::SEEK_PRE_ROLL | ids::VIDEO | ids::AUDIO => {
             true

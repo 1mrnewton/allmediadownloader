@@ -115,6 +115,15 @@ ff $TONE48 -c:a vorbis -strict -2 -ac 2 $PLAIN webm/vorbis.webm
 # Both in one, in clusters of a third of a second.
 ff $PICTURE $TONE48 $VP9 $OPUS $PLAIN -cluster_time_limit 320 webm/av.webm
 ff -display_rotation 90 -i webm/vp9.webm -c copy $PLAIN webm/rotated.webm
+# HDR10 with all that belongs to it: the screen it was graded on, how bright it
+# gets and where its colours are sampled. x265 is the way to
+# get the first two into ffmpeg, which hands them on to VP9. In clusters of a
+# third of a second as well.
+SCREEN="master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+ff $PICTURE -vf "format=yuv420p10le,$HDR" -c:v libx265 -tag:v hvc1 \
+    -x265-params "log-level=error:hdr10=1:$SCREEN" webm/graded.mp4
+ff -i webm/graded.mp4 $VP9 -profile:v 2 -pix_fmt yuv420p10le $PLAIN -cluster_time_limit 320 webm/hdr10.webm
+rm webm/graded.mp4
 # And of MP4, in Matroska.
 ff -i av.mp4 -c copy $PLAIN webm/av.mkv
 

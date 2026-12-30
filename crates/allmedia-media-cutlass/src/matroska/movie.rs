@@ -12,13 +12,14 @@ use std::{
 
 use allmedia_media::{Container, MediaError, StreamDesc};
 use cutlass_codec::{CodecId, FrameSize, StreamCodec, StreamParams};
+use cutlass_container::bare_aac_config;
 use cutlass_isobmff::MediaKind;
 use cutlass_matroska::{ebml::uint_width, ids};
 
 use super::{
     Block, Blocks, LATEST, NS, Opened, TICK, Track, damaged_times,
     look::{self, Light},
-    names, room, starts_again,
+    names, starts_again,
 };
 use crate::{
     clock::Clock,
@@ -158,7 +159,7 @@ pub(super) fn open<'a>(
         };
         let mut elements = names::language(found.wrote.language.as_deref(), out);
         let settings = params.extradata.clone();
-        let (is_sound, rate, written) = match params.kind {
+        let (is_sound, rate, described) = match params.kind {
             MediaKind::Video(video) => {
                 let stored = (video.width, video.height);
                 let light = Light::read(&movie, params.track_id);
@@ -168,14 +169,16 @@ pub(super) fn open<'a>(
                 elements.push((ids::CODEC_PRIVATE, settings.clone()));
                 let size = FrameSize::try_new(stored.0, stored.1).map_err(|_| incomplete())?;
                 let params = StreamParams::video(StreamCodec::Known(codec), size, settings);
-                (false, 0, room::settings(&params))
+                (false, 0, params)
             }
             MediaKind::Audio(audio) => {
+                // An MP4 may have them wrapped up.
+                let settings = bare_aac_config(&settings).map_err(|_| incomplete())?;
+                elements.push((ids::CODEC_PRIVATE, settings.clone()));
                 let codec = StreamCodec::Known(codec);
-                let written =
+                let params =
                     StreamParams::try_audio(codec, audio.sample_rate, audio.channels, settings);
-                let written = written.map_err(|_| incomplete())?;
-                (true, audio.sample_rate, written)
+                (true, audio.sample_rate, params.map_err(|_| incomplete())?)
             }
             MediaKind::Data => return Err(incomplete().into()),
         };
@@ -191,7 +194,7 @@ pub(super) fn open<'a>(
         times.rate = rate;
         shown.push(times);
         tracks.push(Track {
-            params: written,
+            params: described,
             padding: None,
             elements,
             is_reordered: !is_sound,

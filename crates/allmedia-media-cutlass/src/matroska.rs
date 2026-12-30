@@ -44,16 +44,14 @@ use std::{
 };
 
 use allmedia_media::{Container, MediaError, MediaOutput, Progress, StreamDesc};
-use cutlass_codec::{
-    BlockAddition, CodecId, Packet, StreamCodec, StreamParams, Timescale, Timestamp,
-};
+use cutlass_codec::{BlockAddition, Packet, StreamParams, Timescale, Timestamp};
 use cutlass_container::{Mux as _, MuxError, NewStream, TrackDuration, TrackId, Trim};
 use cutlass_matroska::{MatroskaMux, ids};
 
 pub(crate) use self::support::refusal;
 use self::{
     disk::{Fault, Sink},
-    room::Entry,
+    room::{Elements, Entry},
 };
 use crate::{
     NAME,
@@ -121,12 +119,11 @@ trait Blocks {
 
 /// A track of an input that goes into the output.
 struct Track {
-    /// What Cutlass is told about it, with [room] in it.
     params: StreamParams,
     /// How many samples at its end are not to be heard, if that is known.
     padding: Option<u64>,
     /// What the output says about it in the end.
-    elements: Vec<(u32, Vec<u8>)>,
+    elements: Elements,
     /// Whether its blocks may be stored in another order than they are shown.
     is_reordered: bool,
     wrote: StreamDesc,
@@ -241,8 +238,6 @@ struct Lane {
     id: TrackId,
     wrote: StreamDesc,
     entry: Entry,
-    /// What stands for the delay while the file is written.
-    delay: Option<u64>,
     /// How long all its blocks last together.
     ticks: i64,
     blocks: u64,
@@ -258,8 +253,17 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
     let out = job.out.container;
     let mut feeds: Vec<Feed> = Vec::new();
     let mut tracks: Vec<Track> = Vec::new();
+    let mut said = 0;
     for input in &job.inputs {
-        let opened = open(input, out, known, watch)?;
+        let mut opened = open(input, out, known, watch)?;
+        for track in &mut opened.tracks {
+            track.params = room::told(&track.params, &mut track.elements);
+            said += track.params.extradata().len();
+        }
+        if said > room::MOST {
+            let reason = "there is more to say about its tracks than a file should begin with";
+            return Err(MediaError::unfit(opened.blocks.path(), reason, Vec::new()).into());
+        }
         feeds.push(Feed {
             blocks: opened.blocks,
             first: tracks.len(),
@@ -371,20 +375,16 @@ impl<'a> Writer<'a> {
     }
 
     fn add(&mut self, track: Track) -> Result<(), MediaError> {
-        // Settings that Cutlass checks can't have room behind them.
-        let is_checked = *track.params.codec() == StreamCodec::Known(CodecId::Aac);
-        let delay = track.params.sample_rate().filter(|_| is_checked);
-        let delay = delay.map(room::delay);
         let stream = NewStream {
             params: track.params,
             timescale: CLOCK,
-            language: is_checked.then(room::language).flatten(),
+            language: None,
         };
         let id = self
             .mux
             .add_stream(stream)
             .map_err(|error| self.failed(&error, self.out))?;
-        let trim = Trim::new(delay, track.padding);
+        let trim = Trim::new(None, track.padding);
         self.mux
             .set_trim(id, trim)
             .map_err(|error| self.failed(&error, self.out))?;
@@ -395,7 +395,6 @@ impl<'a> Writer<'a> {
                 elements: track.elements,
                 is_length_made_up: false,
             },
-            delay,
             ticks: 0,
             blocks: 0,
             held: None,
@@ -441,7 +440,7 @@ impl<'a> Writer<'a> {
         lane.blocks += 1;
         let id = lane.id;
         if block.padding.is_some() {
-            let trim = Trim::new(lane.delay, block.padding);
+            let trim = Trim::new(None, block.padding);
             let set = self.mux.set_trim(id, trim);
             set.map_err(|error| self.failed(&error, path))?;
         }
