@@ -379,16 +379,15 @@ fn role() {
     let mut cx = TestAppContext::single();
     let mut screen = open("login-log", &mut cx);
     let log = crate::log::start(&screen.data()).unwrap();
-    let said = get_past_the_login(&mut screen, &members);
+    let mut said = get_past_the_login(&mut screen, &members);
     let empty = write_letter(&screen.data());
     screen.picks(empty);
     let id = screen.show_needing("post.mp4");
     screen.click("cookies post.mp4");
     let refused = "This isn’t a cookies.txt file.";
     screen.until_it_says(refused);
-    let handed_over = super::hand_over::from_click_to_download(&mut screen);
-    let said =
-        said.join("\n") + &handed_over.join("\n") + &screen.told().join("\n") + &screen.message(id);
+    said.extend(super::hand_over::from_click_to_download(&mut screen));
+    let said = said.join("\n") + &screen.told().join("\n") + &screen.message(id);
     println!("says: {}", said.replace('\n', "\nsays: "));
     let log = fs::read_to_string(log).unwrap();
     println!("logs: {}", log.replace('\n', "\nlogs: "));
@@ -419,7 +418,7 @@ fn no_cookie_is_ever_shown_or_logged() {
     for part in [
         "says: Cookies for 127.0.0.1 imported.",
         "says: Import cookies for example.com?",
-        "cookies from the browser",
+        "cookies of a site",
         "logs: ",
         "401",
         "DEBUG",

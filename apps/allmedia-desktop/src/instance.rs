@@ -367,7 +367,6 @@ async fn receive(
                     answer.accept();
                 }
                 Request::Cookies { site, cookies } => {
-                    info!(cookies = cookies.len(), "cookies from the browser");
                     // The window's core reads them in the form the browser
                     // gives them. Writing it can't fail.
                     let json = serde_json::to_vec(&cookies).unwrap_or_default();
