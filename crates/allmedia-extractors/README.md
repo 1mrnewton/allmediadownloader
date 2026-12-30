@@ -20,6 +20,7 @@ in".
 | Pinterest | `pinterest` | Pins: videos, pictures, stories and carousels; `pin.it` links | Boards, profiles and ideas pages, not yet; links whose id starts with `e1_` |
 | Reddit | `reddit` | Posts: videos, GIFs, pictures, galleries, links to other sites; `v.redd.it` and share links | Listings (communities, users, search), not yet; private, quarantined and banned communities |
 | TikTok | `tiktok` | Videos, short links and embeds | Photo posts, profiles, tags, music pages, searches and live rooms, not yet; private and age-restricted videos |
+| Twitch | `twitch` | Nothing yet | Channels, videos, clips, collections and categories, which are named as such, without a request |
 | X | `x` | Posts: videos, GIFs, pictures, one item of a post, media in a quoted post | Profiles, broadcasts and Spaces, not yet; age-restricted posts |
 | YouTube | `youtube` | Links to videos, Shorts, live streams, playlists, channels and searches are recognised, and a video that can't be watched is answered with the reason | **No downloads yet**, and none of protected videos. Other pages, such as posts and clips, are not recognised |
 | Streaming services | `streaming` | Nothing, on purpose | Services whose films, series and songs are DRM-protected (Netflix, Disney+, Prime Video, also on Amazon's shops, Spotify, Apple Music, TIDAL, Deezer, Amazon Music and others): answered with "DRM-protected", without a request. Podcasts and videos of the music services, not yet |
