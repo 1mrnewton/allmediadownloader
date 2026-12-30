@@ -47,6 +47,7 @@ actions!(
         CopyDetails,
         DeleteFiles,
         ChooseQuality,
+        ImportCookies,
         OpenRowMenu,
         TogglePauseAll,
         // The details pane.
@@ -258,6 +259,7 @@ impl MainView {
             || self.asking.is_some()
             || self.crashed.is_some()
             || self.choosing.is_open()
+            || self.asks_for_cookies(cx)
         {
             return root;
         }
@@ -323,6 +325,9 @@ impl MainView {
         })
         .when(allows(Command::ChooseQuality), |root| {
             root.on_action(runs::<ChooseQuality>(Command::ChooseQuality, cx))
+        })
+        .when(allows(Command::ImportCookies), |root| {
+            root.on_action(runs::<ImportCookies>(Command::ImportCookies, cx))
         })
     }
 

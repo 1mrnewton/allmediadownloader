@@ -367,6 +367,8 @@ impl MainView {
             is_occupied: self.choosing.is_open()
                 || self.asking.is_some()
                 || self.crashed.is_some()
+                || self.asks_for_cookies(cx)
+                || self.logins.importer.read(cx).is_working()
                 || self.row_menu.is_some(),
             field_is_empty: text.is_empty() || self.adding.as_deref() == Some(text),
             field_has_changed: !text.is_empty() && typed.is_some_and(|typed| typed != text),

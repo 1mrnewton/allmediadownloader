@@ -16,6 +16,7 @@ use super::{
     *,
 };
 use crate::{
+    cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
     settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
     settings_window::{self, Setup},
@@ -23,6 +24,8 @@ use crate::{
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
     title_bar::tests::take_notes,
 };
+
+mod cookies;
 
 /// The app: both windows, and what the system would do for them.
 struct Desk<'a> {
@@ -61,6 +64,7 @@ fn start<'a>(ground: Ground, config: CoreConfig, cx: &'a mut TestAppContext) -> 
     });
     let setup = Setup {
         core: screen.core(),
+        cookies: screen.read(|view| view.logins.saved.clone()),
         font: ".SystemUIFont",
         data: screen.folders.0.data.clone(),
         downloads: screen.read(|view| view.downloads.clone()),
@@ -95,6 +99,34 @@ impl Screen<'_> {
 }
 
 impl Desk<'_> {
+    /// Lets it read the picked file, until the settings ask about it.
+    fn until_asked(&mut self) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let pane = self.pane().expect("the settings window");
+            let importer = pane.view.read_with(&pane.cx, |view, _| view.importer());
+            if importer.unwrap().read_with(&pane.cx, |it, _| it.is_open()) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out waiting for the question");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets it work until the table has these sites.
+    fn until_sites(&mut self, sites: &[&str]) {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let pane = self.pane().expect("the settings window");
+            let shown = pane.cookies();
+            if shown.iter().map(|[site, ..]| site).eq(sites) {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out: {shown:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn pane(&mut self) -> Option<Pane> {
         self.screen.cx.run_until_parked();
         let (window, view) = self.screen.cx.update(|_, cx| settings_window::shown(cx))?;
@@ -206,6 +238,18 @@ impl Pane {
         self.cx.run_until_parked();
     }
 
+    fn has_no_cookies(&self) -> bool {
+        self.view.read_with(&self.cx, |view, cx| {
+            view.saved_sites(cx).is_some_and(<[_]>::is_empty)
+        })
+    }
+
+    /// The table of cookies, as it is read.
+    fn cookies(&self) -> Vec<[String; 3]> {
+        self.view
+            .read_with(&self.cx, |view, cx| view.cookie_lines(cx))
+    }
+
     /// What is wrong in the table of times, or in the dialog of a category.
     fn errors_inside(&self) -> Vec<String> {
         let errors = |view: &SettingsView, cx: &gpui::App| view.errors_inside(cx);
@@ -225,6 +269,7 @@ impl Pane {
             Row::SaveTo | Row::DownloadsAtOnce | Row::Connections | Row::ThenRun => "nav Downloads",
             Row::LimitDownload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
+            Row::Cookies => "nav Browser",
             Row::Scheduled | Row::Times => "nav Schedule",
             Row::Categories => "nav Categories",
             _ => "nav About",
@@ -361,13 +406,7 @@ const DESIGN: [Section; 9] = [
     ),
     (
         "Browser",
-        &[
-            ("Extension", None),
-            ("Take over downloads from the browser", None),
-            ("Show “Download this video” on pages", None),
-            ("Sites switched off", None),
-            ("Cookies", None),
-        ],
+        &[("Extension", None), ("Cookies", Some(Row::Cookies))],
     ),
     (
         "Torrents",
@@ -451,6 +490,7 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
             "Downloads",
             "Speed",
             "Media",
+            "Browser",
             "Schedule",
             "Categories",
             "About"
@@ -632,6 +672,21 @@ impl Desk<'_> {
                 let folder = self.screen.read(|view| view.folder.join("Video"));
                 assert_eq!(self.folder_of(id), folder);
             }
+            Row::Cookies => {
+                let folder = self.screen.folders.0.data.clone();
+                let hosts = [("127.0.0.1", VALID)];
+                let file = cookies_txt(&folder, "cookies.txt", &hosts);
+                self.picks.replace(Some(file));
+                pane.keys("tab enter");
+                self.until_asked();
+                pane.keys("enter");
+                self.until_sites(&["127.0.0.1"]);
+                // They go with a download from there.
+                self.screen.download("/mine.bin", 2000, JobState::Completed);
+                let requests = self.screen.server.state.requests_to("/mine.bin");
+                let sent = requests.iter().filter_map(|it| it.header("cookie"));
+                assert_eq!(sent.count(), requests.len());
+            }
             Row::Version => {
                 let version = pane
                     .view
@@ -737,6 +792,8 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
             (Row::SaveTo, 5),
             (Row::LimitDownload, 2),
             (Row::Ffmpeg, 6),
+            // Nothing is saved.
+            (Row::Cookies, 2),
             // While it is off, its table is.
             (Row::Scheduled, 2),
             // The list, the menu of each row and the button.

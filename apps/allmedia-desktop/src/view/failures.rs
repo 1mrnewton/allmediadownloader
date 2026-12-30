@@ -9,6 +9,7 @@ use allmedia_core::{DiskProblem, FailureFacts, FailureKind, TorrentProblem, Url}
 
 use super::needs::Room;
 use crate::{
+    format,
     refused::{SAME_TORRENT, UNREADABLE_TORRENT},
     ui::short_path,
 };
@@ -48,6 +49,10 @@ pub(super) fn sentence(
     if let Some(sentence) = facts.torrent.and_then(of_torrent) {
         return sentence.to_owned();
     }
+    if facts.cookies_sent && needs_login(kind, facts) {
+        return login_refused(facts.status);
+    }
+    let short = |host| format::ends(host, HOST_MAX);
     let who = host.map_or_else(|| "The server".to_owned(), short);
     let text = match kind {
         Some(K::Network) => {
@@ -72,7 +77,10 @@ pub(super) fn sentence(
                 .to_owned()
         }
         Some(K::Drm) => format!("{} DRM-protected and can’t be downloaded.", protected(link)),
-        Some(K::SignInNeeded) => "This post is private or needs a login.".to_owned(),
+        Some(K::SignInNeeded) => {
+            "This post is private or needs a login. Import your cookies for this site, then retry."
+                .to_owned()
+        }
         Some(K::GeoBlocked) => "This video isn’t available in your country.".to_owned(),
         Some(K::Unsupported) if facts.list_too_long => {
             "This list is too long to download at once. Add a shorter one, or links to single \
@@ -184,12 +192,38 @@ fn capital(words: &str) -> String {
 fn answered(status: Option<u16>, who: &str) -> String {
     match status {
         Some(code @ (404 | 410)) => format!("The file isn’t at this link any more ({code})."),
-        Some(code @ (401 | 403)) => format!(
+        Some(code @ 401) => {
+            format!("{who} needs a login ({code}). Import your cookies for this site, then retry.")
+        }
+        Some(code @ 403) => format!(
             "{who} refused the download ({code}). The link may have expired or need a login."
         ),
         Some(code) => format!("{who} couldn’t send the file ({code}). Retry later."),
         None => format!("{who} couldn’t send the file. Retry later."),
     }
+}
+
+/// The server has got the cookies that the user had imported, and still wants
+/// a login. A code follows where it answered with one.
+fn login_refused(status: Option<u16>) -> String {
+    let code = status.map(|code| format!(" ({code})")).unwrap_or_default();
+    format!("Your saved login for this site no longer works{code}. Import new cookies, then retry.")
+}
+
+/// Whether it has failed because nobody was signed in, or not any more. A
+/// server that only says no (403) may mean something else, unless it had got
+/// the login. A link that has expired stays so for everybody.
+pub(super) fn needs_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
+    kind == Some(FailureKind::SignInNeeded)
+        || (kind != Some(FailureKind::LinkExpired)
+            && (facts.cookies_sent || facts.status == Some(401)))
+}
+
+/// The same, or it may be so: a login could be what was missing.
+pub(super) fn may_need_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
+    let is_refused = kind == Some(FailureKind::Refused)
+        || (kind != Some(FailureKind::LinkExpired) && facts.status == Some(403));
+    is_refused || needs_login(kind, facts)
 }
 
 /// Whether the folder the files go to can't be written to. A full disk is
@@ -204,20 +238,6 @@ fn about_folder(before: &str, folder: &str, after: &str) -> String {
     let room = LONGEST - before.chars().count() - after.chars().count();
     let folder = short_path(folder, |text| text.chars().count() <= room);
     format!("{before}{folder}{after}")
-}
-
-/// A host, with its middle left out when it is long. Its end is the part that
-/// says whose it is.
-fn short(host: &str) -> String {
-    let count = host.chars().count();
-    if count <= HOST_MAX {
-        return host.to_owned();
-    }
-    let head = HOST_MAX / 3;
-    let tail = HOST_MAX - head - 1;
-    let start: String = host.chars().take(head).collect();
-    let end: String = host.chars().skip(count - tail).collect();
-    format!("{start}…{end}")
 }
 
 #[cfg(test)]
@@ -327,7 +347,35 @@ mod tests {
             (
                 K::SignInNeeded,
                 none(),
-                "This post is private or needs a login.",
+                "This post is private or needs a login. Import your cookies for this site, then \
+                 retry.",
+            ),
+            (
+                K::Server,
+                status(401),
+                "example.com needs a login (401). Import your cookies for this site, then retry.",
+            ),
+            (
+                K::SignInNeeded,
+                facts(|facts| facts.cookies_sent = true),
+                "Your saved login for this site no longer works. Import new cookies, then retry.",
+            ),
+            (
+                K::Server,
+                facts(|facts| {
+                    facts.status = Some(403);
+                    facts.cookies_sent = true;
+                }),
+                "Your saved login for this site no longer works (403). Import new cookies, then \
+                 retry.",
+            ),
+            (
+                K::LinkExpired,
+                facts(|facts| {
+                    facts.status = Some(403);
+                    facts.cookies_sent = true;
+                }),
+                "This link has expired. Get a fresh link from the page and add it again.",
             ),
             (
                 K::Disk,
@@ -410,6 +458,29 @@ mod tests {
             sentence(None, &none, LINK, HOST, at("~/Downloads", false)),
             UNKNOWN
         );
+    }
+
+    #[test]
+    fn cookies_are_offered_where_a_login_could_help() {
+        use FailureKind as K;
+        let sent = facts(|facts| facts.cookies_sent = true);
+        let none = FailureFacts::default();
+        for (kind, facts, needs, may) in [
+            (Some(K::SignInNeeded), &none, true, true),
+            (Some(K::SignInNeeded), &sent, true, true),
+            (Some(K::Server), &status(401), true, true),
+            (Some(K::Server), &status(403), false, true),
+            (Some(K::Server), &sent, true, true),
+            (Some(K::Refused), &none, false, true),
+            (Some(K::Server), &status(404), false, false),
+            (Some(K::LinkExpired), &status(403), false, false),
+            (Some(K::LinkExpired), &sent, false, false),
+            (Some(K::GeoBlocked), &none, false, false),
+            (None, &none, false, false),
+        ] {
+            assert_eq!(needs_login(kind, facts), needs, "{kind:?} {facts:?}");
+            assert_eq!(may_need_login(kind, facts), may, "{kind:?} {facts:?}");
+        }
     }
 
     #[test]
@@ -583,10 +654,5 @@ mod tests {
                 }
             }
         }
-        assert!(
-            short(&host).ends_with(".cdn.example.com"),
-            "{}",
-            short(&host)
-        );
     }
 }
