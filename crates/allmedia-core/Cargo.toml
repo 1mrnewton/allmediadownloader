@@ -35,6 +35,8 @@ idna = "1"
 allmedia-stream = { path = "../allmedia-stream" }
 # The small picture of each download, fetched safely and kept in a folder.
 allmedia-thumbs = { path = "../allmedia-thumbs" }
+# Torrents: the peers, the pieces and the DHT behind a job that is one.
+allmedia-torrent = { path = "../allmedia-torrent" }
 # Undoes the %XX of a link for the name a job shows until its server has
 # named the file. Already in the tree through `url`.
 percent-encoding = "2"

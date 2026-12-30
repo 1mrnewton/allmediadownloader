@@ -182,6 +182,7 @@ pub(super) enum Command {
     SetFiles(Vec<Priority>, oneshot::Sender<Result<(), Error>>),
     SetSequential(bool),
     SetSeeding(SeedLimit),
+    SetUploadSlots(usize),
     AddPeers(PeerSource, Vec<SocketAddr>),
     ResumeState(oneshot::Sender<Result<Vec<u8>, Error>>),
     Peers(oneshot::Sender<Vec<PeerInfo>>),
@@ -314,6 +315,13 @@ impl TorrentHandle {
     /// Changes when it has given enough.
     pub async fn set_seed_limit(&self, limit: SeedLimit) -> Result<(), Error> {
         self.send(Command::SetSeeding(limit)).await
+    }
+
+    /// Changes [`TorrentRequest::upload_slots`](super::TorrentRequest::upload_slots).
+    /// For a torrent that runs it counts from the next check of its files:
+    /// this is for one that waits for the [choice](Self::choose).
+    pub async fn set_upload_slots(&self, slots: usize) -> Result<(), Error> {
+        self.send(Command::SetUploadSlots(slots)).await
     }
 
     /// Names peers to connect to. This is the way in for all of them,

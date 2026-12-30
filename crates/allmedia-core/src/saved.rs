@@ -50,7 +50,7 @@ impl FileId {
         found.is_file().then(|| Self::of(&found))
     }
 
-    fn of(found: &Metadata) -> Self {
+    pub(crate) fn of(found: &Metadata) -> Self {
         #[cfg(unix)]
         let ino = Some(std::os::unix::fs::MetadataExt::ino(found));
         #[cfg(not(unix))]
@@ -74,7 +74,7 @@ impl FileId {
     ///
     /// A copy that has kept the time passes for the file itself, as after a
     /// move to another disk.
-    fn is(self, other: Self) -> bool {
+    pub(crate) fn is(self, other: Self) -> bool {
         match (self.created, other.created) {
             (Some(own), Some(other)) => own == other,
             _ => self.ino.is_some() && self.ino == other.ino,
@@ -101,7 +101,7 @@ impl FileMark {
         found.is_file().then(|| Self::of(&found))
     }
 
-    fn of(found: &Metadata) -> Self {
+    pub(crate) fn of(found: &Metadata) -> Self {
         Self {
             id: FileId::of(found),
             len: found.len(),
@@ -109,7 +109,11 @@ impl FileMark {
         }
     }
 
-    fn is(self, other: Self) -> bool {
+    pub(crate) fn id(self) -> FileId {
+        self.id
+    }
+
+    pub(crate) fn is(self, other: Self) -> bool {
         self.id.is(other.id) && self.len == other.len && self.modified == other.modified
     }
 }

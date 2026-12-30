@@ -371,11 +371,11 @@ const DESIGN: [Section; 9] = [
     (
         "Torrents",
         &[
-            ("Port", None),
-            ("Stop seeding at ratio", None),
-            ("Stop seeding after", None),
-            ("Upload slots", None),
-            ("Find peers without a tracker", None),
+            ("Port", Some(Row::TorrentPort)),
+            ("Stop seeding at ratio", Some(Row::SeedRatio)),
+            ("Stop seeding after", Some(Row::SeedTime)),
+            ("Upload slots", Some(Row::UploadSlots)),
+            ("Find peers without a tracker", Some(Row::FindPeers)),
         ],
     ),
     (
@@ -655,6 +655,11 @@ impl Desk<'_> {
             | Row::WhenAllDone
             | Row::LimitUpload
             | Row::Subtitles
+            | Row::TorrentPort
+            | Row::SeedRatio
+            | Row::SeedTime
+            | Row::UploadSlots
+            | Row::FindPeers
             | Row::CheckUpdates => {
                 panic!("{row:?} is shown now: say here what it does")
             }

@@ -154,6 +154,7 @@ pub use self::error::Error;
 pub use self::handle::{DetailsSearch, PeerInfo, TorrentHandle, TorrentState, TorrentStats};
 use self::listener::Torrents;
 pub use self::place::TorrentStorage;
+pub use self::saved::storage_state;
 pub use self::throttle::{Taken, Throttle};
 use self::torrent::{Channels, Options, Torrent, What};
 pub use self::trackers::{PeerFinder, TrackerInfo, TrackerState};

@@ -9,6 +9,8 @@
 //!   They are asked while they are there, and not in the middle of the night
 //!   with nothing downloaded in the morning. No byte of a file is saved
 //!   before its time (`put_back`).
+//! - A torrent neither downloads nor sends outside of the times. What becomes
+//!   of it is with the rest about torrents (`hold_torrent`).
 //! - A folder is only a guess until the job's file is about to be made
 //!   (`assign_dest`). The user's own choice has no `sort_in` and stays.
 
@@ -40,7 +42,7 @@ impl Entry {
     }
 
     /// Whether its page is to be read for a question to the user.
-    fn is_to_ask(&self, timetable: &Timetable) -> bool {
+    pub(super) fn is_to_ask(&self, timetable: &Timetable) -> bool {
         let is_answered = |question| self.has_looked && self.asked == question;
         match self.question(timetable.settings().ask_quality) {
             AskQuality::Never => false,
@@ -50,10 +52,11 @@ impl Entry {
         }
     }
 
-    /// What keeps it in the queue, if that is the time of day.
+    /// What keeps it in the queue, or a complete torrent from sending, if that
+    /// is the time of day.
     pub(super) fn scheduled(&self, timetable: &Timetable) -> Option<Scheduled> {
-        let is_free =
-            !self.is_waiting() || self.meta.is_free_of_times() || self.is_to_ask(timetable);
+        let waits = self.is_waiting() || self.is_seeding();
+        let is_free = !waits || self.meta.is_free_of_times() || self.is_to_ask(timetable);
         timetable.scheduled().filter(|_| !is_free)
     }
 
@@ -137,6 +140,8 @@ impl Actor {
         }
         if !self.timetable.is_open() {
             self.hold().await;
+        } else if is_new {
+            self.send_again().await;
         }
         if is_new {
             self.schedule().await;
@@ -153,7 +158,7 @@ impl Actor {
     /// Stops what runs outside of the times, with its progress.
     async fn hold(&mut self) {
         for id in self.order.clone() {
-            if !self.is_out_of_time(id) {
+            if !self.is_out_of_time(id) || self.hold_torrent(id) {
                 continue;
             }
             let Some(entry) = self.jobs.get_mut(&id) else {

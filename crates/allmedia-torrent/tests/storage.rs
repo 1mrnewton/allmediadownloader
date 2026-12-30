@@ -364,8 +364,10 @@ fn only_the_selected_file_appears() {
     let torrent = three();
     let folder = Folder::new();
     let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([1])).unwrap();
+    assert_eq!(storage.side_file(), None);
     assert_eq!(torrent.fetch_wanted(&storage), [1, 2, 3, 4]);
     assert_eq!(folder.files(), [SIDE_FILE, "three/second"]);
+    assert_eq!(storage.side_file(), Some(folder.root().join(SIDE_FILE)));
     assert_eq!(
         fs::read(storage.path(1).unwrap()).unwrap(),
         torrent.files[1]
@@ -1271,4 +1273,59 @@ fn a_folder_without_permission_is_named() {
     let again = DiskStorage::open(folder.root(), &torrent.info, Selection::all()).unwrap();
     assert!(check(&again).0.is_all());
     assert!(again.read_block(block).is_ok());
+}
+
+#[test]
+fn only_files_left_unfinished_and_untouched_are_named_as_such() {
+    // The files share pieces: 0 and 1 the third, 1 and 2 the fifth.
+    let files = [("a", 40 * KIB), ("b", 32 * KIB), ("c", 40 * KIB)];
+    let torrent = Torrent::new("part", 16 * KIB, &files);
+    let folder = Folder::new();
+    let storage = restart(&torrent, &folder);
+    check(&storage);
+    // All of `a`, and of `b` and `c` what is in the pieces they share.
+    for piece in 0..3 {
+        torrent.fetch(&storage, piece);
+    }
+    // The last piece is half there when the app stops, and nobody has checked
+    // it.
+    let half = torrent.blocks(6)[0];
+    storage.write_block(half, torrent.data_of(half)).unwrap();
+    let saved = storage.save_state().unwrap();
+    let path = |file: usize| storage.path(file).unwrap();
+    let left = |saved: &[u8]| {
+        let storage = DiskStorage::open(folder.root(), &torrent.info, Selection::only([]));
+        storage.unwrap().left_in_part(saved).unwrap()
+    };
+    assert_eq!(left(&saved), [1, 2]);
+    assert_eq!(left(&[]), [0; 0], "nothing is known");
+
+    // The neighbour of a complete file changes, and an unfinished file does.
+    let later = SystemTime::now() + Duration::from_secs(5);
+    let touch = |file: usize| {
+        let file = OpenOptions::new().write(true).open(path(file)).unwrap();
+        file.set_modified(later).unwrap();
+    };
+    touch(1);
+    assert_eq!(left(&saved), [2]);
+    fs::remove_file(path(2)).unwrap();
+    assert_eq!(left(&saved), [0; 0]);
+}
+
+#[test]
+fn a_small_file_in_a_piece_that_was_being_written_is_unfinished() {
+    let torrent = Torrent::new("small", 64 * KIB, &[("a", 20 * KIB), ("b", 30 * KIB)]);
+    let folder = Folder::new();
+    let storage = restart(&torrent, &folder);
+    let first = torrent.blocks(0)[0];
+    storage.write_block(first, torrent.data_of(first)).unwrap();
+    let saved = storage.save_state().unwrap();
+    drop(storage);
+    let left = |saved: &[u8]| restart(&torrent, &folder).left_in_part(saved).unwrap();
+    assert_eq!(left(&saved), [0], "there is nothing of the other yet");
+    // Somebody has put the right bytes there since.
+    torrent.save(&folder.root());
+    assert_eq!(left(&saved), [0; 0]);
+    let storage = restart(&torrent, &folder);
+    assert_eq!(left(&storage.save_state().unwrap()), [0; 0]);
 }

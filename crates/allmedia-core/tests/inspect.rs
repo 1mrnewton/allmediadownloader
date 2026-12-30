@@ -225,9 +225,16 @@ async fn a_link_that_cannot_be_looked_at_fails_with_its_kind() {
         let refused = core.add(AddRequest::new(bad)).await;
         assert!(matches!(refused, Err(CoreError::InvalidUrl(_))), "{bad}");
     }
+    // There is no page behind it. It can be added, if it names a torrent.
+    let magnet = " MAGNET:?xt=urn:btih:abc ";
+    let refused = core.inspect(magnet).await;
+    assert!(matches!(
+        refused,
+        Err(CoreError::UnsupportedLink { scheme: "magnet" })
+    ));
+    let refused = core.add(AddRequest::new(magnet)).await;
+    assert!(matches!(refused, Err(CoreError::InvalidUrl(_))));
     for (link, kind) in [
-        ("magnet:?xt=urn:btih:abc", "magnet"),
-        (" MAGNET:?xt=urn:btih:abc ", "magnet"),
         ("ftp://x.test/a", "ftp"),
         ("ftps://bob:hunter2@x.test/a", "ftps"),
     ] {
