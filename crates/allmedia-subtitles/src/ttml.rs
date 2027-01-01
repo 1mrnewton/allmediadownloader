@@ -538,6 +538,11 @@ impl<'a> Reader<'a, '_> {
         if let Some(index) = index {
             self.close_to(index)?;
         }
+        // Without its `>` the tag goes on to the next one. What is behind the
+        // name are then words of the cue around the element that has ended.
+        if !is_clean {
+            self.lose_words_of_cue();
+        }
         if local(name) == "p" {
             self.in_stray_words = false;
         }

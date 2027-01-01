@@ -629,6 +629,40 @@ fn metadata_with_its_end() {
     }
 }
 
+/// Words behind the name of an end tag without its `>` are lost with it.
+#[test]
+fn words_in_an_end_tag() {
+    for (written, cues, left_out) in [
+        // Here it is the `<` that is missing.
+        (
+            "<metadata>k\u{fffd}/metadata>line 40<span></span>",
+            &[][..],
+            1,
+        ),
+        ("<metadata>k</metadata line 40", &[], 1),
+        ("<span></span line 40", &[], 1),
+        ("a<br></br line 40", &["1000-2000 a"], 0),
+        ("<span>line</span 40", &["1000-2000 line"], 0),
+        ("<metadata>k</metadata >", &[], 0),
+        ("<span></span\n>", &[], 0),
+    ] {
+        let text = body(&format!("<p begin='1s' end='2s'>{written}</p>"));
+        check(&[(written, &text, cues, left_out)], read_ttml);
+    }
+    check(
+        &[(
+            "behind a span that is a cue, in a paragraph that is one too",
+            &body(
+                "<div begin='1s' end='9s'>\
+                 <p><span begin='1s' end='2s'>a</span line 40</p></div>",
+            ),
+            &["2000-3000 a"],
+            1,
+        )],
+        read_ttml,
+    );
+}
+
 /// What the README says is not undone, so that it stays true.
 #[test]
 fn damage_that_is_not_undone() {
