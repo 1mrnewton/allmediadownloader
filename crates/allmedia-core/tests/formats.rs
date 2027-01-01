@@ -585,10 +585,17 @@ async fn a_foreign_piece_is_named(name: &str, media: Option<MediaRouter>) {
             ),
         ] {
             let folder = |kind: &str| format!("/{ext}-{case}-{kind}/");
+            // Nothing tells of sound in names without an ending, until the
+            // first piece does.
+            let unnamed = (case != "first")
+                .then(|| stream_of_sound(&server, &folder("unnamed"), "", &pieces));
             for link in [
                 stream_of_sound(&server, &folder("hls"), &format!(".{ext}"), &pieces),
                 dash_of_sound(&server, &folder("dash"), mime, &pieces),
-            ] {
+            ]
+            .into_iter()
+            .chain(unnamed)
+            {
                 let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
                 let why = expect_failure(&core, id, FailureKind::Server).await;
                 assert_eq!(

@@ -11,7 +11,7 @@ use std::{
 use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind};
 use allmedia_stream::{Container as Found, Holds, PackedSegment};
 
-use crate::{AssembleError, PartId, plan::Ready, record::STREAM};
+use crate::{AssembleError, PartId, PartRole, plan::Ready, record::STREAM};
 
 /// The codec of sound that is in no container, if `container` says that, and
 /// what it is at home in.
@@ -89,6 +89,11 @@ pub(crate) fn join(part: &mut Ready, id: PartId) -> Result<(), AssembleError> {
     };
     let (Some(said), None) = (pieces_of(input), &pieces.init) else {
         return Ok(());
+    };
+    // Whatever it was taken for, its pieces are sound.
+    let id = PartId {
+        role: PartRole::Sound,
+        ..id
     };
     let unusable = |cause| AssembleError::Finish {
         part: Some(id),
