@@ -12,6 +12,7 @@ mod support;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
 };
 
 use allmedia_core::{
@@ -20,10 +21,10 @@ use allmedia_core::{
     QueueProblem,
     settings::{Days, Slot, Time},
 };
-use allmedia_testkit::{Gate, Server, ServerConfig, serve};
+use allmedia_testkit::{Gate, RequestRecord, Server, ServerConfig, serve};
 use rusqlite::Connection;
 use support::{clock::Fed, torrents::Torrent, *};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::{sync::broadcast::error::RecvError, time::Instant};
 
 const MAIN: QueueId = QueueId::MAIN;
 
@@ -44,6 +45,16 @@ struct Told {
 }
 
 impl Told {
+    /// Whether the events have told of the jobs what the list says.
+    fn is(&self, jobs: &[JobView]) -> bool {
+        let of = |job: &JobView| {
+            let details = &job.details;
+            (details.queue, details.queue_position, runs(job))
+        };
+        let is_known = |job: &JobView| self.jobs.get(&job.id).map(of) == Some(of(job));
+        self.jobs.len() == jobs.len() && jobs.iter().all(is_known)
+    }
+
     fn hear(&mut self, event: CoreEvent) {
         match event {
             CoreEvent::Added(job) | CoreEvent::Changed(job) => {
@@ -156,15 +167,16 @@ impl Setup {
             here.map(|j| j.id).collect()
         };
         let found = (of(runs), of(|j| j.state == JobState::Queued));
-        let known = |told: &Told| {
-            let of = |job: &JobView| {
-                let details = &job.details;
-                (details.queue, details.queue_position, runs(job))
-            };
-            let is_known = |job: &JobView| told.jobs.get(&job.id).map(of) == Some(of(job));
-            told.jobs.len() == jobs.len() && jobs.iter().all(is_known)
-        };
-        wait_until("the events", || known(&self.told.lock().unwrap())).await;
+        let deadline = Instant::now() + LONGEST_WAIT;
+        // What runs may go on meanwhile, so the list is a new one each time.
+        loop {
+            let jobs = self.list().await;
+            if self.told.lock().unwrap().is(&jobs) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the events say something else");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         found
     }
 
@@ -350,8 +362,11 @@ async fn a_job_moves_to_another_queue_without_being_interrupted() {
     let [q0, q1] = s.add_all("q", q).await;
     let downloads = is(JobState::Downloading);
     wait_for(&s.core, m0, "the download", &downloads).await;
-    s.gates[&m0].holds(1).await;
-    let asked = s.server.state.requests_to("/m0.bin").len();
+    // It looks at the link first. The last that it asks for is the file.
+    let asked = || s.server.state.requests_to("/m0.bin");
+    let is_last = |r: &RequestRecord| r.header("range") == Some("bytes=0-65535");
+    wait_until("the request", || asked().last().is_some_and(is_last)).await;
+    let before = asked().len();
 
     // Into a full one. It makes room where it was.
     s.core.move_to_queue(vec![m0], q).await.unwrap();
@@ -368,7 +383,7 @@ async fn a_job_moves_to_another_queue_without_being_interrupted() {
     assert_eq!(s.is_in(q).await, (vec![m0], vec![m2, q1]));
     s.complete(m0).await;
     assert_eq!(s.is_in(q).await, (vec![m2], vec![q1]));
-    assert_eq!(s.server.state.requests_to("/m0.bin").len(), asked);
+    assert_eq!(asked().len(), before);
 
     // What is complete can move too, and nothing if one of them is not there.
     s.core.move_to_queue(vec![q0], MAIN).await.unwrap();
@@ -685,6 +700,8 @@ async fn the_items_of_a_list_go_into_its_queue() {
     // In one that was stopped while the list was read they wait.
     s.core.delete_queue(q).await.unwrap();
     s.core.pause_all().await.unwrap();
+    let are_paused = |jobs: &[JobView]| jobs.iter().all(is(JobState::Paused));
+    wait_for_list(&s.core, "the pause", are_paused).await;
     site.go_silent(true);
     let q = s.core.add_queue("Q", 1).await.unwrap();
     let request = AddRequest {
@@ -775,7 +792,6 @@ async fn a_pause_that_is_taken_back_at_once_ends_it_in_a_stopped_queue() {
     let mut s = Setup::new("queues-pause", 1).await;
     let a = s.add("a", MAIN).await;
     wait_for(&s.core, a, "the download", is(JobState::Downloading)).await;
-    s.gates[&a].holds(1).await;
     s.core.stop_queue(MAIN).await.unwrap();
     // The download may not have stopped yet when the user has second thoughts.
     let (pause, resume) = tokio::join!(s.core.pause(a), s.core.resume(a));
