@@ -8,7 +8,8 @@ use crate::peer_id::random_bytes;
 
 /// The trackers of a torrent, in tiers, in the order they are to be asked.
 ///
-/// Every tracker of a tier is asked before the next tier is looked at. Within
+/// Every tracker of a tier is asked before the next tier is looked at, unless
+/// [more peers](super::Announcer::announce_more) are needed. Within
 /// a tier the order is drawn once, when this is made, so that the clients of
 /// a torrent spread over its trackers. A tracker that answers goes to the
 /// front of its tier ([`answered`](Self::answered)) and is asked first from
@@ -92,6 +93,11 @@ impl Tiers {
     /// showing.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.tiers.iter().flatten().map(String::as_str)
+    }
+
+    /// The links tier by tier, in the same order.
+    pub(super) fn each(&self) -> impl Iterator<Item = &[String]> {
+        self.tiers.iter().map(Vec::as_slice)
     }
 
     /// How many trackers there are.

@@ -255,7 +255,10 @@ impl Entry {
     pub(super) fn torrent_facts(&self) -> Option<TorrentFacts> {
         let meta = self.meta.torrent.as_ref()?;
         let is_complete = self.rec.state == JobState::Completed;
-        Some(TorrentFacts::of(meta, self.torrent.as_ref(), is_complete))
+        let live = self.torrent.as_ref();
+        // The total of a torrent is that of its files that are wanted.
+        let size = self.rec.total;
+        Some(TorrentFacts::of(meta, live, is_complete, size))
     }
 }
 
@@ -495,6 +498,7 @@ impl Actor {
             return Some(Err(CHOOSE_FIRST));
         }
         let seeding = entry.seeding()?;
+        let size = entry.rec.total.unwrap_or(0);
         let torrent = entry.meta.torrent.as_mut()?;
         if seeding == Seeding::On && (is_on || is_held) {
             return Some(Err(CoreError::NotAllowed("this download isn't paused")));
@@ -502,7 +506,7 @@ impl Actor {
         let limit = torrent.seed_limit.unwrap_or(settings);
         if matches!(seeding, Seeding::Over(_)) {
             // The limit may be a higher one than that which it had reached.
-            let beyond = limit.beyond(torrent);
+            let beyond = limit.beyond(torrent, size);
             if beyond != limit {
                 torrent.seed_limit = Some(beyond);
             }
@@ -887,9 +891,14 @@ impl Actor {
                 None => hub.kept.metainfo(id).await.map(Arc::new),
             };
             let runs = handle.as_ref().is_some_and(|(_, has_files)| *has_files);
-            let have = match (&handle, &known, root) {
-                (Some((handle, true)), ..) => handle.pieces().await.ok().flatten(),
-                (_, Some(known), Some(root)) => {
+            let have = match &handle {
+                Some((handle, true)) => handle.pieces().await.ok().flatten(),
+                _ => None,
+            };
+            let have = match (have, &known, root) {
+                (Some(have), ..) => Some(have),
+                // It does not run, or its files wait to be checked.
+                (None, Some(known), Some(root)) => {
                     let saved = hub.kept.resume(id).await;
                     let known = known.clone();
                     let look = tokio::task::spawn_blocking(move || {
@@ -1285,6 +1294,7 @@ impl Actor {
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.origins = place.origins(&torrent.files);
             torrent.is_apart = place.is_apart;
+            torrent.folders = place.folders;
         }
         entry.rec.dest = Some(place.dest);
         self.save_meta(id).await;
@@ -1444,8 +1454,11 @@ impl Actor {
     /// Lets the session close the files of a torrent that is removed.
     /// `false`: it has none open.
     pub(super) async fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
-        if !self.torrents.live.contains_key(&id) {
+        let Some(live) = self.torrents.live.get(&id) else {
             return false;
+        };
+        if delete_files {
+            live.shared.let_files_go();
         }
         self.stop_torrent(id);
         self.note_removal(id, delete_files).await;
@@ -1520,6 +1533,7 @@ impl Actor {
         let hub = self.torrents.hub.clone();
         let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
         let mut origins = torrent.origins.clone();
+        let folders = torrent.folders.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
         let root = entry.root();
         let ending = self.torrents.ending.clone();
@@ -1548,6 +1562,7 @@ impl Actor {
                     root,
                     past,
                     is_apart,
+                    folders,
                     all: delete_files,
                 };
                 #[cfg(test)]

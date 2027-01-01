@@ -8,7 +8,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinSet, spawn_blocking};
 
 use super::TorrentStorage;
-use crate::peer::Block;
+use crate::peer::{Bitfield, Block};
 use crate::picker::PeerKey;
 use crate::storage;
 
@@ -127,6 +127,11 @@ impl<T: Send + 'static> Disk<T> {
             running: 0,
             is_alone: false,
         }
+    }
+
+    /// The pieces that the storage knows to be there.
+    pub(super) fn have(&self) -> Bitfield {
+        self.storage.get().have()
     }
 
     /// How many bytes wait to be written.

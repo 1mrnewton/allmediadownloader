@@ -10,8 +10,11 @@ use allmedia_settings::Limit;
 use allmedia_torrent::{
     bencode::Item,
     peer::Block,
-    session::{Session, SessionConfig, TorrentRequest, storage_state},
-    storage::{DiskStorage, Note, Selection, Storage},
+    session::{
+        Session, SessionConfig, TorrentHandle, TorrentRequest, TorrentState, TorrentStats,
+        storage_state,
+    },
+    storage::{DiskStorage, Note, Owners, Selection, Storage},
 };
 use tokio::{
     sync::{OwnedMutexGuard, broadcast},
@@ -25,14 +28,14 @@ use crate::{
     torrents::{
         TorrentFile,
         record::{OnDisk, Proof},
-        run::keep_state,
+        run::{keep_state, stopped},
         test_dir::TestDir,
     },
 };
 
 const PIECE: usize = 16 * 1024;
 
-/// A folder with these files, all of them zeros.
+/// A folder with these files, all of them zeros. A name can have folders.
 fn torrent(files: &[(&str, usize)]) -> Metainfo {
     let content = vec![0; files.iter().map(|(_, length)| length).sum()];
     let hashes = content.chunks(PIECE).map(InfoHash::of);
@@ -40,7 +43,7 @@ fn torrent(files: &[(&str, usize)]) -> Metainfo {
     let entry = |(name, length): &(&str, usize)| {
         Item::dict([
             ("length", Item::from(*length as i64)),
-            ("path", Item::list([Item::from(*name)])),
+            ("path", Item::list(name.split('/').map(Item::from))),
         ])
     };
     let info = Item::dict([
@@ -84,10 +87,14 @@ impl Stage {
     }
 
     async fn with(name: &str, extractors: Registry) -> Self {
+        let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
+        Self::of(name, torrent, extractors).await
+    }
+
+    async fn of(name: &str, torrent: Metainfo, extractors: Registry) -> Self {
         let dir = TestDir::new(name);
         let mut config = config(&dir);
         config.extractors = extractors;
-        let torrent = torrent(&[("a", 40_000), ("b", 30_000)]);
         let (sender, events) = broadcast::channel(1024);
         let mut actor = Actor::load(config.clone(), sender).await.unwrap();
         let file = TorrentFile::Bytes(torrent.to_bytes().into());
@@ -157,7 +164,6 @@ impl Stage {
     fn numbers() -> Numbers {
         Numbers {
             uploaded: 0,
-            has: 70_000,
             seeded: Duration::ZERO,
             missing: Some(0),
         }
@@ -230,6 +236,18 @@ impl Stage {
     fn is_told_to_stop(&self) -> bool {
         *self.stop.borrow()
     }
+}
+
+/// Waits until the files of a torrent that was removed have gone, and the job
+/// with them.
+async fn until_gone(actor: &mut Actor, id: JobId) {
+    let gone = tokio::time::timeout(LONG, async {
+        while actor.jobs.contains_key(&id) {
+            let news = actor.irx.recv().await.unwrap();
+            actor.internal(news).await;
+        }
+    });
+    gone.await.unwrap();
 }
 
 #[tokio::test]
@@ -409,19 +427,288 @@ async fn a_removal_that_was_cut_off_is_ended_by_the_next_start() {
         actor.begin_torrents().await;
         actor.schedule().await;
         assert!(actor.jobs[&id].run.is_none());
-        let gone = tokio::time::timeout(LONG, async {
-            while actor.jobs.contains_key(&id) {
-                let news = actor.irx.recv().await.unwrap();
-                actor.internal(news).await;
-            }
-        });
-        gone.await.unwrap();
+        until_gone(&mut actor, id).await;
         assert!(changed.exists() && !own.exists(), "{is_live}");
         assert!(actor.store.get_job(id).await.unwrap().is_none());
         assert!(actor.torrents.hub.kept.metainfo(id).await.is_none());
         drop(actor);
         drop(held);
     }
+}
+
+/// The app is killed when the files have gone and the folders they were in have
+/// not, or some of both.
+#[tokio::test]
+async fn the_next_start_deletes_the_folders_of_a_removal_that_was_cut_off() {
+    for (kept_back, all) in [(0, true), (1, true), (0, false)] {
+        let files = [("x/y/a", 40_000), ("x/b", 30_000), ("z/c", 20_000)];
+        let torrent = torrent(&files);
+        let mut stage = Stage::of("folders-cut-off", torrent, Registry::new()).await;
+        stage.actor.pause(stage.id).await.unwrap();
+        stage.end(End::Stopped).await;
+        let dest = stage.config.download_dir.join("Test");
+        let files = files.map(|(name, length)| (dest.join(name), length));
+        let kept = stage.actor.torrents.hub.kept.clone();
+        for (at, (path, length)) in files.iter().enumerate() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; *length]).unwrap();
+            let whole = Proof::of(Note::Whole(&std::fs::metadata(path).unwrap()));
+            kept.note(stage.id, at, whole);
+        }
+        // They came after the torrent.
+        let mine = dest.join("z/mine");
+        std::fs::write(&mine, b"mine").unwrap();
+        std::fs::create_dir(dest.join("empty")).unwrap();
+        let entry = stage.actor.jobs.get_mut(&stage.id).unwrap();
+        entry.rec.dest = Some(dest.clone());
+        entry.rec.filename = Some("Test".into());
+        stage.actor.save(stage.id, Part::Destination).await;
+        let held = kept.removals.clone().lock_owned().await;
+        stage.actor.remove(stage.id, all).await.unwrap();
+        let Stage {
+            actor,
+            config,
+            id,
+            dir: _dir,
+            ..
+        } = stage;
+        drop(actor);
+        for (path, _) in &files[kept_back..] {
+            std::fs::remove_file(path).unwrap();
+        }
+
+        let mut actor = Stage::load(&config).await;
+        actor.begin_torrents().await;
+        until_gone(&mut actor, id).await;
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+        let mut left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
+        left.sort_by_key(std::fs::DirEntry::file_name);
+        let left: Vec<_> = left.iter().map(std::fs::DirEntry::file_name).collect();
+        assert_eq!(left, ["empty", "z"], "{kept_back} {all}");
+        drop(held);
+    }
+}
+
+/// The user has moved a folder of the torrent and linked to where it is now.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_folder_behind_a_link_stays() {
+    for all in [false, true] {
+        let torrent = torrent(&[("x/y/a", 40_000), ("z/b", 30_000)]);
+        let mut stage = Stage::of("folders-linked", torrent, Registry::new()).await;
+        stage.actor.pause(stage.id).await.unwrap();
+        stage.end(End::Stopped).await;
+        let dest = stage.config.download_dir.join("Test");
+        let elsewhere = stage.dir.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("y")).unwrap();
+        std::fs::create_dir_all(dest.join("z")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dest.join("x")).unwrap();
+        let entry = stage.actor.jobs.get_mut(&stage.id).unwrap();
+        entry.rec.dest = Some(dest.clone());
+        entry.rec.filename = Some("Test".into());
+        stage.actor.remove(stage.id, all).await.unwrap();
+        until_gone(&mut stage.actor, stage.id).await;
+        assert!(elsewhere.join("y").exists(), "{all}");
+        assert!(dest.join("x").is_symlink() && !dest.join("z").exists());
+    }
+}
+
+/// The torrent had found its files in the folders of somebody else. Which ones
+/// those were is known after a restart too.
+#[tokio::test]
+async fn a_folder_that_was_there_before_the_torrent_stays() {
+    let torrent = torrent(&[("x/a", 2 * PIECE), ("x/y/b", 30_000), ("z/c", 20_000)]);
+    let info = torrent.info().clone();
+    let mut stage = Stage::of("folders-before", torrent, Registry::new()).await;
+    let folder = stage.config.download_dir.clone();
+    let dest = folder.join("Test");
+    std::fs::create_dir_all(dest.join("x/y")).unwrap();
+    std::fs::write(dest.join("x/a"), vec![0; 2 * PIECE]).unwrap();
+    // The last two files are only wanted later.
+    let marks = Marks::all(&info).only(&[0]);
+    let never = AtomicBool::new(false);
+    let place = place::find(&folder, &info, &marks, &[], &never).unwrap();
+    assert!(place.is_adopted);
+    let (reply, taken) = oneshot::channel();
+    stage.tell(Step::Placed(place, reply)).await;
+    assert!(matches!(taken.await.unwrap(), Taken::No));
+    let torrent = stage.actor.torrent_mut(stage.id).unwrap();
+    torrent.origins.set(1, Origin::Made);
+    torrent.origins.set(2, Origin::Made);
+    stage.actor.pause(stage.id).await.unwrap();
+    stage.end(End::Stopped).await;
+    let Stage {
+        actor,
+        config,
+        id,
+        dir: _dir,
+        ..
+    } = stage;
+    drop(actor);
+
+    // Both files had their folders, and have gone. So has the one that was
+    // there before.
+    std::fs::create_dir_all(dest.join("z")).unwrap();
+    std::fs::remove_file(dest.join("x/a")).unwrap();
+    let mut actor = Stage::load(&config).await;
+    actor.remove(id, true).await.unwrap();
+    until_gone(&mut actor, id).await;
+    assert!(dest.join("x/y").exists());
+    assert!(!dest.join("z").exists());
+}
+
+/// What was found so far is shown, and before anything was looked at what was
+/// known when it was saved last.
+#[tokio::test]
+async fn a_torrent_whose_files_are_checked_tells_which_bytes_are_there() {
+    let mut stage = Stage::new("ranges").await;
+    let root = stage.config.download_dir.clone();
+    std::fs::create_dir_all(root.join("Test")).unwrap();
+    std::fs::write(root.join("Test/a"), [0; 40_000]).unwrap();
+    std::fs::write(root.join("Test/b"), [0; 30_000]).unwrap();
+    let open = || DiskStorage::open(&root, stage.torrent.info(), Selection::all()).unwrap();
+    let (looked, other) = (Arc::new(open()), open());
+    for piece in [0, 1, 3] {
+        looked.verify(piece).unwrap();
+        other.verify(piece).unwrap();
+    }
+    other.verify(4).unwrap();
+    let saved = other.save_state().unwrap();
+    stage.actor.jobs.get_mut(&stage.id).unwrap().rec.dest = Some(root.join("Test"));
+    let kept = stage.actor.torrents.hub.kept.clone();
+
+    let session = session().await;
+    let piece = PIECE as u64;
+    let cases = [
+        // Broken off after a few pieces.
+        (looked, [(0, 2 * piece), (3 * piece, 4 * piece)]),
+        (Arc::new(open()), [(0, 2 * piece), (3 * piece, 70_000)]),
+    ];
+    for (storage, expected) in cases {
+        let mut request = TorrentRequest::new(stage.torrent.clone(), storage);
+        request.paused = true;
+        request.resume = saved.clone();
+        let handle = session.add(request).unwrap();
+        let state = handle.resume_state().await.unwrap();
+        kept.keep_resume(stage.id, state).await;
+        let live = stage.actor.torrents.live.get_mut(&stage.id).unwrap();
+        live.handle = Some(handle.clone());
+        let (reply, details) = oneshot::channel();
+        stage.actor.torrent_details(stage.id, reply);
+        let details = details.await.unwrap().unwrap();
+        let ranges: Vec<_> = details.ranges.iter().map(|r| (r.start, r.end)).collect();
+        assert_eq!(ranges, expected);
+        handle.stop().await.unwrap();
+    }
+    session.stop().await;
+}
+
+/// A disk can take long for what it is given last, and that would be deleted
+/// right after.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_still_to_be_written_is_dropped_if_the_files_go() {
+    const FILES: usize = 60;
+    // The user removes the torrent when it runs, or has paused it before and
+    // it is stopping.
+    for (files_go, is_stopping) in [(true, false), (true, true), (false, false)] {
+        let mut stage = Stage::new("dropped").await;
+        let shared = stage.actor.torrents.live[&stage.id].shared.clone();
+        match is_stopping {
+            true => stage.actor.pause(stage.id).await.unwrap(),
+            false => drop(stage.actor.remove(stage.id, files_go).await.unwrap()),
+        }
+        assert!(stage.is_told_to_stop());
+
+        let dir = TestDir::new("dropped-files");
+        let names: Vec<String> = (0..FILES).map(|at| at.to_string()).collect();
+        let files: Vec<_> = names.iter().map(|name| (&**name, PIECE)).collect();
+        let torrent = torrent(&files);
+        let giver = giver(&dir, &torrent, &files).await;
+
+        // Nothing gets to the disk before the test lets go of this.
+        let disk = Arc::new(std::sync::Mutex::new(()));
+        let is_slow = disk.clone();
+        let owners = Owners::new([], move |_, note| {
+            if matches!(note, Note::Making) {
+                drop(is_slow.lock().unwrap());
+            }
+        });
+        let root = dir.join("taker");
+        let storage = DiskStorage::open_among(&root, torrent.info(), Selection::all(), owners);
+        let mut request = TorrentRequest::new(torrent.clone(), storage.unwrap());
+        request.peers.push(giver.local_addr());
+        let taker = session().await;
+        let ending = {
+            let held = disk.lock().unwrap();
+            let handle = taker.add(request).unwrap();
+            let all = (FILES * PIECE) as u64;
+            until_torrent(&handle, |stats| stats.downloaded == all);
+            let ending = tokio::spawn({
+                let handle = handle.clone();
+                async move { stopped(&handle, &shared).await }
+            });
+            if is_stopping {
+                until_torrent(&handle, |stats| matches!(stats.state, TorrentState::Paused));
+                assert!(handle.stats().buffered > FILES / 2 * PIECE);
+                tokio::task::block_in_place(|| {
+                    let removed = stage.actor.remove(stage.id, files_go);
+                    tokio::runtime::Handle::current().block_on(removed).unwrap();
+                });
+            }
+            // A few are on their way.
+            let most = if files_go {
+                FILES / 2 * PIECE
+            } else {
+                usize::MAX
+            };
+            until_torrent(&handle, |stats| {
+                matches!(stats.state, TorrentState::Paused) && stats.buffered < most
+            });
+            drop(held);
+            ending
+        };
+        assert!(!ending.await.unwrap().unwrap().is_empty());
+        let there = std::fs::read_dir(root.join("Test")).unwrap().count();
+        match files_go {
+            true => assert!(there < FILES / 2, "{there} files were written"),
+            false => assert_eq!(there, FILES),
+        }
+        taker.stop().await;
+        giver.stop().await;
+    }
+}
+
+/// Waits on this thread: it holds what others wait for.
+fn until_torrent(handle: &TorrentHandle, is_so: impl Fn(&TorrentStats) -> bool) {
+    let since = Instant::now();
+    while !is_so(&handle.stats()) {
+        assert!(since.elapsed() < LONG, "{:?}", handle.stats());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One that talks to nobody outside this machine.
+async fn session() -> Session {
+    let net = allmedia_net::Net::new(&allmedia_net::NetConfig::default()).unwrap();
+    let mut config = SessionConfig::new(net);
+    config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+    config.dht = None;
+    Session::start(config).await.unwrap()
+}
+
+/// One that has these files of zeros, in `giver` in this folder, and gives
+/// them.
+async fn giver(dir: &TestDir, torrent: &Metainfo, files: &[(&str, usize)]) -> Session {
+    let root = dir.join("giver");
+    std::fs::create_dir_all(root.join("Test")).unwrap();
+    for (name, length) in files {
+        std::fs::write(root.join("Test").join(name), vec![0; *length]).unwrap();
+    }
+    let giver = session().await;
+    let storage = DiskStorage::open(root, torrent.info(), Selection::all()).unwrap();
+    let given = giver.add(TorrentRequest::new(torrent.clone(), storage));
+    given.unwrap().downloaded().await.unwrap();
+    giver
 }
 
 #[tokio::test]
@@ -587,6 +874,7 @@ async fn other_files_before_it_has_a_place_are_for_the_next_run() {
         is_apart: false,
         is_adopted: true,
         resume: Vec::new(),
+        folders: Vec::new(),
     };
     let (reply, taken) = oneshot::channel();
     stage.tell(Step::Placed(place, reply)).await;
@@ -606,17 +894,9 @@ async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
     const FILE: usize = 700_000;
     const TORRENT: usize = 900_000;
     let dir = TestDir::new("one-limit");
-    std::fs::create_dir_all(dir.join("giver/Test")).unwrap();
-    let torrent = torrent(&[("a", TORRENT)]);
-    std::fs::write(dir.join("giver/Test/a"), vec![0; TORRENT]).unwrap();
-    let net = allmedia_net::Net::new(&allmedia_net::NetConfig::default()).unwrap();
-    let mut giver = SessionConfig::new(net);
-    giver.listen = (Ipv4Addr::LOCALHOST, 0).into();
-    giver.dht = None;
-    let giver = Session::start(giver).await.unwrap();
-    let files = DiskStorage::open(dir.join("giver"), torrent.info(), Selection::all()).unwrap();
-    let given = giver.add(TorrentRequest::new(torrent.clone(), files));
-    given.unwrap().downloaded().await.unwrap();
+    let files = [("a", TORRENT)];
+    let torrent = torrent(&files);
+    let giver = giver(&dir, &torrent, &files).await;
     let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(FILE)).await;
 
     let config = config(&dir);

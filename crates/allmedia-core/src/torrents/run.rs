@@ -201,6 +201,8 @@ pub(crate) struct Shared {
     /// Ends the reading of files: that is on a thread that can't be told
     /// otherwise.
     cancel: AtomicBool,
+    /// Its files are deleted next: nothing more is to be written to them.
+    files_go: watch::Sender<bool>,
     trouble: Mutex<Option<TorrentTrouble>>,
 }
 
@@ -215,6 +217,16 @@ impl Shared {
 
     pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// To be said before the task is told to stop, unless it was told so
+    /// before: then it still hears of this.
+    pub(crate) fn let_files_go(&self) {
+        self.files_go.send_replace(true);
+    }
+
+    pub(crate) fn do_files_go(&self) -> bool {
+        *self.files_go.borrow()
     }
 }
 
@@ -578,15 +590,13 @@ impl TorrentTask {
         past: Past,
     ) -> Result<Arc<DiskStorage>, Before> {
         let (id, generation) = (self.id, self.generation);
-        let (kept, itx) = (self.hub.kept.clone(), self.itx.clone());
-        let proofs = past.proofs.clone();
+        let itx = self.itx.clone();
+        // First of all what outlives a crash.
+        let is_news = self.hub.kept.note_news(id, past.proofs.clone());
         let owners = Owners::new(past.origins.owners(), move |file, note| {
-            let proof = Proof::of(note);
-            if proofs.get(&file) == Some(&proof) {
+            if !is_news(file, Proof::of(note)) {
                 return;
             }
-            // First of all what outlives a crash.
-            kept.note(id, file, proof);
             let step = match note {
                 // Only a crash makes that worth knowing.
                 Note::Making => return,
@@ -700,16 +710,19 @@ impl TorrentTask {
                 Some(whole) = saver.saved() => self.tell(Step::Whole(whole)),
             }
         };
-        let state = handle.stop().await;
+        let state = stopped(&handle, &self.shared).await;
         // Or an older state would take the place of the last one.
         saver.finish().await;
-        if let Ok(state) = state {
-            self.hub.kept.keep_resume(self.id, state).await;
+        match state {
+            Ok(state) => self.hub.kept.keep_resume(self.id, state).await,
+            // The one before is still there. What has changed since is read.
+            Err(e) => warn!(id = %self.id, "the last state of the torrent isn't saved: {e}"),
         }
         // The last pieces can have come just before it was stopped, or while
         // it stopped.
         if end == End::Stopped
             && !is_complete
+            && !self.shared.do_files_go()
             && handle.stats().is_complete
             && let Err(failure) = self.complete(&handle, &storage).await
         {
@@ -741,6 +754,19 @@ impl TorrentTask {
         self.shared.set_trouble(None);
         self.tell(Step::Complete(Numbers::of(&handle.stats()), storage.have()));
         Ok(())
+    }
+}
+
+/// Has the session close the files of the torrent, and gives the state to
+/// keep. What has not been written yet is written first, unless the files are
+/// to go: that could take long on a slow disk, and for nothing. The user can
+/// say so also while it is being written.
+pub(crate) async fn stopped(handle: &TorrentHandle, shared: &Shared) -> Result<Vec<u8>, Error> {
+    let mut files_go = shared.files_go.subscribe();
+    tokio::select! {
+        biased;
+        () = raised(&mut files_go) => handle.discard().await,
+        state = handle.stop() => state,
     }
 }
 

@@ -245,6 +245,25 @@ async fn after_a_restart_nobody_is_asked_for_what_was_known() {
     stop([giver, second]).await;
 }
 
+/// A session with a node of the DHT at a port whose UDP half belongs to the
+/// socket. The system gives out both halves apart, so the other one can belong
+/// to anybody on this machine, and then another port is tried.
+async fn beside_a_socket() -> (UdpSocket, Session) {
+    let mut taken = Vec::new();
+    for _ in 0..50 {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let mut config = with_dht(&[], None);
+        config.listen = address;
+        match Session::start(config).await {
+            Ok(session) => return (socket, session),
+            // It is kept, so that the system gives out another port.
+            Err(error) => taken.push((socket, error)),
+        }
+    }
+    panic!("nowhere beside a socket: {:?}", taken.last());
+}
+
 #[tokio::test]
 async fn the_node_shares_the_port_and_can_be_off() {
     let first = Session::start(with_dht(&[], None)).await.unwrap();
@@ -254,10 +273,7 @@ async fn the_node_shares_the_port_and_can_be_off() {
     stop([first]).await;
 
     // Somebody else has the UDP port: it is not a reason to do without.
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut config = with_dht(&[], None);
-    config.listen = socket.local_addr().unwrap();
-    let second = Session::start(config).await.unwrap();
+    let (socket, second) = beside_a_socket().await;
     assert_eq!(second.local_addr(), socket.local_addr().unwrap());
     assert!(second.dht_stats().await.is_some());
     stop([second]).await;

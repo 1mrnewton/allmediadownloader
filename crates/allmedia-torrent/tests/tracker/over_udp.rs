@@ -83,13 +83,33 @@ async fn an_answer_after_two_lost_packets_is_accepted() {
     assert_eq!(asked[1], asked[3]);
 }
 
+/// While something blocks, a clock that is paused does not go on by itself.
+/// Nothing does any more when this is dropped.
+struct StandingClock {
+    _end: std::sync::mpsc::Sender<()>,
+}
+
+impl StandingClock {
+    fn new() -> Self {
+        let (end, blocked) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || blocked.recv());
+        Self { _end: end }
+    }
+}
+
+/// Waits for something that takes none of the time on the runtime's clock.
+async fn until(what: &str, is_so: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < LIMIT, "not in time: {what}");
+        tokio::task::yield_now().await;
+    }
+}
+
 /// The clock of the runtime stands still, and the test moves it.
 #[tokio::test(start_paused = true)]
 async fn every_wait_is_twice_as_long_as_the_one_before() {
-    // While something blocks, the clock does not go on by itself.
-    let (end, blocked) = std::sync::mpsc::channel::<()>();
-    let blocks = tokio::task::spawn_blocking(move || blocked.recv());
-
+    let _clock = StandingClock::new();
     // It answers nobody but the test.
     let ours = Request::Connect {
         transaction_id: 0x7e57,
@@ -138,8 +158,6 @@ async fn every_wait_is_twice_as_long_as_the_one_before() {
         assert_eq!(sent().await, number + 2, "after {wait} ms");
     }
     announcing.abort();
-    drop(end);
-    blocks.await.unwrap().unwrap_err();
 }
 
 #[tokio::test]
@@ -277,34 +295,38 @@ async fn a_refusal_ends_the_wait() {
     assert_eq!(tracker.kinds(), "ca");
 }
 
-#[tokio::test]
-async fn a_silent_tracker_leaves_time_for_the_next() {
-    let silent = UdpTracker::start(|_, _| Vec::new()).await;
-    let backup = HttpTracker::saying(b"d5:peers0:e").await;
-    let tiers: [&[String]; 2] = [&[silent.link("")], &[backup.link("/announce")]];
-    let mut options = AnnouncerOptions::default();
-    options.tracker_limit = Duration::from_millis(100);
-    let mut announcer = announcer(&tiers).with_options(options);
-    let announced = announcer.announce(UNFINISHED, LIMIT).await.unwrap();
-    assert_eq!(
-        announced.tracker.to_string(),
-        format!("http://{}", backup.address)
-    );
-    assert_eq!(silent.kinds(), "c");
-}
-
-#[tokio::test]
+/// The clock of the runtime stands still, and the test moves it.
+#[tokio::test(start_paused = true)]
 async fn a_silent_tracker_leaves_time_for_the_next_even_if_there_is_little() {
-    let silent = UdpTracker::start(|_, _| Vec::new()).await;
-    let backup = HttpTracker::saying(b"d5:peers0:e").await;
-    let tiers: [&[String]; 2] = [&[silent.link("")], &[backup.link("/announce")]];
-    // Less than one tracker may take when there is plenty.
-    let limit = Duration::from_secs(2);
-    let announced = announcer(&tiers).announce(UNFINISHED, limit).await.unwrap();
-    assert_eq!(
-        announced.tracker.to_string(),
-        format!("http://{}", backup.address)
-    );
+    let _clock = StandingClock::new();
+    let plenty = Duration::from_secs(600);
+    for (tracker_limit, limit, turn) in [
+        (Duration::from_millis(100), plenty, 100),
+        // Less than one tracker may take when there is plenty: half of it.
+        (plenty, Duration::from_secs(2), 1_000),
+    ] {
+        let silent = UdpTracker::start(|_, _| Vec::new()).await;
+        let backup = HttpTracker::saying(b"d5:peers0:e").await;
+        let tiers: [&[String]; 2] = [&[silent.link("")], &[backup.link("/announce")]];
+        let mut options = AnnouncerOptions::default();
+        options.tracker_limit = tracker_limit;
+        let mut announcer = announcer(&tiers).with_options(options);
+        let announcing = tokio::spawn(async move { announcer.announce(UNFINISHED, limit).await });
+        until("the first one is asked", || !silent.asked().is_empty()).await;
+        tokio::time::advance(Duration::from_millis(turn - 2)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(backup.asked().is_empty(), "before {turn} ms");
+        tokio::time::advance(Duration::from_millis(4)).await;
+        until("the next one has answered", || announcing.is_finished()).await;
+        let announced = announcing.await.unwrap().unwrap();
+        assert_eq!(
+            announced.tracker.to_string(),
+            format!("http://{}", backup.address)
+        );
+        assert_eq!(silent.kinds(), "c");
+    }
 }
 
 #[tokio::test]

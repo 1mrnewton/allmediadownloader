@@ -458,6 +458,7 @@ mod tests {
             stats,
             last_state: Arc::default(),
             metainfo: Arc::default(),
+            discards: watch::Sender::new(false).subscribe(),
         };
         let handle = TorrentHandle {
             info_hash,
@@ -465,6 +466,7 @@ mod tests {
             stats: channels.stats.subscribe(),
             last_state: channels.last_state.clone(),
             metainfo: channels.metainfo.clone(),
+            discards: watch::Sender::new(false),
         };
         let torrents = Arc::new(Torrents::default());
         let place = torrents.enter(info_hash, handle.clone(), to_arrivals);

@@ -2,15 +2,16 @@
 //! everybody else sends it news.
 
 use std::collections::VecDeque;
+use std::future::pending;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{MissedTickBehavior, interval};
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::config::{Enough, SeedLimit};
+use super::config::{Enough, SeedLimit, ratio};
 use super::crowd::{Crowd, Work};
 use super::disk::{Disk, Done, Interest};
 use super::handle::{Command, TorrentState, TorrentStats};
@@ -82,6 +83,8 @@ pub(super) struct Channels {
     pub(super) stats: watch::Sender<TorrentStats>,
     pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
     pub(super) metainfo: Arc<OnceLock<Metainfo>>,
+    /// The files are deleted next: nothing more need be written to them.
+    pub(super) discards: watch::Receiver<bool>,
 }
 
 /// What a torrent is made of.
@@ -477,18 +480,23 @@ impl Torrent {
                 let _ = answer.send(self.crowd.web_seeds());
             }
             Command::Pieces(answer) => {
-                let _ = answer.send(
-                    self.crowd
-                        .swarm
-                        .as_ref()
-                        .map(|swarm| swarm.pieces().clone()),
-                );
+                let _ = answer.send(self.pieces());
             }
             Command::Choose(_, _, answer) => {
                 let _ = answer.send(Err(Error::AlreadyStarted));
             }
             // The loop has taken it.
             Command::Stop(_) => {}
+        }
+    }
+
+    /// The pieces that are there, as far as anybody knows.
+    fn pieces(&self) -> Option<Bitfield> {
+        match &self.crowd.swarm {
+            Some(swarm) => Some(swarm.pieces().clone()),
+            // A check is under way, or was broken off. One that has not begun
+            // or has found nothing so far has nothing to say.
+            None => Some(self.disk.have()).filter(|have| have.count() > 0),
         }
     }
 
@@ -642,7 +650,8 @@ impl Torrent {
         if matches!(self.phase, Phase::Active) && self.crowd.is_complete() {
             self.seeding = self.seeding.saturating_add(passed);
             let (sent, _) = self.totals();
-            self.enough = self.seed_limit.reached(sent, self.bytes_have, self.seeding);
+            let ratio = ratio(sent, chosen_size(&self.info, &self.files));
+            self.enough = self.seed_limit.reached(ratio, self.seeding);
         }
         self.publish();
     }
@@ -715,16 +724,18 @@ impl Torrent {
         self.publish();
         self.crowd.hang_up().await;
         // What has arrived is still written and checked. Nothing new comes.
-        self.drain().await;
+        self.write_rest().await;
         // The last that anybody hears of the pieces.
         self.publish();
-        self.disk.apart(|storage| {
-            if let Err(error) = storage.sync() {
-                // The state is still good unless the power fails.
-                debug!(%error, "the files could not be flushed");
-            }
-            Special::Nothing
-        });
+        if !*self.channels.discards.borrow() {
+            self.disk.apart(|storage| {
+                if let Err(error) = storage.sync() {
+                    // The state is still good unless the power fails.
+                    debug!(%error, "the files could not be flushed");
+                }
+                Special::Nothing
+            });
+        }
 
         let goodbye = self.crowd.say_goodbye();
         tokio::join!(goodbye, self.drain());
@@ -733,8 +744,14 @@ impl Torrent {
         self.save(to_us);
         self.drain().await;
         // Without it, everything is checked the next time.
-        if let Ok(Ok(state)) = saved.await {
-            let _ = self.channels.last_state.set(state);
+        match saved.await.unwrap_or(Err(Error::Crashed)) {
+            Ok(state) => {
+                let _ = self.channels.last_state.set(state);
+            }
+            Err(error) => {
+                let info_hash = self.info.info_hash();
+                warn!(%info_hash, %error, "there is no state of a torrent for the next run");
+            }
         }
         let stats = self.channels.stats.clone();
         // From here on the session has forgotten the torrent, and nobody uses
@@ -749,6 +766,25 @@ impl Torrent {
         }
     }
 
+    /// Like [`drain`](Self::drain), until nobody wants the files any more.
+    /// What has not been begun by then is dropped.
+    async fn write_rest(&mut self) {
+        while !self.disk.is_idle() {
+            tokio::select! {
+                biased;
+                () = raised(&mut self.channels.discards) => {
+                    self.disk.clear();
+                    self.publish();
+                    return self.drain().await;
+                }
+                done = self.disk.next() => {
+                    self.done(done);
+                    self.settle();
+                }
+            }
+        }
+    }
+
     async fn drain(&mut self) {
         while !self.disk.is_idle() {
             let done = self.disk.next().await;
@@ -756,6 +792,22 @@ impl Torrent {
             self.settle();
         }
     }
+}
+
+/// Waits for this to be true, for ever if nobody is left to say so.
+async fn raised(flag: &mut watch::Receiver<bool>) {
+    if flag.wait_for(|is_raised| *is_raised).await.is_err() {
+        pending().await
+    }
+}
+
+/// The bytes of the files that are wanted, without what only fills their
+/// pieces up.
+fn chosen_size(info: &Info, files: &[Priority]) -> u64 {
+    let files = info.files().iter().zip(files);
+    let chosen =
+        files.filter(|(file, priority)| **priority != Priority::Skip && !file.is_padding());
+    chosen.map(|(file, _)| file.length()).sum()
 }
 
 /// The files that are wanted at all.

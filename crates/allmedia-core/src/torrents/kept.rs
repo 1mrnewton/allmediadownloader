@@ -130,6 +130,30 @@ impl Kept {
         }
     }
 
+    /// [Notes](Self::note) what is told, unless that is what was noted of the
+    /// file last, and tells whether it was news. `known` is what was noted
+    /// until now.
+    ///
+    /// What was noted before the last does not count. A file that has gone is
+    /// made anew, and the system may give it the number of the old one: then
+    /// it is the same as before, but by now there is a note that it was only
+    /// about to be made.
+    pub(crate) fn note_news(
+        &self,
+        id: JobId,
+        known: Proofs,
+    ) -> impl Fn(usize, Proof) -> bool + Send + Sync + use<> {
+        let (kept, known) = (self.clone(), Mutex::new(known));
+        move |at, proof| {
+            let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_news = known.insert(at, proof) != Some(proof);
+            if is_news {
+                kept.note(id, at, proof);
+            }
+            is_news
+        }
+    }
+
     fn unsafe_notes(&self) -> std::sync::MutexGuard<'_, HashSet<JobId>> {
         (self.unsafe_notes.lock()).unwrap_or_else(PoisonError::into_inner)
     }
@@ -397,6 +421,28 @@ mod tests {
         kept.forget(one).await;
         let left = fs::read_dir(dir.join(FOLDER)).unwrap().count();
         assert_eq!(left, 1);
+    }
+
+    /// The system gives the new file the number of the old one.
+    #[tokio::test]
+    async fn a_file_that_is_made_anew_at_once_is_still_known_as_the_torrents() {
+        let dir = TestDir::new("made-anew");
+        let here = fs::metadata(&*dir).unwrap();
+        let [made, whole] = [Note::Made(&here), Note::Whole(&here)].map(Proof::of);
+        let kept = Kept::new(Some(&dir.join("jobs.sqlite3")));
+        for was in [made, whole] {
+            let id = JobId::new();
+            let known = Proofs::from([(0, was)]);
+            kept.keep_proofs(id, &known).await;
+            let is_news = kept.note_news(id, known);
+            assert!(!is_news(0, was), "that is known");
+            // Told right before the file is made, and then there already.
+            assert!(is_news(0, Proof::Making));
+            assert_eq!(kept.proofs(id).await, Proofs::from([(0, Proof::Making)]));
+            assert!(is_news(0, was));
+            assert_eq!(kept.proofs(id).await, Proofs::from([(0, was)]));
+            assert!(!is_news(0, was));
+        }
     }
 
     #[tokio::test]

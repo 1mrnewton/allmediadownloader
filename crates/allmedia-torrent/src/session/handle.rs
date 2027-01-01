@@ -221,6 +221,9 @@ pub struct TorrentHandle {
     pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
     /// Empty until the details are known.
     pub(super) metainfo: Arc<OnceLock<Metainfo>>,
+    /// What has arrived need not be written any more. A torrent that is ending
+    /// takes no commands, but it looks at this.
+    pub(super) discards: watch::Sender<bool>,
 }
 
 impl TorrentHandle {
@@ -379,7 +382,8 @@ impl TorrentHandle {
         self.ask(Command::WebSeeds).await
     }
 
-    /// The pieces that are there and good. `None` before the first check.
+    /// The pieces that are there and good. While the files are checked those
+    /// that were found so far, and `None` if that is none.
     pub async fn pieces(&self) -> Result<Option<Bitfield>, Error> {
         self.ask(Command::Pieces).await
     }
@@ -396,6 +400,15 @@ impl TorrentHandle {
         let _ = self.ask(Command::Stop).await;
         self.commands.closed().await;
         self.last_state.get().cloned().ok_or(Error::Stopped)
+    }
+
+    /// Like [`stop`](Self::stop), for a torrent whose files are deleted next:
+    /// what has arrived and is not written yet is dropped, and nobody waits
+    /// until the disk has the rest. So it is with one that somebody has
+    /// stopped before and that still writes.
+    pub async fn discard(&self) -> Result<Vec<u8>, Error> {
+        self.discards.send_replace(true);
+        self.stop().await
     }
 
     /// Waits until every chosen file is complete. An error says that the

@@ -35,6 +35,7 @@ pub use announce::{Announce, Event, random_key};
 pub use error::Error;
 pub use link::TrackerName;
 #[cfg(feature = "net")]
+pub(crate) use net::LAST_RETRY;
 pub use net::{Announced, Announcer, AnnouncerOptions, Progress};
 pub use reply::{DEFAULT_INTERVAL, MAX_INTERVAL, MAX_PEERS, MIN_INTERVAL, Peer, Reply, Swarm};
 pub use tiers::Tiers;

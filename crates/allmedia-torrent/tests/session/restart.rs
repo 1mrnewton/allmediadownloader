@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use allmedia_torrent::InfoHash;
 use allmedia_torrent::peer::{Bitfield, Block};
-use allmedia_torrent::session::{Error, PeerSource, TorrentRequest, TorrentState};
+use allmedia_torrent::session::{
+    Error, PeerSource, Session, TorrentHandle, TorrentRequest, TorrentState,
+};
 use allmedia_torrent::storage::{
     self, CheckProgress, DiskStorage, Layout, MemoryStorage, Selection, Storage,
 };
@@ -265,6 +267,8 @@ async fn what_the_storage_saved_will_do_as_well() {
 #[derive(Debug)]
 struct Gated {
     memory: MemoryStorage,
+    /// A check of all pieces waits at the gate once it has come so far.
+    check_waits_at: Option<u32>,
     is_open: Mutex<bool>,
     opened: Condvar,
 }
@@ -295,12 +299,7 @@ impl Storage for Gated {
     }
 
     fn verify(&self, piece: u32) -> Result<bool, storage::Error> {
-        let is_open = self.is_open.lock().unwrap();
-        drop(
-            self.opened
-                .wait_while(is_open, |is_open| !*is_open)
-                .unwrap(),
-        );
+        self.wait();
         Ok(piece > 0 && self.memory.verify(piece)?)
     }
 
@@ -309,7 +308,62 @@ impl Storage for Gated {
         progress: &mut dyn FnMut(CheckProgress),
         cancel: &AtomicBool,
     ) -> Result<Bitfield, storage::Error> {
-        self.memory.check(progress, cancel)
+        let mut progress = |at: CheckProgress| {
+            progress(at);
+            if self.check_waits_at == Some(at.done) {
+                self.wait();
+            }
+        };
+        self.memory.check(&mut progress, cancel)
+    }
+}
+
+impl Gated {
+    fn new(torrent: &Torrent) -> Arc<Self> {
+        Arc::new(Self {
+            memory: MemoryStorage::new(&torrent.info, Selection::all()).unwrap(),
+            check_waits_at: None,
+            is_open: Mutex::new(false),
+            opened: Condvar::new(),
+        })
+    }
+
+    /// Gets all bytes of the torrent from `giver`, and looks at none.
+    async fn filled(
+        self: &Arc<Self>,
+        torrent: &Torrent,
+        giver: &Session,
+    ) -> (Session, TorrentHandle) {
+        let as_storage: Arc<dyn Storage> = self.clone();
+        let mut request = TorrentRequest::new(metainfo(torrent, &[]), as_storage);
+        request.peers.push(address(giver));
+        let taker = session().await;
+        let taken = taker.add(request).unwrap();
+        let all = torrent.info.total_length();
+        until(&taken, "all", |stats| stats.downloaded == all).await;
+        assert_eq!(taken.stats().bytes_have, 0);
+        (taker, taken)
+    }
+
+    fn wait(&self) {
+        let is_open = self.is_open.lock().unwrap();
+        let wait = self.opened.wait_while(is_open, |is_open| !*is_open);
+        drop(wait.unwrap());
+    }
+
+    fn open(&self) {
+        *self.is_open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// Opens the gate at the end, also if the test fails: a thread that waited at
+/// it for good would not let the test end.
+struct OpensAtTheEnd(Arc<Gated>);
+
+impl Drop for OpensAtTheEnd {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 
@@ -317,18 +371,9 @@ impl Storage for Gated {
 async fn what_is_checked_while_it_stops_is_told_too() {
     let torrent = Torrent::single("a", 32 * KIB, 128 * KIB);
     let (giver, _, _folder) = seed(&torrent, |_| {}).await;
-    let storage = Arc::new(Gated {
-        memory: MemoryStorage::new(&torrent.info, Selection::all()).unwrap(),
-        is_open: Mutex::new(false),
-        opened: Condvar::new(),
-    });
-    let as_storage: Arc<dyn Storage> = storage.clone();
-    let mut request = TorrentRequest::new(metainfo(&torrent, &[]), as_storage);
-    request.peers.push(address(&giver));
-    let taker = session().await;
-    let taken = taker.add(request).unwrap();
-    until(&taken, "all", |stats| stats.downloaded == 128 * KIB as u64).await;
-    assert_eq!(taken.stats().bytes_have, 0);
+    let storage = Gated::new(&torrent);
+    let _opens = OpensAtTheEnd(storage.clone());
+    let (taker, taken) = storage.filled(&torrent, &giver).await;
     let stopping = tokio::spawn({
         let taken = taken.clone();
         async move { taken.stop().await }
@@ -337,11 +382,92 @@ async fn what_is_checked_while_it_stops_is_told_too() {
         matches!(stats.state, TorrentState::Paused)
     })
     .await;
-    *storage.is_open.lock().unwrap() = true;
-    storage.opened.notify_all();
+    storage.open();
     stopping.await.unwrap().unwrap();
     assert_eq!(storage.have().count(), 3);
     let stats = taken.stats();
     assert_eq!((stats.bytes_have, stats.pieces_have), (96 * KIB as u64, 3));
     stop([giver, taker]).await;
+}
+
+#[tokio::test]
+async fn a_check_tells_what_it_has_found_so_far() {
+    const PIECE: usize = 16 * KIB;
+    let torrent = Torrent::single("a", PIECE, 8 * PIECE);
+    let storage = Gated::new(&torrent);
+    let mut storage = Arc::into_inner(storage).unwrap();
+    storage.check_waits_at = Some(5);
+    for (piece, bytes) in torrent.data.chunks(PIECE).enumerate() {
+        let block = Block {
+            index: piece as u32,
+            begin: 0,
+            length: PIECE as u32,
+        };
+        // The third is damaged.
+        let bytes = if piece == 2 { &[1; PIECE] } else { bytes };
+        storage.write_block(block, bytes).unwrap();
+    }
+    let storage = Arc::new(storage);
+    let _opens = OpensAtTheEnd(storage.clone());
+    let as_storage: Arc<dyn Storage> = storage.clone();
+    let session = session().await;
+    let request = TorrentRequest::new(metainfo(&torrent, &[]), as_storage);
+    let handle = session.add(request).unwrap();
+    until(&handle, "five pieces", |stats| {
+        matches!(stats.state, TorrentState::Checking { done: 5, .. })
+    })
+    .await;
+    let found = handle.pieces().await.unwrap().unwrap();
+    assert_eq!(found.iter().collect::<Vec<_>>(), [0, 1, 3, 4]);
+    // So it does when it was broken off.
+    handle.pause().await.unwrap();
+    assert_eq!(handle.pieces().await.unwrap(), Some(found));
+    storage.open();
+    handle.resume().await.unwrap();
+    until(&handle, "the end", |stats| stats.pieces_have == 7).await;
+    stop([session]).await;
+}
+
+#[tokio::test]
+async fn what_waits_for_the_disk_is_not_written_if_the_files_are_to_go() {
+    const PIECES: usize = 40;
+    let torrent = Torrent::single("a", 32 * KIB, PIECES * 32 * KIB);
+    let (giver, _, _folder) = seed(&torrent, |_| {}).await;
+    // The second time somebody has stopped it before, and it still writes.
+    for is_stopping in [false, true] {
+        let storage = Gated::new(&torrent);
+        let _opens = OpensAtTheEnd(storage.clone());
+        let (taker, taken) = storage.filled(&torrent, &giver).await;
+        let stopping = is_stopping.then(|| {
+            let taken = taken.clone();
+            tokio::spawn(async move { taken.stop().await })
+        });
+        if is_stopping {
+            until(&taken, "stopping", |stats| {
+                matches!(stats.state, TorrentState::Paused)
+            })
+            .await;
+            assert!(taken.stats().buffered > PIECES / 2 * 32 * KIB);
+        }
+        let ending = tokio::spawn({
+            let taken = taken.clone();
+            async move { taken.discard().await }
+        });
+        until(&taken, "ending", |stats| {
+            // A few are on their way to the disk.
+            matches!(stats.state, TorrentState::Paused) && stats.buffered < PIECES / 2 * 32 * KIB
+        })
+        .await;
+        storage.open();
+        // It still says what is there: whoever deletes the files goes by that.
+        let state = ending.await.unwrap().unwrap();
+        assert!(!state.is_empty());
+        if let Some(stopping) = stopping {
+            assert_eq!(stopping.await.unwrap().unwrap(), state);
+        }
+        let written = storage.have().count();
+        assert!(written < PIECES as u32 / 2, "{written} pieces were written");
+        taker.stop().await;
+    }
+    giver.stop().await;
 }

@@ -337,7 +337,7 @@ async fn an_own_ratio_may_be_lower_than_the_general_one() {
     get(&core, &torrent, seeder.address, &[0]).await;
     let over = wait_for(&seeder.core, seeder.id, "enough", has_ended).await;
     assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
-    let sent = facts(&over).ratio();
+    let sent = facts(&over).ratio().unwrap();
     assert!((0.5..0.8).contains(&sent), "{sent}");
     core.shutdown().await.unwrap();
     seeder.core.shutdown().await.unwrap();
@@ -358,7 +358,7 @@ async fn an_own_ratio_may_be_higher_than_the_general_one() {
 
     let core = taker(&dir).await;
     let id = get(&core, &torrent, seeder.address, &[0]).await;
-    let is_past = |j: &JobView| facts(j).ratio() >= 0.6;
+    let is_past = |j: &JobView| facts(j).ratio() >= Some(0.6);
     let past = wait_for(&seeder.core, seeder.id, "more than a half", is_past).await;
     assert!(facts(&past).is_seeding());
     // Whoever wants the rest still gets it.
@@ -366,7 +366,7 @@ async fn an_own_ratio_may_be_higher_than_the_general_one() {
     core.set_files(id, more).await.unwrap();
     let all = |j: &JobView| j.state == JobState::Completed && facts(j).files == Some((2, 2));
     wait_for(&core, id, "the rest", all).await;
-    let is_past = |j: &JobView| facts(j).ratio() >= 1.0;
+    let is_past = |j: &JobView| facts(j).ratio() >= Some(1.0);
     let past = wait_for(&seeder.core, seeder.id, "all of it", is_past).await;
     assert!(facts(&past).is_seeding());
 
@@ -376,7 +376,7 @@ async fn an_own_ratio_may_be_higher_than_the_general_one() {
     get(&second, &torrent, seeder.address, &[0, 1]).await;
     let over = wait_for(&seeder.core, seeder.id, "enough", has_ended).await;
     assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
-    assert!(facts(&over).ratio() >= 2.0);
+    assert!(facts(&over).ratio().unwrap() >= 2.0);
     for core in [&core, &second, &seeder.core] {
         core.shutdown().await.unwrap();
     }
@@ -412,7 +412,7 @@ async fn one_that_has_ended_waits_for_the_user_with_a_higher_limit_too() {
     get(&second, &torrent, address, &[0]).await;
     let over = wait_for(core, id, "enough", has_ended).await;
     assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
-    assert!(facts(&over).ratio() >= 1.0);
+    assert!(facts(&over).ratio().unwrap() >= 1.0);
 
     // This one it has reached, so it is off when it begins once more.
     core.resume(id).await.unwrap();
@@ -609,10 +609,52 @@ async fn the_limits_are_there_after_a_restart() {
     seeder.core.shutdown().await.unwrap();
 }
 
-/// Of a torrent of which only an empty file is wanted there is nothing to send,
-/// so that any ratio is reached at once. "Seed again" is to work all the same.
+/// What the window shows is what the limit goes by, and both count by the files
+/// that are wanted. A piece that one of them shares with one that is not comes
+/// along, and that is no reason to send more.
 #[tokio::test(flavor = "multi_thread")]
-async fn one_that_has_nothing_to_send_goes_on_when_it_is_resumed() {
+async fn the_ratio_is_that_of_the_files_that_are_wanted() {
+    let dir = temp_dir("torrent-limit-half");
+    // Three pieces. The second is in both files.
+    let files = [("a", 150 * KIB), ("b", 150 * KIB)];
+    let torrent = Torrent::in_pieces(100 * KIB, "Half", &files, &[]);
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let core = taker(&dir).await;
+    let change = Change::SeedRatio(ratio(12).ratio);
+    core.change_setting(change).await.unwrap();
+    let id = get(&core, &torrent, seeder.address, &[0]).await;
+    // Or the next one would get a part from there.
+    seeder.core.shutdown().await.unwrap();
+    let begins = wait_for(&core, id, "it to send", |j| facts(j).is_seeding()).await;
+    let size = 150 * KIB as u64;
+    assert_eq!((facts(&begins).size, begins.total), (size, Some(size)));
+    assert_eq!(facts(&begins).ratio(), Some(0.0));
+
+    // Two pieces are two thirds of the torrent, and more than the limit says
+    // of the one file. Of the pieces it has they are just all.
+    let address = details(&core, id).await.listens_at.unwrap();
+    let second = Core::spawn(torrent_config(&dir.join("second")));
+    let second = second.await.unwrap();
+    get(&second, &torrent, address, &[0]).await;
+    let over = wait_for(&core, id, "enough", has_ended).await;
+    let over = facts(&over);
+    assert_eq!(over.seeding_end, Some(SeedingEnd::Ratio));
+    assert_eq!(over.uploaded, 200 * KIB as u64);
+    assert_eq!(over.ratio(), Some(200.0 / 150.0));
+
+    // It has reached this limit, so it goes on without.
+    core.resume(id).await.unwrap();
+    let mut off = ratio(12);
+    off.ratio.on = false;
+    assert_eq!(details(&core, id).await.limits, seeding(off));
+    core.shutdown().await.unwrap();
+    second.shutdown().await.unwrap();
+}
+
+/// Of a torrent of which only an empty file is wanted there is nothing to send.
+/// So it has no ratio, and reaches no limit for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_has_nothing_to_send_has_no_ratio() {
     let dir = temp_dir("torrent-limit-empty");
     let torrent = Torrent::new("Empty", &[("nothing", 0), ("a", 100 * KIB)], &[]);
     let seeder = Seeder::new(&dir, &torrent).await;
@@ -620,20 +662,12 @@ async fn one_that_has_nothing_to_send_goes_on_when_it_is_resumed() {
     let change = Change::SeedRatio(ratio(10).ratio);
     core.change_setting(change).await.unwrap();
     let id = get(&core, &torrent, seeder.address, &[0]).await;
-    let over = wait_for(&core, id, "enough", has_ended).await;
-    assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
-    assert_eq!(facts(&over).has, 0);
-
-    core.resume(id).await.unwrap();
-    let sends = |j: &JobView| facts(j).is_seeding();
-    wait_for(&core, id, "it to send again", sends).await;
     // Longer than the session needs to notice that a limit is reached.
     let goes_on = |j: &JobView| facts(j).seeded >= Duration::from_secs(2);
     let sends = wait_for(&core, id, "it to go on", goes_on).await;
-    assert_eq!(facts(&sends).seeding_end, None);
-    let mut off = ratio(10);
-    off.ratio.on = false;
-    assert_eq!(details(&core, id).await.limits, seeding(off));
+    let sends = facts(&sends);
+    assert_eq!((sends.ratio(), sends.size), (None, 0));
+    assert!(sends.is_seeding() && sends.seeding_end.is_none());
     core.shutdown().await.unwrap();
     seeder.core.shutdown().await.unwrap();
 }

@@ -378,11 +378,11 @@ mod tests {
                 upload_limit: Some(6000),
                 origins: serde_json::from_str("\"-mwf\"").unwrap(),
                 is_apart: true,
+                folders: vec!["Album/CD 2".into()],
                 is_open: true,
                 told: serde_json::from_str(r#"[[1,{"ino":5,"len":7,"modified":9}]]"#).unwrap(),
                 seeding: Seeding::Over(SeedingEnd::Ratio),
                 uploaded: 1,
-                has: 2,
                 seeded: 3,
                 removing: Some(true),
                 ..TorrentMeta::new(InfoHash::new([7; 20]))

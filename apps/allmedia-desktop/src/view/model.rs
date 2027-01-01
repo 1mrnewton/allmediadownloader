@@ -340,7 +340,7 @@ impl Row {
             1 => "1 peer".to_owned(),
             n => format!("{} peers", format::count(n)),
         };
-        let ratio = || format!("ratio {:.2}", torrent.ratio());
+        let ratio = || Some(format!("ratio {:.2}", torrent.ratio()?));
         Some(match self.state() {
             // It has them, and the window looks what is in it.
             State::GettingDetails if self.unopened => Vec::new(),
@@ -374,9 +374,9 @@ impl Row {
                 }
                 _ => Vec::new(),
             },
-            State::Seeding => vec![ratio(), peers("no peers")],
+            State::Seeding => ratio().into_iter().chain([peers("no peers")]).collect(),
             State::Done | State::Paused if self.is_done() => {
-                let sent = (torrent.uploaded > 0).then(ratio);
+                let sent = (torrent.uploaded > 0).then(ratio).flatten();
                 // It stopped by itself, for what the user has set.
                 let ended = match torrent.seeding_end {
                     Some(SeedingEnd::Ratio) => Some("ratio limit reached".to_owned()),

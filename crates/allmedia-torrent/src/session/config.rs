@@ -152,6 +152,11 @@ pub struct Timing {
     /// to talk to. It doubles each time, up to
     /// [`dht_search`](Self::dht_search). 10 seconds.
     pub dht_retry: Duration,
+    /// The pause before the trackers of another tier are asked as well, if
+    /// those that were asked named fewer peers than are needed. In it the
+    /// peers that were named can be dialled. A private torrent uses one
+    /// tracker at a time, and waits. 10 seconds.
+    pub next_tier: Duration,
     /// How long trackers get, when a torrent stops, to hear of it. 3
     /// seconds.
     pub goodbye: Duration,
@@ -168,6 +173,7 @@ impl Default for Timing {
             useless: Duration::from_secs(20),
             dht_search: Duration::from_secs(15 * 60),
             dht_retry: Duration::from_secs(10),
+            next_tier: Duration::from_secs(10),
             goodbye: Duration::from_secs(3),
         }
     }
@@ -274,13 +280,25 @@ impl TorrentRequest {
     }
 }
 
+/// How many times a torrent has given away its files: the bytes it has `sent`
+/// for each of `size`, the length of all files that are chosen. Neither what
+/// fills its pieces up counts, nor what came along of other files. `None`
+/// where nothing is chosen or all of it is empty: such a torrent has nothing
+/// to give, and no ratio.
+///
+/// Everybody who shows a ratio or has a limit for it goes by this one.
+pub fn ratio(sent: u64, size: u64) -> Option<f64> {
+    (size > 0).then(|| sent as f64 / size as f64)
+}
+
 /// When a torrent that is complete has given enough and stops by itself: as
 /// soon as one of the two is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SeedLimit {
-    /// How many times it has given away what it has. Counts what was sent
-    /// before a restart as well, if the resume state was handed over. With 0
-    /// it stops as soon as it is complete.
+    /// How many times it has given away the files that are chosen, as
+    /// [`ratio`] counts it. Counts what was sent before a restart as well, if
+    /// the resume state was handed over. With 0 it stops as soon as it is
+    /// complete. One that has no ratio never reaches this.
     pub ratio: Option<f64>,
     /// How long it was seeding, in this run and those before it.
     pub time: Option<Duration>,
@@ -293,11 +311,11 @@ impl SeedLimit {
         time: None,
     };
 
-    /// Which of the two a torrent has reached that has `has` bytes, has sent
-    /// `sent` and was seeding for so long. The ratio, if it is both.
-    pub(super) fn reached(&self, sent: u64, has: u64, seeding: Duration) -> Option<Enough> {
-        let has_sent = |ratio: f64| sent as f64 >= ratio * has as f64;
-        if self.ratio.is_some_and(has_sent) {
+    /// Which of the two a torrent has reached that has this [`ratio`] and was
+    /// seeding for so long. The ratio, if it is both.
+    pub(super) fn reached(&self, ratio: Option<f64>, seeding: Duration) -> Option<Enough> {
+        let limits = ratio.zip(self.ratio);
+        if limits.is_some_and(|(ratio, limit)| ratio >= limit) {
             return Some(Enough::Ratio);
         }
         let is_time = self.time.is_some_and(|time| seeding >= time);
@@ -321,27 +339,33 @@ mod tests {
     #[test]
     fn the_first_limit_that_is_reached_counts() {
         let second = Duration::from_secs(1);
-        let never = SeedLimit::NONE.reached(u64::MAX, 1, second * 1_000_000);
+        let never = SeedLimit::NONE.reached(Some(f64::MAX), second * 1_000_000);
         assert_eq!(never, None);
         let both = SeedLimit {
             ratio: Some(1.5),
             time: Some(60 * second),
         };
-        assert_eq!(both.reached(149, 100, 59 * second), None);
-        assert_eq!(both.reached(150, 100, second), Some(Enough::Ratio));
-        assert_eq!(both.reached(0, 100, 60 * second), Some(Enough::Time));
-        assert_eq!(both.reached(150, 100, 60 * second), Some(Enough::Ratio));
+        let sent = |sent| ratio(sent, 100);
+        assert_eq!(both.reached(sent(149), 59 * second), None);
+        assert_eq!(both.reached(sent(150), second), Some(Enough::Ratio));
+        assert_eq!(both.reached(sent(0), 60 * second), Some(Enough::Time));
+        assert_eq!(both.reached(sent(150), 60 * second), Some(Enough::Ratio));
         let at_once = SeedLimit {
             ratio: Some(0.0),
             time: None,
         };
-        let reached = at_once.reached(0, 100, Duration::ZERO);
+        let reached = at_once.reached(sent(0), Duration::ZERO);
         assert_eq!(reached, Some(Enough::Ratio));
+        // There is nothing to give.
+        for limit in [both, at_once] {
+            let reached = limit.reached(ratio(5, 0), second);
+            assert_eq!(reached, None);
+        }
         // Not a number is never reached, and does no harm.
         let nonsense = SeedLimit {
             ratio: Some(f64::NAN),
             time: None,
         };
-        assert_eq!(nonsense.reached(u64::MAX, 1, second), None);
+        assert_eq!(nonsense.reached(sent(1000), second), None);
     }
 }

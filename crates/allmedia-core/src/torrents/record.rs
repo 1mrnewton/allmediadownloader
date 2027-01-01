@@ -1,6 +1,6 @@
 //! What is saved with the job of a torrent, in its [`crate::meta::JobMeta`].
 
-use std::{collections::HashMap, fs::Metadata, time::Duration};
+use std::{collections::HashMap, fs::Metadata, path::PathBuf, time::Duration};
 
 use allmedia_settings::{RatioLimit, TimeLimit, Values};
 use allmedia_torrent::{
@@ -33,13 +33,10 @@ impl SeedLimit {
     }
 
     /// Without what this torrent has reached: with that it would end again as
-    /// soon as it begins.
-    pub(crate) fn beyond(mut self, torrent: &TorrentMeta) -> Self {
-        let has_sent = |ratio: f64| torrent.uploaded as f64 >= ratio * torrent.has as f64;
-        // If it has nothing, its files were gone when somebody looked. Or only
-        // empty ones are wanted: that is enough for any ratio, and has ended it.
-        let is_known = torrent.has > 0 || torrent.seeding == Seeding::Over(SeedingEnd::Ratio);
-        if is_known && self.ratio.ratio().is_some_and(has_sent) {
+    /// soon as it begins. `size` is that of the files that are wanted.
+    pub(crate) fn beyond(mut self, torrent: &TorrentMeta, size: u64) -> Self {
+        let limits = session::ratio(torrent.uploaded, size).zip(self.ratio.ratio());
+        if limits.is_some_and(|(ratio, limit)| ratio >= limit) {
             self.ratio.on = false;
         }
         let seeded = Duration::from_secs(torrent.seeded);
@@ -419,6 +416,11 @@ pub(crate) struct TorrentMeta {
     /// Its files are in a folder of their own, because their name was taken
     /// in the folder of the job.
     pub(crate) is_apart: bool,
+    /// The folders of the torrent that were there before it, in the folder
+    /// that it is in. It had its files there, and those folders are not its
+    /// to delete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) folders: Vec<PathBuf>,
     /// The session has its files open to write, or had when the app was cut
     /// off: what was saved about them is not the last word.
     pub(crate) is_open: bool,
@@ -429,9 +431,6 @@ pub(crate) struct TorrentMeta {
     pub(crate) seeding: Seeding,
     /// Bytes sent, in all runs.
     pub(crate) uploaded: u64,
-    /// Bytes of pieces that were there at the end of the last run: what the
-    /// ratio is counted by.
-    pub(crate) has: u64,
     /// Seconds of sending while it was complete, in all runs.
     pub(crate) seeded: u64,
     /// The user has removed the job, with its files (`true`) or without. To
@@ -456,7 +455,6 @@ impl TorrentMeta {
     /// Takes in what a run has counted.
     pub(crate) fn note(&mut self, numbers: Numbers) {
         self.uploaded = numbers.uploaded;
-        self.has = numbers.has;
         self.seeded = numbers.seeded.as_secs();
     }
 }
@@ -465,7 +463,6 @@ impl TorrentMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Numbers {
     pub(crate) uploaded: u64,
-    pub(crate) has: u64,
     pub(crate) seeded: Duration,
     /// Bytes of wanted pieces that are not there. `None` while nobody has
     /// looked.
@@ -478,7 +475,6 @@ impl Numbers {
         let is_known = stats.bytes_wanted > 0 || stats.is_complete;
         Self {
             uploaded: stats.total_uploaded,
-            has: stats.bytes_have,
             seeded: stats.seeding,
             missing: is_known.then(|| stats.bytes_wanted.saturating_sub(stats.bytes_have)),
         }
@@ -503,26 +499,20 @@ mod tests {
                 minutes: 2,
             },
         };
-        let torrent = |uploaded, has, seeded| TorrentMeta {
+        let torrent = |uploaded, seeded| TorrentMeta {
             uploaded,
-            has,
             seeded,
             ..TorrentMeta::default()
         };
         let both = limit(true, true);
-        assert_eq!(both.beyond(&torrent(149, 100, 119)), both);
-        assert_eq!(both.beyond(&torrent(150, 100, 119)), limit(false, true));
-        assert_eq!(both.beyond(&torrent(149, 100, 120)), limit(true, false));
-        assert_eq!(both.beyond(&torrent(150, 100, 120)), limit(false, false));
-        // Its files were not there when it was looked at last.
-        let mut nothing = torrent(0, 0, 0);
-        nothing.seeding = Seeding::Over(SeedingEnd::FilesGone);
-        assert_eq!(both.beyond(&nothing), both);
-        // All of its files are empty.
-        nothing.seeding = Seeding::Over(SeedingEnd::Ratio);
-        assert_eq!(both.beyond(&nothing), limit(false, true));
+        assert_eq!(both.beyond(&torrent(149, 119), 100), both);
+        assert_eq!(both.beyond(&torrent(150, 119), 100), limit(false, true));
+        assert_eq!(both.beyond(&torrent(149, 120), 100), limit(true, false));
+        assert_eq!(both.beyond(&torrent(150, 120), 100), limit(false, false));
+        // All of its files are empty: there is no ratio to be reached.
+        assert_eq!(both.beyond(&torrent(150, 119), 0), both);
         let none = limit(false, false);
-        assert_eq!(none.beyond(&torrent(150, 100, 120)), none);
+        assert_eq!(none.beyond(&torrent(150, 120), 100), none);
     }
 
     #[test]
