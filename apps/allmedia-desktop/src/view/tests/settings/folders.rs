@@ -1,14 +1,14 @@
 //! Every place that names a folder names the one that a file really goes to:
 //! the sheet, the row, the banner, the empty list and the details.
 
-use allmedia_core::{Format, FormatKind, settings::Category};
+#[cfg(unix)]
+use allmedia_core::settings::Category;
+use allmedia_core::{Format, FormatKind};
 
 use super::{super::choosing::format, *};
-use crate::{
-    sheet::{Choice, FormatSheet, Preset},
-    theme::WINDOW_MIN,
-    view::model::SEPARATOR,
-};
+use crate::sheet::{Choice, FormatSheet, Preset};
+#[cfg(unix)]
+use crate::{theme::WINDOW_MIN, view::model::SEPARATOR};
 
 /// A site with a video, and its sound alone.
 fn site_with_sound(ground: &Ground) -> Site {
@@ -131,11 +131,13 @@ fn a_shared_sheet_says_that_its_files_are_sorted(cx: &mut TestAppContext) {
 // ---- a folder that can't be written to ------------------------------------------
 
 /// As the window writes it: with its middle left out.
+#[cfg(unix)]
 fn short(folder: &std::path::Path) -> String {
     crate::format::middle(&paths::shown(folder))
 }
 
 /// The name of the line of a row that says this, with its path shortened.
+#[cfg(unix)]
 fn of_hint(said: &str) -> String {
     format!("hint: {SEPARATOR}{said}")
 }
@@ -153,6 +155,21 @@ impl Desk<'_> {
         self.screen.has_drawn(name.leak())
     }
 
+    /// Chooses it in the settings, where the button has the focus.
+    fn pick(&mut self, folder: &std::path::Path) {
+        self.picks.replace(Some(folder.to_owned()));
+        self.pane().expect("the settings window").keys("enter");
+        assert!(self.picks.borrow().is_none(), "nobody has asked");
+    }
+
+    fn change(&mut self, change: Change) {
+        wait(self.screen.core().change_setting(change)).unwrap();
+    }
+}
+
+/// Only the tests with a folder that can't be written to need these.
+#[cfg(unix)]
+impl Desk<'_> {
     /// How a line writes this folder in the room it has: at most its first
     /// part and its last two.
     #[track_caller]
@@ -218,17 +235,6 @@ impl Desk<'_> {
                 .advance_clock(Duration::from_secs(1));
             thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    /// Chooses it in the settings, where the button has the focus.
-    fn pick(&mut self, folder: &std::path::Path) {
-        self.picks.replace(Some(folder.to_owned()));
-        self.pane().expect("the settings window").keys("enter");
-        assert!(self.picks.borrow().is_none(), "nobody has asked");
-    }
-
-    fn change(&mut self, change: Change) {
-        wait(self.screen.core().change_setting(change)).unwrap();
     }
 }
 
