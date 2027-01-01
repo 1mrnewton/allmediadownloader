@@ -199,18 +199,28 @@ impl Track {
         })
     }
 
+    /// Whether it has an edit even where that leaves nothing out.
+    ///
+    /// Apple's reader leaves out 2112 samples of AAC that says nothing, and then
+    /// plays the rest that much too early. So it is told not to where the sound
+    /// has something to be in time with, and where its input said so. Sound on
+    /// its own whose input said nothing is left to every player as it was.
+    fn is_spelled_out(&self, are_several: bool) -> bool {
+        self.goes_by_roll() && (are_several || !self.edits.is_empty())
+    }
+
+    /// Whether it is AAC of a kind that is played by its edit if it is marked.
+    fn goes_by_roll(&self) -> bool {
+        self.params.codec == CodecId::Aac && gapless::goes_by_roll(&self.params.extradata)
+    }
+
     /// What its samples need to be decoded right from a place in the middle, as
-    /// boxes for its table. `is_trimmed` is that its edit leaves out its start.
-    fn roll(&self, is_trimmed: bool) -> Option<Vec<u8>> {
+    /// boxes for its table. `is_edited` is that it has an edit.
+    fn roll(&self, is_edited: bool) -> Option<Vec<u8>> {
         let samples = u32::try_from(self.samples).unwrap_or(u32::MAX);
         match self.shortest {
             Some(shortest) => Some(gapless::roll(samples, opus::roll(shortest))),
-            // All other sound here is AAC, whose first samples are no part of
-            // it.
-            None if is_trimmed && self.wrote.kind() == StreamKind::Audio => {
-                Some(gapless::roll(samples, 1))
-            }
-            None => None,
+            None => (is_edited && self.goes_by_roll()).then(|| gapless::roll(samples, 1)),
         }
     }
 }
@@ -423,6 +433,7 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
         .into());
     }
 
+    let are_several = tracks(&readings).filter(|track| track.samples > 0).count() > 1;
     let shapes: Vec<timing::Track> = readings
         .iter()
         .flat_map(|reading| {
@@ -430,6 +441,7 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
                 timescale: track.timescale,
                 movie_timescale: track.edit_timescale,
                 edits: track.edits.clone(),
+                is_spelled_out: track.is_spelled_out(are_several),
                 span: track.span(),
             })
         })
@@ -451,8 +463,7 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             words = gapless::note(note);
             continue;
         }
-        let is_trimmed = cuts.iter().any(|cut| cut.media_time > Some(0));
-        if let Some(roll) = track.roll(is_trimmed) {
+        if let Some(roll) = track.roll(!cuts.is_empty()) {
             additions.push(Addition::Table(track.to, roll));
         }
         if cuts.is_empty() {

@@ -55,6 +55,9 @@ pub(crate) struct Track {
     pub(crate) movie_timescale: u32,
     /// The edit list the input had; empty when it had none.
     pub(crate) edits: Vec<Cut>,
+    /// Whether the output says what is played even when that is all of it, from
+    /// its start. Not every player takes saying nothing for that.
+    pub(crate) is_spelled_out: bool,
     /// `None` for a track without samples.
     pub(crate) span: Option<Span>,
 }
@@ -193,8 +196,9 @@ fn shown_at(track: &Track, span: &Span, lead: &Lead) -> f64 {
 
 /// The edit list of every output track, in the output movie's timescale.
 ///
-/// A track with nothing to say gets an empty list, and the file is written
-/// without one for it: it plays from its first sample to its last.
+/// A track with nothing to say gets an empty list, unless it is to be
+/// [spelled out](Track::is_spelled_out), and the file is written without one for
+/// it: it plays from its first sample to its last.
 pub(crate) fn plan(tracks: &[Track], movie_timescale: u32) -> Result<Vec<Vec<Cut>>, NotCarried> {
     // The track that is shown first, when it is shown late: every track is
     // moved up by its start.
@@ -291,7 +295,7 @@ pub(crate) fn plan(tracks: &[Track], movie_timescale: u32) -> Result<Vec<Vec<Cut
         };
 
         let mut cuts = Vec::with_capacity(2);
-        if wait == 0 && start == 0 && length == rest {
+        if wait == 0 && start == 0 && length == rest && !track.is_spelled_out {
             planned.push(cuts);
             continue;
         }
@@ -339,6 +343,7 @@ mod tests {
             timescale: 12_800,
             movie_timescale: 1000,
             edits,
+            is_spelled_out: false,
             span: Some(Span {
                 first_decode,
                 first_shown: 1024,
@@ -353,6 +358,7 @@ mod tests {
             timescale: 44_100,
             movie_timescale: 1000,
             edits,
+            is_spelled_out: false,
             span: Some(Span {
                 first_decode,
                 first_shown: 0,
@@ -394,6 +400,7 @@ mod tests {
             timescale: 12_800,
             movie_timescale: 1000,
             edits: vec![],
+            is_spelled_out: false,
             span: Some(Span {
                 first_decode: 0,
                 first_shown: 0,
@@ -411,9 +418,32 @@ mod tests {
             timescale: 12_800,
             movie_timescale: 1000,
             edits: vec![media(1000, 1024)],
+            is_spelled_out: false,
             span: None,
         };
         assert_eq!(plan(&[no_samples], 12_800), Ok(vec![vec![]]));
+    }
+
+    #[test]
+    fn what_is_spelled_out_has_an_edit_for_all_of_it() {
+        let spelled = |track: Track| Track {
+            is_spelled_out: true,
+            ..track
+        };
+        // Beside a picture, and with an edit in the input that leaves out nothing.
+        let tracks = [video(0, vec![]), spelled(audio(0, vec![]))];
+        let planned = plan(&tracks, 44_100).expect("planned");
+        assert_eq!(planned[1], [media(45_124, 0)]);
+        let planned = plan(&[spelled(audio(0, vec![media(0, 0)]))], 44_100);
+        assert_eq!(planned, Ok(vec![vec![media(45_124, 0)]]));
+        // One that leaves out something stays what it is.
+        let edited = spelled(audio(0, vec![media(900, 1024)]));
+        assert_eq!(plan(&[edited], 44_100), Ok(vec![vec![media(39_690, 1024)]]));
+        let empty = Track {
+            span: None,
+            ..spelled(audio(0, vec![]))
+        };
+        assert_eq!(plan(&[empty], 44_100), Ok(vec![vec![]]));
     }
 
     #[test]
