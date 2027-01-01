@@ -27,7 +27,7 @@ use crate::{
     fresh::Adds,
     torrents::{
         TorrentFile,
-        record::{OnDisk, Proof, Proofs},
+        record::{OnDisk, Proof},
         run::{keep_state, stopped},
         test_dir::TestDir,
     },
@@ -238,6 +238,18 @@ impl Stage {
     }
 }
 
+/// Waits until the files of a torrent that was removed have gone, and the job
+/// with them.
+async fn until_gone(actor: &mut Actor, id: JobId) {
+    let gone = tokio::time::timeout(LONG, async {
+        while actor.jobs.contains_key(&id) {
+            let news = actor.irx.recv().await.unwrap();
+            actor.internal(news).await;
+        }
+    });
+    gone.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_pause_right_before_the_end_of_the_download_holds() {
     let mut stage = Stage::new("pause-complete").await;
@@ -415,13 +427,7 @@ async fn a_removal_that_was_cut_off_is_ended_by_the_next_start() {
         actor.begin_torrents().await;
         actor.schedule().await;
         assert!(actor.jobs[&id].run.is_none());
-        let gone = tokio::time::timeout(LONG, async {
-            while actor.jobs.contains_key(&id) {
-                let news = actor.irx.recv().await.unwrap();
-                actor.internal(news).await;
-            }
-        });
-        gone.await.unwrap();
+        until_gone(&mut actor, id).await;
         assert!(changed.exists() && !own.exists(), "{is_live}");
         assert!(actor.store.get_job(id).await.unwrap().is_none());
         assert!(actor.torrents.hub.kept.metainfo(id).await.is_none());
@@ -473,13 +479,7 @@ async fn the_next_start_deletes_the_folders_of_a_removal_that_was_cut_off() {
 
         let mut actor = Stage::load(&config).await;
         actor.begin_torrents().await;
-        let gone = tokio::time::timeout(LONG, async {
-            while actor.jobs.contains_key(&id) {
-                let news = actor.irx.recv().await.unwrap();
-                actor.internal(news).await;
-            }
-        });
-        gone.await.unwrap();
+        until_gone(&mut actor, id).await;
         assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
         let mut left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
         left.sort_by_key(std::fs::DirEntry::file_name);
@@ -489,41 +489,46 @@ async fn the_next_start_deletes_the_folders_of_a_removal_that_was_cut_off() {
     }
 }
 
-/// The torrent had found its files in the folders of somebody else.
-#[test]
-fn a_folder_that_was_there_before_the_torrent_stays() {
-    let dir = TestDir::new("folders-before");
+/// The torrent had found its files in the folders of somebody else. Which ones
+/// those were is known after a restart too.
+#[tokio::test]
+async fn a_folder_that_was_there_before_the_torrent_stays() {
     let torrent = torrent(&[("x/a", 2 * PIECE), ("x/y/b", 30_000), ("z/c", 20_000)]);
-    let info = torrent.info();
-    let dest = dir.join("Test");
+    let info = torrent.info().clone();
+    let mut stage = Stage::of("folders-before", torrent, Registry::new()).await;
+    let folder = stage.config.download_dir.clone();
+    let dest = folder.join("Test");
     std::fs::create_dir_all(dest.join("x/y")).unwrap();
     std::fs::write(dest.join("x/a"), vec![0; 2 * PIECE]).unwrap();
     // The last two files are only wanted later.
-    let marks = Marks::all(info).only(&[0]);
+    let marks = Marks::all(&info).only(&[0]);
     let never = AtomicBool::new(false);
-    let place = place::find(&dir, info, &marks, &[], &never).unwrap();
+    let place = place::find(&folder, &info, &marks, &[], &never).unwrap();
     assert!(place.is_adopted);
-    let removal = place::Removal {
-        root: dir.to_path_buf(),
-        info: info.clone(),
-        past: Past {
-            origins: [Origin::Found, Origin::Made, Origin::Made]
-                .into_iter()
-                .enumerate()
-                .collect(),
-            proofs: Proofs::new(),
-            saved: Vec::new(),
-            is_last: false,
-        },
-        is_apart: false,
-        folders: place.folders,
-        all: true,
-    };
+    let (reply, taken) = oneshot::channel();
+    stage.tell(Step::Placed(place, reply)).await;
+    assert!(matches!(taken.await.unwrap(), Taken::No));
+    let torrent = stage.actor.torrent_mut(stage.id).unwrap();
+    torrent.origins.set(1, Origin::Made);
+    torrent.origins.set(2, Origin::Made);
+    stage.actor.pause(stage.id).await.unwrap();
+    stage.end(End::Stopped).await;
+    let Stage {
+        actor,
+        config,
+        id,
+        dir: _dir,
+        ..
+    } = stage;
+    drop(actor);
+
     // Both files had their folders, and have gone. So has the one that was
     // there before.
     std::fs::create_dir_all(dest.join("z")).unwrap();
     std::fs::remove_file(dest.join("x/a")).unwrap();
-    assert_eq!(removal.run(&never), None);
+    let mut actor = Stage::load(&config).await;
+    actor.remove(id, true).await.unwrap();
+    until_gone(&mut actor, id).await;
     assert!(dest.join("x/y").exists());
     assert!(!dest.join("z").exists());
 }
