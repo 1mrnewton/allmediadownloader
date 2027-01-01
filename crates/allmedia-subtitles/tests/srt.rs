@@ -355,6 +355,72 @@ fn a_damaged_byte_anywhere_in_the_times() {
     }
 }
 
+/// The same for a whole cue: its number, its times and its words.
+#[test]
+fn a_damaged_byte_anywhere_in_a_cue() {
+    const DAMAGED: usize = 4;
+    // What stands between the number and the times, and what the first is.
+    for (between, first) in [
+        ("\n", Some(1)),
+        ("\n", Some(38)),
+        ("\n", Some(95)),
+        ("\n\n", Some(1)),
+        ("\n\n", Some(38)),
+        ("\n\n", Some(95)),
+        ("\n", None),
+    ] {
+        let written: Vec<String> = (0..10)
+            .map(|cue| {
+                let number = first.map(|first| format!("{}{between}", first + cue));
+                let number = number.unwrap_or_default();
+                format!("{number}00:00:{cue}0,000 --> 00:00:{cue}1,000{between}line {cue}\n\n")
+            })
+            .collect();
+        let whole = read_srt(&written.concat()).unwrap();
+        assert_eq!((whole.track.cues.len(), whole.left_out), (10, 0));
+        let mut others = whole.track.cues;
+        others.remove(DAMAGED);
+
+        let cue = &written[DAMAGED];
+        for at in 0..cue.trim_end().len() {
+            for damage in [
+                "\u{fffd}", "", "x", " ", "-", ">", ":", "0", ".", ",", "<", "&", "{", "?",
+            ] {
+                let mut written = written.clone();
+                written[DAMAGED].replace_range(at..=at, damage);
+                let what = &written[DAMAGED];
+                let mut damaged = read_srt(&written.concat()).unwrap();
+                let count = damaged.track.cues.len();
+                assert_eq!(count + damaged.left_out, 10, "{what}");
+                damaged.track.cues.retain(|cue| others.contains(cue));
+                assert_eq!(damaged.track.cues, others, "{what}");
+            }
+        }
+    }
+}
+
+/// A short line in the place of a number is one only where it can be.
+#[test]
+fn words_that_are_like_a_damaged_number() {
+    let file = |words: &str, number: &str| {
+        format!(
+            "8\n00:00:01,000 --> 00:00:02,000\n{words}\n{number}\n\
+             00:00:03,000 --> 00:00:04,000\nc\n"
+        )
+    };
+    for (words, number, cue) in [
+        ("a\n", "\u{fffd}", "1000-2000 a"),
+        ("a\n", "No", "1000-2000 a/No"),
+        ("a\n", "10%", "1000-2000 a/10%"),
+        ("a\n\nI\n", "9", "1000-2000 a/I"),
+        // No empty line is in front of it.
+        ("a", "I", "1000-2000 a/I"),
+    ] {
+        let text = file(words, number);
+        check(&[(number, &text, &[cue, "3000-4000 c"], 0)], read_srt);
+    }
+}
+
 /// The end of the line is damaged, so the words are where a place would be.
 #[test]
 fn a_cue_without_its_words_is_counted() {
@@ -374,13 +440,29 @@ fn a_cue_without_its_words_is_counted() {
 #[test]
 fn damage_that_is_not_undone() {
     check(
-        &[(
-            "a line break in the arrow, without numbers",
-            "00:00:01,000 --> 00:00:02,000\na\n\n00:00:03,000 --\n 00:00:04,000\nb\n\n\
-             00:00:05,000 --> 00:00:06,000\nc\n",
-            &["1000-2000 a/00:00:03,000 --/00:00:04,000/b", "5000-6000 c"],
-            0,
-        )],
+        &[
+            (
+                "a line break in the arrow, without numbers",
+                "00:00:01,000 --> 00:00:02,000\na\n\n00:00:03,000 --\n 00:00:04,000\nb\n\n\
+                 00:00:05,000 --> 00:00:06,000\nc\n",
+                &["1000-2000 a/00:00:03,000 --/00:00:04,000/b", "5000-6000 c"],
+                0,
+            ),
+            (
+                "a number that is damaged, without an empty line in front of it",
+                "1\n00:00:01,000 --> 00:00:02,000\na\n\u{fffd}\n\
+                 00:00:03,000 --> 00:00:04,000\nb\n",
+                &["1000-2000 a/\u{fffd}", "3000-4000 b"],
+                0,
+            ),
+            (
+                "a line break in a number",
+                "11\n00:00:01,000 --> 00:00:02,000\na\n\n1\n2\n\
+                 00:00:03,000 --> 00:00:04,000\nb\n",
+                &["1000-2000 a/1", "3000-4000 b"],
+                0,
+            ),
+        ],
         read_srt,
     );
 }

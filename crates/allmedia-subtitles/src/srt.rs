@@ -26,6 +26,8 @@ struct Last {
     start: usize,
     /// Its number, when it is nothing else.
     number: Option<u64>,
+    /// How many digits it has, when it is them and one other sign.
+    damaged_digits: Option<usize>,
     /// Whether an empty line is in front of it, or the file begins with it.
     after_blank: bool,
     /// Whether the cue it is in has no words in front of it.
@@ -98,6 +100,7 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
             last = Some(Last {
                 start: line.start,
                 number: plain_number(&line),
+                damaged_digits: damaged_digits(&line),
                 after_blank,
                 is_first: last.is_none(),
                 is_next: true,
@@ -122,6 +125,19 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
                         (false, false) => *goes_on,
                     },
                 }
+        });
+        // One byte of the number may be damaged. Where all others have theirs,
+        // it is no word of the cue before.
+        let own = own.or_else(|| {
+            let last = last.filter(|last| last.after_blank)?;
+            let next = number + 1;
+            let is_near = last.damaged_digits? <= next.to_string().len();
+            let is_in_place = match numbers {
+                Numbers::Unknown | Numbers::None => false,
+                Numbers::Above => last.is_next,
+                Numbers::Apart => last.is_next || !last.is_first,
+            };
+            (is_near && is_in_place).then_some((last, next, true))
         });
         let end = own.map_or(line.start, |(own, ..)| own.start);
         finish(text, open.take(), end, sink)?;
@@ -177,6 +193,14 @@ fn plain_number(line: &Line<'_>) -> Option<u64> {
     let mut rest = line.text.trim_start_matches('\u{feff}').trim();
     let number = digits(&mut rest)?.parse().ok()?;
     rest.is_empty().then_some(number)
+}
+
+/// How many digits a line has that is a number but for one sign.
+fn damaged_digits(line: &Line<'_>) -> Option<usize> {
+    let line = line.text.trim_start_matches('\u{feff}').trim();
+    let digits = line.bytes().filter(u8::is_ascii_digit).count();
+    let mut others = line.chars().filter(|sign| !sign.is_ascii_digit());
+    (others.next().is_some() && others.next().is_none()).then_some(digits)
 }
 
 /// Whether a line was meant to have two times, readable or not.
