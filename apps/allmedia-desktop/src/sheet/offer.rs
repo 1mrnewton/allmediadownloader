@@ -119,6 +119,9 @@ pub(crate) struct Offer {
     pub(crate) host: Option<SharedString>,
     /// The browser the link was caught in, by its name.
     pub(crate) caught_in: Option<SharedString>,
+    /// What else the page of a single video has, and why it is not here. Of a
+    /// list, it stands in the list.
+    pub(crate) left_out: Option<SharedString>,
     /// The file with the picture of a video, which is the caller's to get. It
     /// may come later ([`super::FormatSheet::set_picture`]).
     pub(crate) picture: Option<Arc<Path>>,
@@ -299,6 +302,7 @@ impl Offer {
             uploader: info.uploader.as_ref().and_then(|by| one_line(&by.name)),
             host: host(info.webpage_url.as_str()),
             caught_in: None,
+            left_out: words::left_out(&info.left_out).map(Into::into),
             picture: None,
             presets: answers
                 .presets
@@ -438,6 +442,7 @@ impl Offer {
             uploader: None,
             host: None,
             caught_in: None,
+            left_out: None,
             picture: None,
             presets: presets
                 .iter()

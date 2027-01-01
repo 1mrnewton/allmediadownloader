@@ -222,6 +222,7 @@ fn one(ids: &[&str]) -> Offer {
         uploader: Some("Ama".into()),
         host: Some("example.com".into()),
         caught_in: None,
+        left_out: None,
         picture: None,
         presets: vec![
             preset(Preset::Best, Size::Exact(142 * MB)),

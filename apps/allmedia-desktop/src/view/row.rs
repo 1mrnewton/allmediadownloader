@@ -19,6 +19,7 @@ use super::{
 use crate::{
     format::Day,
     settings, settings_window,
+    sheet::left_out,
     theme::{
         self, BORDER, COL_ACTIONS_W, COL_RATE_W, CONTROL_MD, FeaturesExt, KeyboardNav, MARKER,
         NAME_MIN_W, OneLine, ROW_H, Ring, SLOT, SP_2, SP_4, SP_6, SP_8, SP_12, SP_16, TEXT_MD,
@@ -433,12 +434,7 @@ impl MainView {
         // one, on all of the line: also where only a hint of it stands there.
         let facts = match row.hint(&around).map(Said::Text).or(failure) {
             Some(said) => Some(said_line(said)),
-            None => Some(row.facts().join(SEPARATOR))
-                .filter(|facts| !facts.is_empty())
-                .map(|facts| {
-                    ui::cut_text("facts", format!("{SEPARATOR}{facts}"), 1)
-                        .debug_selector(|| format!("facts {}", row.job.name))
-                }),
+            None => facts_line(row),
         };
         let facts = facts.map(|facts| {
             facts
@@ -478,6 +474,43 @@ impl MainView {
                     }),
             )
     }
+}
+
+/// What is known of a download that has not failed, after the state. Nothing
+/// if there is nothing to say.
+fn facts_line(row: &Row) -> Option<Stateful<Div>> {
+    let facts = all_facts(row);
+    let whole = format!("{SEPARATOR}{}", facts.join(SEPARATOR));
+    let left_out = facts.last()?.clone();
+    let name = || format!("facts {}", row.job.name);
+    if row.job.details.left_out.is_empty() {
+        return Some(ui::cut_text("facts", whole, 1).debug_selector(name));
+    }
+    let line = ui::fitted_line("facts", whole.clone(), whole.clone(), move |fits| {
+        facts_that_fit(&whole, &left_out, fits)
+    });
+    let line = div().id("facts").debug_selector(name).child(line);
+    // The hyphen of "DRM-protected" (§3.2) is there for good. The one figure
+    // that changes in this line, how many connections there are, seldom does.
+    Some(line.features(theme::features_name()))
+}
+
+/// The facts in order. Last, what else the page had that could not be had.
+pub(super) fn all_facts(row: &Row) -> Vec<String> {
+    let left_out = left_out(&row.job.details.left_out);
+    row.facts().into_iter().chain(left_out).collect()
+}
+
+/// All of the facts, or where there is no room for them what was left out
+/// alone: that this is not all of the page matters more than its host.
+fn facts_that_fit(whole: &str, left_out: &str, fits: impl Fn(&str) -> bool) -> String {
+    let ends = left_out.char_indices().map(|(at, _)| at).rev();
+    let cut = ends.map(|end| format!("{SEPARATOR}{}…", left_out[..end].trim_end()));
+    [whole.to_owned(), format!("{SEPARATOR}{left_out}")]
+        .into_iter()
+        .chain(cut)
+        .find(|line| fits(line))
+        .unwrap_or_else(|| "…".to_owned())
 }
 
 /// What is said of a failure, after the state. It can name a file or a folder,
@@ -878,6 +911,23 @@ mod tests {
             let mut line = said_line(said);
             let style = line.text_style().clone().expect("a text style");
             assert_eq!(style.font_features, Some(theme::features_name()));
+        }
+    }
+
+    #[test]
+    fn what_was_left_out_is_said_before_the_host_where_room_is_short() {
+        let whole = format!("{SEPARATOR}a.example{SEPARATOR}1 video is missing");
+        for (room, said) in [
+            (99, &*whole),
+            (33, &whole),
+            (32, " · 1 video is missing"),
+            (20, " · 1 video is missi…"),
+            (11, " · 1 video…"),
+            (2, "…"),
+        ] {
+            let fits = |line: &str| line.chars().count() <= room;
+            let line = facts_that_fit(&whole, "1 video is missing", fits);
+            assert_eq!(line, said, "{room}");
         }
     }
 

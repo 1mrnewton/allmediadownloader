@@ -22,10 +22,13 @@ use allmedia_extract::{
 use allmedia_testkit::{Page, serve_pages, serve_pages_logged};
 use gpui::{FocusHandle, MouseDownEvent, MouseUpEvent, Point};
 
-use super::{super::needs::tests::only, *};
+use super::{
+    super::{needs::tests::only, row::all_facts},
+    *,
+};
 use crate::{
     sheet::{Choice, FormatSheet, Message, Preset, Reason},
-    theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN},
+    theme::{FileKind, SHEET_TOP, SHEET_W, WINDOW_DEFAULT, WINDOW_MIN, features_name},
 };
 
 const QUALITIES: [(&str, u32, usize); 3] = [
@@ -2153,4 +2156,88 @@ fn those_that_are_refused_say_why_in_the_sheet_they_share(cx: &mut TestAppContex
     for id in [ids[0], ids[2]] {
         assert!(screen.file(id) == *sound);
     }
+}
+
+/// On the page of a protected film all that can be had is its trailer, and who
+/// gets that hears of the film: in the sheet before, and in the row after.
+#[gpui::test]
+fn a_page_with_a_protected_video_says_so_in_the_sheet_and_the_row(cx: &mut TestAppContext) {
+    let ground = Ground::new("choose-left-out");
+    let trailer = ground.server.add_file("/trailer.mp4", 60_000, "\"v1\"");
+    let protected = PROTECTED.into();
+    (ground.server).add_body("/film.m3u8", protected, "\"v1\"");
+    let hls = "application/vnd.apple.mpegurl";
+    (ground.server).set_header("/film.m3u8", "Content-Type", hls);
+    let [film, clip] = ["/film.m3u8", "/trailer.mp4"].map(|path| ground.server.url_for(path));
+    let page = format!(
+        r#"<title>Film</title><script type="application/ld+json">[
+            {{"@type":"VideoObject","name":"The film","contentUrl":"{film}"}},
+            {{"@type":"VideoObject","name":"Trailer","contentUrl":"{clip}"}}]</script>"#
+    );
+    let page = Page::new("/watch.html", "text/html", page);
+    let base = ground.runtime.block_on(serve_pages(vec![page]));
+    let config = CoreConfig::new(&ground.folders.0.downloads);
+    let mut screen = open_on(ground, config, cx);
+    let missing = "1 video is DRM-protected and can’t be downloaded";
+    let looks = [ThemeChoice::Dark, ThemeChoice::Light];
+
+    screen.paste_link(&format!("{base}/watch.html"));
+    screen.until_sheet("Trailer");
+    let id = screen.read(|view| view.list.rows()[0].job.id);
+    for ((width, height), look) in [WINDOW_MIN, WINDOW_DEFAULT]
+        .into_iter()
+        .flat_map(|size| looks.map(|look| (size, look)))
+    {
+        screen.cx.simulate_resize(size(px(width), px(height)));
+        screen.set_look(look);
+        let [sheet, header, line, body, footer] =
+            ["sheet", "header", "left out", "body", "footer"].map(|name| screen.place(name));
+        assert!(header.bottom() <= line.top() && line.bottom() <= body.top());
+        assert!(body.bottom() <= footer.top() && footer.bottom() <= sheet.bottom());
+        assert!(line.left() >= sheet.left() && line.right() <= sheet.right());
+        assert!(line.size.height > px(0.) && sheet.bottom() <= px(height));
+        let text = format!("left out: {missing}.");
+        let text = screen.place(text.leak());
+        assert!(line.contains(&text.origin) && text.bottom() <= line.bottom());
+    }
+
+    screen.keys("enter");
+    assert!(screen.file(id) == *trailer);
+    screen.until("no sheet", |view| !view.choosing.is_open());
+    let (name, facts) = screen.read(|view| {
+        let row = view.list.get(id).unwrap();
+        (row.job.name.clone(), all_facts(row))
+    });
+    assert_eq!(facts, ["127.0.0.1", "MP4", missing]);
+    for ((width, height), look) in [WINDOW_MIN, WINDOW_DEFAULT]
+        .into_iter()
+        .flat_map(|size| looks.map(|look| (size, look)))
+    {
+        screen.cx.simulate_resize(size(px(width), px(height)));
+        screen.set_look(look);
+        let [row, word, facts] =
+            ["row", "word", "facts"].map(|what| screen.place(format!("{what} {name}").leak()));
+        assert!(word.right() <= facts.left() && facts.right() < row.right());
+        assert!(facts.size.width > px(0.) && facts.bottom() <= row.bottom());
+    }
+    // Where there is no room for all of it, it is the last that is said, and a
+    // tooltip has the rest.
+    let (width, height) = WINDOW_MIN;
+    screen.cx.simulate_resize(size(px(width), px(height)));
+    screen.cx.run_until_parked();
+    let drawn = |from: usize| {
+        let words = missing
+            .char_indices()
+            .map(|(at, _)| &missing[..at])
+            .skip(from);
+        let names = words.map(|words| format!("facts:  · {words}…"));
+        names.map(|name| &*name.leak()).collect::<Vec<_>>()
+    };
+    let drawn = drawn("1 video is".len());
+    assert!(drawn.into_iter().any(|name| screen.has_drawn(name)));
+    screen.point_at(format!("facts {name}").leak());
+    screen.cx.executor().advance_clock(Duration::from_secs(1));
+    screen.cx.run_until_parked();
+    screen.place(format!("tip  · {}", facts.join(" · ")).leak());
+    screen.place(format!("tip in {:?}", features_name()).leak());
 }

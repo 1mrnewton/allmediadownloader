@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use allmedia_core::{Format, FormatKind};
+use allmedia_core::{Format, FormatKind, LeftOut, LeftOutReason};
 use gpui::SharedString;
 
 use super::offer::{Contents, Offer, Preset, Size, SoundOffer, SubtitleOffer};
@@ -87,6 +87,47 @@ pub(super) fn under_heading(offer: &Offer) -> String {
         .into_iter()
         .flatten(),
     )
+}
+
+/// Says that a page has more than could be had, and why: what is left can be
+/// the trailer of a film under DRM. The words are those of the command line.
+/// Only the reason is this app's own, for what the core says there is written
+/// by whoever found out (§8.5). `None`: nothing is missing.
+pub(crate) fn left_out(items: &[LeftOut]) -> Option<String> {
+    let videos = |n| match n {
+        1 => "1 video".to_owned(),
+        n => format!("{} videos", format::count(n)),
+    };
+    let is_protected = |item: &&LeftOut| item.reason == LeftOutReason::Protected;
+    let (protected, closed): (Vec<_>, Vec<_>) = items.iter().partition(is_protected);
+    let protected = match protected.len() {
+        0 => None,
+        n => Some(format!(
+            "{} {} DRM-protected and can’t be downloaded",
+            videos(n),
+            if n == 1 { "is" } else { "are" }
+        )),
+    };
+    let why = match closed[..] {
+        [one] => why_closed(one.reason),
+        _ => None,
+    };
+    let closed = (!closed.is_empty()).then(|| {
+        let what = format!("{} couldn’t be opened", videos(closed.len()));
+        why.map_or(what.clone(), |why| format!("{what}: {why}"))
+    });
+    let parts: Vec<String> = protected.into_iter().chain(closed).collect();
+    (!parts.is_empty()).then(|| parts.join(", and "))
+}
+
+fn why_closed(reason: LeftOutReason) -> Option<&'static str> {
+    match reason {
+        LeftOutReason::NoAnswer => Some("its server didn’t answer"),
+        LeftOutReason::ServerError => Some("its server has a problem"),
+        LeftOutReason::Refused => Some("the site refused it"),
+        LeftOutReason::Gone => Some("it isn’t there any more"),
+        _ => None,
+    }
 }
 
 /// One or two sites by name, more of them by their number.
@@ -302,6 +343,40 @@ mod tests {
         assert_eq!(Size::Exact(142 * MB).text(), "142 MB");
         assert_eq!(Size::About(142 * MB).text(), "about 142 MB");
         assert_eq!(Size::Unknown.text(), "size unknown");
+    }
+
+    #[test]
+    fn what_a_page_could_not_give_is_counted_with_its_reason() {
+        use LeftOutReason as Why;
+        let said = |reasons: &[Why]| {
+            let items = reasons.iter().enumerate();
+            let items = items.map(|(at, why)| LeftOut::new("/a", at, *why, "HTTP 403 <b>"));
+            left_out(&items.collect::<Vec<_>>())
+        };
+        assert_eq!(said(&[]), None);
+        for (reasons, text) in [
+            (
+                vec![Why::Protected],
+                "1 video is DRM-protected and can’t be downloaded",
+            ),
+            (
+                vec![Why::Protected; 1200],
+                "1,200 videos are DRM-protected and can’t be downloaded",
+            ),
+            (
+                vec![Why::NoAnswer],
+                "1 video couldn’t be opened: its server didn’t answer",
+            ),
+            (vec![Why::Other], "1 video couldn’t be opened"),
+            (vec![Why::Gone, Why::Refused], "2 videos couldn’t be opened"),
+            (
+                vec![Why::Refused, Why::Protected],
+                "1 video is DRM-protected and can’t be downloaded, and 1 video couldn’t be \
+                 opened: the site refused it",
+            ),
+        ] {
+            assert_eq!(said(&reasons).as_deref(), Some(text));
+        }
     }
 
     #[test]

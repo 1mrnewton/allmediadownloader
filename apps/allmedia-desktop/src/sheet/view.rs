@@ -42,6 +42,7 @@ use crate::{
 /// What stands in a table cell that has no value.
 const NO_VALUE: &str = "–";
 const TITLE_LINES: usize = 2;
+const LEFT_OUT_LINES: usize = 2;
 /// The button over the formats table, with room for its focus ring.
 const TABLE_BUTTON_ROW_H: f32 = CONTROL_SM + 2. * SP_4;
 
@@ -955,6 +956,18 @@ impl FormatSheet {
             )
     }
 
+    /// What the page has besides. It stays where it is while the rest scrolls.
+    fn left_out(&self, t: &Theme) -> Option<Div> {
+        let what = format!("{}.", self.offer.left_out.as_ref()?);
+        let line = cut_text("left out", what.clone(), LEFT_OUT_LINES)
+            .text(TEXT_SM)
+            .features(features_name())
+            .text_color(t.text_secondary)
+            .debug_selector(|| format!("left out: {what}"));
+        let line = div().debug_selector(|| "left out".into()).child(line);
+        Some(line.flex_none().px(px(SP_16)).pt(px(SP_8)))
+    }
+
     fn body(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let scrollbar = self.scrollbar.clone();
         let content = div()
@@ -1594,6 +1607,7 @@ impl Render for FormatSheet {
             .w(px(SHEET_W))
             .max_h(tallest)
             .child(self.header(&t, window, cx))
+            .children(self.left_out(&t))
             .child(self.body(&t, window, cx))
             .child(self.footer(&t, cx))
             .child(
