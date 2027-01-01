@@ -7,13 +7,7 @@ use super::{values::Row, view::Update};
 /// takes the row off this list.
 pub(crate) const WAITING: &[(Row, &str)] = &[
     (Row::Density, "compact rows in the download list"),
-    (Row::LimitUpload, "torrents: nothing else is uploaded"),
     (Row::Subtitles, "the core downloading subtitles"),
-    (Row::TorrentPort, TORRENTS),
-    (Row::SeedRatio, TORRENTS),
-    (Row::SeedTime, TORRENTS),
-    (Row::UploadSlots, TORRENTS),
-    (Row::FindPeers, TORRENTS),
     (Row::CheckUpdates, "updates of the app"),
 ];
 
@@ -25,8 +19,6 @@ pub(crate) const WAITING: &[(Row, &str)] = &[
     allow(dead_code, reason = "a list to go by, held to by a test")
 )]
 pub(crate) const NOT_BUILT: &[(&str, &str, &str)] = &[];
-
-const TORRENTS: &str = "the section for torrents: the core goes by it already";
 
 /// Nobody looks for a newer version yet, and nothing is said of one.
 pub(crate) const NO_UPDATES: Update = Update::BySystem;

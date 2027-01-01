@@ -74,12 +74,13 @@ const STEP: Duration = Duration::from_millis(120);
 const KEY_PAUSE: Duration = Duration::from_millis(120);
 
 /// A section on the command line, by one of its rows.
-const SECTIONS: [(&str, Row); 8] = [
+const SECTIONS: [(&str, Row); 9] = [
     ("general", Row::Theme),
     ("downloads", Row::SaveTo),
     ("speed", Row::LimitDownload),
     ("media", Row::AskQuality),
     ("browser", Row::Extension),
+    ("torrents", Row::TorrentPort),
     ("schedule", Row::Scheduled),
     ("categories", Row::Categories),
     ("about", Row::Version),

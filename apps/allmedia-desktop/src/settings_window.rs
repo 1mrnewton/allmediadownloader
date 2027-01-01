@@ -15,7 +15,7 @@ use std::{
 };
 
 use allmedia_core::{
-    CoreError, CoreEvent, CoreHandle, Settings,
+    Conditions, CoreError, CoreEvent, CoreHandle, Settings,
     settings::{Change, Field},
 };
 use gpui::{
@@ -147,6 +147,7 @@ pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: Entity<MainView>, cx
             version: env!("CARGO_PKG_VERSION").into(),
             update: NO_UPDATES,
             ffmpeg: Ffmpeg::LOOKING,
+            taken_port: None,
         },
         setup,
         now,
@@ -176,10 +177,31 @@ async fn pump(
     keeper: WeakEntity<Keeper>,
     cx: &mut AsyncApp,
 ) {
+    // It may have been told before anybody listened, or while nobody did.
+    let mut has_missed = true;
     loop {
+        if std::mem::take(&mut has_missed) {
+            let Ok(now) = core.conditions().await else {
+                return;
+            };
+            let told = keeper.update(cx, |keeper, cx| keeper.follow_port(&now, cx));
+            if told.is_err() {
+                return;
+            }
+        }
         let id = tokio::select! {
             event = events.recv() => match event {
-                Ok(CoreEvent::Settings(_)) | Err(RecvError::Lagged(_)) => None,
+                Ok(CoreEvent::Settings(_)) => None,
+                Ok(CoreEvent::Conditions(now)) => {
+                    match keeper.update(cx, |keeper, cx| keeper.follow_port(&now, cx)) {
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    has_missed = true;
+                    None
+                }
                 Ok(_) => continue,
                 Err(RecvError::Closed) => return,
             },
@@ -364,6 +386,14 @@ impl Keeper {
         }
     }
 
+    /// Whether torrents have the port of the settings in this run.
+    fn follow_port(&mut self, now: &Conditions, cx: &mut Context<Self>) {
+        if self.facts.taken_port != now.taken_port {
+            self.facts.taken_port = now.taken_port;
+            self.tell_facts(cx);
+        }
+    }
+
     /// Does this in the window, if it is open. Not from inside an update of
     /// that window; its events arrive after it.
     fn on_window(
@@ -481,6 +511,10 @@ impl Keeper {
 
     fn know(&mut self, ffmpeg: Ffmpeg, cx: &mut Context<Self>) {
         self.facts.ffmpeg = ffmpeg;
+        self.tell_facts(cx);
+    }
+
+    fn tell_facts(&self, cx: &mut Context<Self>) {
         let facts = self.facts.clone();
         self.on_window(cx, |view, _, cx| view.set_facts(facts, cx));
     }

@@ -8,10 +8,10 @@ use std::{
 };
 
 use allmedia_core::{
-    Settings,
+    Settings, TakenPort,
     settings::{
-        AskQuality, Change, Days, Density, Limit, OnClose, Quality, Slot, ThemeChoice, Time,
-        WhenAllDone, WhenDone, standard,
+        AskQuality, Change, Days, Density, Limit, OnClose, PORTS, Quality, RatioLimit, Slot,
+        ThemeChoice, Time, TimeLimit, WhenAllDone, WhenDone, standard,
     },
 };
 use gpui::{
@@ -71,6 +71,7 @@ fn facts() -> Facts {
             state: FfmpegState::NotFound,
             problem: None,
         },
+        taken_port: None,
     }
 }
 
@@ -340,6 +341,10 @@ fn tab_reaches_every_control_and_comes_round(cx: &mut TestAppContext) {
         Change::Times(vec![Slot::NEW]),
         Change::LimitDownload(limit),
         Change::LimitUpload(limit),
+        Change::SeedTime(TimeLimit {
+            on: true,
+            minutes: 60,
+        }),
         Change::Ffmpeg(Some("/opt/ffmpeg".into())),
     ]);
     let mut window = open_with(Row::Theme, all, Vec::new(), cx);
@@ -350,6 +355,7 @@ fn tab_reaches_every_control_and_comes_round(cx: &mut TestAppContext) {
         ("Downloads", 7),
         ("Speed", 5),
         ("Media", 8),
+        ("Torrents", 9),
         ("Schedule", 8),
         ("Categories", 9),
         ("About", 6),
@@ -481,6 +487,136 @@ fn media_and_speed_are_set_with_keys_alone(cx: &mut TestAppContext) {
     assert_eq!(window.changes(), [limit(true, 1088), limit(true, 1728)]);
     window.keys("down");
     assert_eq!(window.changes(), [limit(true, 1664)]);
+}
+
+#[gpui::test]
+fn torrents_are_set_with_keys_alone(cx: &mut TestAppContext) {
+    let mut window = open(Row::TorrentPort, cx);
+    // None is chosen so far.
+    assert_eq!(window.field(Row::TorrentPort), (String::new(), None));
+    window.keys("tab");
+    window.cx.simulate_input("51413");
+    window.keys("tab");
+    assert_eq!(window.changes(), [Change::TorrentPort(Some(51413))]);
+    window.keys("enter");
+    let changes = window.changes();
+    let [Change::TorrentPort(Some(other))] = changes[..] else {
+        panic!("another port, not {changes:?}");
+    };
+    assert!(other != 51413 && PORTS.contains(&other));
+    assert_eq!(window.field(Row::TorrentPort).0, other.to_string());
+
+    let ratio = |on, tenths| Change::SeedRatio(RatioLimit { on, tenths });
+    window.keys("tab tab");
+    window.cx.simulate_input("1.5");
+    window.keys("up shift-down");
+    let steps = [ratio(true, 16), ratio(true, 6)];
+    assert_eq!(window.changes(), steps, "a step from what is typed");
+    assert_eq!(window.field(Row::SeedRatio).0, "0.6");
+    window.keys("shift-tab space");
+    assert_eq!(window.changes(), [ratio(false, 6)]);
+
+    let time = |on, minutes| Change::SeedTime(TimeLimit { on, minutes });
+    window.keys("tab space tab 9 0 enter");
+    assert_eq!(window.changes(), [time(true, 60), time(true, 90)]);
+    window.keys("tab 7 tab space");
+    let last = [Change::UploadSlots(7), Change::FindPeers(false)];
+    assert_eq!(window.changes(), last);
+}
+
+#[gpui::test]
+fn a_number_for_torrents_that_cannot_be_goes_nowhere(cx: &mut TestAppContext) {
+    let limits = values([
+        Change::TorrentPort(Some(51413)),
+        Change::LimitUpload(Limit { on: true, kbs: 256 }),
+        Change::SeedTime(TimeLimit {
+            on: true,
+            minutes: 60,
+        }),
+    ]);
+    let before = limits.clone();
+    let mut window = open_with(Row::TorrentPort, limits, Vec::new(), cx);
+    let port = "Enter a number from 1,024 to 65,535.";
+    let ratio = "Enter a number from 0.1 to 100.0, with one digit after the point.";
+    for (row, name, old, texts, says) in [
+        (
+            Row::TorrentPort,
+            "port",
+            "51413",
+            ["1023", "65536", ""],
+            port,
+        ),
+        (
+            Row::SeedRatio,
+            "ratio",
+            "1.0",
+            ["0", "100.1", "1.25"],
+            ratio,
+        ),
+        (
+            Row::SeedTime,
+            "seed time",
+            "60",
+            ["0", "525601", "1.5"],
+            "Enter a number from 1 to 525,600.",
+        ),
+        (
+            Row::UploadSlots,
+            "upload slots",
+            "4",
+            ["0", "21", "a"],
+            "Enter a number from 1 to 20.",
+        ),
+    ] {
+        for text in texts {
+            window.click(name);
+            window.keys("secondary-a backspace");
+            window.cx.simulate_input(text);
+            window.keys("tab");
+            let wrong = (text.to_owned(), Some(says.to_owned()));
+            assert_eq!(window.field(row), wrong);
+        }
+        window.click(name);
+        window.keys("escape");
+        assert_eq!(window.field(row), (old.to_owned(), None));
+    }
+    assert_eq!(window.changes(), []);
+    assert_eq!(window.values(), before);
+}
+
+#[gpui::test]
+fn a_port_that_somebody_else_has_is_told(cx: &mut TestAppContext) {
+    let port = values([Change::TorrentPort(Some(51413))]);
+    let mut window = open_with(Row::TorrentPort, port, Vec::new(), cx);
+    let fact = |window: &mut Harness| {
+        let fact = window.view.read_with(window.cx, |view, _| view.port_fact());
+        fact.map(|fact| fact.to_string())
+    };
+    assert_eq!(fact(&mut window), None);
+    let tell = |window: &mut Harness, is_in_use| {
+        let mut taken = TakenPort::default();
+        (taken.wanted, taken.used, taken.is_in_use) = (51413, 51987, is_in_use);
+        window.view.update(window.cx, |view, cx| {
+            let taken_port = Some(taken);
+            view.set_facts(
+                Facts {
+                    taken_port,
+                    ..facts()
+                },
+                cx,
+            );
+        });
+    };
+    tell(&mut window, false);
+    let text = "Port 51413 can’t be used. This run uses 51987.";
+    assert_eq!(fact(&mut window).as_deref(), Some(text));
+    tell(&mut window, true);
+    let text = "Port 51413 is in use. This run uses 51987.";
+    assert_eq!(fact(&mut window).as_deref(), Some(text));
+    // It is about this port, and not about the next.
+    window.keys("tab tab enter");
+    assert_eq!(window.changes().len(), 1);
+    assert_eq!(fact(&mut window), None);
 }
 
 #[gpui::test]

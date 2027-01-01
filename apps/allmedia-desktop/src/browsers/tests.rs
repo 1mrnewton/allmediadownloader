@@ -119,6 +119,7 @@ fn open_with<'a>(
         version: "1.0".into(),
         update: NO_UPDATES,
         ffmpeg: Ffmpeg::LOOKING,
+        taken_port: None,
     };
     let (view, cx) = cx.add_window_view(|window, cx| {
         let mut view = SettingsView::new(Settings::default(), facts, options, window, cx);
