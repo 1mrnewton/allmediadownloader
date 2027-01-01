@@ -350,7 +350,7 @@ mod tests {
     /// A frame of AAC at 48 kHz, which plays for 1920 ticks.
     fn frame(fill: u8) -> Vec<u8> {
         let head = [0xFF, 0xF1, 0x4C, 0x80, 0x19, 0x1F, 0xFC];
-        [&head[..], &vec![fill; 193]].concat()
+        [&head[..], &[fill; 193]].concat()
     }
 
     /// A piece with a tag that says when it plays.

@@ -1476,7 +1476,7 @@ fn flash_and_click(file: &[u8], click: usize) -> (f64, f64) {
         let mut moved = 0.0;
         if let Some(list) = list {
             assert_eq!(list[0], 0, "times of 32 bits");
-            for entry in list[8..].chunks_exact(12) {
+            for entry in list[8..].as_chunks::<12>().0 {
                 let (lasts, from) = (number(entry, 0), number(entry, 4) as i32);
                 if from >= 0 {
                     moved -= f64::from(from) / scale;
