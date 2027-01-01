@@ -76,6 +76,7 @@ actions!(
         ReportProblem,
         OpenDataFolder,
         OpenSettings,
+        CheckForUpdates,
         /// Nothing runs this yet, so its menu item is disabled. Whatever
         /// brings it to life puts its handler on the window.
         StartSelectedNow,

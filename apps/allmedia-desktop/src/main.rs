@@ -30,6 +30,7 @@ mod title_bar;
 mod torrents;
 mod tray;
 mod ui;
+mod updates;
 mod view;
 
 use std::{
@@ -402,7 +403,15 @@ fn open_main(
         open_path: Rc::new(|path, cx| cx.open_with_system(path)),
         try_folder: settings_window::try_folder(),
     };
+    let is_automatic = now.check_updates;
     settings_window::begin(setup, now, view.clone(), cx);
+    let for_update = last_save.clone();
+    let for_update = updates::Setup::here(
+        &paths.data,
+        core.clone(),
+        Rc::new(move |cx| quit(for_update.clone(), cx)),
+    );
+    updates::begin(for_update, is_automatic, &view, cx);
     tray::show_icon(cx);
     if let Some(system) = notices::OfSystem::here(cx) {
         let for_save = last_save.clone();

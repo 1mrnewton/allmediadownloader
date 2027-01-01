@@ -29,6 +29,9 @@ pub(super) struct Labels {
     pub(super) in_list: bool,
     /// The details pane is open: the item closes it.
     pub(super) has_details: bool,
+    /// The app looks for updates. Without that there is no item for it, for it
+    /// would be disabled for good.
+    pub(super) has_updates: bool,
 }
 
 pub(super) fn set(labels: Labels, cx: &App) {
@@ -75,21 +78,27 @@ fn menus(labels: Labels) -> Vec<Menu> {
         }
         download.extend(items);
     }
+    let mut app = vec![
+        MenuItem::action(format!("About {APP}"), keys::ShowAbout),
+        line(),
+        MenuItem::action("Settings…", keys::OpenSettings),
+    ];
+    if labels.has_updates {
+        app.push(MenuItem::action(
+            "Check for updates…",
+            keys::CheckForUpdates,
+        ));
+    }
+    app.extend([
+        line(),
+        MenuItem::action(format!("Hide {APP}"), keys::HideApp),
+        MenuItem::action("Hide others", keys::HideOtherApps),
+        MenuItem::action("Show all", keys::ShowAllApps),
+        line(),
+        MenuItem::action(format!("Quit {APP}"), crate::Quit),
+    ]);
     vec![
-        menu(
-            APP,
-            vec![
-                MenuItem::action(format!("About {APP}"), keys::ShowAbout),
-                line(),
-                MenuItem::action("Settings…", keys::OpenSettings),
-                line(),
-                MenuItem::action(format!("Hide {APP}"), keys::HideApp),
-                MenuItem::action("Hide others", keys::HideOtherApps),
-                MenuItem::action("Show all", keys::ShowAllApps),
-                line(),
-                MenuItem::action(format!("Quit {APP}"), crate::Quit),
-            ],
-        ),
+        menu(APP, app),
         menu(
             "File",
             vec![
@@ -174,6 +183,7 @@ mod tests {
         resumes_all: false,
         in_list: false,
         has_details: false,
+        has_updates: false,
     };
 
     fn names(menu: &Menu) -> Vec<String> {
@@ -226,6 +236,22 @@ mod tests {
             assert_eq!((*name, items.as_str()), (expected_name, expected_items));
         }
         assert_eq!(held.len(), expected.len());
+    }
+
+    #[test]
+    fn one_looks_for_updates_where_there_are_any() {
+        let app = |has_updates| {
+            let labels = Labels {
+                has_updates,
+                ..REST
+            };
+            names(&menus(labels)[0])
+        };
+        let without = app(false);
+        assert!(!without.iter().any(|name| name.contains("updates")));
+        let with = app(true);
+        assert_eq!(with[1..3], ["Settings…", "Check for updates…"]);
+        assert_eq!(with.len(), without.len() + 1);
     }
 
     #[test]

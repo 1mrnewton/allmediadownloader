@@ -426,32 +426,24 @@ impl SettingsView {
                 .size(ButtonSize::Small)
                 .on_press(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
         };
-        let (state, button) = match &self.facts.update {
-            Update::BySystem | Update::NotChecked => (None, None),
-            Update::UpToDate { checked } => (Some(format!("Up to date · checked {checked}")), None),
-            Update::Checking => (Some("Checking…".into()), None),
-            Update::Available { version } => (
-                Some(format!("Version {version} is available.")),
-                Some(small("Download", SettingsEvent::DownloadUpdate, cx)),
-            ),
-            Update::Downloading { version, percent } => (
-                Some(format!("Downloading version {version} · {percent}%")),
-                None,
-            ),
-            Update::Ready { version } => (
-                Some(format!("Version {version} is ready.")),
-                Some(small("Restart", SettingsEvent::Restart, cx)),
-            ),
-            Update::Failed => (
-                Some("Couldn’t check for updates. Try again later.".into()),
-                None,
-            ),
+        let update = &self.facts.update;
+        let button = match update {
+            Update::Available { .. } => Some(small("Download", SettingsEvent::DownloadUpdate, cx)),
+            Update::ByHand { .. } => Some(small(
+                "Open release page",
+                SettingsEvent::OpenReleasePage,
+                cx,
+            )),
+            Update::Ready { is_busy, .. } => {
+                Some(small("Restart", SettingsEvent::Restart, cx).busy(*is_busy))
+            }
+            _ => None,
         };
         let at_work = matches!(
             self.facts.update,
-            Update::Checking | Update::Downloading { .. }
+            Update::Checking | Update::Downloading { .. } | Update::Ready { is_busy: true, .. }
         );
-        let state = state.map(|state| {
+        let state = update.text().map(|state| {
             div()
                 .flex()
                 .items_center()

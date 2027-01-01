@@ -650,7 +650,17 @@ fn the_buttons_of_an_update_tell_the_owner(cx: &mut TestAppContext) {
             Update::Available { version: version() },
             SettingsEvent::DownloadUpdate,
         ),
-        (Update::Ready { version: version() }, SettingsEvent::Restart),
+        (
+            Update::ByHand { version: version() },
+            SettingsEvent::OpenReleasePage,
+        ),
+        (
+            Update::Ready {
+                version: version(),
+                is_busy: false,
+            },
+            SettingsEvent::Restart,
+        ),
     ] {
         window.view.update(window.cx, |view, cx| {
             view.set_facts(Facts { update, ..facts() }, cx);

@@ -32,8 +32,8 @@ pub(crate) use {
     parts::note,
     values::{ChangeId, Numbers, RATIO, Row, SEED_MINUTES, SPEED},
     view::{
-        Facts, Options, PathKind, PickPath, SettingsEvent, SettingsView, save_to, system_picker,
-        window_options,
+        Facts, Options, PathKind, PickPath, SettingsEvent, SettingsView, Update, save_to,
+        system_picker, window_options,
     },
     waiting::{NO_UPDATES, WAITING},
     words::{place_of_icon, quit_label},

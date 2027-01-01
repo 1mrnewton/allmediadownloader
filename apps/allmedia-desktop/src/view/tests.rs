@@ -31,6 +31,7 @@ mod settings;
 mod torrent_rows;
 mod torrents;
 mod tray;
+mod updates;
 
 use crate::{
     do_for_others, input,

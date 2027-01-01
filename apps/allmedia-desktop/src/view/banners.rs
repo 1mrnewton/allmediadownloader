@@ -18,6 +18,7 @@ use crate::{
     settings::Row,
     settings_window,
     ui::{Banner, BannerKind, Button, path_sentence},
+    updates::{self, Newer, What},
 };
 
 /// What lasts, in the order in which the design lists it.
@@ -40,6 +41,9 @@ pub(super) enum Matter {
     Waiting(choosing::Waiting),
     /// Links were copied that can be downloaded.
     Copied(Offered),
+    /// There is a newer version of the app. The design has one that is ready
+    /// before one that is not, and there is never more than one.
+    Newer(Newer),
 }
 
 impl Matter {
@@ -47,7 +51,7 @@ impl Matter {
         match self {
             Self::Folder { .. } => BannerKind::Error,
             Self::NoNetwork | Self::DiskLow { .. } | Self::Ffmpeg { .. } => BannerKind::Warning,
-            Self::Waiting(_) | Self::Copied(_) => BannerKind::Info,
+            Self::Waiting(_) | Self::Copied(_) | Self::Newer(_) => BannerKind::Info,
         }
     }
 
@@ -59,6 +63,7 @@ impl Matter {
             Self::Ffmpeg { count } => words::need_ffmpeg(*count),
             Self::Waiting(waiting) => words::waiting(waiting.count),
             Self::Copied(offered) => words::copied(offered),
+            Self::Newer(newer) => words::newer(newer),
         }
     }
 }
@@ -91,6 +96,7 @@ impl MainView {
             ffmpeg,
             self.waiting_banner().map(Matter::Waiting),
             self.offered.clone().map(Matter::Copied),
+            self.newer.clone().map(Matter::Newer),
         ];
         first(matters.into_iter().flatten())
     }
@@ -146,6 +152,27 @@ impl MainView {
                 .on_close(cx.listener(|this, _, _, cx| {
                     this.copied.update(cx, Watcher::dismiss);
                 })),
+            Matter::Newer(newer) => {
+                let banner = banner("newer").button(match newer.what {
+                    What::Ready { is_busy } => Button::new("restart", "Restart")
+                        .busy(is_busy)
+                        .on_press(|_, _, cx| updates::restart(cx)),
+                    What::Available => Button::new("download-update", "Download")
+                        .on_press(|_, _, cx| updates::download(cx)),
+                    What::ByHand => Button::new("release-page", "Open release page")
+                        .on_press(|_, _, cx| updates::open_release_page(cx)),
+                });
+                // By hand it is the same page.
+                let notes = newer.has_notes && newer.what != What::ByHand;
+                let banner = match notes {
+                    true => banner.button(
+                        Button::new("whats-new", "What’s new")
+                            .on_press(|_, _, cx| updates::open_notes(cx)),
+                    ),
+                    false => banner,
+                };
+                banner.on_close(|_, _, cx| updates::close_banner(cx))
+            }
         };
         let at = div()
             .flex_none()
@@ -164,7 +191,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     /// Each with its text, in the order of the design.
-    fn every_matter() -> [(Matter, &'static str); 6] {
+    fn every_matter() -> [(Matter, &'static str); 7] {
         [
             (
                 Matter::Folder {
@@ -196,7 +223,26 @@ mod tests {
                 copied(1, Shown::Link("example.com/…/file.zip".to_owned())),
                 "Download the link you copied? example.com/…/file.zip",
             ),
+            (
+                newer(What::Ready { is_busy: false }),
+                "Version 1.1 is ready. Restart to install.",
+            ),
         ]
+    }
+
+    fn newer(what: What) -> Matter {
+        Matter::Newer(Newer {
+            version: "1.1".into(),
+            what,
+            has_notes: true,
+        })
+    }
+
+    #[test]
+    fn a_version_that_is_not_ready_is_available() {
+        for what in [What::Available, What::ByHand] {
+            assert_eq!(newer(what).text(), "Version 1.1 is available.");
+        }
     }
 
     fn copied(count: usize, first: Shown) -> Matter {

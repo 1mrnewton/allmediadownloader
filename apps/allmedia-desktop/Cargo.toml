@@ -32,6 +32,9 @@ allmedia-log = { path = "../../crates/allmedia-log" }
 # Notifications of the system, and what keeps the computer awake while there is
 # work. By path: only this app has them.
 allmedia-notify = { path = "../../crates/allmedia-notify" }
+# The network client that `allmedia-update` is given. The core has one of its own
+# and gives it to nobody.
+allmedia-net.workspace = true
 # The icon and its menu that keep the app within reach while its window is
 # closed. By path: only this app has one.
 allmedia-tray = { path = "../../crates/allmedia-tray" }
@@ -57,6 +60,8 @@ tracing.workspace = true
 allmedia-core = { workspace = true, features = ["stand-in"] }
 # A core that hangs, for the test of the way out: its extractor never answers.
 allmedia-extract.workspace = true
+# Signs the manifests of updates with keys that exist for one test.
+allmedia-signed = { path = "../../crates/allmedia-signed", features = ["sign"] }
 # A server to download from while the app quits.
 allmedia-testkit.workspace = true
 # Makes the torrents that the window is tested with.

@@ -21,7 +21,9 @@ use crate::{
     clipboard::tests::watch_the_one_of_tests,
     cookies::tests::{VALID, cookies_txt},
     quit::{LastSave, QUIT_WAIT},
-    settings::{Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, WAITING, ffmpeg::FfmpegState},
+    settings::{
+        Ffmpeg, NOT_BUILT, PickPath, Row, SettingsView, Update, WAITING, ffmpeg::FfmpegState,
+    },
     settings_window::{self, Setup},
     theme::{SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
     title_bar::tests::take_notes,
@@ -241,7 +243,7 @@ impl Desk<'_> {
     }
 
     /// Leaves the app as its Quit does, and starts it again.
-    fn quit(self) -> Ground {
+    pub(super) fn quit(self) -> Ground {
         let core = self.screen.core();
         let last_save = Arc::new(LastSave::new(core, QUIT_WAIT));
         self.screen
@@ -266,7 +268,7 @@ impl Desk<'_> {
 
 impl Pane {
     /// Presses one key after the other. Each has settled before the next.
-    fn keys(&mut self, keys: &str) {
+    pub(super) fn keys(&mut self, keys: &str) {
         for key in keys.split(' ') {
             self.cx.simulate_keystrokes(key);
             let keystroke = Keystroke::parse(key).unwrap();
@@ -525,6 +527,11 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
     let config = config(&ground);
     let mut desk = start(ground, config, cx);
     desk.has_edge();
+    // An app that looks for updates has a row more.
+    let update = |_: &mut Window, cx: &mut gpui::App| {
+        settings_window::set_update(Update::NotChecked, cx);
+    };
+    desk.screen.cx.update(update);
     let waits = |row| WAITING.iter().find(|(one, _)| *one == row);
     for row in &all {
         if let Some((_, reason)) = waits(*row) {
@@ -858,14 +865,14 @@ impl Desk<'_> {
                 assert_eq!(version, env!("CARGO_PKG_VERSION"));
             }
             Row::Data => {
-                pane.keys("tab enter tab enter");
+                pane.keys("tab tab tab enter tab enter");
                 let data = self.screen.folders.0.data.clone();
                 let crashes = data.join("crashes");
                 assert!(crashes.is_dir());
                 assert_eq!(self.opened.take(), [data, crashes]);
             }
             Row::Licences => {
-                pane.keys("tab tab tab enter");
+                pane.keys("tab tab tab tab tab enter");
                 assert!(pane.cx.debug_bounds("page").is_some());
                 pane.keys("escape");
             }
@@ -916,7 +923,11 @@ impl Desk<'_> {
                 pane.keys("tab tab tab tab tab tab tab tab space");
                 self.until_set("trackers only", |now| !now.find_peers);
             }
-            Row::Density | Row::Subtitles | Row::CheckUpdates => {
+            Row::CheckUpdates => {
+                pane.keys("tab tab space");
+                self.until_set("looks by hand", |now| !now.check_updates);
+            }
+            Row::Density | Row::Subtitles => {
                 panic!("{row:?} is shown now: say here what it does")
             }
         }

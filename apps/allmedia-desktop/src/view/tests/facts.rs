@@ -25,6 +25,7 @@ use super::{
 use crate::{
     clipboard::Shown,
     theme::{COL_ACTIONS_W, COL_RATE_W, ROW_HINT_MAX_CHARS, SP_4, SP_16, WINDOW_MIN},
+    updates::{Newer, What},
 };
 
 /// Where something with this name is on the screen.
@@ -295,13 +296,14 @@ fn downloads_go_on_by_themselves_when_the_network_is_back(cx: &mut TestAppContex
 // ---- the banners --------------------------------------------------------------
 
 /// The matters of the banner in the order of the design, and what each says.
-const MATTERS: [&str; 6] = [
+const MATTERS: [&str; 7] = [
     "banner Can’t write to /nowhere.",
     "banner No internet connection. Downloads resume when it’s back.",
     "banner Macintosh HD is almost full. The active downloads need 3.00 GB more.",
     "banner 1 download needs ffmpeg.",
     "banner 1 download is waiting for your choice.",
     "banner Download the link you copied? a.example/…/file.zip",
+    "banner Version 1.1 is available.",
 ];
 
 impl Screen<'_> {
@@ -314,6 +316,12 @@ impl Screen<'_> {
                 count: 1,
                 first: Shown::Link("a.example/…/file.zip".to_owned()),
             });
+            let newer = lasts(6).then(|| Newer {
+                version: "1.1".into(),
+                what: What::Available,
+                has_notes: true,
+            });
+            view.set_newer(newer, cx);
             cx.notify();
         });
         const GB: u64 = 1 << 30;
@@ -366,6 +374,7 @@ fn one_banner_shows_at_a_time_and_goes_with_its_matter(cx: &mut TestAppContext) 
         Matter::Ffmpeg { .. } => 3,
         Matter::Waiting(_) => 4,
         Matter::Copied(_) => 5,
+        Matter::Newer(_) => 6,
     };
     let mut shown = |matters: &[usize]| {
         screen.last(matters);

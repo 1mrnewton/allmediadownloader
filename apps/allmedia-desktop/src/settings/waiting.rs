@@ -8,7 +8,6 @@ use super::{values::Row, view::Update};
 pub(crate) const WAITING: &[(Row, &str)] = &[
     (Row::Density, "compact rows in the download list"),
     (Row::Subtitles, "the core downloading subtitles"),
-    (Row::CheckUpdates, "updates of the app"),
 ];
 
 /// The rows that are not built yet, by their section and their words, with
@@ -20,5 +19,6 @@ pub(crate) const WAITING: &[(Row, &str)] = &[
 )]
 pub(crate) const NOT_BUILT: &[(&str, &str, &str)] = &[];
 
-/// Nobody looks for a newer version yet, and nothing is said of one.
+/// What is said of a newer version where nobody looks for one: nothing. See
+/// `crate::updates`.
 pub(crate) const NO_UPDATES: Update = Update::BySystem;

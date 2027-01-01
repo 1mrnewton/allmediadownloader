@@ -157,7 +157,6 @@ pub(crate) struct Facts {
 
 /// What is known of a newer version (§5.23).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Only the first comes up until the app updates itself.
 pub(crate) enum Update {
     /// The system's package manager updates the app. Nothing is shown.
     BySystem,
@@ -170,14 +169,40 @@ pub(crate) enum Update {
     Available {
         version: SharedString,
     },
+    /// There is one, and this copy of the app can't put it in place.
+    ByHand {
+        version: SharedString,
+    },
     Downloading {
         version: SharedString,
         percent: u8,
     },
     Ready {
         version: SharedString,
+        /// It is about to be installed.
+        is_busy: bool,
     },
+    /// The look, or the download.
     Failed,
+}
+
+impl Update {
+    /// What About says beside the version.
+    pub(crate) fn text(&self) -> Option<String> {
+        Some(match self {
+            Self::BySystem | Self::NotChecked => return None,
+            Self::UpToDate { checked } => format!("Up to date · checked {checked}"),
+            Self::Checking => "Checking…".to_owned(),
+            Self::Available { version } | Self::ByHand { version } => {
+                format!("Version {version} is available.")
+            }
+            Self::Downloading { version, percent } => {
+                format!("Downloading version {version} · {percent}%")
+            }
+            Self::Ready { version, .. } => format!("Version {version} is ready."),
+            Self::Failed => "Couldn’t check for updates. Try again later.".to_owned(),
+        })
+    }
 }
 
 /// What the window tells its owner.
@@ -192,6 +217,7 @@ pub(crate) enum SettingsEvent {
     },
     CheckForUpdates,
     DownloadUpdate,
+    OpenReleasePage,
     Restart,
     /// The user may have installed one since the last look.
     LookForFfmpeg,

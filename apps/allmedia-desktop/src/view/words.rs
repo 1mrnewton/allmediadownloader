@@ -15,6 +15,7 @@ pub(super) use crate::paths::SHOW_IN_FOLDER;
 use crate::{
     clipboard::{Offered, Shown},
     format, refused,
+    updates::{Newer, What},
 };
 
 /// The keys as tooltips and menus write them, in the system's own symbols.
@@ -224,6 +225,15 @@ pub(super) fn waiting(count: usize) -> String {
             "{} downloads are waiting for your choice.",
             format::count(count)
         ),
+    }
+}
+
+/// The banner about a newer version of the app.
+pub(super) fn newer(newer: &Newer) -> String {
+    let version = &newer.version;
+    match newer.what {
+        What::Ready { .. } => format!("Version {version} is ready. Restart to install."),
+        What::Available | What::ByHand => format!("Version {version} is available."),
     }
 }
 

@@ -178,6 +178,12 @@ pub(crate) const STATES: &[State] = &[
     ("ready", |sample| {
         sample.facts.update = Update::Ready {
             version: "0.2.0".into(),
+            is_busy: false,
+        };
+    }),
+    ("by hand", |sample| {
+        sample.facts.update = Update::ByHand {
+            version: "0.2.0".into(),
         };
     }),
     ("failed", |sample| {

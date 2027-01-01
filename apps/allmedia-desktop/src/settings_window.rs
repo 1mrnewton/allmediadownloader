@@ -35,10 +35,10 @@ use crate::{
     paths::SaveFolder,
     settings::{
         ChangeId, Facts, Ffmpeg, NO_UPDATES, Options, PickPath, Row, SettingsEvent, SettingsView,
-        WAITING, window_options,
+        Update, WAITING, window_options,
     },
     theme::{ReduceMotion, Theme, ThemeChoice},
-    title_bar, tray,
+    title_bar, tray, updates,
     view::{
         CloseWindow, HideApp, HideOtherApps, MainView, MinimiseWindow, OpenSettings, ShowWindow,
         ToggleFullScreen, ZoomWindow, can_write, error_text,
@@ -354,6 +354,20 @@ pub(crate) fn folder_chosen_elsewhere(cx: &mut App) {
     });
 }
 
+/// What is known of a newer version is this now. Not to be called from inside an
+/// update of the window.
+pub(crate) fn set_update(update: Update, cx: &mut App) {
+    let Some(TheKeeper(keeper)) = cx.try_global() else {
+        return;
+    };
+    keeper.clone().update(cx, |this, cx| {
+        if this.facts.update != update {
+            this.facts.update = update;
+            this.tell_facts(cx);
+        }
+    });
+}
+
 /// Sets the theme from the window's appearance, now and whenever the system
 /// switches between light and dark. Replacing the global and redrawing the
 /// window re-themes every surface in one frame.
@@ -383,6 +397,9 @@ impl Keeper {
         self.on_window(cx, |view, window, cx| view.set(&now, window, cx));
         if is_new(Field::Ffmpeg) {
             self.look(false, cx);
+        }
+        if is_new(Field::CheckUpdates) {
+            updates::set_automatic(now.check_updates, cx);
         }
     }
 
@@ -422,10 +439,10 @@ impl Keeper {
                 }
                 (self.setup.open_path)(&folder, cx);
             }
-            // There is no button for these: see `NO_UPDATES`.
-            SettingsEvent::CheckForUpdates
-            | SettingsEvent::DownloadUpdate
-            | SettingsEvent::Restart => {}
+            SettingsEvent::CheckForUpdates => updates::check(cx),
+            SettingsEvent::DownloadUpdate => updates::download(cx),
+            SettingsEvent::OpenReleasePage => updates::open_release_page(cx),
+            SettingsEvent::Restart => updates::restart(cx),
         }
     }
 
@@ -572,6 +589,13 @@ impl Render for Frame {
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             .child(self.view.clone())
     }
+}
+
+/// What About says of a newer version.
+#[cfg(test)]
+pub(crate) fn update(cx: &App) -> Update {
+    let TheKeeper(keeper) = cx.global();
+    keeper.read(cx).facts.update.clone()
 }
 
 /// The window and what it shows, while it is open.

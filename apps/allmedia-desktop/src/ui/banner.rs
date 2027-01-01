@@ -124,7 +124,11 @@ impl RenderOnce for Banner {
                 .text(TEXT_MD)
                 .text_color(t.text_primary),
             )
-            .children(self.buttons)
+            .children(self.buttons.into_iter().enumerate().map(|(i, button)| {
+                let at = div().flex_none();
+                at.debug_selector(move || format!("banner button {i}"))
+                    .child(button)
+            }))
             .children(self.on_close.map(|close| {
                 IconButton::new("close", "close", "Close")
                     .small()

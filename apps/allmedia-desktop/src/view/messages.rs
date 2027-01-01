@@ -34,7 +34,7 @@ impl MainView {
     }
 
     /// Says that something did not work, until the message is closed.
-    pub(super) fn complain(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn complain(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.show(ToastKind::Error, text.into(), cx);
     }
 

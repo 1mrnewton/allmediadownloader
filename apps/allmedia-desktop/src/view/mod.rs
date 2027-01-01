@@ -37,6 +37,7 @@ use crate::{
         SLOT, SPEED_SAMPLES_METER, TEXT_MD, TextExt, Theme,
     },
     ui::{Motion, Pictures, Sample, Scrollbar, Stage, Toasts, keyboard_root},
+    updates::{self, Newer},
 };
 
 mod background;
@@ -77,7 +78,7 @@ mod words;
 
 use keys::TabPlace;
 pub(crate) use keys::{
-    CloseWindow, HideApp, HideOtherApps, MinimiseWindow, OpenSettings, ShowWindow,
+    CheckForUpdates, CloseWindow, HideApp, HideOtherApps, MinimiseWindow, OpenSettings, ShowWindow,
     ToggleFullScreen, ZoomWindow,
 };
 pub(crate) use messages::can_write;
@@ -129,6 +130,8 @@ pub(crate) struct MainView {
     /// Watches for copied links if the user wants it, and what it offers.
     copied: Entity<Watcher>,
     offered: Option<Offered>,
+    /// A newer version of the app, until its banner is closed.
+    newer: Option<Newer>,
     list: Downloads,
     filter: Filter,
     /// The filter the keyboard is on, while the filters have it.
@@ -326,6 +329,7 @@ impl MainView {
             adding: None,
             copied,
             offered: None,
+            newer: None,
             list: Downloads::default(),
             filter: Filter::All,
             nav_at: Filter::All,
@@ -880,6 +884,7 @@ impl MainView {
             resumes_all: !offers.can_pause_all && offers.can_resume_all,
             in_list: self.list_focus.is_focused(window),
             has_details: self.pane.is_open(),
+            has_updates: updates::is_on(cx),
         };
         if self.menus != Some(labels) {
             self.menus = Some(labels);

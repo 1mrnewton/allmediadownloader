@@ -8,7 +8,7 @@ use allmedia_tray::TrayState;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Subscription, Window};
 
 use super::MainView;
-use crate::{clipboard::Watcher, notices, tray, ui::Toast};
+use crate::{clipboard::Watcher, notices, tray, ui::Toast, updates::Newer};
 
 /// What the view follows of its window.
 pub(super) fn hear(
@@ -107,6 +107,7 @@ impl MainView {
             watched: _,
             copied: _,
             offered: _,
+            newer: _,
             pictures: _,
             _events: _,
             _sampler: _,
@@ -199,6 +200,14 @@ impl MainView {
             || (self.pane.is_open()
                 && (*on == self.pane.focus || self.pane.view.read(cx).has_stop(on)))
             || (*on == self.choosing.banner_button && self.waiting_banner().is_some())
+    }
+
+    /// There is a newer version of the app, or none to tell of any more.
+    pub(crate) fn set_newer(&mut self, newer: Option<Newer>, cx: &mut Context<Self>) {
+        if self.newer != newer {
+            self.newer = newer;
+            cx.notify();
+        }
     }
 
     pub(crate) fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {

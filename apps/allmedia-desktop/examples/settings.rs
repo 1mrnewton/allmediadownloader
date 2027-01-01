@@ -179,6 +179,7 @@ impl Owner {
                 self.tell(|facts| facts.update = Update::UpToDate { checked }, cx);
             }
             SettingsEvent::LookForFfmpeg
+            | SettingsEvent::OpenReleasePage
             | SettingsEvent::OpenDataFolder
             | SettingsEvent::OpenCrashReports => {}
         }
@@ -207,7 +208,10 @@ impl Owner {
         let update = if percent < 100 {
             Update::Downloading { version, percent }
         } else {
-            Update::Ready { version }
+            Update::Ready {
+                version,
+                is_busy: false,
+            }
         };
         self.tell(|facts| facts.update = update, cx);
         if percent < 100 {
