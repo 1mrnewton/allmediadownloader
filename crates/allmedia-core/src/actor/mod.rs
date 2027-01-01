@@ -1229,7 +1229,10 @@ impl Actor {
             return;
         }
         let completed = state == JobState::Completed;
-        if completed || matches!(state, JobState::Failed { .. }) {
+        // One that its queue keeps from starting was only read, or asks its
+        // user something: no download has ended with that.
+        let has_failed = matches!(state, JobState::Failed { .. }) && !self.queues.holds(entry);
+        if completed || has_failed {
             self.timetable.ends().note();
         }
         if completed {

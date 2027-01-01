@@ -378,6 +378,53 @@ async fn in_a_stopped_queue_a_page_is_read_and_nothing_downloaded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_leads_nowhere_ends_nothing_in_a_stopped_queue() {
+    let s = Setup::with("reading-bad-link", |config| config.timetable = true).await;
+    let queue = s.core.add_queue("Night", 1).await.unwrap();
+    s.core.stop_queue(queue).await.unwrap();
+    let mut events = s.core.subscribe();
+    s.make_room().await;
+    s.core.list().await.unwrap();
+    assert_eq!(ends(&mut events), 1);
+
+    // Nobody has asked for a download since, and the computer may not go to
+    // sleep for this.
+    let bad = |name: &str, queue| {
+        let gate = s.server.hold(&path(name), 0);
+        let link = s.page(name);
+        s.server.add_body(&path(name), b"no page".to_vec(), "\"n\"");
+        let request = AddRequest {
+            queue: Some(queue),
+            ..AddRequest::new(link)
+        };
+        (gate, request)
+    };
+    let (gate, request) = bad("a", queue);
+    gate.open();
+    let id = s.core.add(request).await.unwrap();
+    wait_for_failure(&s.core, id).await;
+    s.core.list().await.unwrap();
+    assert_eq!(ends(&mut events), 0);
+
+    // It is the end of one in a queue that runs, also if a link is still read
+    // in the other by then.
+    let (held, request) = bad("b", queue);
+    let last = s.core.add(request).await.unwrap();
+    held.holds(1).await;
+    let (gate, request) = bad("c", QueueId::MAIN);
+    gate.open();
+    let id = s.core.add(request).await.unwrap();
+    wait_for_failure(&s.core, id).await;
+    s.core.list().await.unwrap();
+    assert_eq!(ends(&mut events), 0);
+    held.open();
+    wait_for_failure(&s.core, last).await;
+    s.core.list().await.unwrap();
+    assert_eq!(ends(&mut events), 1);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_was_read_is_good_for_ten_minutes() {
     let clock = Fed::new(1_800_000_000, |_| 0);
     let s = Setup::with("reading-old", |config| {
