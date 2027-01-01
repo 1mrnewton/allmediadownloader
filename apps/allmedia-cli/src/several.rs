@@ -24,7 +24,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     dest::{Dest, options_key},
-    failure::{self, COMES_BACK, Failed, Left},
+    failure::{self, COMES_BACK, Failed, Left, RetryAfter},
     ffmpeg,
     get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
     items::Items,
@@ -680,7 +680,7 @@ impl<'a, 'f> Several<'a, 'f> {
         }
         // Of several, the last one is when all of them can be had.
         let facts = rows.iter().map(|row| &row.job.details.facts);
-        if let Some(after) = failure::retry_after(facts.filter_map(|facts| facts.retry_at).max()) {
+        if let Some(after) = RetryAfter::of(facts.filter_map(|facts| facts.retry_at).max()) {
             stop = stop.with_first(format!("{after}."));
         }
         // Another format is one for each of the items. So which one would do
