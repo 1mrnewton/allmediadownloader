@@ -116,12 +116,16 @@ impl std::fmt::Debug for Cover {
 impl Cover {
     /// Reads the picture in a file that the caller wants as a cover.
     pub(crate) fn read(path: &Path) -> Result<Self, MediaError> {
-        let mut bytes = Vec::new();
         let most = u64::try_from(LARGEST_COVER).unwrap_or(u64::MAX);
-        File::open(path)
-            .and_then(|file| file.take(most + 1).read_to_end(&mut bytes))
+        let mut bytes = Vec::new();
+        // One that says it is too large is not read at all.
+        let is_too_large = File::open(path)
+            .and_then(|file| {
+                let said = file.metadata()?.len();
+                Ok(said > most || file.take(most + 1).read_to_end(&mut bytes)? > LARGEST_COVER)
+            })
             .map_err(|error| MediaError::input(path, &error))?;
-        if bytes.len() > LARGEST_COVER {
+        if is_too_large {
             return Err(MediaError::unreadable(
                 path,
                 "it is larger than the 16 MB a cover may have",
