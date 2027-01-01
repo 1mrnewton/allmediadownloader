@@ -189,18 +189,26 @@ async fn queue_respects_max_active() {
             .unwrap(),
         );
     }
+    let gate = server.hold(server.url().path(), 0);
     core.resume_all().await.unwrap();
+    // The links of the others are looked at meanwhile.
+    wait_for_list(&core, "two that download", |jobs| {
+        let in_state = |state| jobs.iter().filter(|j| j.state == state).count();
+        in_state(JobState::Downloading) == 2 && in_state(JobState::Queued) == 2
+    })
+    .await;
+    gate.open();
     for id in &ids {
         wait_for(&core, *id, "completion", is(JobState::Completed)).await;
     }
 
     // The events tell every state each job went through, in order, so they
-    // show how many were running at once at any moment.
+    // show how many were downloading at once at any moment.
     let mut active = HashSet::new();
     let mut most = 0;
     while let Ok(event) = events.try_recv() {
         if let CoreEvent::Changed(j) = event {
-            if j.state.is_active() {
+            if matches!(j.state, JobState::Downloading | JobState::Finalizing) {
                 active.insert(j.id);
             } else {
                 active.remove(&j.id);
@@ -232,8 +240,9 @@ async fn queue_respects_max_active() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pause_all_starts_no_job() {
     let server = serve(ServerConfig::new(64 * KIB)).await;
-    // The server is slow to answer, so the first job is still finding out
-    // what its link is (and holds the only slot) when everything is paused.
+    // The server is slow to answer, so the first three jobs are still finding
+    // out what their links are when everything is paused. No more than those
+    // do that at once.
     server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
     let dir = temp_dir("pause-all");
     let mut cfg = config(&dir);
@@ -241,25 +250,26 @@ async fn pause_all_starts_no_job() {
     let core = Core::spawn(cfg).await.unwrap();
 
     let mut ids = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..5 {
         ids.push(
             core.add(AddRequest::new(server.url().as_str()))
                 .await
                 .unwrap(),
         );
     }
-    wait_until("the first job's request", || {
-        server.state.requests.load(Ordering::SeqCst) == 1
+    wait_until("three requests", || {
+        server.state.requests.load(Ordering::SeqCst) == 3
     })
     .await;
-    assert_eq!(job(&core, ids[0]).await.state, JobState::Probing);
+    assert_eq!(job(&core, ids[2]).await.state, JobState::Probing);
+    assert_eq!(job(&core, ids[3]).await.state, JobState::Queued);
 
     let mut events = core.subscribe();
     core.pause_all().await.unwrap();
     for id in &ids {
         assert_eq!(job(&core, *id).await.state, JobState::Paused);
     }
-    // Pausing the first job frees the slot, but the jobs behind it are being
+    // Pausing the first makes room for another, but the jobs behind it are being
     // paused too: none of them may be started just to be stopped again.
     let mut started = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -273,8 +283,8 @@ async fn pause_all_starts_no_job() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         server.state.requests.load(Ordering::SeqCst),
-        1,
-        "only the job that was already running asked the server anything"
+        3,
+        "only the jobs that were already running asked the server anything"
     );
 
     server.state.header_delay_ms.store(0, Ordering::SeqCst);
@@ -295,25 +305,30 @@ async fn pausing_a_probing_job_starts_the_next_one() {
     cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
-    let first = core
+    let mut first = Vec::new();
+    for _ in 0..3 {
+        let request = AddRequest::new(server.url().as_str());
+        first.push(core.add(request).await.unwrap());
+    }
+    let last = core
         .add(AddRequest::new(server.url().as_str()))
         .await
         .unwrap();
-    let second = core
-        .add(AddRequest::new(server.url().as_str()))
-        .await
-        .unwrap();
-    wait_until("the first job's request", || {
-        server.state.requests.load(Ordering::SeqCst) == 1
+    wait_until("the requests of the first", || {
+        server.state.requests.load(Ordering::SeqCst) == 3
     })
     .await;
-    assert_eq!(job(&core, second).await.state, JobState::Queued);
+    assert_eq!(job(&core, last).await.state, JobState::Queued);
 
     server.state.header_delay_ms.store(0, Ordering::SeqCst);
-    core.pause(first).await.unwrap();
-    assert_eq!(job(&core, first).await.state, JobState::Paused);
-    wait_for(&core, second, "completion", is(JobState::Completed)).await;
-    assert_eq!(job(&core, first).await.state, JobState::Paused);
+    for id in &first {
+        core.pause(*id).await.unwrap();
+        assert_eq!(job(&core, *id).await.state, JobState::Paused);
+    }
+    wait_for(&core, last, "completion", is(JobState::Completed)).await;
+    for id in &first {
+        assert_eq!(job(&core, *id).await.state, JobState::Paused);
+    }
     core.shutdown().await.unwrap();
 }
 

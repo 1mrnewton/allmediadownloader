@@ -365,9 +365,10 @@ async fn a_torrent_has_its_place_in_the_queue_until_it_is_complete() {
         let sends = job.details.torrent.as_ref();
         let sends = sends.is_some_and(allmedia_core::TorrentFacts::is_seeding);
         states.insert(job.id, (job.state, sends));
-        let active = states.values().filter(|(state, _)| {
+        let active = states.iter().filter(|(id, (state, _))| {
             use JobState::{Downloading, Finalizing, Probing};
-            matches!(state, Probing | Downloading | Finalizing)
+            // A link is looked at without a place, but not a torrent.
+            matches!(state, Downloading | Finalizing) || (*state == Probing && **id == ids[1])
         });
         let active = active.count();
         assert!(active <= 2, "{states:?}");

@@ -16,7 +16,8 @@ const JOBS: usize = 5000;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_queue_that_moves_does_not_flood_the_events() {
     let server = serve(ServerConfig::new(64 * KIB)).await;
-    // The server is slow to answer: the first job holds the only slot.
+    // The server is slow to answer: the first three jobs find out what their
+    // links are, and all others wait for that.
     server
         .state
         .header_delay_ms
@@ -62,11 +63,11 @@ async fn a_long_queue_that_moves_does_not_flood_the_events() {
     });
 
     let mut ids = Vec::new();
-    for _ in 0..=JOBS {
+    for _ in 0..3 + JOBS {
         ids.push(core.add(AddRequest::new(server.url())).await.unwrap());
     }
-    assert_eq!(job(&core, ids[0]).await.state, JobState::Probing);
-    let queue = &ids[1..];
+    assert_eq!(job(&core, ids[2]).await.state, JobState::Probing);
+    let queue = &ids[3..];
     let last = *queue.last().unwrap();
 
     // The front moves in every way there is, each time moving all behind it.

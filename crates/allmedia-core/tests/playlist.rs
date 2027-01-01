@@ -186,14 +186,13 @@ async fn items_are_called_what_the_list_calls_them_before_anybody_asks_for_them(
         .await
         .unwrap();
     wait_for(&core, id, "a choice", |j| j.details.awaiting_choice).await;
-    // Another download has the only slot, so none of the items gets one.
-    server.add_file("/other.bin", KIB, "\"other\"");
-    let gate = server.hold("/other.bin", 0);
-    let other = core
-        .add(AddRequest::new(server.url_for("/other.bin")))
-        .await
-        .unwrap();
-    gate.holds(1).await;
+    // Three pages that say nothing are being read, so that no item is.
+    site.go_silent(true);
+    let mut others = Vec::new();
+    for n in 0..3 {
+        let request = AddRequest::new(format!("{}/watch/{n}", server.base));
+        others.push(core.add(request).await.unwrap());
+    }
     let choice = Choice::Items {
         items: (0..ITEMS).collect(),
         selector: None,
@@ -202,7 +201,7 @@ async fn items_are_called_what_the_list_calls_them_before_anybody_asks_for_them(
 
     let titles: Vec<String> = (0..ITEMS).map(|n| format!("Lesson {n}_{ITEMS}")).collect();
     let names = |jobs: &[JobView]| -> Vec<String> {
-        let items = jobs.iter().filter(|j| j.id != other);
+        let items = jobs.iter().filter(|j| !others.contains(&j.id));
         items.map(|j| j.name.clone()).collect()
     };
     let asked = || -> usize {
@@ -220,9 +219,11 @@ async fn items_are_called_what_the_list_calls_them_before_anybody_asks_for_them(
     assert_eq!(asked(), 0);
 
     // A file has the name its server gives it.
-    gate.open();
+    for id in &others {
+        core.remove(*id, false).await.unwrap();
+    }
     core.resume_all().await.unwrap();
-    let done = all_end(&core, ITEMS + 1).await;
+    let done = all_end(&core, ITEMS).await;
     let files: Vec<String> = (0..ITEMS).map(|n| n.to_string()).collect();
     assert_eq!(names(&done), files);
     assert!(done.iter().all(is(JobState::Completed)));

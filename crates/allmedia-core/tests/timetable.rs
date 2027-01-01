@@ -322,8 +322,8 @@ async fn what_is_started_by_hand_runs_to_its_end_at_any_time() {
     // The evening begins and ends, and it goes on. It has the only slot.
     clock.pass_to(MONDAY + 20 * HOUR + MINUTE).await;
     assert_eq!(job(&core, id).await.state, JobState::Downloading);
-    let other_job = job(&core, waiting).await;
-    assert_eq!(other_job.state, JobState::Queued);
+    // Its link is looked at, which takes no slot, and then it waits.
+    let other_job = wait_for(&core, waiting, "its turn", is(JobState::Queued)).await;
     assert!(!other_job.details.scheduled);
     clock.pass_to(MONDAY + 23 * HOUR).await;
     assert_eq!(job(&core, id).await.state, JobState::Downloading);

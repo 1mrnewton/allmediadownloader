@@ -186,13 +186,17 @@ async fn a_video_in_a_player_elsewhere_says_what_both_pages_left_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_jobs_know_their_place() {
     let server = serve(ServerConfig::new(64 * KIB)).await;
-    // The server is slow to answer: the first job holds the only slot.
+    // The server is slow to answer: the first three jobs find out what their
+    // links are, and the others wait for that.
     server.state.header_delay_ms.store(30_000, Ordering::SeqCst);
     let dir = temp_dir("queue-position");
     let mut cfg = config(&dir);
     cfg.max_active = Some(1);
     let core = Core::spawn(cfg).await.unwrap();
 
+    for _ in 0..2 {
+        core.add(AddRequest::new(server.url())).await.unwrap();
+    }
     let mut ids = Vec::new();
     for _ in 0..4 {
         ids.push(
@@ -202,13 +206,14 @@ async fn queued_jobs_know_their_place() {
         );
     }
     let places = |jobs: Vec<allmedia_core::JobView>| -> Vec<Option<usize>> {
-        jobs.iter().map(|j| j.details.queue_position).collect()
+        let places = jobs.iter().map(|j| j.details.queue_position);
+        places.skip(2).collect()
     };
     assert_eq!(job(&core, ids[0]).await.state, JobState::Probing);
     assert_eq!(
         places(core.list().await.unwrap()),
         [None, Some(1), Some(2), Some(3)],
-        "the running job has no place; the one behind two others is third"
+        "the job that is read has no place; the one behind two others is third"
     );
     assert_eq!(job(&core, ids[3]).await.details.queue_position, Some(3));
 
@@ -306,24 +311,14 @@ async fn a_job_without_a_file_yet_has_a_readable_name() {
     let base = format!("http://{}", silent.local_addr().unwrap());
     let dir = temp_dir("readable-name");
     let mut cfg = config(&dir);
-    cfg.max_active = Some(1);
     cfg.net.read_timeout = std::time::Duration::from_millis(300);
     let core = Core::spawn(cfg).await.unwrap();
 
-    // The first job holds the only slot while the second waits.
-    let first = core
-        .add(AddRequest::new(format!("{base}/first.bin")))
-        .await
-        .unwrap();
     let id = core
         .add(AddRequest::new(format!("{base}/A%20long%20title.mp4")))
         .await
         .unwrap();
-    let queued = job(&core, id).await;
-    assert_eq!(queued.state, JobState::Queued);
-    assert_eq!(queued.name, "A long title.mp4");
-
-    core.remove(first, false).await.unwrap();
+    assert_eq!(job(&core, id).await.name, "A long title.mp4");
     expect_failure(&core, id, FailureKind::Network).await;
     assert_eq!(job(&core, id).await.name, "A long title.mp4");
     core.shutdown().await.unwrap();

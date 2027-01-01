@@ -2,8 +2,9 @@
 //!
 //! Every file is held by the server until the test lets it go, so what runs
 //! stays as it is for as long as a test looks. What the core has started, it
-//! has started before it answers the next question: nothing is waited for to
-//! see that a job does not start.
+//! has started before it answers the next question. Only the look at a link,
+//! which needs no place, is waited for (`Setup::settle`): then nothing else is
+//! needed to see that a job does not start.
 
 #![allow(clippy::unwrap_used)]
 
@@ -29,8 +30,7 @@ use tokio::{sync::broadcast::error::RecvError, time::Instant};
 const MAIN: QueueId = QueueId::MAIN;
 
 fn runs(job: &JobView) -> bool {
-    use JobState::{Downloading, Finalizing, Probing};
-    matches!(job.state, Probing | Downloading | Finalizing)
+    matches!(job.state, JobState::Downloading | JobState::Finalizing)
 }
 
 /// What a UI knows from events alone.
@@ -126,7 +126,18 @@ impl Setup {
         let (request, gate) = self.file(name, queue);
         let id = self.core.add(request).await.unwrap();
         self.gates.insert(id, gate);
+        self.settle().await;
         id
+    }
+
+    /// Waits until no link is looked at any more, for a download or for one to
+    /// come.
+    async fn settle(&self) {
+        let is_looked_at = is(JobState::Probing);
+        wait_for_list(&self.core, "the looks at the links", |jobs| {
+            !jobs.iter().any(&is_looked_at)
+        })
+        .await;
     }
 
     async fn add_all<const N: usize>(&mut self, name: &str, queue: QueueId) -> [JobId; N] {
@@ -161,6 +172,7 @@ impl Setup {
     /// What runs in a queue and what waits there, both in the order of the
     /// list. Whoever only listens comes to know the same.
     async fn is_in(&self, queue: QueueId) -> (Vec<JobId>, Vec<JobId>) {
+        self.settle().await;
         let jobs = self.list().await;
         let of = |fits: fn(&JobView) -> bool| {
             let here = jobs.iter().filter(|j| j.details.queue == queue && fits(j));
@@ -710,7 +722,7 @@ async fn the_items_of_a_list_go_into_its_queue() {
     };
     let of_list = s.core.add(request).await.unwrap();
     s.core.stop_queue(q).await.unwrap();
-    assert_eq!(s.is_in(q).await, (vec![of_list], vec![]));
+    assert_eq!(job(&s.core, of_list).await.state, JobState::Probing);
     // The look that began stays without an answer. By hand there is another.
     site.go_silent(false);
     s.core.pause(of_list).await.unwrap();
@@ -755,30 +767,30 @@ fn watch(path: &str, queue: QueueId) -> AddRequest {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_ran_when_its_queue_was_stopped_goes_on_when_it_is_time_again() {
-    // Its pages never answer.
     let site = Site::new(|_| unreachable!());
-    site.go_silent(true);
-    let (s, clock) = with_times("queues-times", &site).await;
+    let (mut s, clock) = with_times("queues-times", &site).await;
     let q = s.core.add_queue("Q", 1).await.unwrap();
-    let a = s.core.add(watch("a", q)).await.unwrap();
-    let b = s.core.add(watch("b", q)).await.unwrap();
+    let [a, b] = s.add_all("a", q).await;
     s.core.stop_queue(q).await.unwrap();
     for day in 1..3 {
         clock
             .pass_to(MIDNIGHT + (day - 1) * 24 * HOUR + 15 * HOUR)
             .await;
+        wait_for(&s.core, a, "the stop", is(JobState::Queued)).await;
         assert_eq!(s.is_in(q).await, (vec![], vec![a, b]));
         clock.pass_to(MIDNIGHT + day * 24 * HOUR + 11 * HOUR).await;
         assert_eq!(s.is_in(q).await, (vec![a], vec![b]));
     }
     // That is over when the user pauses it, and in another queue.
     s.core.pause(a).await.unwrap();
+    wait_for(&s.core, a, "the pause", is(JobState::Paused)).await;
     s.core.resume(a).await.unwrap();
     assert_eq!(s.is_in(q).await, (vec![], vec![a, b]));
     s.core.start_queue(q).await.unwrap();
     s.core.stop_queue(q).await.unwrap();
     assert_eq!(s.is_in(q).await, (vec![a], vec![b]));
     clock.pass_to(MIDNIGHT + 63 * HOUR).await;
+    wait_for(&s.core, a, "the stop", is(JobState::Queued)).await;
     let other = s.core.add_queue("Other", 1).await.unwrap();
     s.core.stop_queue(other).await.unwrap();
     s.core.move_to_queue(vec![a], other).await.unwrap();
