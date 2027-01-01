@@ -213,6 +213,48 @@ fn opus_goes_beside_the_picture_of_an_mp4() {
     }
 }
 
+#[test]
+fn every_picture_that_an_mp4_takes_may_stand_beside_it() {
+    let dir = support::scratch("opus-pictures");
+    for (name, codec) in [
+        ("h264.frag.mp4", VideoCodec::H264),
+        ("hevc.mp4", VideoCodec::Hevc),
+        ("av1.mp4", VideoCodec::Av1),
+    ] {
+        let sound = fixture("webm/opus.webm");
+        let output = run(MediaOp::Merge {
+            video: Input::new(
+                fixture(name),
+                vec![StreamDesc::video(codec).in_container(Container::Mp4)],
+            ),
+            audio: vec![Input::new(&sound, vec![opus(Container::WebM)])],
+            subtitles: vec![],
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        });
+        let output = output.expect("merged").path;
+        assert_eq!(heard(&output), heard(&sound), "{name}");
+        let count = |path: &Path| support::read(path).expect("read").video().samples.len();
+        assert_eq!(count(&output), count(&fixture(name)), "{name}");
+    }
+}
+
+#[test]
+fn two_channels_stay_two() {
+    let dir = support::scratch("opus-stereo");
+    let mut pages = a_page_each();
+    let mut head = pages[0].body.clone();
+    head[9] = 2;
+    pages[0] = Page::of(FLAG_BOS, 0, 0, &head);
+    let path = dir.join("two.ogg");
+    fs::write(&path, joined(&pages)).expect("write");
+    let want = heard(&path);
+    assert_eq!(want.head.channels, 2);
+    for out in ALL {
+        let output = copy(&path, Container::Ogg, &dir.join("out"), out).expect("copied");
+        assert_eq!(heard(&output), want, "{out}");
+    }
+}
+
 /// The sound of a fixture as pages, and the same with the packets in pages of
 /// their own. So any of them can be left out or moved.
 fn a_page_each() -> Vec<Page> {
