@@ -493,7 +493,7 @@ async fn an_empty_file_does_not_send_the_next_run_elsewhere() {
         match run {
             // The folder was deleted meanwhile.
             3 => std::fs::remove_dir_all(&out).unwrap(),
-            // Another way to ask for it, with which it begins anew.
+            // Another way to ask for it.
             4 => args.extend(["-H", "X-Way: another"]),
             _ => {}
         }
@@ -515,6 +515,50 @@ async fn an_empty_file_does_not_send_the_next_run_elsewhere() {
         ["Album/more/empty.txt", "Album/one.bin"]
     );
     assert_eq!(sandbox.files("data"), [""; 0]);
+    seeder.stop().await;
+}
+
+/// The header only serves to get the torrent file. To begin anew for another
+/// one would leave what is complete, the empty files among it, and send the
+/// rest to `Album (1)`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_goes_on_with_other_headers_too() {
+    let sandbox = Sandbox::new("torrent-headers");
+    let tracker = Tracker::new().await;
+    let files = [
+        ("one.bin", 10 * PIECE),
+        ("empty.txt", 0),
+        ("sub/deep/none.dat", 0),
+        ("two.bin", 200 * KIB + 7),
+    ];
+    let torrent = Torrent::of(&tracker.link, files);
+    let content = torrent.metainfo.to_bytes();
+    let page = Page::new("/get/7", "application/x-bittorrent", content);
+    let link = format!("{}/get/7", serve_pages(vec![page]).await);
+    let out = sandbox.path("out");
+    let seeder = Seeder::new(&sandbox, &torrent, &[0]).await;
+    tracker.names(&seeder);
+    let child = command(&sandbox, &["get", &link]).spawn().unwrap();
+    until("the first files", || {
+        (0..3).all(|at| torrent.is_in(&out, at))
+    })
+    .await;
+    interrupt(&child);
+    finish(child).stopped();
+    seeder.stop().await;
+    let mine = out.join("Album/sub/mine.txt");
+    std::fs::write(&mine, "a note").unwrap();
+
+    let seeder = Seeder::new(&sandbox, &torrent, &[0, 1, 2, 3]).await;
+    tracker.names(&seeder);
+    let args = ["get", &link, "-H", "X-Way: another", "-f", "b"];
+    let ran = run(&sandbox, &args).ok();
+    assert!((0..4).all(|at| torrent.is_in(&out, at)), "{}", ran.err);
+    assert_eq!(std::fs::read(mine).unwrap(), b"a note");
+    assert_eq!(sandbox.files("out").len(), 5, "{:?}", sandbox.files("out"));
+    assert_eq!(sandbox.files("data"), [""; 0]);
+    assert_eq!(seeder.sent().await, 200 * KIB as u64 + 7);
     seeder.stop().await;
 }
 

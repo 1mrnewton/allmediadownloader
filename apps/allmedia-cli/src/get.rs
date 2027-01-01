@@ -302,7 +302,11 @@ impl Run<'_, '_> {
         }
         let old = old.into_iter().next();
         let options = std::fs::read_to_string(self.record.note(OPTIONS));
-        let same = options.is_ok_and(|saved| saved == self.options);
+        // To a torrent it doesn't matter which options there are now: they only
+        // served to get the torrent file, and that is there. To begin anew would
+        // leave the files that are complete, and put the others elsewhere.
+        let same =
+            options.is_ok_and(|saved| saved == self.options) || old.as_ref().is_some_and(has_files);
         let (mut job, mut saved) = match old {
             // The last run was cut off just before it tidied up.
             Some(job) if same && is_finished(&job) => return Ok(self.finish(&job).await),
