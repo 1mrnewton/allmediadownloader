@@ -1,6 +1,6 @@
 //! Planning: what is behind a playlist link.
 
-use allmedia_hls::{MasterPlaylist, MediaType, Playlist, Protection};
+use allmedia_hls::{MasterPlaylist, MediaType, PackedAudio, Playlist, Protection};
 use allmedia_net::Net;
 use url::Url;
 
@@ -38,10 +38,10 @@ pub struct MediaPlan {
     /// makes them fragmented MP4. Without one, a stream with a picture is a
     /// transport stream, and sound alone can also be bare AAC or MP3 frames.
     pub has_init: bool,
-    /// The segments are named as bare sound: `.aac`, `.mp3`, `.ac3` or `.ec3`.
-    /// With neither this nor an initialization section they are transport
-    /// streams, as good as always.
-    pub is_bare_sound: bool,
+    /// The sound the segments are, if they are named as sound without a
+    /// container: `.aac`, `.mp3`, `.ac3` or `.ec3`. With neither this nor an
+    /// initialization section they are transport streams, as good as always.
+    pub packed_audio: Option<PackedAudio>,
     /// The playlist still grows: a stream that is being broadcast. A fetch
     /// refuses it with [`StreamError::Live`].
     pub is_live: bool,
@@ -124,19 +124,8 @@ pub async fn plan(
             url: loaded.url,
             is_live: media.is_live(),
             has_init: media.segments.iter().any(|segment| segment.map.is_some()),
-            is_bare_sound: (media.segments.first())
-                .is_some_and(|segment| is_bare_sound(&segment.uri)),
+            packed_audio: media.packed_audio(),
         }),
-    })
-}
-
-/// Whether a segment's name is that of sound without a container.
-fn is_bare_sound(segment: &Url) -> bool {
-    let name = segment.path().rsplit('/').next().unwrap_or_default();
-    let ext = name.rsplit_once('.').map(|(_, ext)| ext);
-    ext.is_some_and(|ext| {
-        let bare = ["aac", "mp3", "ac3", "ec3"];
-        bare.iter().any(|bare| ext.eq_ignore_ascii_case(bare))
     })
 }
 

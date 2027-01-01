@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Selector,
-    types::{FileInfo, Format, LeftOut, MediaInfo, Playlist, Protocol},
+    types::{FileInfo, Format, LeftOut, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -23,8 +23,11 @@ use crate::{
     list::{Item, item_gone, not_expanded},
     live::Sites,
     naming::name_of_media,
-    pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
-    tools::{Kit, PartShape, Tools},
+    pick::{
+        ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, hoped_for, is_whole_manifest,
+        unlisted_stream,
+    },
+    tools::{Kit, PartShape, Tools, ext_of},
     torrents::TorrentInfo,
 };
 
@@ -313,6 +316,9 @@ impl Media {
         let mut found = self.sites.extract(link).await;
         if let (Some(caught), Ok(found)) = (&self.caught, &mut found) {
             caught.name(found);
+        }
+        if let Ok(found) = &mut found {
+            name_containers(found);
         }
         found
     }
@@ -647,6 +653,29 @@ impl Media {
     }
 }
 
+/// Puts right what the streams of a page say they become. An extractor knows
+/// what the pieces are in at best, and what is shown of a format is the file
+/// that one gets.
+fn name_containers(found: &mut Extraction) {
+    let put_right = |info: &mut MediaInfo| {
+        let streams = info.formats.iter_mut();
+        for format in streams.filter(|f| f.protocol != Protocol::Http && !is_whole_manifest(f)) {
+            format.ext = ext_of(format, hoped_for(format)).to_owned();
+        }
+    };
+    match found {
+        Extraction::Media(info) => put_right(info),
+        Extraction::Playlist(list) => {
+            for entry in &mut list.entries {
+                if let PlaylistEntry::Media(info) = entry {
+                    put_right(info);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What is behind a link, before anything is chosen of it.
 pub(crate) enum Look {
     Media(Box<MediaInfo>),
@@ -762,7 +791,7 @@ async fn read_or_note(
 /// What the playlist of a stream says about its pieces, before one of them
 /// is downloaded.
 async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, StreamError> {
-    use allmedia_stream::Plan;
+    use allmedia_stream::{PackedAudio, Plan};
     match allmedia_stream::plan(&kit.net, &request, &Limits::default()).await {
         Ok(Plan::Master(_)) => Ok(Pieces::No(unlisted_stream())),
         // Not every page says that it is live.
@@ -770,8 +799,12 @@ async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, Stre
         Ok(Plan::Media(media)) if media.has_init => Ok(Pieces::In(Some(Container::Mp4))),
         // A format that is taken to have a picture may be sound alone: nobody
         // may have said.
-        Ok(Plan::Media(media)) if media.is_bare_sound => Ok(Pieces::In(None)),
-        Ok(Plan::Media(_)) => Ok(Pieces::In(Some(Container::Ts))),
+        Ok(Plan::Media(media)) => Ok(Pieces::In(match media.packed_audio {
+            Some(PackedAudio::Aac) => Some(Container::Aac),
+            Some(PackedAudio::Mp3) => Some(Container::Mp3),
+            Some(_) => None,
+            None => Some(Container::Ts),
+        })),
         // This can be otherwise in a minute. Another format is for good, so
         // it is not taken because of this.
         Err(StreamError::Net(e)) if !is_final(&e) => Err(StreamError::Net(e)),
@@ -835,6 +868,8 @@ fn pieces_of_track(manifest: &DashManifest, plan: &DashPlan, track: &str) -> Pie
         )),
         Of::WebM => Pieces::In(Some(Container::WebM)),
         Of::MpegTs => Pieces::In(Some(Container::Ts)),
+        Of::Aac => Pieces::In(Some(Container::Aac)),
+        Of::Mp3 => Pieces::In(Some(Container::Mp3)),
         _ => Pieces::In(None),
     }
 }

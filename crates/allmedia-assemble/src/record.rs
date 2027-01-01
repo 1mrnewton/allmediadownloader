@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    folder, pieces,
+    folder, packed, pieces,
     progress::{PartProgress, end_to_end},
     room::{Size, to_write},
 };
@@ -140,12 +140,16 @@ impl ResumeRecord {
     /// and all that is made of them. The parts are there until the end, so
     /// there has to be room for as much. `None`: the size of one is not known.
     pub fn to_write(&self) -> Option<u64> {
-        let parts = self.parts.as_ref()?.iter().zip(self.resting()?);
+        let all = self.parts.as_ref()?;
+        let is_joined = |shape: &str| {
+            shape.starts_with(STREAM) && (all.len() > 1 || packed::is_shape_of_it(shape))
+        };
+        let parts = all.iter().zip(self.resting()?);
         let size = |(part, now): (&PartRecord, PartProgress)| {
             Some(Size {
                 total: now.total?,
                 there: now.downloaded,
-                is_stream: part.shape.starts_with(STREAM),
+                is_joined: is_joined(&part.shape),
             })
         };
         let sizes: Option<Vec<Size>> = parts.map(size).collect();

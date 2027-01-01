@@ -21,7 +21,7 @@ use crate::{
     ResumeRecord,
     download::Run,
     folder::{self, Note, WorkFolder, blocking},
-    pieces,
+    packed, pieces,
     plan::{self, Ready, Way},
     record::{PartRecord, Saved, on_disk},
     room::Space,
@@ -310,12 +310,7 @@ async fn run(
         folder,
         roles: roles.map(|part| part.role).collect(),
         connections,
-        space: Space::new(
-            &assembly.work,
-            &assembly.dest,
-            assembly.parts.len(),
-            Arc::clone(&shared),
-        ),
+        space: Space::new(&assembly, Arc::clone(&shared)),
         shared: Arc::clone(&shared),
     });
 
@@ -493,6 +488,7 @@ async fn finish(
     let ready = files(&work, {
         let (run, note, work) = (Arc::clone(run), note.clone(), work.clone());
         let parts = assembly.parts.clone();
+        let (guessed, is_alone) = (plan::is_guessed(assembly), assembly.parts.len() == 1);
         move || {
             if let Some(home) = note.temporary().parent() {
                 std::fs::create_dir_all(home).map_err(|error| AssembleError::io(home, error))?;
@@ -501,7 +497,15 @@ async fn finish(
             parts
                 .into_iter()
                 .enumerate()
-                .map(|(index, part)| ready(&run.folder, index, part))
+                .map(|(index, part)| {
+                    let id = PartId::of(index, &part);
+                    let mut part = ready(&run.folder, index, part)?;
+                    packed::as_found(&mut part, guessed);
+                    if is_alone {
+                        packed::join(&mut part, id)?;
+                    }
+                    Ok(part)
+                })
                 .collect::<Result<Vec<_>, _>>()
         }
     })
@@ -643,8 +647,8 @@ async fn put_together(
             cause,
         }
     };
-    let container = assembly.finish.container();
-    let all = plan::containers(assembly);
+    let all = plan::containers_for(assembly, &parts);
+    let container = all[0];
     // As long as the parts are what they were to be, so is the result.
     let mut containers = &all[..1];
 

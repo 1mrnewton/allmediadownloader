@@ -281,6 +281,8 @@ pub(super) fn container(mime_type: Option<&str>) -> Container {
         Some("mp4") => Container::FragmentedMp4,
         Some("webm") => Container::WebM,
         Some("mp2t") => Container::MpegTs,
+        Some("aac" | "aacp") => Container::Aac,
+        Some("mpeg" | "mp3") if kind.starts_with("audio/") => Container::Mp3,
         _ => Container::Unknown,
     }
 }

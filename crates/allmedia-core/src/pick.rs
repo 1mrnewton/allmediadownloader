@@ -6,7 +6,7 @@ use allmedia_extract::{
     ExtractError, Selection, Selector,
     types::{Format, FormatKind, MediaInfo, Protocol},
 };
-use allmedia_media::Container;
+use allmedia_media::{AudioCodec, Container};
 use allmedia_net::Url;
 use allmedia_stream::{StreamError, dash::DashManifest};
 
@@ -608,13 +608,24 @@ fn is_one_download(formats: &[&Format]) -> bool {
 
 /// A DASH manifest as a format, with no word about which of its tracks is
 /// meant: the site's extractor did not take it apart, or could not read it.
-fn is_whole_manifest(format: &Format) -> bool {
+pub(crate) fn is_whole_manifest(format: &Format) -> bool {
     format.protocol == Protocol::Dash && format.track.is_none()
 }
 
 /// The container a stream is taken to come in until its playlist has been
-/// read. That of a DASH track is in its extension.
-fn hoped_for(format: &Format) -> Container {
+/// read. MP3 mostly has none.
+///
+/// It is a hope and good for a yes only, never a thing to go by once the
+/// playlist is there. The extension of a DASH track is that of its pieces as
+/// the extractor gives it, and that of the result after
+/// [`Media`](crate::media::Media) has put it right. So a track of VP9 or Opus that
+/// says `webm` may still come in MP4 pieces. Its manifest tells, and is read
+/// before anything is offered or downloaded.
+pub(crate) fn hoped_for(format: &Format) -> Container {
+    let sound = format.acodec.as_deref().and_then(AudioCodec::parse);
+    if !format.kind.has_video() && sound == Some(AudioCodec::Mp3) {
+        return Container::Mp3;
+    }
     if format.protocol == Protocol::Dash && format.ext.trim().eq_ignore_ascii_case("webm") {
         Container::WebM
     } else {

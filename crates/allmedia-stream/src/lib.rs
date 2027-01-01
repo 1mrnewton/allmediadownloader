@@ -54,6 +54,7 @@ mod estimate;
 mod fetch;
 mod folder;
 mod limits;
+mod packed;
 mod parts;
 mod pieces;
 mod plan;
@@ -72,10 +73,13 @@ pub use control::{
 pub use error::{PieceError, PieceId, StreamError};
 pub use fetch::{FetchOptions, Fetched, Kept, PeriodTimes, fetch, kept};
 pub use limits::Limits;
+pub use packed::{Holds, PackedSegment};
 pub use plan::{AudioTrack, MasterPlan, MediaPlan, Plan, Resolution, Variant, plan};
 pub use request::StreamRequest;
 pub use same::{Held, holds};
 pub use sizes::{Estimate, Sizes};
+
+pub use allmedia_hls::PackedAudio;
 
 /// The URL type of this crate's API, from the `url` crate.
 pub use url::Url;

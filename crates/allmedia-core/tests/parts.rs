@@ -728,30 +728,37 @@ async fn a_stream_without_a_description_is_what_its_pieces_say() {
     let list = "#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n0.mp3\n#EXT-X-ENDLIST\n";
     let segment = [b"\xff\xfb\x90\x64".to_vec(), vec![0x55; 413]].concat();
     let segment = segment.repeat(20);
+    // Something that only ffmpeg can tell is MP3.
+    let (odd_list, odd) = (list.replace("0.mp3", "1"), b"odd".repeat(9));
     let tape = Tape::finds_only(AudioCodec::Mp3);
     let mut s = Setup::new("parts-bare", gated(&Gate::default())).await;
     s.server.add_body("/0.mp3", segment.clone(), "\"s\"");
     s.server.add_body("/index.m3u8", list.into(), "\"l\"");
-    let link = s.server.url_for("/index.m3u8");
+    s.server
+        .add_body("/odd/index.m3u8", odd_list.into(), "\"l\"");
+    s.server.add_body("/odd/1", odd.clone(), "\"o\"");
 
-    // Cutlass has no use for it, whatever it is.
-    let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
-    expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
-    assert_eq!(s.requests_to("/0.mp3"), 0);
+    // Cutlass alone makes an MP3 of MP3.
+    let link = s.server.url_for("/index.m3u8");
+    let id = s.core.add(AddRequest::new(link)).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "index.mp3");
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), segment);
     s.core.remove(id, true).await.unwrap();
+    let link = s.server.url_for("/odd/index.m3u8");
     s.cfg.media = Some(tape.behind_cutlass());
     s.restart().await;
 
-    // The bare link is taken for a video, and for no container.
+    // The bare link is taken for a video in a transport stream.
     let id = s.core.add(AddRequest::new(link.clone())).await.unwrap();
     let done = s.completes(id).await;
-    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), segment);
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), odd);
     assert_eq!(done.name, "index.mp4");
     assert_eq!(
         tape.done(),
         [
-            "join segments of H.264 + AAC into MP4",
-            "join segments of MP3 into MP4"
+            "join segments of H.264 (MPEG-TS) + AAC (MPEG-TS) into MP4",
+            "join segments of MP3 (MPEG-TS) into MP4"
         ]
     );
     s.core.remove(id, true).await.unwrap();
@@ -903,7 +910,12 @@ async fn a_stream_without_a_description_becomes_one_file_with_the_real_ffmpeg() 
         let done = s.completes(id).await;
         let file = done.dest.unwrap();
         assert_eq!(codecs(&file), wanted, "{name}");
-        let made = if name == "ts-mp2" { "mkv" } else { "mp4" };
+        let made = match name {
+            "aac" => "m4a",
+            "mp3" => "mp3",
+            "ts-mp2" => "mkv",
+            _ => "mp4",
+        };
         assert_eq!(file.extension().unwrap(), made, "{name}");
         assert_eq!(s.files(), [done.name], "{name}");
         s.core.remove(id, true).await.unwrap();

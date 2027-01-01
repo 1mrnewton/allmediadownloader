@@ -148,7 +148,7 @@ pub use decrypt::{AesKey, DecryptError, Decrypter, KeyError, Padding, decrypt};
 pub use error::HlsError;
 pub use key::{DrmSystem, Key, KeyMethod, Protection, default_iv};
 pub use master::{IFrameVariant, MasterPlaylist, MediaType, Rendition, Variant, VariantRenditions};
-pub use media::{Aes128, ByteRange, Map, MediaPlaylist, PlaylistType, Segment};
+pub use media::{Aes128, ByteRange, Map, MediaPlaylist, PackedAudio, PlaylistType, Segment};
 
 /// A parsed playlist: one of the two kinds HLS has.
 #[derive(Debug, Clone, PartialEq)]

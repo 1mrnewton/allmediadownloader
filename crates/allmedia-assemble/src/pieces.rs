@@ -59,6 +59,8 @@ enum Kind {
     Ts,
     Mp4,
     WebM,
+    Aac,
+    Mp3,
     Unknown,
 }
 
@@ -89,6 +91,8 @@ pub(crate) fn save(folder: &Path, fetched: &Fetched) -> io::Result<u64> {
             allmedia_stream::Container::MpegTs => Kind::Ts,
             allmedia_stream::Container::FragmentedMp4 => Kind::Mp4,
             allmedia_stream::Container::WebM => Kind::WebM,
+            allmedia_stream::Container::Aac => Kind::Aac,
+            allmedia_stream::Container::Mp3 => Kind::Mp3,
             _ => Kind::Unknown,
         },
         periods: (fetched.periods.iter())
@@ -135,6 +139,8 @@ pub(crate) fn load(folder: &Path) -> Option<Pieces> {
             Kind::Ts => Some(Container::Ts),
             Kind::Mp4 => Some(Container::Mp4),
             Kind::WebM => Some(Container::WebM),
+            Kind::Aac => Some(Container::Aac),
+            Kind::Mp3 => Some(Container::Mp3),
             Kind::Unknown => None,
         },
         periods: list.periods,

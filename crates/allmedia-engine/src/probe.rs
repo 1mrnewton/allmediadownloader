@@ -530,7 +530,9 @@ fn with_extension(name: String, content_type: Option<&str>) -> String {
 
 /// What is packed with `tar` and then compressed. Without the `.tar`, a
 /// program that opens the file by its name would stop half way.
-const TWO_PART_EXTENSIONS: [&str; 4] = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2"];
+const TWO_PART_EXTENSIONS: [&str; 6] = [
+    ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar.lz", ".tar.br",
+];
 
 /// Splits `name` into its stem and its extension with the dot (`"a.mp4"`
 /// gives `("a", ".mp4")`, `"a.tar.gz"` gives `("a", ".tar.gz")`). What
@@ -887,7 +889,7 @@ mod tests {
 
     #[test]
     fn a_long_name_keeps_both_parts_of_a_packed_archive() {
-        for ext in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".TAR.GZ"] {
+        for ext in TWO_PART_EXTENSIONS.into_iter().chain([".TAR.GZ"]) {
             let out = shortened(&format!("{}{ext}", "a".repeat(300)), ext);
             assert_eq!(out, format!("{}{ext}", "a".repeat(240 - ext.len())));
             // Also where the cut lands right behind a dot.
@@ -997,7 +999,9 @@ mod tests {
         assert_eq!(split_extension("a.mp4"), ("a", ".mp4"));
         assert_eq!(split_extension("a.tar.gz"), ("a", ".tar.gz"));
         assert_eq!(split_extension("a.b.TAR.Xz"), ("a.b", ".TAR.Xz"));
-        assert_eq!(split_extension("a.tar.lz"), ("a.tar", ".lz"));
+        assert_eq!(split_extension("a.tar.lz"), ("a", ".tar.lz"));
+        assert_eq!(split_extension("a.tar.Br"), ("a", ".tar.Br"));
+        assert_eq!(split_extension("a.tar.zip"), ("a.tar", ".zip"));
         assert_eq!(split_extension("tar.gz"), ("tar", ".gz"));
         assert_eq!(split_extension(".tar.gz"), (".tar", ".gz"));
         assert_eq!(split_extension("star.gz"), ("star", ".gz"));

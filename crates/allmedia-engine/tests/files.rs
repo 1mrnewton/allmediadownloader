@@ -119,8 +119,18 @@ fn completed(outcome: Outcome) -> PathBuf {
 /// download runs, and returns where the file was saved. Its content is
 /// checked.
 async fn download_while(dir: &TempDir, ranges: bool, meanwhile: impl FnOnce(&Path)) -> PathBuf {
+    download_as(dir, "out.bin", ranges, meanwhile).await
+}
+
+/// The same for a file with this name.
+async fn download_as(
+    dir: &TempDir,
+    name: &str,
+    ranges: bool,
+    meanwhile: impl FnOnce(&Path),
+) -> PathBuf {
     let (server, gate) = held_server(ranges).await;
-    let dest = dir.path("out.bin");
+    let dest = dir.path(name);
     let handle = engine().start(request(server.url(), &dest));
     running(&handle).await;
     meanwhile(&dest);
@@ -144,6 +154,21 @@ async fn a_file_that_appeared_meanwhile_is_not_replaced() {
             b"somebody's work"
         );
         assert_eq!(dir.names(), ["out (1).bin", "out.bin"], "nothing else");
+    }
+}
+
+#[tokio::test]
+async fn a_second_packed_archive_keeps_both_of_its_endings() {
+    let longest = format!("{}.tar.gz", "n".repeat(233));
+    for (name, second) in [
+        ("same.tar.gz", "same (1).tar.gz"),
+        ("a.b.zip", "a.b (1).zip"),
+        (&longest, &format!("{} (1).tar.gz", "n".repeat(229))),
+    ] {
+        let dir = TempDir::new();
+        let there = |dest: &Path| std::fs::write(dest, b"somebody's work").unwrap();
+        let path = download_as(&dir, name, true, there).await;
+        assert_eq!(path, dir.path(second));
     }
 }
 

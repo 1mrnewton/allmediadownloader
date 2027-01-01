@@ -510,7 +510,18 @@ fn remove_if_empty(path: &Path) {
 /// `name` with a counter before its extension: `stem (n).ext`, at most
 /// [`MAX_FILENAME_BYTES`] long. Where that takes shortening, the stem loses
 /// its end; the counter and the extension stay.
-fn numbered(name: &str, n: u32) -> String {
+///
+/// An archive that was packed twice keeps both of its endings together:
+/// `name (1).tar.gz`.
+///
+/// ```
+/// use allmedia_engine::{numbered, without_number};
+///
+/// assert_eq!(numbered("a.b.zip", 1), "a.b (1).zip");
+/// assert_eq!(numbered("backup.tar.gz", 2), "backup (2).tar.gz");
+/// assert_eq!(without_number("backup (2).tar.gz").as_deref(), Some("backup.tar.gz"));
+/// ```
+pub fn numbered(name: &str, n: u32) -> String {
     let (stem, ext) = split_extension(name);
     let tail = format!(" ({n}){ext}");
     let mut end = MAX_FILENAME_BYTES
@@ -520,6 +531,16 @@ fn numbered(name: &str, n: u32) -> String {
         end -= 1;
     }
     format!("{}{tail}", stem[..end].trim_end())
+}
+
+/// The name that [`numbered`] made `name` of, as far as it was not shortened
+/// for it. `None` for a name without a number. Whether the number was given
+/// or is part of the name, as in `Part (3).zip`, the name doesn't tell.
+pub fn without_number(name: &str) -> Option<String> {
+    let (stem, ext) = split_extension(name);
+    let (stem, number) = stem.strip_suffix(')')?.rsplit_once(" (")?;
+    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    (is_number && !stem.is_empty()).then(|| format!("{stem}{ext}"))
 }
 
 #[cfg(unix)]
@@ -625,7 +646,18 @@ mod tests {
     fn the_counter_goes_before_the_extension() {
         assert_eq!(numbered("a.zip", 1), "a (1).zip");
         assert_eq!(numbered("a.zip", 12), "a (12).zip");
-        assert_eq!(numbered("a.tar.gz", 2), "a (2).tar.gz");
+        assert_eq!(numbered("a.b.zip", 1), "a.b (1).zip");
+        for ext in ["gz", "bz2", "xz", "zst", "lz", "br", "GZ"] {
+            let name = format!("a.b.tar.{ext}");
+            assert_eq!(numbered(&name, 2), format!("a.b (2).tar.{ext}"));
+            assert_eq!(
+                numbered(&name.to_uppercase(), 2),
+                format!("A.B (2).TAR.{}", ext.to_uppercase())
+            );
+        }
+        // No packed archive.
+        assert_eq!(numbered("a.tar.zip", 2), "a.tar (2).zip");
+        assert_eq!(numbered("tar.gz", 2), "tar (2).gz");
         assert_eq!(numbered("README", 1), "README (1)");
         assert_eq!(numbered(".profile", 1), ".profile (1)");
         assert_eq!(
@@ -634,6 +666,40 @@ mod tests {
         );
         // Not taken for a counter to go on from: it may be part of the name.
         assert_eq!(numbered("Film (1999).mp4", 1), "Film (1999) (1).mp4");
+    }
+
+    #[test]
+    fn a_number_is_taken_off_where_it_was_put() {
+        for name in [
+            "a.zip", "a.b.zip", "a.tar.gz", "A.TAR.BR", "README", "a (x).lz",
+        ] {
+            let with = numbered(name, 12);
+            assert_eq!(without_number(&with).as_deref(), Some(name), "{with}");
+        }
+        for name in [
+            "a.zip",
+            "a (x).zip",
+            "a(1).zip",
+            " (1).zip",
+            "a ().zip",
+            "a (1)b.zip",
+        ] {
+            assert_eq!(without_number(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_numbered_archive_of_the_greatest_length_keeps_its_ending() {
+        let name = format!("{}.tar.gz", "a".repeat(MAX_FILENAME_BYTES - 7));
+        assert_eq!(name.len(), MAX_FILENAME_BYTES);
+        let second = numbered(&name, 1);
+        assert_eq!(
+            second,
+            format!("{} (1).tar.gz", "a".repeat(MAX_FILENAME_BYTES - 11))
+        );
+        assert_eq!(second.len(), MAX_FILENAME_BYTES);
+        // One that is there already is followed by another name all the same.
+        assert_eq!(numbered(&second, 2), second.replace("(1)", "(2)"));
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod dash;
 mod download;
 mod error;
 mod folder;
+mod packed;
 mod pieces;
 mod plan;
 mod progress;

@@ -208,6 +208,9 @@ pub(crate) struct PartShape {
     pub(crate) streams: Vec<StreamDesc>,
     /// Which streams it has is a guess.
     pub(crate) is_guess: bool,
+    /// What its sound is called, in a codec that the backends have no name for.
+    /// It is for the words of a refusal only.
+    pub(crate) odd_sound: Option<&'static str>,
 }
 
 impl PartShape {
@@ -219,6 +222,13 @@ impl PartShape {
     /// before the download, and looks into the file itself when it is there.
     pub(crate) fn of(format: &Format, container: Option<Container>) -> Self {
         let is_stream = format.protocol != Protocol::Http;
+        if let Some(shape) = Self::of_packed(format, container.filter(|_| is_stream)) {
+            return shape;
+        }
+        // Names that contradict the site say nothing.
+        let is_packed =
+            |container: &Container| matches!(container, Container::Aac | Container::Mp3);
+        let container = container.filter(|container| !is_packed(container));
         let mut is_guess = false;
         let mut streams = StreamDesc::from_format(format);
         for stream in &mut streams {
@@ -242,11 +252,47 @@ impl PartShape {
                 _ => {}
             }
         }
+        let is_odd = |stream: &StreamDesc| stream.codec == Codec::Audio(None);
+        let has_odd = streams.iter().any(is_odd);
         Self {
             is_stream,
             streams,
             is_guess,
+            odd_sound: format
+                .acodec
+                .as_deref()
+                .filter(|_| has_odd)
+                .and_then(called),
         }
+    }
+
+    /// The pieces are AAC or MP3 and have no container: that is all they can
+    /// hold. `None` where they are not, or the site said something else.
+    fn of_packed(format: &Format, container: Option<Container>) -> Option<Self> {
+        let codec = match container? {
+            Container::Aac => AudioCodec::Aac,
+            Container::Mp3 => AudioCodec::Mp3,
+            _ => return None,
+        };
+        let has_picture = format.kind.has_video();
+        let is_shown = format.width.or(format.height).is_some() || !unsaid(&format.vcodec);
+        let said = format
+            .acodec
+            .as_deref()
+            .filter(|said| !said.trim().is_empty());
+        let is_other = said.is_some_and(|said| AudioCodec::parse(said) != Some(codec));
+        if !format.kind.has_audio() || has_picture && is_shown || is_other {
+            return None;
+        }
+        let mut sound = StreamDesc::audio(codec).in_container(container);
+        sound.language.clone_from(&format.language);
+        Some(Self {
+            is_stream: true,
+            streams: vec![sound],
+            // That there is no picture goes by the names of the pieces.
+            is_guess: has_picture,
+            odd_sound: None,
+        })
     }
 
     /// A part of this shape that brings nothing.
@@ -261,6 +307,20 @@ impl PartShape {
 
 fn unsaid(codec: &Option<String>) -> bool {
     codec.as_deref().is_none_or(|codec| codec.trim().is_empty())
+}
+
+/// What people call a codec for sound that the media backends have no name
+/// for.
+fn called(codec: &str) -> Option<&'static str> {
+    let codec = codec.trim().to_ascii_lowercase();
+    Some(match codec.split('.').next()? {
+        "ac-3" | "ac3" => "AC-3",
+        "ec-3" | "eac3" => "E-AC-3",
+        "ac-4" => "AC-4",
+        "alac" => "ALAC",
+        "dtsc" | "dtse" | "dtsh" | "dtsl" | "dtsx" => "DTS",
+        _ => return None,
+    })
 }
 
 /// How the parts become one file.
@@ -286,7 +346,15 @@ impl Kit {
         let would_help = |with: &Assembler| container_by(with, parts).is_ok();
         match self.with_ffmpeg.as_ref().is_some_and(would_help) {
             true => needs_ffmpeg(merging),
-            false => unsupported(merging),
+            false => match parts {
+                [
+                    PartShape {
+                        odd_sound: Some(codec),
+                        ..
+                    },
+                ] => sound_unsupported(codec),
+                _ => unsupported(merging),
+            },
         }
     }
 
@@ -319,6 +387,15 @@ fn needs_ffmpeg(merging: bool) -> Failure {
             "needs ffmpeg to make one file of this stream. Install ffmpeg, \
              or pick another format"
         },
+    )
+}
+
+/// For sound alone: what it is, as a stream of the same site with other sound
+/// may be fine.
+fn sound_unsupported(codec: &str) -> Failure {
+    Failure::new(
+        FailureKind::Unsupported,
+        format!("{codec} sound can't be saved as a file of its own yet"),
     )
 }
 
@@ -361,41 +438,91 @@ fn container_by(assembler: &Assembler, parts: &[PartShape]) -> Result<Container,
     }
 }
 
-/// The containers to try for these parts, the one to have first: MP4, which
-/// plays everywhere, unless WebM is where the codecs are at home.
+/// Where Opus and Vorbis without a picture go. WebM comes first as long as the
+/// Rust backend writes no Ogg: with Ogg in front, the same download would be
+/// another kind of file wherever there is an ffmpeg. Once every backend writes
+/// it, the first two can change places, and nothing else has to.
+const OPUS_ALONE: &[Container] = &[Container::WebM, Container::Ogg, Container::Mkv];
+
+/// The containers to try for these parts, the one to have first.
+///
+/// What they hold decides, and not which backend is there: what is said of a
+/// format before it is chosen ([`ext_of`]), what the offer says and what comes
+/// out are all from here. The codecs that were made for WebM stay in it, and
+/// everything else is MP4, which plays everywhere.
+///
+/// The ones behind the first are for what no backend here can write there. So
+/// the kind is the same on a computer with ffmpeg and on one without, with one
+/// exception: a part that comes in a WebM, where the result has to be MP4, as
+/// VP9 with AAC or H.264 with Opus. The Rust backend puts nothing of a WebM into
+/// an MP4. So it is MP4 with ffmpeg, which plays in more places, and MKV without,
+/// which is better than nothing.
 fn wanted(parts: &[PartShape]) -> &'static [Container] {
     use Container as C;
     let all = || parts.iter().flat_map(|part| &part.streams);
-    let webm_only = all().all(|stream| match stream.codec {
-        Codec::Video(Some(codec)) => matches!(codec, VideoCodec::Vp9 | VideoCodec::Av1),
-        Codec::Audio(Some(codec)) => matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis),
-        _ => stream.container == Some(C::WebM),
-    });
     if all().any(|stream| stream.kind() == StreamKind::Video) {
-        return if webm_only && parts.len() > 1 {
-            &[C::WebM, C::Mkv, C::Mp4]
-        } else {
-            &[C::Mp4, C::Mkv, C::WebM]
+        // A codec without a name here, such as VP8, is one of WebM's if it
+        // comes in a WebM.
+        let is_webm = all().all(|stream| match stream.codec {
+            Codec::Video(Some(codec)) => matches!(codec, VideoCodec::Vp9 | VideoCodec::Av1),
+            Codec::Audio(Some(codec)) => matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis),
+            _ => stream.container == Some(C::WebM),
+        });
+        let mut streams = all();
+        return match (streams.next(), streams.next()) {
+            // AV1 is at home in both, and here the container of the pieces has
+            // a say beside the codec: alone it stays in the one it comes in.
+            // WebM first would be MP4 again on a computer without ffmpeg, as
+            // nothing else makes a WebM of the pieces of an MP4.
+            (Some(only), None)
+                if only.video_codec() == Some(VideoCodec::Av1)
+                    && !matches!(only.container, Some(C::WebM | C::Mkv)) =>
+            {
+                &[C::Mp4, C::WebM, C::Mkv]
+            }
+            _ if is_webm => &[C::WebM, C::Mkv],
+            _ => &[C::Mp4, C::Mkv],
         };
     }
     match all().find_map(StreamDesc::audio_codec) {
         Some(AudioCodec::Mp3) => &[C::Mp3, C::M4a, C::Mkv],
-        Some(AudioCodec::Opus | AudioCodec::Vorbis) => &[C::Ogg, C::WebM, C::Mkv],
+        Some(AudioCodec::Opus | AudioCodec::Vorbis) => OPUS_ALONE,
+        // No backend puts it into an M4A.
+        Some(AudioCodec::Flac) => &[C::Mkv, C::Ogg],
         _ => &[C::M4a, C::Mkv],
     }
 }
 
+/// The extension of the file that comes of `format`, a stream, by itself. A
+/// site or a manifest names the container of the pieces at best. `pieces` is
+/// what they are taken to be in.
+pub(crate) fn ext_of(format: &Format, pieces: Container) -> &'static str {
+    let shape = PartShape::of(format, Some(pieces));
+    let first = wanted(&[shape]).first();
+    first.map_or("", |container| container.extension())
+}
+
 /// The containers for a result that turns out to hold something else than
 /// these parts were to bring, the best first. With a picture they are the
-/// ones that were asked about; sound has more homes.
+/// ones that were asked about, and then those that were not; sound has more
+/// homes.
 pub(crate) fn containers_instead(parts: &[PartShape]) -> Vec<Container> {
     use Container as C;
     let mut streams = parts.iter().flat_map(|part| &part.streams);
-    if streams.any(|stream| stream.kind() == StreamKind::Video) {
-        wanted(parts).to_vec()
+    let (mut first, others) = if streams.any(|stream| stream.kind() == StreamKind::Video) {
+        (wanted(parts).to_vec(), &[C::Mp4, C::Mkv, C::WebM][..])
     } else {
-        vec![C::M4a, C::Mp3, C::Ogg, C::Mkv]
+        (vec![C::M4a, C::Mp3], OPUS_ALONE)
+    };
+    let may_be_sound = parts.iter().any(|part| part.is_guess);
+    // At the very last, for pieces that turn out to have no picture.
+    let sound: &[Container] = if may_be_sound { &[C::M4a, C::Mp3] } else { &[] };
+    for other in others.iter().chain(sound) {
+        if !first.contains(other) {
+            first.push(*other);
+        }
     }
+    first
 }
 
 /// These backends and an ffmpeg, to ask what they could do with one.
@@ -531,6 +658,7 @@ mod tests {
             is_stream: false,
             streams: streams.to_vec(),
             is_guess: false,
+            odd_sound: None,
         }
     }
 
@@ -567,7 +695,7 @@ mod tests {
             (vec![part(&[h264.clone(), aac.clone()])], Container::Mp4),
             (vec![part(std::slice::from_ref(&aac))], Container::M4a),
             (vec![part(&[mp3])], Container::Mp3),
-            (vec![part(std::slice::from_ref(&opus))], Container::Ogg),
+            (vec![part(std::slice::from_ref(&opus))], Container::WebM),
         ] {
             assert_eq!(
                 with.container_for(&parts).ok(),
@@ -591,6 +719,109 @@ mod tests {
         assert_eq!(with.why_not(&parts).kind, FailureKind::Unsupported);
     }
 
+    /// Whoever installs ffmpeg, or has none, gets the same kind of file, and
+    /// the one that was said of the format before.
+    #[test]
+    fn the_codecs_decide_the_container_and_not_the_backend() {
+        use Container as C;
+        let (av1, vp9) = (VideoCodec::Av1, VideoCodec::Vp9);
+        let (h264, hevc) = (VideoCodec::H264, VideoCodec::Hevc);
+        let (aac, opus, vorbis) = (AudioCodec::Aac, AudioCodec::Opus, AudioCodec::Vorbis);
+        let picture = |codec: VideoCodec, of| StreamDesc::video(codec).in_container(of);
+        let sound = |codec: AudioCodec, of| StreamDesc::audio(codec).in_container(of);
+        let (with, without) = (Kit::of_test(true), Kit::of_test(false));
+        let vp8 = || StreamDesc::video(None).in_container(C::WebM);
+        for (parts, container) in [
+            (vec![vec![picture(vp9, C::WebM)]], C::WebM),
+            (vec![vec![picture(av1, C::WebM)]], C::WebM),
+            (vec![vec![vp8()]], C::WebM),
+            (
+                vec![vec![picture(av1, C::WebM), sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            (vec![vec![vp8(), sound(vorbis, C::WebM)]], C::WebM),
+            (
+                vec![vec![picture(vp9, C::WebM)], vec![sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            (
+                vec![vec![picture(av1, C::WebM)], vec![sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            (
+                vec![vec![picture(av1, C::Mp4)], vec![sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            // Alone it stays where it is.
+            (vec![vec![picture(av1, C::Mp4)]], C::Mp4),
+            (
+                vec![vec![picture(av1, C::Mp4)], vec![sound(aac, C::M4a)]],
+                C::Mp4,
+            ),
+            (vec![vec![picture(h264, C::Mp4)]], C::Mp4),
+            (vec![vec![picture(hevc, C::Ts), sound(aac, C::Ts)]], C::Mp4),
+            (
+                vec![vec![picture(h264, C::Mp4)], vec![sound(aac, C::M4a)]],
+                C::Mp4,
+            ),
+            (vec![vec![sound(opus, C::WebM)]], C::WebM),
+            (vec![vec![sound(vorbis, C::WebM)]], C::WebM),
+            (vec![vec![sound(aac, C::Mp4)]], C::M4a),
+            (vec![vec![sound(aac, C::Ts)]], C::M4a),
+            // Without any container.
+            (vec![vec![sound(aac, C::Aac)]], C::M4a),
+            (vec![vec![sound(AudioCodec::Mp3, C::Mp3)]], C::Mp3),
+        ] {
+            let parts: Vec<PartShape> = (parts.into_iter())
+                .map(|streams| PartShape {
+                    is_stream: true,
+                    streams,
+                    is_guess: false,
+                    odd_sound: None,
+                })
+                .collect();
+            for kit in [&with, &without] {
+                let got = kit.container_for(&parts).ok();
+                assert_eq!(got, Some(container), "{parts:?}");
+            }
+        }
+    }
+
+    /// The exception: see [`wanted`].
+    #[test]
+    fn what_has_to_leave_its_webm_is_mp4_with_ffmpeg_and_mkv_without() {
+        use Container as C;
+        let (with, without) = (Kit::of_test(true), Kit::of_test(false));
+        let picture = |codec: VideoCodec, of| StreamDesc::video(codec).in_container(of);
+        let sound = |codec: AudioCodec, of| StreamDesc::audio(codec).in_container(of);
+        for streams in [
+            [
+                picture(VideoCodec::Vp9, C::WebM),
+                sound(AudioCodec::Aac, C::M4a),
+            ],
+            [
+                picture(VideoCodec::Av1, C::WebM),
+                sound(AudioCodec::Aac, C::M4a),
+            ],
+            [
+                picture(VideoCodec::H264, C::Mp4),
+                sound(AudioCodec::Opus, C::WebM),
+            ],
+            [
+                picture(VideoCodec::Hevc, C::Ts),
+                sound(AudioCodec::Vorbis, C::WebM),
+            ],
+        ] {
+            let parts = streams.map(|stream| PartShape {
+                is_stream: true,
+                ..part(&[stream])
+            });
+            assert_eq!(with.container_for(&parts).ok(), Some(C::Mp4), "{parts:?}");
+            let alone = without.container_for(&parts).ok();
+            assert_eq!(alone, Some(C::Mkv), "{parts:?}");
+        }
+    }
+
     /// Where the site doesn't say what is in a stream, its pieces do. Then
     /// nobody is sent to get ffmpeg for what it can't use either.
     #[test]
@@ -604,6 +835,7 @@ mod tests {
                 .map(|stream| stream.in_container(Container::Ts))
                 .to_vec(),
             is_guess: true,
+            odd_sound: None,
         };
         let mut assembly = Assembly::new(
             vec![shape.nowhere()],

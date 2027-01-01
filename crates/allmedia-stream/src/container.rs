@@ -1,5 +1,7 @@
 //! Telling what kind of pieces a stream has from their first bytes.
 
+use crate::packed;
+
 /// What the pieces of a stream are.
 ///
 /// Read from the first bytes of the initialization section, or of the first
@@ -14,14 +16,19 @@ pub enum Container {
     FragmentedMp4,
     /// WebM, or another kind of Matroska: a header, then clusters.
     WebM,
-    /// None of these. Packed audio (AAC or MP3 with an ID3 header) and
-    /// WebVTT subtitles end here.
+    /// AAC without a container, each frame behind an ADTS header:
+    /// see [`PackedSegment`](crate::PackedSegment) for putting them end to end.
+    Aac,
+    /// MP3 without a container. The same goes for these.
+    Mp3,
+    /// None of these. WebVTT subtitles end here, and sound without a container
+    /// in another codec.
     Unknown,
 }
 
 /// How many bytes [`sniff`] wants to see: enough for two transport stream
-/// packets.
-pub(crate) const HEAD_BYTES: usize = 2 * TS_PACKET;
+/// packets, and for two frames of sound at any usual bitrate.
+pub(crate) const HEAD_BYTES: usize = 4 * 1024;
 
 const TS_PACKET: usize = 188;
 const TS_SYNC: u8 = 0x47;
@@ -34,7 +41,7 @@ const MP4_BOXES: [&[u8; 4]; 8] = [
 /// How every Matroska file starts, WebM among them.
 const EBML: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
 
-/// Names the container from the first bytes of a piece.
+/// Names the container from the first bytes of a piece, those after its tags.
 pub(crate) fn sniff(head: &[u8]) -> Container {
     // A transport stream is packets of 188 bytes, each starting with the
     // sync byte. One sync byte alone could be anything, so the second
@@ -51,6 +58,15 @@ pub(crate) fn sniff(head: &[u8]) -> Container {
     }
     if head.starts_with(&EBML) {
         return Container::WebM;
+    }
+    // Sound without a container. The start of a frame is only a few set bits,
+    // so a second one has to follow where that can be seen.
+    let is_followed = |frame: &usize| head.len() < frame + 2 || head[*frame] == 0xFF;
+    if packed::aac_frame(head).filter(is_followed).is_some() {
+        return Container::Aac;
+    }
+    if packed::mp3_frame(head).filter(is_followed).is_some() {
+        return Container::Mp3;
     }
     Container::Unknown
 }
@@ -96,6 +112,26 @@ mod tests {
     fn a_webm_header_is_recognised() {
         assert_eq!(sniff(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"), Container::WebM);
         assert_eq!(sniff(b"\x1a\x45\xdf"), Container::Unknown);
+    }
+
+    #[test]
+    fn frames_of_sound_are_recognised() {
+        // AAC of 44.1 kHz in stereo, in frames of 200 bytes.
+        let aac = [&[0xFF, 0xF1, 0x50, 0x80, 0x19, 0x1F, 0xFC][..], &[0; 193]].concat();
+        // MP3 of 128 kbit/s and 44.1 kHz: frames of 417 bytes.
+        let mp3 = [&[0xFF, 0xFB, 0x90, 0x00][..], &[0; 413]].concat();
+        // MPEG audio of layer 2 has the same start, and is no MP3.
+        let mp2 = [&[0xFF, 0xFD, 0x90, 0x00][..], &[0; 413]].concat();
+        for (frame, container) in [
+            (&aac, Container::Aac),
+            (&mp3, Container::Mp3),
+            (&mp2, Container::Unknown),
+        ] {
+            assert_eq!(sniff(frame), container);
+            assert_eq!(sniff(&frame.repeat(3)), container);
+            let odd = [&frame[..], b"no frame"].concat();
+            assert_eq!(sniff(&odd), Container::Unknown);
+        }
     }
 
     #[test]

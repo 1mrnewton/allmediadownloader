@@ -101,7 +101,7 @@ pub use download::{
     ResumeState,
 };
 pub use error::{EngineError, ReserveError};
-pub use file::{Reservation, reserve};
+pub use file::{Reservation, numbered, reserve, without_number};
 pub use marks::Marks;
 pub use packed::Packing;
 pub use probe::{MAX_FILENAME_BYTES, ProbeInfo, sanitize_filename};

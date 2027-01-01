@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{
     Candidate, Codecs, MAX_TEXT, clean_text, finish, fps, is_web, kbps, language, no_sound,
-    short_side, sound,
+    short_side, sound, sound_ext,
 };
 use crate::util::new_format;
 
@@ -182,7 +182,11 @@ fn sounds<'a>(
                 language: language(rendition.language.as_deref()),
                 note: sound::note(name.as_deref(), rendition.channel_count()),
                 tbr_kbps: stated.or_else(read),
-                ..new_format(sound_id(rendition), uri.clone(), "m4a")
+                ..new_format(
+                    sound_id(rendition),
+                    uri.clone(),
+                    sound_ext(group.codec.as_deref()),
+                )
             },
         });
     }
@@ -216,7 +220,11 @@ fn from_variant(variant: &Variant, groups: &HashMap<&str, Group>) -> Candidate {
     if let Some(kbps) = stated {
         id += &format!("-{kbps}");
     }
-    let ext = if kind.has_video() { "mp4" } else { "m4a" };
+    let ext = if kind.has_video() {
+        "mp4"
+    } else {
+        sound_ext(codecs.audio.as_deref())
+    };
     Candidate {
         preference: 0,
         weight: tbr_kbps.unwrap_or(0),

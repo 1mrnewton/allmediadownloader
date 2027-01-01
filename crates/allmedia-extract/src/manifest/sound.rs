@@ -56,7 +56,7 @@ fn layout(channels: u32) -> Option<String> {
 }
 
 /// What a codec is called, for telling two tracks apart.
-fn codec_name(codec: &str) -> String {
+pub(super) fn codec_name(codec: &str) -> String {
     let codec = codec.to_ascii_lowercase();
     match codec.as_str() {
         "mp4a.40.5" | "mp4a.40.29" => "HE-AAC",

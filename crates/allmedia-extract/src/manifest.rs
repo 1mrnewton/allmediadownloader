@@ -32,8 +32,12 @@
 //!   in the order of the manifest.
 //! - **Its size** is there only when the manifest states it. Otherwise
 //!   [`Format::estimated_size`] works one out from the bitrate.
-//! - **`ext`** is the container that comes out: `mp4` for video, whatever its
-//!   segments are, `m4a` for sound, `webm` for WebM.
+//! - **`ext`** is the container that comes out as far as a manifest can tell:
+//!   `mp4` for video, whatever its segments are, `m4a` for sound, `mp3` for
+//!   MP3, `webm` for WebM. Whoever makes the file may know better.
+//! - **Whether it is sound.** Segments that are named as sound without a
+//!   container (`.aac`, `.mp3`) are that, whatever else is not said. Nothing
+//!   is fetched of them to find out.
 //! - **Its note** is the name the manifest gives it. A video without sound in
 //!   it says [`NO_SOUND`]; a sound track says its channels when they are
 //!   stated. Sound tracks that would still look the same say what tells them
@@ -71,7 +75,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use allmedia_hls::{MediaPlaylist, Playlist};
+use allmedia_hls::{MediaPlaylist, PackedAudio, Playlist};
 use allmedia_net::shown;
 use allmedia_types::{Format, FormatKind};
 use tracing::debug;
@@ -138,7 +142,8 @@ impl Offer {
 /// fails, the formats are offered all the same.
 ///
 /// A link to an HLS media playlist, which has one quality, gives one format
-/// with the id `hls`.
+/// with the id `hls`. It is a video with sound, unless the segments are named
+/// as sound.
 ///
 /// # Errors
 ///
@@ -177,8 +182,9 @@ pub(crate) struct Seen(HashMap<Url, Known>);
 enum Known {
     /// Under DRM.
     Protected,
-    /// A media playlist, which is one quality.
-    Quality(Length),
+    /// A media playlist, which is one quality, and the sound that its segments
+    /// are if they are nothing else.
+    Quality(Length, Option<PackedAudio>),
     /// Not to be had, or something that says neither.
     Nothing,
 }
@@ -201,7 +207,7 @@ pub(crate) async fn read_once(
 ) -> Result<Offer, ExtractError> {
     match seen.0.get(url) {
         Some(Known::Protected) => return Err(ExtractError::Drm),
-        Some(Known::Quality(length)) => return Ok(one_quality(url, *length)),
+        Some(Known::Quality(length, sound)) => return Ok(one_quality(url, *length, *sound)),
         Some(Known::Nothing) | None => {}
     }
     let offer = match servers.get_text(cx, url, headers, What::Manifest).await {
@@ -213,10 +219,13 @@ pub(crate) async fn read_once(
     };
     let known = match &offer {
         Err(ExtractError::Drm) => Known::Protected,
-        Ok(offer) if offer.is_one_quality(url) => Known::Quality(Length {
-            duration_ms: offer.duration_ms,
-            is_live: offer.is_live,
-        }),
+        Ok(offer) if offer.is_one_quality(url) => {
+            let length = Length {
+                duration_ms: offer.duration_ms,
+                is_live: offer.is_live,
+            };
+            Known::Quality(length, packed_in(&offer.formats[0]))
+        }
         _ => Known::Nothing,
     };
     seen.0.insert(url.clone(), known);
@@ -312,9 +321,12 @@ async fn master_offer(
     };
     match known {
         Known::Protected => return Err(ExtractError::Drm),
-        Known::Quality(length) => {
+        Known::Quality(length, sound) => {
             offer.duration_ms = length.duration_ms;
             offer.is_live = length.is_live;
+            if let Some(sound) = sound {
+                are_sound(&mut offer.formats, first, sound);
+            }
         }
         Known::Nothing => {}
     }
@@ -327,7 +339,7 @@ fn variant(base: &Url, text: &str) -> Known {
         // Whatever it turns out to be: a master in a variant's place can name
         // a DRM system too.
         Ok(playlist) if playlist.protection().is_drm() => Known::Protected,
-        Ok(Playlist::Media(media)) => Known::Quality(length(&media)),
+        Ok(Playlist::Media(media)) => Known::Quality(length(&media), media.packed_audio()),
         Ok(Playlist::Master(_)) => Known::Nothing,
         Err(_) if drm::system_in_broken(text, base).is_some() => Known::Protected,
         Err(error) => {
@@ -342,7 +354,7 @@ fn media_offer(url: &Url, media: &MediaPlaylist) -> Result<Offer, ExtractError> 
     if media.protection().is_drm() {
         return Err(ExtractError::Drm);
     }
-    Ok(one_quality(url, length(media)))
+    Ok(one_quality(url, length(media), media.packed_audio()))
 }
 
 fn length(media: &MediaPlaylist) -> Length {
@@ -357,14 +369,68 @@ fn length(media: &MediaPlaylist) -> Length {
     }
 }
 
-fn one_quality(url: &Url, length: Length) -> Offer {
+fn one_quality(url: &Url, length: Length, sound: Option<PackedAudio>) -> Offer {
+    let mut format = Format {
+        protocol: allmedia_types::Protocol::Hls,
+        ..new_format("hls", url.clone(), "mp4")
+    };
+    if let Some(sound) = sound {
+        is_sound(&mut format, sound);
+    }
     Offer {
-        formats: vec![Format {
-            protocol: allmedia_types::Protocol::Hls,
-            ..new_format("hls", url.clone(), "mp4")
-        }],
+        formats: vec![format],
         duration_ms: length.duration_ms,
         is_live: length.is_live,
+    }
+}
+
+/// The codecs of sound without a container, as a manifest would write them.
+const PACKED: [(PackedAudio, &str); 4] = [
+    (PackedAudio::Aac, "aac"),
+    (PackedAudio::Mp3, "mp3"),
+    (PackedAudio::Ac3, "ac-3"),
+    (PackedAudio::Eac3, "ec-3"),
+];
+
+/// Makes a format of which nothing was said one of this sound alone.
+fn is_sound(format: &mut Format, sound: PackedAudio) {
+    let codec = PACKED.iter().find(|(packed, _)| *packed == sound);
+    format.kind = FormatKind::AudioOnly;
+    format.acodec = codec.map(|(_, name)| (*name).to_owned());
+    format.ext = sound_ext(format.acodec.as_deref()).to_owned();
+}
+
+/// What [`is_sound`] has made the only quality of a playlist.
+fn packed_in(format: &Format) -> Option<PackedAudio> {
+    let codec = format.acodec.as_deref()?;
+    let mut all = PACKED.iter();
+    all.find(|(_, name)| *name == codec)
+        .map(|(sound, _)| *sound)
+}
+
+/// Puts right the formats of a master that says nothing of codecs, now that
+/// the variant at `first` turned out to be this sound. The others are the same
+/// at other bitrates, unless the master says of any of them that it has a
+/// picture.
+fn are_sound(formats: &mut [Format], first: &Url, sound: PackedAudio) {
+    let has_picture = |f: &Format| f.vcodec.is_some() || f.width.or(f.height).is_some();
+    let is_radio = !formats.iter().any(has_picture);
+    let unsaid =
+        |f: &&mut Format| f.kind == FormatKind::Muxed && !has_picture(f) && f.acodec.is_none();
+    for format in formats.iter_mut().filter(unsaid) {
+        if is_radio || format.url == *first {
+            is_sound(format, sound);
+        }
+    }
+    // Video before sound, as ever.
+    formats.sort_by_key(|format| !format.kind.has_video());
+}
+
+/// The container that sound alone ends up in.
+fn sound_ext(codec: Option<&str>) -> &'static str {
+    match codec.map(sound::codec_name).as_deref() {
+        Some("MP3") => "mp3",
+        _ => "m4a",
     }
 }
 

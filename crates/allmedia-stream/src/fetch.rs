@@ -10,7 +10,7 @@ use std::{
 
 use allmedia_hls::Playlist;
 use allmedia_net::Net;
-use tokio::{fs::File, io::AsyncReadExt, sync::mpsc, task::JoinSet, time::MissedTickBehavior};
+use tokio::{sync::mpsc, task::JoinSet, time::MissedTickBehavior};
 
 use crate::{
     Cancel, Connections, Decryptor, Limits, NoRoom, PieceId, Progress, ProgressFn, Room, Sizes,
@@ -19,6 +19,7 @@ use crate::{
     container::{self, Container},
     disk::{Disk, DiskIdle},
     folder::FolderLock,
+    packed,
     parts::{self, Partial, WORTH_KEEPING, part_name},
     pieces::{self, Layout, Piece},
     playlist,
@@ -544,12 +545,12 @@ async fn bring(
     let (Some(first), false) = (init.as_ref().or(segments.first()), segments.is_empty()) else {
         return Err(StreamError::NoSegments);
     };
-    let head = read_head(first)
-        .await
-        .map_err(|error| StreamError::io(first, error))?;
+    let piece = first.clone();
+    let container =
+        aside(move |_| kind_of(&piece).map_err(|error| StreamError::io(&piece, error))).await?;
     let spare = inits.min(1)..inits;
     Ok(Fetched {
-        container: container::sniff(&head),
+        container,
         init,
         segments,
         duration,
@@ -838,14 +839,10 @@ impl Report<'_> {
     }
 }
 
-/// The first bytes of a piece, for telling what it is.
-async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(container::HEAD_BYTES);
-    let file = File::open(path).await?;
-    file.take(container::HEAD_BYTES as u64)
-        .read_to_end(&mut head)
-        .await?;
-    Ok(head)
+/// What a piece is, by its first bytes. Blocks.
+fn kind_of(piece: &Path) -> io::Result<Container> {
+    let (_, head) = packed::behind_tags(&mut std::fs::File::open(piece)?)?;
+    Ok(container::sniff(&head))
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allmedia_engine::{ReserveError, reserve, sanitize_filename};
+use allmedia_engine::{ReserveError, numbered, reserve, sanitize_filename, without_number};
 use allmedia_extract::{Extractor, Generic, types::MediaInfo};
 use allmedia_store::JobId;
 use percent_encoding::percent_decode_str;
@@ -74,15 +74,13 @@ pub(crate) fn reserve_dest(
             replace,
         });
     }
-    let (stem, ext) = split(name);
     let mut n = 1u32;
     loop {
-        let dest = dir.join(format!("{stem} ({n}){ext}"));
+        let dest = dir.join(numbered(name, n));
         if claim(&dest, taken, false)? {
             let replace = false;
             return Ok(Place { dest, replace });
         }
-        // Names have a longest length, so this ends in an error at last.
         n += 1;
     }
 }
@@ -146,22 +144,6 @@ pub(crate) fn is_empty_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
-/// `x` and `.ext`.
-fn split(name: &str) -> (&str, String) {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
-    }
-}
-
-/// `x.ext` for `x (3).ext`. `None` for a name without a number.
-fn without_number(name: &str) -> Option<String> {
-    let (stem, ext) = split(name);
-    let (stem, number) = stem.strip_suffix(')')?.rsplit_once(" (")?;
-    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-    (is_number && !stem.is_empty()).then(|| format!("{stem}{ext}"))
-}
-
 /// What a file named after `title` is called, without its extension. A title
 /// can end in a dot or in several, and the extension brings one of its own.
 /// Empty if the title has nothing that a filename can hold.
@@ -195,7 +177,10 @@ pub(crate) fn name_of_media(info: &MediaInfo, ext: &str) -> String {
         }
         match name_from_path(&info.webpage_url) {
             // Without the ending of the page's file.
-            Some(name) => split(&name).0.to_owned(),
+            Some(name) => match name.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
+                _ => name,
+            },
             None => name_from_url(info.webpage_url.as_str()),
         }
     };
@@ -283,6 +268,35 @@ mod tests {
         // Unless the number is part of its name.
         assert_eq!(name(next("Part (3).zip", &[])), "Part (3) (1).zip");
         assert_eq!(name(next("a (x).zip", &[])), "a (x) (1).zip");
+    }
+
+    #[test]
+    fn a_number_goes_before_both_endings_of_a_packed_archive() {
+        let folder = Folder::new("packed");
+        let dir = folder.0.as_path();
+        let place = |name: &str| {
+            let place = reserve_dest(dir, name, &[], false).unwrap();
+            place.dest.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        for (name, second, third) in [
+            ("same.tar.gz", "same (1).tar.gz", "same (2).tar.gz"),
+            ("SAME.b.TAR.Br", "SAME.b (1).TAR.Br", "SAME.b (2).TAR.Br"),
+            ("a.b.zip", "a.b (1).zip", "a.b (2).zip"),
+        ] {
+            assert_eq!([place(name), place(name)], [name, second]);
+            // Its place is taken since, so it gets the next number.
+            let next = next_dest(&dir.join(second), &[]).unwrap();
+            assert_eq!(next.dest, dir.join(third));
+        }
+
+        // A name that has no room for a number loses the end of its stem, and
+        // there is room for the partial file's ending.
+        let long = format!("{}.tar.gz", "a".repeat(233));
+        let with = |n: u32| format!("{} ({n}).tar.gz", "a".repeat(229));
+        assert_eq!([place(&long), place(&long)], [long.clone(), with(1)]);
+        assert_eq!([long.len(), with(1).len()], [240, 240]);
+        let next = next_dest(&dir.join(with(1)), &[]).unwrap();
+        assert_eq!(next.dest, dir.join(with(2)));
     }
 
     #[test]

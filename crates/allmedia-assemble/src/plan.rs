@@ -9,7 +9,7 @@ use allmedia_media::{
     Container, Input, MediaOp, MediaRouter, Output, StreamDesc, StreamKind, Unsupported,
 };
 
-use crate::{Assembly, Part, folder, pieces::Pieces};
+use crate::{Assembly, Part, folder, packed, pieces::Pieces};
 
 /// One part as the finish sees it.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +94,7 @@ pub(crate) fn beforehand(
 
 /// The parts by what the assembly says of them, without a byte of them.
 fn as_said(assembly: &Assembly) -> Vec<Ready> {
+    let is_alone = assembly.parts.len() == 1;
     (0..)
         .zip(&assembly.parts)
         .map(|(index, part)| match part {
@@ -101,6 +102,13 @@ fn as_said(assembly: &Assembly) -> Vec<Ready> {
                 path: folder::file(&assembly.work, index),
                 input: input.clone(),
             },
+            // It will be one file before a backend gets it.
+            Part::Stream { input, .. } if is_alone && packed::home(input).is_some() => {
+                Ready::File {
+                    path: folder::joined(&assembly.work, index),
+                    input: input.clone(),
+                }
+            }
             Part::Stream { input, .. } => Ready::Stream {
                 pieces: Pieces::default(),
                 joined: folder::joined(&assembly.work, index),
@@ -117,6 +125,20 @@ pub(crate) fn containers(assembly: &Assembly) -> Vec<Container> {
     std::iter::once(asked)
         .chain(others.filter(|other| *other != asked))
         .collect()
+}
+
+/// As [`containers`], for these parts: sound without a container gets the one
+/// it is at home in, if that is allowed, and not the one a picture would have
+/// been in.
+pub(crate) fn containers_for(assembly: &Assembly, parts: &[Ready]) -> Vec<Container> {
+    let mut all = containers(assembly);
+    if let [only] = parts
+        && let Some(home) = packed::home(only.input())
+        && let Some(at) = all.iter().position(|container| *container == home)
+    {
+        all[..=at].rotate_right(1);
+    }
+    all
 }
 
 /// Whether a wrong guess of what a part holds is put right with what a
@@ -320,6 +342,13 @@ fn operations(
     // A single part goes straight to its place.
     if let [part] = parts {
         let op = match part {
+            // Sound without a container has nothing that could be copied but
+            // the sound.
+            Ready::File { path, input } if packed::home(input).is_some() => MediaOp::ExtractAudio {
+                input: Input::new(path, input.clone()),
+                out,
+                convert: None,
+            },
             Ready::File { path, input } => MediaOp::Remux {
                 input: Input::new(path, input.clone()),
                 out,
