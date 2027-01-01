@@ -4,6 +4,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { Browser, cookie, failing, NAVIGATORS } from "./browser.js";
 import { popup } from "./popup.js";
+import { PROTECTED_HOSTS } from "../lib/hosts.js";
 
 const SECRET = "s3cr3t";
 const APP = "All Media Downloader";
@@ -65,6 +66,29 @@ test("a page gets what its parents have for it, and what lies below", async () =
   for (const { url, domain, storeId } of browser.asked) {
     expect([url ?? domain, storeId]).toEqual([url ? "https://www.example.com/account/" : "www.example.com", "0"]);
   }
+});
+
+test("two sites below one shared suffix: neither gets the cookies of the other", async () => {
+  const all = [
+    cookie("a.github.io", "a"),
+    cookie(".a.github.io", "a and below"),
+    cookie("www.a.github.io", "below a"),
+    cookie("b.github.io", "b"),
+    cookie(".b.github.io", "b and below"),
+    cookie("a.b.github.io", "a below b"),
+    cookie("ba.github.io", "alike"),
+    cookie("github.io", "the suffix itself"),
+  ];
+  const sent = async (url) => {
+    const browser = await site(url);
+    browser.cookies = all;
+    await (await popup(browser)).click("send");
+    return names(browser.messages("cookies")[0]);
+  };
+  expect(await sent("https://a.github.io/")).toEqual(["a", "a and below", "below a"]);
+  expect(await sent("https://b.github.io/")).toEqual(["a below b", "b", "b and below"]);
+  // A known limit, in the README: the page of the suffix itself has them all below it.
+  expect(await sent("https://github.io/")).toHaveLength(all.length);
 });
 
 test("without the permission nothing reaches for a cookie", async () => {
@@ -152,6 +176,38 @@ test("no button where there is no site", async () => {
   expect(await browser.popup(1, { type: "login", site: null })).toEqual({ state: "moved" });
   await browser.visit(1, "https://example.com/");
   expect((await popup(browser)).part("login").hidden).toBe(false);
+});
+
+test("a protected service is not offered the button, and a message for it is refused", async () => {
+  const browser = await site();
+  browser.granted.add("cookies");
+  for (const host of PROTECTED_HOSTS) {
+    for (const name of [host, `www.${host}`]) {
+      browser.cookies = [cookie(name, "own"), cookie(`.${host}`, "parent")];
+      await browser.visit(1, `https://${name}/watch/1`);
+      const page = await popup(browser);
+      expect([name, page.part("login").hidden, page.part("about").textContent]).toEqual([name, true, ""]);
+      // The switch for the site is still there.
+      expect(page.switches()[0][0]).toBe(`Catch videos on ${host}`);
+      expect([name, await browser.popup(1, { type: "login", site: host })]).toEqual([name, { state: "protected" }]);
+    }
+  }
+  expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
+
+  // A name that only looks like one of them is a site like any other.
+  await browser.visit(1, "https://notnetflix.com/");
+  expect((await popup(browser)).part("login").hidden).toBe(false);
+});
+
+test("the button goes when the tab goes on to a protected service", async () => {
+  const browser = await site();
+  const page = await popup(browser);
+  expect(page.part("login").hidden).toBe(false);
+  await browser.visit(1, "https://www.netflix.com/");
+  await browser.settle();
+  expect(page.part("login").hidden).toBe(true);
+  await page.click("send");
+  expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
 });
 
 test("a private window has its own cookies, and the popup says what becomes of them", async () => {
