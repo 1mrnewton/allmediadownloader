@@ -80,8 +80,8 @@ Contents/Resources/browser-extension/  the extension, see below
   it starts a second process for one, that process ends before the event
   reaches it. The link is lost, and the running app only shows its window. This
   happens with a second copy of the bundle, or with `open -n`. With one copy
-  macOS gives the event to the app that runs. This was read in the code and not
-  tried.
+  macOS gives the event to the app that runs. That follows from the code, and
+  was not tried on a Mac.
 
 ### Links and files
 
