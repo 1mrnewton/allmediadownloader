@@ -7,6 +7,7 @@ mod support;
 
 use std::{
     io::Write,
+    net::SocketAddr,
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -25,7 +26,11 @@ use allmedia_torrent::{
     storage::{MemoryStorage, Selection},
 };
 use support::{torrents::*, *};
-use tokio::sync::broadcast::error::TryRecvError;
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+    sync::{broadcast::error::TryRecvError, watch},
+};
 
 async fn offered(core: &CoreHandle, id: JobId) -> TorrentInfo {
     wait_for(core, id, "the question", |j| j.details.awaiting_choice).await;
@@ -1082,6 +1087,45 @@ async fn one_that_was_cut_off_and_left_alone_goes_on_or_goes() {
     seeder.core.shutdown().await.unwrap();
 }
 
+/// The way to a seeder on which no more than so many bytes come back before it
+/// is opened: until then the download can't end, however slow the test is.
+struct HeldBack {
+    address: SocketAddr,
+    is_open: watch::Sender<bool>,
+}
+
+impl HeldBack {
+    async fn after(bytes: usize, seeder: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (is_open, opens) = watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((peer, _)) = listener.accept().await {
+                let mut opens = opens.clone();
+                tokio::spawn(async move {
+                    let seeder = TcpStream::connect(seeder).await?;
+                    let (mut from_peer, mut to_peer) = peer.into_split();
+                    let (from_seeder, mut to_seeder) = seeder.into_split();
+                    let asked = tokio::io::copy(&mut from_peer, &mut to_seeder);
+                    let given = async {
+                        let mut first = from_seeder.take(bytes as u64);
+                        tokio::io::copy(&mut first, &mut to_peer).await?;
+                        // An error means that the test is over.
+                        let _ = opens.wait_for(|is_open| *is_open).await;
+                        tokio::io::copy(&mut first.into_inner(), &mut to_peer).await
+                    };
+                    // Whoever goes first ends it for the other one.
+                    tokio::select! {
+                        ended = asked => ended,
+                        ended = given => ended,
+                    }
+                });
+            }
+        });
+        Self { address, is_open }
+    }
+}
+
 /// How often a piece is read for them is counted where that is done.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
@@ -1094,15 +1138,17 @@ async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
     let mut config = torrent_config(&dir.join("other"));
     let downloads = config.download_dir.clone();
     for goes_on in [true, false] {
-        let mut slow = config.clone();
-        slow.speed_limit = Some(200 * 1024);
-        let core = tokio::task::spawn_blocking(move || Core::start(slow));
+        // Enough for three of eight files, with what else is said.
+        let way = HeldBack::after(FILES * 4096 * 3 / 8, seeder.address).await;
+        let first = config.clone();
+        let core = tokio::task::spawn_blocking(move || Core::start(first));
         let core = core.await.unwrap().unwrap();
-        let magnet = torrent.magnet(seeder.address);
+        let magnet = torrent.magnet(way.address);
         let id = core.add(AddRequest::new(magnet)).await.unwrap();
         let there = || files_in(&downloads).len();
         wait_until("some of the files", || there() >= FILES / 4).await;
         drop(core);
+        way.is_open.send_replace(true);
         config.resume_on_start = false;
         let core = started_again(&config).await;
         assert!(there() < FILES);
