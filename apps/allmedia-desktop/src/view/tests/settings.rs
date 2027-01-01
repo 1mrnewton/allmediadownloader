@@ -45,8 +45,8 @@ type Held = Rc<RefCell<HashMap<PathBuf, oneshot::Receiver<()>>>>;
 
 /// The settings window.
 pub(super) struct Pane {
-    view: Entity<SettingsView>,
-    cx: VisualTestContext,
+    pub(super) view: Entity<SettingsView>,
+    pub(super) cx: VisualTestContext,
 }
 
 /// The settings are kept, and no ffmpeg of this machine is found.
@@ -177,7 +177,7 @@ impl Desk<'_> {
     }
 
     /// The window at the section of a row, with the nav focused.
-    fn open_at(&mut self, row: Row) -> Pane {
+    pub(super) fn open_at(&mut self, row: Row) -> Pane {
         self.screen
             .cx
             .update(|_, cx| settings_window::open(Some(row), cx));

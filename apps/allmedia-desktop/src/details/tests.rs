@@ -488,6 +488,70 @@ fn a_click_anywhere_on_a_row_ticks_its_file(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_only_ticked_file_is_known_as_that(cx: &mut TestAppContext) {
+    let mut pane = open(one(torrent(3)), cx);
+    pane.click("tab Files");
+    assert_eq!(pane.read(|pane| pane.last_ticked), None);
+    pane.edit(|download| Arc::make_mut(&mut download.files)[0].ticked = false);
+    assert_eq!(pane.read(|pane| pane.last_ticked), Some(2));
+    // The owner says why it stays.
+    pane.click("file 2");
+    assert_eq!(
+        pane.events(),
+        [
+            DetailsEvent::TabChanged(Tab::Files),
+            DetailsEvent::TickFile { file: 2, on: false }
+        ]
+    );
+    pane.edit(|download| Arc::make_mut(&mut download.files)[1].ticked = true);
+    assert_eq!(pane.read(|pane| pane.last_ticked), None);
+}
+
+#[gpui::test]
+fn what_finds_peers_has_a_line_after_the_trackers(cx: &mut TestAppContext) {
+    let tracker = Tracker {
+        address: "udp://tracker.test:80".into(),
+        status: Some(TrackerStatus::Refused),
+        message: Some("no".into()),
+        ..Tracker::default()
+    };
+    let with = |change: fn(&mut Torrent)| {
+        let mut lists = Torrent {
+            trackers: vec![tracker.clone()],
+            dht: Some(Tracker::default()),
+            exchange: Some(3),
+            ..Torrent::default()
+        };
+        change(&mut lists);
+        one(Download {
+            torrent: Some(lists),
+            ..torrent(1)
+        })
+    };
+    // Each in a window of its own: gpui keeps the places of what is gone.
+    for (details, dht, exchange, private) in [
+        (with(|_| {}), true, true, false),
+        (with(|it| it.dht = None), false, true, false),
+        (with(|it| it.trackers.clear()), false, false, false),
+        (with(|it| it.told = Told::NotYet), false, false, false),
+        (with(|it| it.told = Told::NoDetails), false, false, false),
+        (
+            with(|it| (it.dht, it.exchange, it.is_private) = (None, None, true)),
+            false,
+            false,
+            true,
+        ),
+    ] {
+        let mut pane = open(details, cx);
+        pane.click("tab Trackers");
+        pane.cx.run_until_parked();
+        assert_eq!(pane.was_drawn("DHT"), dht);
+        assert_eq!(pane.was_drawn("Peer exchange"), exchange);
+        assert_eq!(pane.was_drawn("only trackers"), private);
+    }
+}
+
+#[gpui::test]
 fn the_ring_stays_in_view_among_thousands_of_files(cx: &mut TestAppContext) {
     let mut pane = open(one(torrent(5000)), cx);
     pane.click("tab Files");

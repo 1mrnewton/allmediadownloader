@@ -88,6 +88,23 @@ pub(crate) const STATES: &[(&str, Change)] = &[
             });
         });
     }),
+    ("private", |sample| {
+        sample.change(|it| {
+            it.torrent = it.torrent.take().map(|torrent| Torrent {
+                dht: None,
+                exchange: None,
+                is_private: true,
+                ..torrent
+            });
+        });
+    }),
+    ("one-file", |sample| {
+        sample.change(|it| {
+            for (ix, file) in Arc::make_mut(&mut it.files).iter_mut().enumerate() {
+                file.ticked = ix == 0;
+            }
+        });
+    }),
     ("no-log", |sample| sample.change(|it| it.log.clear())),
     ("long-log", |sample| sample.change(|it| it.log = long_log())),
     ("long-link", |sample| {

@@ -270,7 +270,13 @@ impl DetailsPane {
     ) -> Option<AnyElement> {
         let torrent = download.torrent.as_ref()?;
         let Some(tracker) = torrent.trackers.get(ix) else {
-            let named = |name| div().flex_1().text_color(t.text_primary).child(name);
+            let named = |name: &'static str| {
+                div()
+                    .flex_1()
+                    .text_color(t.text_primary)
+                    .debug_selector(move || name.into())
+                    .child(name)
+            };
             let dht = torrent
                 .dht
                 .as_ref()
@@ -282,9 +288,11 @@ impl DetailsPane {
                     .child(right(TRACKER_COL_PEERS).child(format::count(peers)))
                     .child(right(TRACKER_COL_NEXT))
             });
-            let private = torrent
-                .is_private
-                .then(|| row(ix, t).child(words::ONLY_TRACKERS));
+            let private = torrent.is_private.then(|| {
+                row(ix, t)
+                    .debug_selector(|| "only trackers".into())
+                    .child(words::ONLY_TRACKERS)
+            });
             let mut others = [dht, exchange, private].into_iter().flatten();
             return others
                 .nth(ix - torrent.trackers.len())
