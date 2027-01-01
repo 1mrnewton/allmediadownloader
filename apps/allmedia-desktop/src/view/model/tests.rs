@@ -2,10 +2,11 @@
 
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_core::{Change, FailureKind, JobDetails, Limit};
+use allmedia_core::{Change, FailureKind, JobDetails, JobRange, Limit};
 
 use super::{super::needs::tests::only, *};
 

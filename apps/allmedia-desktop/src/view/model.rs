@@ -5,13 +5,12 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use allmedia_core::{
-    CoreEvent, DiskProblem, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState,
-    JobView, Settings, TorrentFacts, TorrentStage, TorrentTrouble,
+    CoreEvent, DiskProblem, FailureFacts, FailureKind, JobId, JobProgress, JobState, JobView,
+    Settings, TorrentFacts, TorrentStage, TorrentTrouble,
 };
 
 use super::{
@@ -32,8 +31,11 @@ use crate::{
     torrents, tray,
 };
 
+mod bar;
 #[cfg(test)]
 mod tests;
+
+pub(super) use bar::Bar;
 
 /// One line in the list.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,14 +141,6 @@ impl Row {
         }
     }
 
-    pub(super) fn fraction(&self) -> Option<f32> {
-        match self.job.total {
-            Some(0) => Some(1.0),
-            Some(t) => Some(self.job.downloaded as f32 / t as f32),
-            None => None,
-        }
-    }
-
     /// What the page calls it, as long as that is all there is to tell it by:
     /// the core has no name for the file yet.
     fn page_title(&self) -> Option<&str> {
@@ -227,61 +221,6 @@ impl Row {
     pub(super) fn has_folder(&self) -> bool {
         let several = |t: &TorrentFacts| t.files.is_some_and(|(_, count)| count > 1);
         self.job.dest.is_some() && self.torrent().is_some_and(several)
-    }
-
-    /// Which bytes of the file are on disk, and its size: what a bar needs to
-    /// give each range its place. The core knows no ranges of a stream, nor
-    /// of what has not begun.
-    pub(super) fn ranges(&self) -> Option<(&Arc<[JobRange]>, u64)> {
-        if self.torrent().is_some() {
-            return self.pieces.ranges();
-        }
-        let total = self.job.total.filter(|&total| total > 0)?;
-        let ranges = self.job.details.ranges.as_ref();
-        Some((ranges.filter(|ranges| !ranges.is_empty())?, total))
-    }
-
-    /// What the bar shows: the ranges on disk, and one from the start where
-    /// the core has only a figure.
-    pub(super) fn bar(&self) -> Bar {
-        let on_disk = |moving: bool| match (self.ranges(), self.fraction()) {
-            (Some((ranges, total)), _) => Some(Bar::Ranges {
-                ranges: ranges.clone(),
-                total,
-                moving,
-            }),
-            (None, Some(fraction)) => Some(Bar::Range {
-                fraction,
-                moving,
-                // Nobody writes at one place of a torrent.
-                head: moving && self.connections > 0 && self.torrent().is_none(),
-            }),
-            (None, None) => None,
-        };
-        match self.state() {
-            // The moment a row turns from live to record is marked on the
-            // bar, once; after it a record has no bar.
-            State::Done | State::Seeding if self.completing => Bar::Completed,
-            State::FindingMedia | State::GettingDetails => Bar::Indeterminate,
-            // How far it is stands under the bar, which shows what there is.
-            State::Checking => match self.ranges() {
-                Some(_) => on_disk(false).unwrap_or(Bar::Empty),
-                None => Bar::Empty,
-            },
-            State::Downloading => on_disk(true).unwrap_or(Bar::Indeterminate),
-            // One that has arrived and rests is a record too.
-            _ if self.is_done() => Bar::None,
-            state if state.is_at_rest() && self.job.downloaded > 0 => {
-                on_disk(false).unwrap_or(Bar::Empty)
-            }
-            state if state.is_at_rest() => Bar::Empty,
-            State::Finishing => Bar::Range {
-                fraction: 1.0,
-                moving: true,
-                head: false,
-            },
-            _ => Bar::None,
-        }
     }
 
     /// The facts after the state word, in order. The last one may be cut.
@@ -704,36 +643,6 @@ pub(super) fn links_in(text: &str) -> Vec<&str> {
             .into_iter()
             .collect()
     }
-}
-
-/// What a row's bar shows.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Bar {
-    /// No bar at all: the row is a record.
-    None,
-    /// The track alone: nothing is on disk yet.
-    Empty,
-    /// Work is going on and there is no number for it.
-    Indeterminate,
-    /// The whole track in the colour of a finished download, held and then
-    /// faded out: the download has just completed.
-    Completed,
-    /// One range from the start of the file.
-    Range {
-        fraction: f32,
-        /// Drawn as live (transferring or finishing) or as at rest.
-        moving: bool,
-        /// A connection is writing at the end of the range.
-        head: bool,
-    },
-    /// The ranges of the file that are on disk, and where more is written.
-    Ranges {
-        ranges: Arc<[JobRange]>,
-        /// The size of the file.
-        total: u64,
-        /// As above.
-        moving: bool,
-    },
 }
 
 /// The first action of a row.
