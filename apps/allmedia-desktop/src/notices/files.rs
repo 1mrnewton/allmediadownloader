@@ -53,6 +53,7 @@ const NEVER: &[&str] = &[
     "scr",
     "snap",
     // Scripts.
+    "action",
     "applescript",
     "bash",
     "bat",
@@ -67,13 +68,17 @@ const NEVER: &[&str] = &[
     "msc",
     "pl",
     "ps1",
+    "ps1xml",
+    "psc1",
     "psd1",
     "psm1",
     "py",
     "pyc",
     "pyw",
     "pyz",
+    "pyzw",
     "rb",
+    "rbw",
     "scpt",
     "scptd",
     "sh",
@@ -89,22 +94,28 @@ const NEVER: &[&str] = &[
     "wsh",
     "zsh",
     // What leads somewhere else, or changes the system when it is opened.
+    "afploc",
     "application",
     "appref-ms",
     "chm",
     "desktop",
     "diagcab",
     "fileloc",
+    "ftploc",
     "inetloc",
     "inf",
     "library-ms",
     "lnk",
+    "mailloc",
+    "newsloc",
     "reg",
     "scf",
     "search-ms",
     "settingcontent-ms",
     "url",
+    "vncloc",
     "webloc",
+    "xbap",
     // Disks: what is in them is one click away from being run.
     "img",
     "iso",
@@ -208,6 +219,13 @@ mod tests {
             ] {
                 assert!(!may(&name), "{name}");
             }
+        }
+        // Those that are close to one of these.
+        for kind in [
+            "action", "ps1xml", "psc1", "pyzw", "rbw", "afploc", "ftploc", "mailloc", "newsloc",
+            "vncloc", "xbap",
+        ] {
+            assert!(!may(&format!("a.{kind}")), "{kind}");
         }
         // It does not say what it is.
         for name in ["a", ".pdf", "a.", "...", "a. pdf", "a.p df"] {
