@@ -492,6 +492,10 @@ async fn peers(torrent: &Metainfo) -> Result<(), Box<dyn std::error::Error>> {
 
 - **Order.** Tiers are asked one after another. Within a tier the order is
   shuffled once, and a tracker that answers moves to the front.
+- **More peers.** `announce_more` asks the next tier beside the one that has
+  answered, each tracker at its own interval. A session does so after ten
+  seconds while it needs peers, and never for a private torrent, which uses
+  one tracker at a time (BEP 27).
 - **Events.** `started`, `completed` and `stopped` are added where they
   belong, for each tracker on its own. `stopped` goes only to trackers that
   answered. A torrent that was complete from the start never sends
