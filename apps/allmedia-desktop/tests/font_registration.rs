@@ -130,7 +130,7 @@ fn messages_about_a_tick_fit_in_two_lines(text: &Arc<TextSystem>) {
             "THE FILM WITH A LONG NAME AND A…",
         ),
     ] {
-        let refused = |why, on| ticks::not_ticked(why, path, on).unwrap();
+        let refused = |why, on| ticks::not_ticked(why, path, on).expect("words of its own");
         let about_it = [
             ticks::stays(path),
             refused(&changed, true),
@@ -156,11 +156,11 @@ fn messages_about_a_tick_fit_in_two_lines(text: &Arc<TextSystem>) {
             "What there is stays on disk. To go on, tick",
         ),
         (
-            ticks::not_ticked(&changed, &wide, true).unwrap(),
+            ticks::not_ticked(&changed, &wide, true).expect("words of its own"),
             "Files have changed on disk. Still left out:",
         ),
         (
-            ticks::not_ticked(&in_the_way, &wide, true).unwrap(),
+            ticks::not_ticked(&in_the_way, &wide, true).expect("words of its own"),
             "Something is in its place. Move it, then tick",
         ),
     ] {
