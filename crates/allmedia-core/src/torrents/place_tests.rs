@@ -464,6 +464,18 @@ fn a_file_that_was_never_made_leaves_no_folder() {
         assert!(stage.dir.join("t").exists());
         assert_eq!(stage.remove(&past, all), None);
         assert!(!stage.dir.join("t").exists());
+
+        // The torrent has run since, and got nothing: then nobody knows any
+        // more that it was about to make a file.
+        fs::create_dir(stage.dir.join("t")).unwrap();
+        let past = Past {
+            origins: now.into_iter().enumerate().collect(),
+            proofs: Proofs::new(),
+            saved: Vec::new(),
+            is_last: true,
+        };
+        assert_eq!(stage.remove(&past, all), None);
+        assert!(!stage.dir.join("t").exists());
     }
 }
 

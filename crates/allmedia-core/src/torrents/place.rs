@@ -107,17 +107,24 @@ pub(crate) fn find(
 
 /// The folders of the torrent that are in `root`, as they are named there.
 fn folders_there(root: &Path, info: &Info) -> Vec<PathBuf> {
-    let files = (0..info.files().len()).filter_map(|file| info.safe_path(file));
-    let folders: BTreeSet<PathBuf> = files.flat_map(|path| folders_of(&path)).collect();
     let is_there = |folder: &PathBuf| exists(&root.join(folder));
-    folders.into_iter().filter(is_there).collect()
+    folders(info).into_iter().filter(is_there).collect()
 }
 
-/// The folders that a file of a torrent is in, but for the one that the
+/// The folders that the files of a torrent are in, but for the one that the
 /// torrent is in.
-fn folders_of(path: &Path) -> Vec<PathBuf> {
-    let folders = path.ancestors().skip(1).map(Path::to_owned);
-    folders.filter(|folder| depth(folder) > 0).collect()
+fn folders(info: &Info) -> BTreeSet<PathBuf> {
+    let files = (0..info.files().len()).filter_map(|file| info.safe_path(file));
+    let mut folders = BTreeSet::new();
+    for path in files {
+        for folder in path.ancestors().skip(1).filter(|folder| depth(folder) > 0) {
+            // Then those that it is in are there too.
+            if !folders.insert(folder.to_owned()) {
+                break;
+            }
+        }
+    }
+    folders
 }
 
 /// Also where only upper and lower case differ: that is one name for most
@@ -847,10 +854,11 @@ pub(crate) struct Removal {
 impl Removal {
     /// Deletes the files that the torrent has made, or else only what is of
     /// no use to anybody without it: files that were never complete, and the
-    /// bytes of their neighbours. Then the folders that are empty, but for
-    /// those that were there before the torrent. It can have been cut off
-    /// anywhere, and run another time: the folders of files that have gone
-    /// already go too.
+    /// bytes of their neighbours. Then those of its folders that are empty, but
+    /// for the ones that were there before the torrent. It does not matter what
+    /// is known about the files in them: the removal can have been cut off and
+    /// run another time, and nobody notes that a folder was made for a file
+    /// that never came, or that somebody has deleted.
     ///
     /// What somebody else has put there stays, and so do the folders it is
     /// in, also if it has taken the place of a file of the torrent's or was
@@ -911,21 +919,15 @@ impl Removal {
         if let Some(side_file) = side_file {
             remove_file(&side_file);
         }
-        let mut useless = Vec::new();
         let mut left = None;
         for file in 0..info.files().len() {
             let Some(name) = info.safe_path(file) else {
                 continue;
             };
-            let path = root.join(&name);
+            let path = root.join(name);
             let is_as_seen = |seen: &FileMark| FileMark::at(&path).is_some_and(|at| at.is(*seen));
             if own.get(&file).is_some_and(is_as_seen) {
                 remove_file(&path);
-                useless.push(name);
-            } else if self.has_made(file) && !exists(&path) {
-                // It was deleted before, or it never came to be one. Its
-                // folders may be there.
-                useless.push(name);
             } else if self.all
                 && left.is_none()
                 && self.past.origins.of(file) != Origin::Unknown
@@ -934,9 +936,8 @@ impl Removal {
                 left = Some(path);
             }
         }
-        let folders: HashSet<PathBuf> = useless.iter().flat_map(|name| folders_of(name)).collect();
         let is_own = |folder: &PathBuf| !self.folders.contains(folder);
-        let mut folders: Vec<PathBuf> = folders.into_iter().filter(is_own).collect();
+        let mut folders: Vec<PathBuf> = folders(info).into_iter().filter(is_own).collect();
         // The deepest first.
         folders.sort_by_key(|folder| std::cmp::Reverse(depth(folder)));
         for folder in folders {
@@ -947,13 +948,6 @@ impl Removal {
             let _ = fs::remove_dir(root);
         }
         left
-    }
-
-    /// Whether the torrent has made this file, or was about to.
-    fn has_made(&self, file: usize) -> bool {
-        let origin = self.past.origins.of(file);
-        matches!(origin, Origin::Made | Origin::Whole)
-            || self.past.proofs.get(&file) == Some(&Proof::Making)
     }
 
     /// The files to delete, but for the side file, and how each of them was
