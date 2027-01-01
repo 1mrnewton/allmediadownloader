@@ -163,7 +163,7 @@ async fn what_the_extension_writes_arrives_as_it_is() {
         };
         let sent = &message["from"];
         assert_eq!(sent["browser"], from.browser().name());
-        assert_eq!(sent["version"], from.version());
+        assert_eq!(sent["version"], json!(from.version()));
         let Some(Event::Request {
             request: Request::Add { links },
             answer,

@@ -483,7 +483,7 @@ async fn cookies_are_taken_from_the_extension_only() {
     let mut listener = primary(&folder.endpoint()).await;
     let cookies = r#"{"request":"cookies","site":"a.example","cookies":[{"name":"sid","value":"s3cr3t",
         "domain":"a.example","hostOnly":true,"path":"/","secure":true,"httpOnly":true,"session":true}]"#;
-    for from in ["", r#","from":"edge""#, r#","from":{"browser":"edge"}"#] {
+    for from in ["", r#","from":"edge""#, r#","from":{"version":"1"}"#] {
         let request = frame(&format!("{cookies}{from}}}"));
         let mut stream = connect(&folder, &[&hello(VERSION)[..], &request].concat()).await;
         read_frame(&mut stream).await;
@@ -494,13 +494,13 @@ async fn cookies_are_taken_from_the_extension_only() {
         });
         assert_eq!(read_frame(&mut stream).await, expected, "{from}");
     }
-    // The first that the app hears of is this one.
+    // The first that the app hears of is this one. It need not say its version.
     let request: Request = serde_json::from_str(&format!("{cookies}}}")).unwrap();
-    let edge = Extension::new(Browser::Edge, "1").unwrap();
+    let firefox = Extension::without_version(Browser::Firefox);
     let client = Client::new(&folder.endpoint());
     let app = async {
         let heard = listener.next().await;
-        assert!(matches!(&heard, Some(Event::Heard(from)) if *from == edge));
+        assert!(matches!(&heard, Some(Event::Heard(from)) if *from == firefox));
         let Some(Event::Request {
             request: got,
             answer,
@@ -511,7 +511,7 @@ async fn cookies_are_taken_from_the_extension_only() {
         assert_eq!(got, request);
         assert!(answer.accept());
     };
-    let ((), reply) = tokio::join!(app, client.send_from(Some(&edge), &request, LIMIT));
+    let ((), reply) = tokio::join!(app, client.send_from(Some(&firefox), &request, LIMIT));
     assert_eq!(reply.unwrap(), Reply::Accepted);
 }
 

@@ -150,7 +150,8 @@ app     {"reply":"accepted"}
   wait for what the user says.
 - Every request can have a `from`: the browser extension that sent it, with the
   browser it runs in (`chrome`, `edge`, `chromium`, `firefox` or `other`) and
-  its own version, at most 32 digits and dots. The app hears of it as
+  its own version, at most 32 digits and dots. The version can be left out, as
+  it is for Firefox; with one that is not valid nobody is heard. The app hears of it as
   `Event::Heard`, after a ping too. The listener hands it on without waiting: an app that does
   not keep up misses it, and the client gets its reply all the same. In Rust it
   goes out with `Client::send_from`.

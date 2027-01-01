@@ -1,13 +1,14 @@
 //! The browsers that the extension was heard from, for the settings to say
 //! which of them are connected (§5.13).
 //!
-//! Each has the version of the extension in it and the time it was last
-//! heard. They are kept in memory, and in a small file in the data folder that
+//! Each has the version of the extension in it, if that is known, and the time
+//! it was last heard. They are kept in memory, and in a small file in the data folder that
 //! only its user can read, so that a browser is still known after a restart.
 //! One line is one browser:
 //!
 //! ```text
 //! edge 0.1.0 1798618800
+//! firefox - 1798618800
 //! ```
 //!
 //! What can't be read of the file counts as not there: the next message of the
@@ -29,6 +30,8 @@ use tokio::sync::watch;
 use tracing::warn;
 
 const FILE: &str = "browsers";
+/// In the place of the version, where the extension does not say it.
+const NO_VERSION: &str = "-";
 /// Far more than the lines of all browsers have.
 const MAX_FILE: u64 = 4096;
 /// For how long after its last message a browser counts as connected. The
@@ -46,14 +49,18 @@ pub(crate) struct Heard {
 
 impl Heard {
     fn line(&self) -> String {
-        let (browser, version) = (self.from.browser().name(), self.from.version());
+        let browser = self.from.browser().name();
+        let version = self.from.version().unwrap_or(NO_VERSION);
         format!("{browser} {version} {}\n", seconds(self.at))
     }
 
     fn read(line: &str) -> Option<Self> {
         let mut words = line.split(' ');
         let browser = Browser::named(words.next()?)?;
-        let from = Extension::new(browser, words.next()?)?;
+        let from = match words.next()? {
+            NO_VERSION => Extension::without_version(browser),
+            version => Extension::new(browser, version)?,
+        };
         let at = after_epoch(words.next()?.parse().ok()?)?;
         words.next().is_none().then_some(Self { from, at })
     }
@@ -198,7 +205,7 @@ mod tests {
     fn versions(browsers: &Browsers) -> Vec<(Browser, String)> {
         let known = browsers.known().into_iter();
         known
-            .map(|one| (one.from.browser(), one.from.version().to_owned()))
+            .map(|one| (one.from.browser(), one.from.version().unwrap().to_owned()))
             .collect()
     }
 
@@ -222,6 +229,23 @@ mod tests {
         assert_eq!(versions(&browsers), expected);
         let later = Browsers::of(&folders.0.data);
         assert_eq!(later.known(), browsers.known());
+    }
+
+    /// As it is for Firefox.
+    #[test]
+    fn a_browser_is_known_without_a_version_too() {
+        let folders = Folders::new("browsers-no-version");
+        let browsers = Browsers::of(&folders.0.data);
+        let firefox = Extension::without_version(Browser::Firefox);
+        for from in [extension(Browser::Firefox, "0.1.0"), firefox.clone()] {
+            browsers.heard(from);
+        }
+        browsers.save();
+        let later = Browsers::of(&folders.0.data);
+        assert_eq!(later.known(), browsers.known());
+        assert_eq!(later.known()[0].from, firefox);
+        let standing = later.standing(Browser::Firefox, SystemTime::now());
+        assert_eq!(standing, Standing::Connected);
     }
 
     #[test]
@@ -276,6 +300,8 @@ mod tests {
             "edge 1.0 18446744073709551616",
             "edge 1.0 1798618800 more",
             "edge 1.0",
+            "edge -",
+            "mosaic - 1798618800",
             "",
             "\0\u{fffd}",
         ];

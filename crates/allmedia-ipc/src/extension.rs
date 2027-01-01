@@ -46,12 +46,13 @@ impl Browser {
 }
 
 /// The extension that sent a request: the browser it runs in, and its own
-/// version.
+/// version, which not every one says. That for Firefox keeps it to itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Sent")]
 pub struct Extension {
     browser: Browser,
-    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 impl Extension {
@@ -61,15 +62,22 @@ impl Extension {
         let version = version.into();
         let fits = (1..=MAX_VERSION).contains(&version.len())
             && version.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        let version = Some(version);
         fits.then_some(Self { browser, version })
+    }
+
+    /// One whose version is not known.
+    pub fn without_version(browser: Browser) -> Self {
+        let version = None;
+        Self { browser, version }
     }
 
     pub fn browser(&self) -> Browser {
         self.browser
     }
 
-    pub fn version(&self) -> &str {
-        &self.version
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 }
 
@@ -77,14 +85,17 @@ impl Extension {
 #[derive(Deserialize)]
 struct Sent {
     browser: Browser,
-    version: String,
+    version: Option<String>,
 }
 
 impl TryFrom<Sent> for Extension {
     type Error = &'static str;
 
     fn try_from(sent: Sent) -> Result<Self, Self::Error> {
-        Self::new(sent.browser, sent.version).ok_or("the version is not valid")
+        let Some(version) = sent.version else {
+            return Ok(Self::without_version(sent.browser));
+        };
+        Self::new(sent.browser, version).ok_or("the version is not valid")
     }
 }
 
@@ -166,6 +177,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_may_keep_its_version_to_itself() {
+        let firefox = Extension::without_version(Browser::Firefox);
+        assert_eq!(firefox.version(), None);
+        let request = &Request::Ping;
+        let from = Some(&firefox);
+        let signed = serde_json::to_string(&Signed { request, from }).unwrap();
+        assert_eq!(signed, r#"{"request":"ping","from":{"browser":"firefox"}}"#);
+        assert_eq!(sender(signed.as_bytes()), Some(firefox));
+    }
+
+    #[test]
     fn a_sender_that_nobody_understands_is_nobody() {
         let long = format!(r#"{{"browser":"edge","version":"{}"}}"#, "1".repeat(99));
         for from in [
@@ -174,7 +196,8 @@ mod tests {
             r#""edge""#,
             r#"["edge"]"#,
             "{}",
-            r#"{"browser":"edge"}"#,
+            r#"{"version":"1"}"#,
+            r#"{"browser":"mosaic"}"#,
             r#"{"browser":"mosaic","version":"1"}"#,
             r#"{"browser":"edge","version":1}"#,
             r#"{"browser":"edge","version":"beta"}"#,
