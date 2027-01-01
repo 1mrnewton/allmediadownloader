@@ -98,7 +98,7 @@ async fn a_linux_image_comes_by_magnet_from_other_programs() {
     let _ = core.stop_seeding(id).await;
     // Before anything can go wrong: nobody is to be connected after this.
     core.shutdown().await.unwrap();
-    seen.print(info.total_length());
+    seen.print(info.total_length(), job.downloaded);
     println!("{} bytes were sent to others", facts(&job).uploaded);
     match result {
         Ok(Ok(())) => {}
@@ -148,6 +148,30 @@ async fn watch(core: &CoreHandle, id: JobId, seen: &mut Seen) -> Result<(), Stri
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+#[test]
+fn what_nobody_was_seen_to_give_is_said() {
+    let mut seen = Seen::default();
+    assert!(
+        seen.untold(10)
+            .starts_with("10 of the 10 bytes came between")
+    );
+    let partner = |before, now| Partner {
+        client: None,
+        before,
+        now,
+    };
+    let address = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+    let by = TorrentPeerSource::Dht;
+    seen.peers.insert((address(1), by), partner(2, 3));
+    seen.peers.insert((address(2), by), partner(0, 4));
+    assert!(
+        seen.untold(10)
+            .starts_with("1 of the 10 bytes came between")
+    );
+    assert!(seen.untold(9).starts_with("all bytes"));
+    assert!(seen.untold(7).starts_with("2 bytes more than the 7"));
 }
 
 /// What was seen of the peers, five times a second.
@@ -216,7 +240,26 @@ impl Seen {
         clients
     }
 
-    fn print(&self, length: u64) {
+    /// How much of what is `there` came without anybody being seen to give it.
+    /// Peers are looked at five times a second, and the last ones are gone as
+    /// soon as the download is complete.
+    fn untold(&self, there: u64) -> String {
+        let told: u64 = self.peers.values().map(Partner::bytes).sum();
+        match there.checked_sub(told) {
+            Some(0) => "all bytes were seen to come from somebody".to_owned(),
+            Some(rest) => format!(
+                "{rest} of the {there} bytes came between two looks at the peers: \
+                 nobody knows from whom, and they are missing in the tables"
+            ),
+            None => format!(
+                "{} bytes more than the {there} that are there: they came twice, or were wrong",
+                told - there
+            ),
+        }
+    }
+
+    /// `length`: that of the image. `there`: how much of it has come.
+    fn print(&self, length: u64, there: u64) {
         let seconds = |time: Duration| time.as_secs_f32();
         if let Some(after) = self.details_after {
             println!("its details were here after {:.1} s", seconds(after));
@@ -225,6 +268,7 @@ impl Seen {
         for (name, peers) in &self.finders {
             println!("{name} has named {peers} peers");
         }
+        println!("{}", self.untold(there));
         let percent = |bytes: u64| bytes as f64 * 100.0 / length as f64;
         println!("found by, connected, gave something, bytes, share:");
         for source in [
