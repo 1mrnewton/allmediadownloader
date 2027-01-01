@@ -91,8 +91,10 @@ impl Actor {
         at_once: bool,
     ) -> Result<JobId, CoreError> {
         let req = adding.request;
+        let queue = self.queues.wanted(req.queue)?;
         if let Some(asked) = adding.torrent? {
-            let (rec, meta) = self.torrent_job(req, &asked, batch)?;
+            let (mut rec, meta) = self.torrent_job(req, &asked, batch)?;
+            rec.queue = queue;
             self.keep_torrent(rec.id, asked).await;
             return self.enlist(rec, meta, false, at_once).await;
         }
@@ -120,6 +122,7 @@ impl Actor {
             url.as_str(),
             req.dir.unwrap_or_else(|| downloads.to_owned()),
         );
+        rec.queue = queue;
         rec.headers = req.headers;
         rec.filename = req
             .filename
@@ -228,6 +231,8 @@ impl Actor {
         entry.meta.facts = FailureFacts::default();
         entry.meta.waits_for_network = false;
         entry.row.was_sent_on = false;
+        // In a stopped queue it waits like the others from now on.
+        entry.is_to_end = false;
         if failure == Some(FailureKind::NeedsFfmpeg) {
             self.look_for_ffmpeg();
         }

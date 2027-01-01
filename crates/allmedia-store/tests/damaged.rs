@@ -135,6 +135,7 @@ async fn a_database_without_our_tables_or_columns_is_damage() {
     for (name, change, why) in [
         ("settings", "DROP TABLE settings", "no such table: settings"),
         ("jobs", "DROP TABLE jobs", "no such table: jobs"),
+        ("queues", "DROP TABLE queues", "no such table: queues"),
         (
             "column",
             "ALTER TABLE jobs DROP COLUMN kind",

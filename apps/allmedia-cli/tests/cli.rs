@@ -3658,7 +3658,7 @@ mod interrupted {
         let sandbox = Sandbox::new("damaged");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        for n in 1..=6 {
+        for n in 1..=7 {
             let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
             stop_after(&sandbox, &server, &args, served + 2 * MIB)
                 .await
@@ -3671,7 +3671,7 @@ mod interrupted {
                     .unwrap(),
             );
             let mut damaged = std::fs::read(&database).unwrap();
-            assert_eq!(damaged[60..64], [0, 0, 0, 2], "the version of the core's");
+            assert_eq!(damaged[60..64], [0, 0, 0, 3], "the version of the core's");
             match n {
                 // Text in its place, or only its first page is good.
                 1 => damaged = b"no database".into(),
@@ -3682,6 +3682,7 @@ mod interrupted {
                 // can be right: `a_record_of_a_newer_version_is_named_and_stays`.
                 4 => damaged[63] = 0,
                 5 => damaged[63] = 1,
+                6 => damaged[63] = 2,
                 // A sound one of the right version, with nothing in it.
                 _ => damaged = without_tables(&damaged),
             }

@@ -1427,6 +1427,8 @@ impl Downloads {
             CoreEvent::Settings(settings) => return self.set_settings(&settings),
             // The window keeps them beside the list.
             CoreEvent::Conditions(_) => return false,
+            // Not shown yet.
+            CoreEvent::Queues(_) => return false,
             // They change nothing in the list.
             CoreEvent::Finished { .. } | CoreEvent::AllFinished(_) | CoreEvent::MoreToDo => {
                 return false;

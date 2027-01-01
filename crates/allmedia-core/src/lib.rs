@@ -139,6 +139,30 @@
 //! job's page and leads to the same file is the job's, which goes on with it.
 //! [`CoreHandle::use_link`] takes one that the user has already.
 //!
+//! ## Queues
+//!
+//! Every job is in one queue ([`JobDetails::queue`]). The main one always
+//! exists, and takes what is added without another ([`AddRequest::queue`]). The
+//! user can make more ([`CoreHandle::add_queue`]). Each fills its own number of
+//! places in the order of the list, whatever runs in the others. The speed
+//! limit and the schedule count for all of them together.
+//!
+//! - **The number of the main queue** is a setting
+//!   ([`settings::Values::downloads_at_once`]). It can be stopped, but has no
+//!   name and can't be deleted.
+//! - **A stopped queue** ([`CoreHandle::stop_queue`]) starts nothing. What runs
+//!   in it is not paused: it goes on to its end. The others stay
+//!   [`JobState::Queued`], and don't keep [`CoreEvent::AllFinished`] from being
+//!   sent. [`CoreHandle::pause_all`] and [`CoreHandle::resume_all`] are about
+//!   the jobs of every queue and neither stop nor start one.
+//! - **Moving a job** ([`CoreHandle::move_to_queue`]) interrupts nothing.
+//!   Deleting a queue moves its jobs to the main one.
+//! - **The jobs for the items of a list** are in the queue of the list's job. In
+//!   a stopped one they wait.
+//!
+//! [`CoreEvent::Queues`] tells of the queues, [`CoreEvent::Changed`] of the jobs
+//! that are in another or have another place.
+//!
 //! ## Settings
 //!
 //! The core holds the user's [`Settings`] and keeps them in the database.
@@ -148,8 +172,8 @@
 //! what the core acts on takes effect at once:
 //!
 //! - the speed limit, for what is running too;
-//! - how many downloads run at once: more start right away, and none that
-//!   runs is stopped when there are to be fewer;
+//! - how many downloads of the main queue run at once: more start right away,
+//!   and none that runs is stopped when there are to be fewer;
 //! - the folder and the connections, for downloads that are added from then
 //!   on;
 //! - the default quality, for downloads whose format isn't picked yet;
@@ -221,6 +245,7 @@ mod meta;
 mod naming;
 mod pick;
 mod preferences;
+mod queues;
 mod ranges;
 mod row_facts;
 mod saved;
@@ -253,7 +278,7 @@ use allmedia_net::NetConfig;
 /// too.
 pub use allmedia_settings as settings;
 pub use allmedia_settings::{AskQuality, Change, Invalid, Limit, Quality, Settings};
-pub use allmedia_store::{JobId, JobState, local_offset};
+pub use allmedia_store::{JobId, JobState, QueueId, local_offset};
 pub use allmedia_thumbs::{Format as PictureFormat, Thumb as Picture};
 pub use allmedia_torrent::session::PeerSource as TorrentPeerSource;
 pub use caught::CaughtPage;
@@ -272,6 +297,8 @@ pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
 pub use media::{ExpectedSize, FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
+use queues::QueueCommand;
+pub use queues::{MAX_QUEUE_NAME, MAX_QUEUES, Queue, QueueChange, QueueProblem};
 pub use ranges::JobRange;
 pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, TakenPort, Watch};
 use source::raised;
@@ -503,6 +530,9 @@ pub struct AddRequest {
     pub replace: bool,
     /// Add it paused instead of queued.
     pub paused: bool,
+    /// The [queue](crate#queues) it goes to. `None` is the main one. One that
+    /// isn't there is refused ([`CoreError::NoSuchQueue`]).
+    pub queue: Option<QueueId>,
     /// Which format to download when the link is a page with media, in the
     /// selector language of [`allmedia_extract::Selector`]. `None` uses the
     /// default quality ([`settings::Values::default_quality`]). The format
@@ -548,6 +578,7 @@ impl Default for AddRequest {
             filename: None,
             replace: false,
             paused: false,
+            queue: None,
             format: None,
             ask: Ask::Never,
             expand: true,
@@ -806,7 +837,11 @@ pub struct JobDetails {
     /// is what is missing of them and all that is made of them, for they stay
     /// until the end. `None`: not known, or nothing.
     pub to_write: Option<u64>,
-    /// The job's place among the queued jobs, 1 for the next to start.
+    /// The [queue](crate#queues) it is in. One of [`CoreHandle::queues`], which
+    /// says too whether it is stopped.
+    pub queue: QueueId,
+    /// The job's place among the queued jobs of its queue, 1 for the next to
+    /// start there.
     /// `None` for a job that is not waiting in the queue.
     pub queue_position: Option<usize>,
     /// The job's page has been read and the job, which is
@@ -904,6 +939,10 @@ pub enum CoreEvent {
     /// The settings have changed, whoever changed them. All of them as they
     /// are now.
     Settings(Arc<Settings>),
+    /// A queue was added, changed, deleted, stopped or started. All of them as
+    /// they are now, as [`CoreHandle::queues`] tells them. That a download is
+    /// in another one is a [`CoreEvent::Changed`].
+    Queues(Arc<[Queue]>),
     /// Something has changed that is not about one download, such as the
     /// room on a disk. All of it as it is now.
     Conditions(Arc<Conditions>),
@@ -921,8 +960,9 @@ pub enum CoreEvent {
     /// A download has completed or failed, and now there is nothing left to
     /// do: none runs, waits in the queue or for its time, for the network
     /// ([`JobDetails::waits_for_network`]), or for a choice. Those that the
-    /// user paused don't count, but pausing or removing the last one is no
-    /// such moment.
+    /// user paused don't count, nor those that wait in a stopped queue. But
+    /// pausing or removing the last one, or stopping its queue, is no such
+    /// moment.
     ///
     /// Sent once, with what the user wants done then
     /// ([`settings::Values::when_all_done`]), which is for the app to do. It
@@ -977,6 +1017,7 @@ pub(crate) enum Command {
     SetSpeedLimit(u64, oneshot::Sender<Result<(), CoreError>>),
     PauseAll(oneshot::Sender<Result<(), CoreError>>),
     ResumeAll(oneshot::Sender<Result<(), CoreError>>),
+    Queue(QueueCommand),
     Torrent(TorrentCommand),
     Shutdown(oneshot::Sender<Result<(), CoreError>>),
 }
@@ -1220,14 +1261,15 @@ impl CoreHandle {
     }
 
     /// Starts a job right away: outside of the times for downloads
-    /// ([`JobDetails::scheduled`]), and also when as many run already as are
-    /// to run at once. It goes on to its end, whatever time it is by then,
-    /// after a failure and a restart too, unless it is paused. After that it
-    /// goes by the times like the others.
+    /// ([`JobDetails::scheduled`]), when its queue is stopped, and also when as
+    /// many run there already as are to run at once. It goes on to its end,
+    /// whatever time it is by then, after a failure and a restart too, unless it
+    /// is paused. After that it goes by the times and by its queue like the
+    /// others.
     ///
     /// The items of a list that is started like this don't go by the times
     /// either. But each waits for its turn, for a list can be long: no more
-    /// of them start than are to run at once.
+    /// of them start than are to run at once, and none in a stopped queue.
     ///
     /// A job that is paused or has failed is resumed with this. One that runs
     /// is not stopped any more when the time is over.
@@ -1638,15 +1680,15 @@ impl CoreHandle {
             .await?
     }
 
-    /// Sets how many downloads run at the same time. This is a
+    /// Sets how many downloads of the main queue run at the same time. This is a
     /// [`Change::DownloadsAtOnce`]; a number out of its range
     /// ([`settings::DOWNLOADS_AT_ONCE`]) becomes the nearest within.
     pub async fn set_max_active(&self, n: usize) -> Result<(), CoreError> {
         self.change_setting(preferences::at_once(n)).await
     }
 
-    /// Pauses every download that is waiting or under way, and every torrent
-    /// that sends.
+    /// Pauses every download that is waiting or under way, whatever queue it is
+    /// in, and every torrent that sends.
     ///
     /// If some of them refuse, the others are paused all the same and the
     /// call fails with [`CoreError::SomeRefused`], which says how many.
@@ -1654,10 +1696,10 @@ impl CoreHandle {
         self.ask(Command::PauseAll).await?
     }
 
-    /// Puts every paused download back in the queue, but for those that wait
-    /// for a choice ([`JobDetails::awaiting_choice`]). Like
-    /// [`CoreHandle::pause_all`], it fails with [`CoreError::SomeRefused`]
-    /// when some of them could not be resumed.
+    /// Puts every paused download back in its queue, but for those that wait
+    /// for a choice ([`JobDetails::awaiting_choice`]). A stopped queue stays
+    /// stopped, and they wait there. Like [`CoreHandle::pause_all`], it fails
+    /// with [`CoreError::SomeRefused`] when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
         self.ask(Command::ResumeAll).await?
     }

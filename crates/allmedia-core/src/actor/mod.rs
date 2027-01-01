@@ -6,7 +6,9 @@
 //!
 //! - `jobs`: what the user does to one job (add, pause, resume, remove)
 //! - `expand`: a link to several items becomes several jobs
-//! - `schedule`: the queue, and a run from its start to its result
+//! - `schedule`: what starts next, and a run from its start to its result
+//! - `queues`: the queues, and which job is in which. It is with their rules,
+//!   in `src/queues`
 //! - `progress`: progress events and the periodic save
 //! - `row_facts`: what the rows show beside the jobs, such as their pictures
 //! - `save`: writing jobs to the database, and what did not get there
@@ -27,9 +29,10 @@
 //!    tells the UIs. What is written about a job after it was added goes
 //!    through `save`, which remembers what failed. Only `save` knows when
 //!    the database can be written to: see there.
-//! 4. A job holds a queue slot exactly while `entry.run` is set. Whatever
-//!    clears `run` is followed by `schedule()` (by the command dispatcher,
-//!    for commands) and, during shutdown, by `check_shutdown()`.
+//! 4. A job holds a slot of its queue (`rec.queue`, which always is one that
+//!    exists) exactly while `entry.run` is set. Whatever clears `run` is
+//!    followed by `schedule()` (by the command dispatcher, for commands) and,
+//!    during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
 //!    control. That of a removed job is stopped with `cancel`, which waits
@@ -63,8 +66,8 @@
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
 //!    changes it calls `save_meta`. Views are sent with `announce`, which
-//!    remembers the queue position it told. `schedule()` notes that places
-//!    may have moved, and `announce_queue` tells the UIs which, a few on
+//!    remembers the queue and the position it told. `schedule()` notes that
+//!    places may have moved, and `announce_queue` tells the UIs which, a few on
 //!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait, or
@@ -82,6 +85,8 @@ mod fresh;
 mod goes_to;
 mod jobs;
 mod progress;
+#[path = "../queues/actor.rs"]
+mod queues;
 mod row_facts;
 mod save;
 mod schedule;
@@ -105,7 +110,7 @@ use allmedia_extract::ExtractCx;
 use allmedia_media_ffmpeg::Discovery;
 use allmedia_net::{Net, Url};
 use allmedia_settings::{AskQuality, Change, Field, Quality};
-use allmedia_store::{JobId, JobRecord, JobState, Store};
+use allmedia_store::{JobId, JobRecord, JobState, QueueId, Store};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
     task::AbortHandle,
@@ -115,6 +120,7 @@ use tracing::{debug, error, info, warn};
 
 use expand::News;
 use jobs::REMOVAL;
+use queues::Places;
 pub(crate) use save::FIRST_PAUSE;
 use save::{Part, Unsaved};
 use shutdown::Closing;
@@ -135,6 +141,7 @@ use crate::{
     meta::JobMeta,
     naming::{is_empty_file, name_from_url, part_path},
     preferences::{Preferences, selector_for},
+    queues::Queues,
     ranges::{held, share},
     row_facts::{OfJob, RowFacts},
     saved::{Home, HomeId, Kept, Look, OnDisk, Saved, is_other_part, is_own_part},
@@ -182,8 +189,14 @@ struct Entry {
     /// once its files are dealt with. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
+    /// It ran when its queue was stopped, or when it was moved to a stopped
+    /// one, and goes on to its end there. When that is over is said in
+    /// [`crate::queues`].
+    is_to_end: bool,
     /// The queue position in the last view of this job the UIs were given.
     told_position: Option<usize>,
+    /// The queue in that view.
+    told_queue: QueueId,
     /// What that view said it waits for.
     told_scheduled: Option<Scheduled>,
     /// The question that its last run was to put to the user, if its page
@@ -203,6 +216,7 @@ struct Entry {
 impl Entry {
     fn new(rec: JobRecord, meta: JobMeta) -> Self {
         let mut entry = Self {
+            told_queue: rec.queue,
             rec,
             meta,
             ranges: None,
@@ -217,6 +231,7 @@ impl Entry {
             replace: false,
             to_release: None,
             removing: None,
+            is_to_end: false,
             told_position: None,
             told_scheduled: None,
             asked: AskQuality::Never,
@@ -248,7 +263,7 @@ impl Entry {
         (is_all && !is_complete).then(|| ranges.clone())
     }
 
-    /// Waiting in the queue for a free slot.
+    /// Waiting in its queue for a free slot.
     fn is_waiting(&self) -> bool {
         self.removing.is_none() && self.rec.state == JobState::Queued
     }
@@ -467,8 +482,10 @@ pub(crate) struct Actor {
     preferences: Preferences,
     /// What the user has set to happen by itself.
     timetable: Timetable,
-    /// [`Preferences::max_active`], where tests can set it.
+    /// [`Preferences::max_active`], where tests can set it. It is the number
+    /// of the main queue.
     max_active: usize,
+    queues: Queues,
     /// Some jobs' place in the queue may not be the one the UIs were told.
     queue_moved: bool,
     /// What the UIs are still to be told about jobs that took another's
@@ -541,12 +558,14 @@ impl Actor {
             Media::new(sites, preferences.selector()?, tools).with_waits(config.waits.looks);
         let cookies = Cookies::load(&config);
         let max_active = preferences.max_active();
+        let queues = Queues::load(&store, max_active).await?;
 
         let mut order = Vec::new();
         let mut jobs = HashMap::new();
         let rows = store.list_jobs().await?.into_iter();
         let mut rows: Vec<(JobRecord, JobMeta)> = rows
-            .map(|rec| {
+            .map(|mut rec| {
+                queues.adopt(&mut rec);
                 let mut meta = JobMeta::read(rec.id, rec.meta.as_deref());
                 if let (JobState::Failed { reason }, Some(kind)) = (&rec.state, meta.failure)
                     && meta.facts == FailureFacts::default()
@@ -604,6 +623,7 @@ impl Actor {
             preferences,
             timetable,
             max_active,
+            queues,
             queue_moved: false,
             news: VecDeque::new(),
             next_generation: 0,
@@ -639,13 +659,10 @@ impl Actor {
         }
         actor.timetable.ends().forget();
         // The first `list` tells these places; only later moves are news.
-        let mut place = 0;
+        let mut places = Places::default();
         for id in &actor.order {
             if let Some(entry) = actor.jobs.get_mut(id) {
-                entry.told_position = entry.is_waiting().then(|| {
-                    place += 1;
-                    place
-                });
+                entry.told_position = places.next(entry);
                 sort_at_start(&actor.timetable, entry);
                 entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
@@ -843,6 +860,7 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(all_or_some("resumed", refused, ids.len()));
             }
+            Command::Queue(command) => self.queue_command(command).await,
             Command::Torrent(command) => self.torrent_command(command).await,
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
@@ -860,6 +878,7 @@ impl Actor {
         match field {
             Field::DownloadsAtOnce => {
                 self.max_active = self.preferences.max_active();
+                self.tell_queues();
                 self.schedule().await;
             }
             Field::Connections => {
@@ -1053,31 +1072,25 @@ impl Actor {
     }
 
     fn views(&self) -> Vec<JobView> {
-        let mut place = 0;
+        let mut places = Places::default();
         self.order
             .iter()
             .filter_map(|id| self.jobs.get(id))
             .filter(|e| e.removing.is_none())
-            .map(|e| {
-                let position = e.is_waiting().then(|| {
-                    place += 1;
-                    place
-                });
-                view(e, position, &self.timetable)
-            })
+            .map(|e| view(e, places.next(e), &self.timetable))
             .collect()
     }
 
-    /// The job's place among the waiting jobs, 1 for the next to start.
+    /// The job's place among the waiting jobs of its queue, 1 for the next to
+    /// start.
     fn queue_position(&self, id: JobId) -> Option<usize> {
-        if !self.jobs.get(&id)?.is_waiting() {
-            return None;
-        }
+        let entry = self.jobs.get(&id).filter(|e| e.is_waiting())?;
+        let is_ahead = |e: &Entry| e.is_waiting() && e.rec.queue == entry.rec.queue;
         let ahead = self
             .order
             .iter()
             .take_while(|j| **j != id)
-            .filter(|j| self.jobs.get(j).is_some_and(Entry::is_waiting))
+            .filter(|j| self.jobs.get(j).is_some_and(is_ahead))
             .count();
         Some(ahead + 1)
     }
@@ -1088,6 +1101,7 @@ impl Actor {
         let position = self.queue_position(id);
         let entry = self.jobs.get_mut(&id).filter(|e| e.removing.is_none())?;
         entry.told_position = position;
+        entry.told_queue = entry.rec.queue;
         entry.told_scheduled = entry.scheduled(&self.timetable);
         Some(view(entry, position, &self.timetable))
     }
@@ -1103,36 +1117,36 @@ impl Actor {
         }
     }
 
-    /// Tells the UIs about the jobs whose place in the queue is no longer
+    /// Tells the UIs about the jobs whose queue, or place in it, is no longer
     /// the one they were told. A job that starts, pauses or goes away moves
     /// all the jobs behind it, and none of those changed state.
     ///
     /// Runs on the progress tick and tells at most [`EVENTS_PER_TICK`] jobs,
-    /// from the front of the queue: thousands at once would push other
+    /// from the front of the list: thousands at once would push other
     /// events out of the channel before a UI has read them. The rest follow
     /// on the next ticks.
     fn announce_queue(&mut self) {
         if !std::mem::take(&mut self.queue_moved) {
             return;
         }
-        let mut place = 0;
+        let mut places = Places::default();
         let mut moved = Vec::new();
         for id in &self.order {
             let Some(entry) = self.jobs.get_mut(id).filter(|e| e.removing.is_none()) else {
                 continue;
             };
-            let position = entry.is_waiting().then(|| {
-                place += 1;
-                place
-            });
+            let position = places.next(entry);
             let scheduled = entry.scheduled(&self.timetable);
-            let is_as_told = entry.told_position == position && entry.told_scheduled == scheduled;
+            let is_as_told = entry.told_position == position
+                && entry.told_queue == entry.rec.queue
+                && entry.told_scheduled == scheduled;
             if entry.is_told && !is_as_told {
                 if moved.len() == EVENTS_PER_TICK {
                     self.queue_moved = true;
                     break;
                 }
                 entry.told_position = position;
+                entry.told_queue = entry.rec.queue;
                 entry.told_scheduled = scheduled;
                 moved.push(view(entry, position, &self.timetable));
             }
@@ -1215,6 +1229,8 @@ impl Actor {
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
+        // It is at its end, or asks its user something and has lost its place.
+        entry.is_to_end &= !completed && state != JobState::Paused;
         entry.fresh.state_is(&state, &entry.meta);
         entry.rec.state = state;
         self.save(id, Part::State).await;
@@ -1277,6 +1293,7 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             total_is_estimate: entry.is_estimated,
             expected_size: entry.expected_size,
             to_write: entry.to_write.filter(|_| rec.state != JobState::Completed),
+            queue: rec.queue,
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             folder: Some(entry.folder().to_owned()),

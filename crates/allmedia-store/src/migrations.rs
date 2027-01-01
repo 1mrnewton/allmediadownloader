@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::{COLUMNS, StoreError};
+use crate::{COLUMNS, StoreError, queues};
 
 const MIGRATIONS: &[&str] = &[
     // 1: jobs and settings
@@ -38,6 +38,17 @@ const MIGRATIONS: &[&str] = &[
     // 2: what the core keeps about a job, opaque to the store
     "
     ALTER TABLE jobs ADD COLUMN meta TEXT;           -- JSON, opaque to the store
+    ",
+    // 3: the queues of the user, and the queue of each job
+    "
+    CREATE TABLE queues (
+        id          TEXT PRIMARY KEY,
+        name        TEXT NOT NULL,
+        at_once     INTEGER NOT NULL,
+        is_stopped  INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL                 -- unix ms
+    );
+    ALTER TABLE jobs ADD COLUMN queue TEXT;          -- NULL is the main queue
     ",
 ];
 
@@ -71,6 +82,8 @@ fn look(conn: &Connection) -> rusqlite::Result<()> {
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
     )?;
+    conn.prepare(queues::ALL)?;
+    conn.prepare(queues::SAVE)?;
     Ok(())
 }
 

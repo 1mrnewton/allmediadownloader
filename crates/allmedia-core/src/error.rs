@@ -1,9 +1,9 @@
 use std::{error::Error, fmt, path::PathBuf};
 
 use allmedia_settings::Invalid;
-use allmedia_store::{JobId, StoreError};
+use allmedia_store::{JobId, QueueId, StoreError};
 
-use crate::{CookiesError, Failure, failure::size};
+use crate::{CookiesError, Failure, QueueProblem, failure::size};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -48,6 +48,11 @@ pub enum CoreError {
         wanted: Option<u64>,
     },
     NoSuchJob(JobId),
+    /// There is no such queue, or not any more.
+    NoSuchQueue(QueueId),
+    /// A queue can't have this name or this number, or there are too many
+    /// ([`crate::CoreHandle::add_queue`]).
+    InvalidQueue(QueueProblem),
     /// The list has this torrent already, as this job.
     SameTorrent(JobId),
     /// The action doesn't apply in the job's current state (e.g. resuming a
@@ -111,6 +116,8 @@ impl fmt::Display for CoreError {
             }
             Self::AnotherFile { .. } => f.write_str("this link leads to another file"),
             Self::NoSuchJob(id) => write!(f, "no download with id {id}"),
+            Self::NoSuchQueue(_) => f.write_str("there is no such queue any more"),
+            Self::InvalidQueue(problem) => problem.fmt(f),
             Self::SameTorrent(_) => f.write_str("this torrent is in the list already"),
             Self::NotAllowed(why) => f.write_str(why),
             Self::SomeRefused {
@@ -164,6 +171,12 @@ impl From<StoreError> for CoreError {
 impl From<Invalid> for CoreError {
     fn from(e: Invalid) -> Self {
         Self::InvalidSetting(e)
+    }
+}
+
+impl From<QueueProblem> for CoreError {
+    fn from(e: QueueProblem) -> Self {
+        Self::InvalidQueue(e)
     }
 }
 

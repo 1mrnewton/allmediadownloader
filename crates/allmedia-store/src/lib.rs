@@ -13,6 +13,7 @@ mod local_time;
 mod lock;
 mod migrations;
 pub mod private;
+mod queues;
 
 use std::{
     path::{Path, PathBuf},
@@ -22,9 +23,10 @@ use std::{
 use rusqlite::{OptionalExtension, Row, params, types::ValueRef};
 
 pub use error::StoreError;
-pub use ids::JobId;
+pub use ids::{JobId, QueueId};
 pub use job::{JobKind, JobState};
 pub use local_time::local_offset;
+pub use queues::QueueRecord;
 
 /// One download as stored on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,9 @@ pub struct JobRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    /// The queue it is in. The one named here need not exist any more, and
+    /// then the job is in the main one.
+    pub queue: QueueId,
 }
 
 impl JobRecord {
@@ -75,6 +80,7 @@ impl JobRecord {
             created_at: now,
             updated_at: now,
             completed_at: None,
+            queue: QueueId::MAIN,
         }
     }
 }
@@ -158,9 +164,9 @@ impl Store {
                 c.execute(
                     "INSERT INTO jobs (id, kind, url, headers, dir, filename, dest, state, total,
                         downloaded, resume, connections, created_at, updated_at, completed_at,
-                        meta)
+                        meta, queue)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                        ?16)",
+                        ?16, ?17)",
                     params![
                         job.id.to_string(),
                         to_json(&job.kind)?,
@@ -178,6 +184,7 @@ impl Store {
                         job.updated_at,
                         job.completed_at,
                         job.meta,
+                        queues::to_column(job.queue),
                     ],
                 )?;
                 Ok(())
@@ -416,7 +423,8 @@ impl Store {
 }
 
 const COLUMNS: &str = "id, kind, url, headers, dir, filename, dest, state, total, downloaded, \
-                       resume, connections, created_at, updated_at, completed_at, meta";
+                       resume, connections, created_at, updated_at, completed_at, meta, \
+                       queue";
 
 /// Maps one row. The outer `Result` is SQLite's, the inner one ours (bad JSON
 /// or ids), so a single corrupt row surfaces as an error instead of a panic.
@@ -429,6 +437,7 @@ fn read_job(r: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
     let state: String = r.get(7)?;
     let total: Option<i64> = r.get(8)?;
     let downloaded: i64 = r.get(9)?;
+    let queue = queues::from_column(r.get_ref(16)?);
     let raw = (
         r.get::<_, String>(2)?,
         r.get::<_, Option<String>>(5)?,
@@ -460,6 +469,7 @@ fn read_job(r: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
             created_at,
             updated_at,
             completed_at,
+            queue,
         })
     })())
 }
