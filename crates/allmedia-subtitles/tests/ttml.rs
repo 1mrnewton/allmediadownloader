@@ -714,6 +714,11 @@ fn metadata_without_its_end() {
         // The first is the damaged one.
         assert_eq!(read, all, "{cue}");
     }
+    // Another language in it has no say about names with TTML's own prefix.
+    let cue = "<tt:div begin='{b}s' end='{e}s'><tt:metadata xmlns='x'>x</tt:metadata>\
+               <tt:p>line {b}</tt:p></tt:div>";
+    let (read, _) = hundred(cue, prefixed, "x</tt:metadata><tt:p", "x<tt:p");
+    assert_eq!(read, all);
 }
 
 /// What a whole element of metadata says is not for the screen, also when it
@@ -721,16 +726,21 @@ fn metadata_without_its_end() {
 #[test]
 fn metadata_with_its_end() {
     const HTML: &str = "xmlns='http://www.w3.org/1999/xhtml'";
-    for inside in [
-        format!("<p {HTML}>x</p>"),
-        format!("<div {HTML}><p>x <span>x</span></p></div>"),
-        "<h:div><h:p>x</h:p></h:div>".to_owned(),
-        "<ttm:desc>x<br/>x</ttm:desc>".to_owned(),
+    for metadata in [
+        format!("<metadata><p {HTML}>x</p></metadata>"),
+        format!("<metadata><div {HTML}><p>x <span>x</span></p></div></metadata>"),
+        "<metadata><h:div><h:p>x</h:p></h:div></metadata>".to_owned(),
+        "<metadata><ttm:desc>x<br/>x</ttm:desc></metadata>".to_owned(),
+        // The language is named further out.
+        format!("<metadata {HTML}><p>x</p></metadata>"),
+        format!("<metadata {HTML}><div><p>x <span>x</span></p></div></metadata>"),
+        format!("<metadata><ttm:desc {HTML}><p>x</p></ttm:desc></metadata>"),
+        format!("<ttm:desc {HTML}><p>x</p></ttm:desc>"),
     ] {
         let text = body(&format!(
-            "<div begin='1s' end='9s'><metadata>{inside}</metadata><p>a</p></div>"
+            "<div begin='1s' end='9s'>{metadata}<p>a</p></div>"
         ));
-        check(&[(&inside, &text, &["1000-9000 a"], 0)], read_ttml);
+        check(&[(&metadata, &text, &["1000-9000 a"], 0)], read_ttml);
     }
 }
 

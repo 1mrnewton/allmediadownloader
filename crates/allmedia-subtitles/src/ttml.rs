@@ -150,8 +150,7 @@ struct Open<'a> {
     /// With `in_sequence`, when the last child ended.
     reached: Micros,
     keeps_space: bool,
-    /// Whether it is in metadata, and names without a prefix are not TTML's
-    /// in it.
+    /// Whether it is metadata, and names without a prefix are not TTML's in it.
     is_renamed: bool,
     look: Look,
     /// Whether it has a cue of its own.
@@ -304,7 +303,8 @@ impl<'a> Reader<'a, '_> {
         let parent = self.open.last()?;
         let name = local(tag.name);
         let is_own = prefix_of(tag.name) == self.prefix;
-        let is_renamed = parent.is_renamed || wanted.is_renamed;
+        // Names with the prefix of the document's own stay TTML's.
+        let is_renamed = self.prefix.is_empty() && (parent.is_renamed || wanted.is_renamed);
         match parent.kind {
             // Metadata and animation have none of these in them. Only the head
             // is left alone, because there are no cues in it.
@@ -542,9 +542,8 @@ impl<'a> Reader<'a, '_> {
                 Some("default") => false,
                 _ => parent.is_some_and(|parent| parent.keeps_space),
             },
-            is_renamed: parent.is_some_and(|parent| {
-                parent.is_renamed || (parent.kind == Kind::Aside && wanted.is_renamed)
-            }),
+            is_renamed: parent.is_some_and(|parent| parent.is_renamed)
+                || (kind == Kind::Aside && wanted.is_renamed),
             look: Look {
                 style: wanted.style.apply(look.style),
                 ..look
