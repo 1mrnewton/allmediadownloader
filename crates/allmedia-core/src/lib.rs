@@ -46,7 +46,8 @@
 //! the list, and in a stopped queue too. The job is [`JobState::Probing`]
 //! meanwhile. Then it waits for its user's choice if there is one to make, or
 //! in its queue, with the title, the picture and the size. For ten minutes the
-//! download can begin with what was found. After that the page is read again.
+//! download can begin with what was found. After that, and after a change of the
+//! cookies, the page is read again.
 //!
 //! A magnet link is not looked at before it is the torrent's turn.
 //!
@@ -1281,9 +1282,9 @@ impl CoreHandle {
     /// is paused. After that it goes by the times and by its queue like the
     /// others.
     ///
-    /// Only for the look at its link, if nobody has looked yet, it may have to
-    /// wait: that is the next one, but three are looked at already. The job is
-    /// [`JobState::Queued`] until one of those is over.
+    /// A link that nobody has looked at yet is the next to be looked at. While
+    /// three others are, the job is still [`JobState::Queued`]: it starts once
+    /// one of those looks is over and its own is done.
     ///
     /// The items of a list that is started like this don't go by the times
     /// either. But each waits for its turn, for a list can be long: no more
