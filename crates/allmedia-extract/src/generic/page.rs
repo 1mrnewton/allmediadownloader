@@ -30,6 +30,9 @@ const MAX_JSON_DEPTH: usize = 8;
 const MAX_VIDEOS: usize = 500;
 /// The most links looked at on one page.
 const MAX_LINKS: usize = 2000;
+/// The most characters of the page's title that are used for its videos: each
+/// without a name of its own has a copy of it.
+const MAX_TITLE: usize = 1000;
 /// Where Open Graph links to sound.
 const SOUNDS: [&str; 3] = ["og:audio:secure_url", "og:audio:url", "og:audio"];
 
@@ -467,9 +470,14 @@ impl Page {
 
     /// The title of the page itself.
     fn title(&self) -> String {
-        self.og_title()
+        let mut title = self
+            .og_title()
             .or_else(|| self.title.clone())
-            .unwrap_or_else(|| name_from_url(&self.address.url))
+            .unwrap_or_else(|| name_from_url(&self.address.url));
+        if let Some((end, _)) = title.char_indices().nth(MAX_TITLE) {
+            title.truncate(end);
+        }
+        title
     }
 
     /// A title for each video. The page's is that of its only video. Of
@@ -488,7 +496,7 @@ impl Page {
             .map(|Video { about, .. }| {
                 text(&about.objects, "name")
                     .or_else(|| about.label.clone())
-                    .or_else(|| self.og_title().filter(|_| about.is_main))
+                    .or_else(|| about.is_main.then(|| self.og_title())?)
             })
             .collect();
         let mut uses: HashMap<&str, usize> = HashMap::new();
@@ -2038,6 +2046,46 @@ mod tests {
             let took = started.elapsed();
             assert!(took < Duration::from_secs(20), "{what}: {took:?}");
         }
+    }
+
+    /// A megabyte of `&` wherever a page has text or links. Reading on from
+    /// each of them would take minutes.
+    #[test]
+    fn a_page_full_of_ampersands() {
+        for part in ["&", "&notx", "&#", "&a="] {
+            let many = part.repeat(1024 * 1024 / part.len());
+            let title = html::unescape_text(&many);
+            let m = media_of(&format!("<title>{many}</title><video src=/a.mp4></video>"));
+            assert_eq!(m.title.chars().count(), MAX_TITLE, "{part}");
+            assert!(title.starts_with(&m.title), "{part}");
+            for page in [
+                format!(r#"<meta property="og:title" content="{many}"><video src=/a.mp4></video>"#),
+                format!(r#"<video src="/a.mp4?{many}" title="{many}"></video>"#),
+                format!("<video src=/a.mp4?{many}></video>"),
+                json_ld(&format!(
+                    r#"{{"@type":"VideoObject","name":"{many}","contentUrl":"/a.mp4?{many}"}}"#
+                )),
+                format!(r#"<script>x = "https://a.test/v.m3u8?{many}"</script>"#),
+            ] {
+                assert_eq!(media_of(&page).formats.len(), 1, "{part}");
+            }
+        }
+    }
+
+    /// The title stands in front of the number of every video without a name.
+    #[test]
+    fn a_long_title_is_not_repeated_whole() {
+        let players: String = (0..MAX_VIDEOS)
+            .map(|n| format!(r#"<video src="/{n}.mp4"></video>"#))
+            .collect();
+        let title = "é".repeat(1024 * 1024);
+        let all = entries_of(&format!("<title>{title}</title>{players}"));
+        assert_eq!(all.len(), MAX_VIDEOS);
+        let want = format!("{} (500)", "é".repeat(MAX_TITLE));
+        let Some(PlaylistEntry::Media(last)) = all.last() else {
+            panic!("expected media");
+        };
+        assert!(last.title == want, "{} bytes", last.title.len());
     }
 
     #[test]
