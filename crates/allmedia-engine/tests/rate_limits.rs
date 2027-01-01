@@ -180,6 +180,26 @@ async fn a_probe_that_is_turned_away_for_an_hour_is_not_repeated() {
     assert_eq!(requests(&server), 2);
 }
 
+/// Whoever adds the wait to the time of day gets a time.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_no_clock_can_hold_is_a_year() {
+    let year = Duration::from_secs(365 * 24 * 60 * 60);
+    let server = server(429, "99999999999999999999999").await;
+    server.answer_only(0);
+    let source = UrlSource::new(server.url());
+    let refused = soon("the answer", engine().probe(&source)).await;
+    let refused = refused.map(|_| Outcome::Paused(None));
+    assert_eq!(limited(refused, 429), Some(year));
+
+    // Without ranges there is one connection, which ends by itself.
+    server.state.ranges.store(false, Ordering::SeqCst);
+    server.answer_only(1);
+    let dir = TempDir::new("year");
+    let handle = start(&server, &dir, None);
+    let wait = limited(soon("the end", handle.wait()).await, 429);
+    assert_eq!(wait, Some(year));
+}
+
 /// Three connections get something. When the server turns them away as well,
 /// what they have got is kept, and the next run goes on from there.
 #[tokio::test(start_paused = true)]

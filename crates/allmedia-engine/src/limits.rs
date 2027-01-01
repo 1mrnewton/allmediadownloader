@@ -89,12 +89,12 @@ impl Limits {
     }
 
     /// The server of `asked` wants to be left alone for `wait`, which was its
-    /// `answer`.
+    /// `answer`. It is from [`long_wait`].
     pub(crate) fn close(&self, asked: &Url, answer: NetError, wait: Duration) {
         let Some(server) = Server::of(asked) else {
             return;
         };
-        let until = Instant::now() + wait.min(YEAR);
+        let until = Instant::now() + wait;
         self.state.send_modify(|state| {
             let known = state.closed.iter().find(|closed| closed.server == server);
             // Several connections are told the same. The longest counts.
@@ -163,11 +163,12 @@ impl Limits {
 }
 
 /// How long the server behind this failure wants to be left alone, if that is
-/// too long to sit it out.
+/// too long to sit it out. A year at the most, so that every clock can hold it.
 pub(crate) fn long_wait(net: &Net, e: &NetError) -> Option<Duration> {
     let is_for_now = allmedia_net::RetryPolicy::is_retryable_status(e.status()?);
     e.retry_after()
         .filter(|wait| is_for_now && !net.sits_out(*wait))
+        .map(|wait| wait.min(YEAR))
 }
 
 #[cfg(test)]
@@ -217,7 +218,7 @@ mod tests {
         limits.ask(&here);
         for (asked, left) in [
             (Duration::from_secs(3600), Duration::from_secs(3500)),
-            (Duration::MAX, YEAR - Duration::from_secs(100)),
+            (YEAR, YEAR - Duration::from_secs(100)),
         ] {
             limits.close(&here, answer(&here), asked);
             tokio::time::advance(Duration::from_secs(100)).await;
