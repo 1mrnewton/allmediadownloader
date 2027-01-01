@@ -9,7 +9,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -69,13 +69,17 @@ const MP4: Kind = (
 const WEBM: Kind = ("a WebM file", &["webm", "weba", "mkv", "mka"]);
 const MATROSKA: Kind = ("a Matroska (MKV) file", &["mkv", "mka", "mk3d", "mks"]);
 const OGG: Kind = ("an Ogg file", &["ogg", "oga", "ogv", "opus", "ogx"]);
+/// The three layers of MPEG audio are told apart by few.
+const MP3: Kind = ("an MP3 file", &["mp3", "mp2", "mpga"]);
+const AAC: Kind = ("an AAC file", &["aac", "adts"]);
+const FLAC: Kind = ("a FLAC file", &["flac"]);
+const WAV: Kind = ("a WAV file", &["wav", "wave"]);
 
 type Kind = (&'static str, &'static [&'static str]);
 
 /// The other common extensions of video and sound.
-const OTHER_MEDIA: [&str; 17] = [
-    "mp3", "mp2", "aac", "ac3", "flac", "wav", "aif", "aiff", "wma", "wmv", "avi", "flv", "mpg",
-    "mpeg", "vob", "ts", "m2ts",
+const OTHER_MEDIA: [&str; 12] = [
+    "ac3", "aif", "aiff", "wma", "wmv", "avi", "flv", "mpg", "mpeg", "vob", "ts", "m2ts",
 ];
 
 /// What a file is whose name promises something else.
@@ -112,14 +116,27 @@ pub(crate) fn promises_no_page(name: &Path) -> bool {
 /// kind of video or sound than its name says.
 pub(crate) fn misnamed_media(file: &Path) -> Option<(&'static str, &'static str)> {
     let ext = extension(file);
-    let (name, exts) = is_media(&ext).then(|| container(&head(file).ok()?))??;
+    let (name, exts) = is_media(&ext).then(|| kind_of(file))??;
     (!exts.contains(&&*ext)).then_some((name, exts[0]))
 }
 
 fn is_media(ext: &str) -> bool {
-    [MP4.1, WEBM.1, MATROSKA.1, OGG.1, &OTHER_MEDIA]
-        .iter()
-        .any(|exts| exts.contains(&ext))
+    let kinds = [MP4, WEBM, MATROSKA, OGG, MP3, AAC, FLAC, WAV];
+    kinds.iter().any(|(_, exts)| exts.contains(&ext)) || OTHER_MEDIA.contains(&ext)
+}
+
+fn kind_of(file: &Path) -> Option<Kind> {
+    let start = head(file).ok()?;
+    let Some(tag) = id3_length(&start) else {
+        return container(&start).or_else(|| sound(&start));
+    };
+    // The tag can hold a picture, and be before other sound than MP3, which it
+    // is made for.
+    let mut behind = Vec::new();
+    let mut file = File::open(file).ok()?;
+    file.seek(SeekFrom::Start(tag)).ok()?;
+    file.take(HEAD).read_to_end(&mut behind).ok()?;
+    sound(&behind).or(Some(MP3))
 }
 
 fn extension(file: &Path) -> String {
@@ -193,6 +210,51 @@ fn container(head: &[u8]) -> Option<Kind> {
         [0x1a, 0x45, 0xdf, 0xa3, ..] if has(head, b"webm") => Some(WEBM),
         [0x1a, 0x45, 0xdf, 0xa3, ..] if has(head, b"matroska") => Some(MATROSKA),
         [b'O', b'g', b'g', b'S', ..] => Some(OGG),
+        _ => None,
+    }
+}
+
+/// How long the ID3 tag is that a file begins with, if there is one: a header
+/// of ten bytes, and what that says, in four times seven bits.
+fn id3_length(head: &[u8]) -> Option<u64> {
+    let [b'I', b'D', b'3', _, _, flags, size @ ..] = head else {
+        return None;
+    };
+    let size = size.first_chunk::<4>()?;
+    let rest = (size.iter()).fold(0, |sum, byte| (sum << 7) | u64::from(byte & 0x7f));
+    // The header can stand at the end once more.
+    let end = if flags & 0x10 == 0 { 0 } else { 10 };
+    Some(10 + rest + end)
+}
+
+/// A file that is nothing but sound, without a container.
+fn sound(head: &[u8]) -> Option<Kind> {
+    match head {
+        [b'f', b'L', b'a', b'C', ..] => Some(FLAC),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'A',
+            b'V',
+            b'E',
+            ..,
+        ] => Some(WAV),
+        // Eleven bits that are set begin a frame. Behind them are the version
+        // of MPEG, one of which doesn't exist, and the layer: 1 for the third,
+        // and 0, which is none, for AAC.
+        [0xff, b, c, ..] if b & 0xe0 == 0xe0 => match (b >> 3 & 3, b >> 1 & 3) {
+            (2 | 3, 0) if b & 0x10 != 0 => Some(AAC),
+            // Nor are these bitrates and sample rates there.
+            (0 | 2 | 3, 1) if c >> 4 != 0xf && c >> 2 & 3 != 3 => Some(MP3),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -330,6 +392,10 @@ mod tests {
         ] {
             assert_eq!(container(head), kind, "{head:?}");
         }
+        // A tag of 200 bytes, which the second byte of its size counts in 128.
+        let tag = [&b"ID3\x04\0\0\0\0\x01\x48"[..], &[0; 200]].concat();
+        let mp3 = &*[&tag[..], b"\xff\xfb\x90d"].concat();
+        let tagged_aac = &*[&tag[..], b"\xff\xf1P@"].concat();
         // Only the names of video and sound say what to compare that with.
         with_folder("media", |folder| {
             for (name, head, want) in [
@@ -343,6 +409,33 @@ mod tests {
                 ("a.flac", webm, Some(("a WebM file", "webm"))),
                 ("a.ts", mp4, Some(("an MP4 file", "mp4"))),
                 ("a.mp3", b"ID3\x03\0", None),
+                // Sound as it is, also behind a tag.
+                (
+                    "a.mp4",
+                    b"\xff\xfb\x90d\0\x0f",
+                    Some(("an MP3 file", "mp3")),
+                ),
+                ("a.m4a", b"\xff\xf3\x40\xc4\0", Some(("an MP3 file", "mp3"))),
+                ("a.mp4", mp3, Some(("an MP3 file", "mp3"))),
+                (
+                    "a.mp4",
+                    b"ID3\x04\0\0\0\0\0\0",
+                    Some(("an MP3 file", "mp3")),
+                ),
+                ("a.mp4", b"\xff\xf1P@!?\xfc", Some(("an AAC file", "aac"))),
+                ("a.mp3", tagged_aac, Some(("an AAC file", "aac"))),
+                ("a.aac", tagged_aac, None),
+                ("a.mp4", b"fLaC\0\0\0\x22", Some(("a FLAC file", "flac"))),
+                (
+                    "a.mp3",
+                    b"RIFF\x24\0\0\0WAVEfmt ",
+                    Some(("a WAV file", "wav")),
+                ),
+                ("a.avi", b"RIFF\x24\0\0\0AVI LIST", None),
+                ("a.mp2", b"\xff\xfd\x90d", None),
+                ("a.mp3", mp3, None),
+                ("a.mp4", b"\xff\xfb\xf0d", None),
+                ("a.mp4", b"\xff\xfe\x41\0", None),
                 // A WebM is a Matroska file too.
                 ("a.mkv", webm, None),
                 ("a.m4a", mp4, None),

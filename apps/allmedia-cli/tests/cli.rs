@@ -1008,6 +1008,20 @@ async fn a_stream_of_raw_sound_is_listed_and_saved_as_sound() {
             &[0xFF, 0xFB]
         };
         assert!(bytes[..8].ends_with(start) || bytes.starts_with(start));
+
+        // Under a name of the user's the MP3 is one all the same.
+        let named = sandbox.path("out/mine.mp4");
+        let args = [
+            "get",
+            link.as_str(),
+            "--force",
+            "-o",
+            named.to_str().unwrap(),
+        ];
+        let ran = without_ffmpeg(&sandbox, &args).ok();
+        assert!(std::fs::read(&named).unwrap() == bytes);
+        let note = "\nNote: mine.mp4 is an MP3 file, whatever its name says. ";
+        assert_eq!(ran.err.contains(note), kind == "mp3", "{}", ran.err);
     }
 }
 
@@ -2193,10 +2207,12 @@ async fn a_name_for_another_kind_of_file_is_told() {
     let webm = b"\x1a\x45\xdf\xa3\x9f\x42\x82\x84webm and more";
     media.add_body("/clip.webm", webm.into(), "\"m\"");
     media.add_body("/clip.mp4", b"\0\0\0\x14ftypisom\0\0\0\0".into(), "\"n\"");
+    media.add_body("/song.mp3", b"\xff\xfb\x90d\0\x0f\xf0".into(), "\"o\"");
     let sandbox = Sandbox::new("other-kind");
     for (clip, name, is, better) in [
         ("/clip.webm", "x.mp4", "a WebM file", "x.webm"),
         ("/clip.mp4", "x.mp3", "an MP4 file", "x.mp4"),
+        ("/song.mp3", "y.mp4", "an MP3 file", "y.mp3"),
         ("/clip.webm", "x.webm", "", ""),
     ] {
         let clip = media.url_for(clip);
