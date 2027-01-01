@@ -178,6 +178,7 @@ impl<'a> Tokens<'a> {
     fn enclosed(&mut self, open: &str, close: &str) -> Option<&'a str> {
         let inside = self.position + open.len();
         let rest = &self.text[inside..];
+        self.looked_at += open.len();
         for (at, byte) in rest.bytes().enumerate() {
             let here = &rest.as_bytes()[at..];
             if here.starts_with(close.as_bytes()) {
@@ -210,7 +211,7 @@ impl<'a> Tokens<'a> {
     fn up_to_tag(&mut self, open: usize) -> &'a str {
         let rest = &self.text[self.position + open..];
         let length = rest.find('<').unwrap_or(rest.len());
-        self.looked_at += length;
+        self.looked_at += open + length;
         &rest[..length]
     }
 

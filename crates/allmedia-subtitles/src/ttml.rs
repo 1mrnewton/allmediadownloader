@@ -738,14 +738,86 @@ fn scale(whole: u64, millionths: u64, (over, under): (u64, u64)) -> Option<Micro
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::sink::Limits;
 
     fn clock(attributes: &str) -> Clock {
         let text = format!("<tt {attributes}>");
         match Tokens::new(&text).next() {
             Some(Token::Start(tag)) => Clock::of(&tag),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Reads a hundred cues, of which the one with the number 40 is this one.
+    /// Gives the numbers of the lines that were read, those of the cues that
+    /// may have lost words, and how many were left out, with the first.
+    fn hundred(cue: fn(usize) -> String, damaged: &str) -> (Vec<usize>, Vec<At>, Option<At>) {
+        let mut text = "<tt><body><div>\n".to_owned();
+        for number in 0..100 {
+            let (begin, end) = (number + 10, number + 11);
+            let inside = match number {
+                40 => damaged.to_owned(),
+                _ => cue(number),
+            };
+            text += &format!("<p begin='{begin}s' end='{end}s'>{inside}</p>\n");
+        }
+        text += "</div></body></tt>";
+        let mut sink = Sink::new(&Limits::default());
+        read(&text, Within::File, &mut sink).unwrap();
+        let numbers = sink.found.iter().map(|cue| {
+            let number = usize::try_from(cue.start.unwrap() / 1000).unwrap() - 10;
+            assert!(number == 40 || cue.text.words() == format!("line {number}"));
+            number
+        });
+        let numbers = numbers.collect();
+        assert!(sink.tally.left_out <= 1);
+        let left_out = sink.tally.first_left_out.map(|place| place.at);
+        (numbers, sink.lost_words, left_out)
+    }
+
+    const OPENINGS: [&str; 4] = ["<!--", "<![CDATA[", "<?x", "<!x"];
+
+    /// The other 99 are there, and the one is named: as left out, or as one
+    /// that may have lost words.
+    #[test]
+    fn an_opening_without_its_end_costs_one_cue() {
+        let plain = |number| format!("line {number}");
+        let others: Vec<usize> = (0..100).filter(|number| *number != 40).collect();
+        let all: Vec<usize> = (0..100).collect();
+        let at = At::Line(42);
+        for opening in OPENINGS {
+            let (read, lost, left_out) = hundred(plain, &format!("line 40{opening}"));
+            assert_eq!((read, lost, left_out), (all.clone(), vec![at], None));
+
+            let (read, lost, left_out) = hundred(plain, &format!("{opening} line 40"));
+            // What a CDATA section says is for the screen.
+            if opening == "<![CDATA[" {
+                assert_eq!((read, lost, left_out), (all.clone(), vec![at], None));
+            } else {
+                assert_eq!((read, lost, left_out), (others.clone(), vec![], Some(at)));
+            }
+        }
+    }
+
+    /// The next cue has the same mark, and its end is not that of this one.
+    #[test]
+    fn an_end_is_not_borrowed_from_the_next_cue() {
+        let cues: [(fn(usize) -> String, &str); 5] = [
+            (|n| format!("line {n}<!-- x -->"), "line 40<!-- x --"),
+            (|n| format!("<!-- x -->line {n}"), "<!-- x -- >line 40"),
+            (|n| format!("<![CDATA[line {n}]]>"), "<![CDATA[line 40]]"),
+            (|n| format!("line {n}<?x y?>"), "line 40<?x y"),
+            (|n| format!("line {n}"), "line 40<!x y"),
+        ];
+        for (cue, damaged) in cues {
+            let (read, lost, left_out) = hundred(cue, damaged);
+            let named: Vec<At> = lost.into_iter().chain(left_out).collect();
+            assert_eq!(named, [At::Line(42)], "{damaged}");
+            let others = (0..100).filter(|number| *number != 40);
+            assert!(others.eq(read.into_iter().filter(|number| *number != 40)));
         }
     }
 

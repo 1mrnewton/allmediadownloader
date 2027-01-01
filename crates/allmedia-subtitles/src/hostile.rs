@@ -76,7 +76,7 @@ const READERS: [(&str, Read, &[&str]); 3] = [
     ),
 ];
 
-const PATTERNS: [&str; 34] = [
+const PATTERNS: [&str; 43] = [
     "<",
     "&",
     "{",
@@ -109,6 +109,15 @@ const PATTERNS: [&str; 34] = [
     "<!--",
     "<![CDATA[",
     "<!DOCTYPE [",
+    "<?x",
+    "<!x",
+    "<!--<![CDATA[<?x<!x",
+    "<!-- x --><![CDATA[x]]><?x?>",
+    "<!--</p",
+    "<![CDATA[<p>",
+    "<!DOCTYPE [ ] ]",
+    "</tt><tt>",
+    "<div begin='1s' end='2s'>",
     "<style id='a' style='a a a a'/>",
     "00:00:01,000 --> 00:00:02.000\na\n\n",
 ];
@@ -139,6 +148,34 @@ fn work_grows_with_the_length() {
                 assert!(two <= one * 21 / 10 + 100, "{what}");
                 assert!(two <= 8 * twice.len() + 100, "{what}");
             }
+        }
+    }
+}
+
+/// Marks that are opened and never closed, as many as fit into five megabytes.
+/// None of them may look for its end through all the others.
+#[test]
+fn five_megabytes_of_openings() {
+    const LENGTH: usize = 5 * MEGABYTE;
+    let (_, read, _) = READERS[2];
+    for opening in [
+        "<!--",
+        "<![CDATA[",
+        "<?x",
+        "<!x",
+        "<!--<![CDATA[<?x<!x",
+        "<!-- x\n",
+    ] {
+        for beginning in ["<tt><body>", "<tt><body><p begin='0s' end='1s'>"] {
+            // At the end stands what closes the last one only.
+            let long = repeated(opening, LENGTH) + "-->]]>?>";
+            let short = repeated(opening, LENGTH / 2) + "-->]]>?>";
+            let one = steps(read, &format!("{beginning}{short}"));
+            let two = steps(read, &format!("{beginning}{long}"));
+            let what = format!("{beginning:?} and then {opening:?}: {one}, {two}");
+            assert!(two >= LENGTH / 4, "{what}");
+            assert!(two <= one * 21 / 10 + 100, "{what}");
+            assert!(two <= 4 * long.len(), "{what}");
         }
     }
 }
