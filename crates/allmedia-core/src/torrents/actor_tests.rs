@@ -10,8 +10,11 @@ use allmedia_settings::Limit;
 use allmedia_torrent::{
     bencode::Item,
     peer::Block,
-    session::{Session, SessionConfig, TorrentRequest, storage_state},
-    storage::{DiskStorage, Note, Selection, Storage},
+    session::{
+        Session, SessionConfig, TorrentHandle, TorrentRequest, TorrentState, TorrentStats,
+        storage_state,
+    },
+    storage::{DiskStorage, Note, Owners, Selection, Storage},
 };
 use tokio::{
     sync::{OwnedMutexGuard, broadcast},
@@ -25,7 +28,7 @@ use crate::{
     torrents::{
         TorrentFile,
         record::{OnDisk, Proof, Proofs},
-        run::keep_state,
+        run::{keep_state, stopped},
         test_dir::TestDir,
     },
 };
@@ -526,6 +529,101 @@ fn a_folder_that_was_there_before_the_torrent_stays() {
     assert!(!dest.join("z").exists());
 }
 
+/// A disk can take long for what it is given last, and that would be deleted
+/// right after.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_still_to_be_written_is_dropped_if_the_files_go() {
+    const FILES: usize = 60;
+    for files_go in [true, false] {
+        let mut stage = Stage::new("dropped").await;
+        let shared = stage.actor.torrents.live[&stage.id].shared.clone();
+        stage.actor.remove(stage.id, files_go).await.unwrap();
+        assert!(stage.is_told_to_stop());
+
+        let dir = TestDir::new("dropped-files");
+        let names: Vec<String> = (0..FILES).map(|at| at.to_string()).collect();
+        let files: Vec<_> = names.iter().map(|name| (&**name, PIECE)).collect();
+        let torrent = torrent(&files);
+        let giver = giver(&dir, &torrent, &files).await;
+
+        // Nothing gets to the disk before the test lets go of this.
+        let disk = Arc::new(std::sync::Mutex::new(()));
+        let is_slow = disk.clone();
+        let owners = Owners::new([], move |_, note| {
+            if matches!(note, Note::Making) {
+                drop(is_slow.lock().unwrap());
+            }
+        });
+        let root = dir.join("taker");
+        let storage = DiskStorage::open_among(&root, torrent.info(), Selection::all(), owners);
+        let mut request = TorrentRequest::new(torrent.clone(), storage.unwrap());
+        request.peers.push(giver.local_addr());
+        let taker = session().await;
+        let ending = {
+            let held = disk.lock().unwrap();
+            let handle = taker.add(request).unwrap();
+            let all = (FILES * PIECE) as u64;
+            until_torrent(&handle, |stats| stats.downloaded == all);
+            let ending = tokio::spawn({
+                let handle = handle.clone();
+                async move { stopped(&handle, &shared).await }
+            });
+            // A few are on their way.
+            let most = if files_go {
+                FILES / 2 * PIECE
+            } else {
+                usize::MAX
+            };
+            until_torrent(&handle, |stats| {
+                matches!(stats.state, TorrentState::Paused) && stats.buffered < most
+            });
+            drop(held);
+            ending
+        };
+        assert!(!ending.await.unwrap().unwrap().is_empty());
+        let there = std::fs::read_dir(root.join("Test")).unwrap().count();
+        match files_go {
+            true => assert!(there < FILES / 2, "{there} files were written"),
+            false => assert_eq!(there, FILES),
+        }
+        taker.stop().await;
+        giver.stop().await;
+    }
+}
+
+/// Waits on this thread: it holds what others wait for.
+fn until_torrent(handle: &TorrentHandle, is_so: impl Fn(&TorrentStats) -> bool) {
+    let since = Instant::now();
+    while !is_so(&handle.stats()) {
+        assert!(since.elapsed() < LONG, "{:?}", handle.stats());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One that talks to nobody outside this machine.
+async fn session() -> Session {
+    let net = allmedia_net::Net::new(&allmedia_net::NetConfig::default()).unwrap();
+    let mut config = SessionConfig::new(net);
+    config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+    config.dht = None;
+    Session::start(config).await.unwrap()
+}
+
+/// One that has these files of zeros, in `giver` in this folder, and gives
+/// them.
+async fn giver(dir: &TestDir, torrent: &Metainfo, files: &[(&str, usize)]) -> Session {
+    let root = dir.join("giver");
+    std::fs::create_dir_all(root.join("Test")).unwrap();
+    for (name, length) in files {
+        std::fs::write(root.join("Test").join(name), vec![0; *length]).unwrap();
+    }
+    let giver = session().await;
+    let storage = DiskStorage::open(root, torrent.info(), Selection::all()).unwrap();
+    let given = giver.add(TorrentRequest::new(torrent.clone(), storage));
+    given.unwrap().downloaded().await.unwrap();
+    giver
+}
+
 #[tokio::test]
 async fn one_that_is_added_again_waits_until_the_first_has_gone() {
     let mut stage = Stage::new("again").await;
@@ -709,17 +807,9 @@ async fn a_torrent_and_a_file_take_their_bytes_from_the_same_limit() {
     const FILE: usize = 700_000;
     const TORRENT: usize = 900_000;
     let dir = TestDir::new("one-limit");
-    std::fs::create_dir_all(dir.join("giver/Test")).unwrap();
-    let torrent = torrent(&[("a", TORRENT)]);
-    std::fs::write(dir.join("giver/Test/a"), vec![0; TORRENT]).unwrap();
-    let net = allmedia_net::Net::new(&allmedia_net::NetConfig::default()).unwrap();
-    let mut giver = SessionConfig::new(net);
-    giver.listen = (Ipv4Addr::LOCALHOST, 0).into();
-    giver.dht = None;
-    let giver = Session::start(giver).await.unwrap();
-    let files = DiskStorage::open(dir.join("giver"), torrent.info(), Selection::all()).unwrap();
-    let given = giver.add(TorrentRequest::new(torrent.clone(), files));
-    given.unwrap().downloaded().await.unwrap();
+    let files = [("a", TORRENT)];
+    let torrent = torrent(&files);
+    let giver = giver(&dir, &torrent, &files).await;
     let server = allmedia_testkit::serve(allmedia_testkit::ServerConfig::new(FILE)).await;
 
     let config = config(&dir);

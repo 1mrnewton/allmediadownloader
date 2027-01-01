@@ -116,7 +116,7 @@ impl Seeker {
         let next = loop {
             tokio::select! {
                 command = self.channels.commands.recv() => match command {
-                    Some(Command::Stop(answer)) => break Next::Stop(Some(answer)),
+                    Some(Command::Stop(_, answer)) => break Next::Stop(Some(answer)),
                     Some(Command::Choose(storage, files, answer)) => {
                         let result = self.choose(&storage, &files);
                         let is_good = result.is_ok();
@@ -330,7 +330,7 @@ impl Seeker {
                 let _ = answer.send(None);
             }
             // The loop has taken them.
-            Command::Choose(..) | Command::Stop(_) => {}
+            Command::Choose(..) | Command::Stop(..) => {}
         }
     }
 

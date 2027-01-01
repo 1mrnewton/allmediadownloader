@@ -197,6 +197,8 @@ pub(crate) struct Shared {
     /// Ends the reading of files: that is on a thread that can't be told
     /// otherwise.
     cancel: AtomicBool,
+    /// Its files are deleted next: nothing more is to be written to them.
+    files_go: AtomicBool,
     trouble: Mutex<Option<TorrentTrouble>>,
 }
 
@@ -211,6 +213,15 @@ impl Shared {
 
     pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// To be said before the task is told to stop.
+    pub(crate) fn let_files_go(&self) {
+        self.files_go.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn do_files_go(&self) -> bool {
+        self.files_go.load(Ordering::Relaxed)
     }
 }
 
@@ -694,16 +705,19 @@ impl TorrentTask {
                 Some(whole) = saver.saved() => self.tell(Step::Whole(whole)),
             }
         };
-        let state = handle.stop().await;
+        let state = stopped(&handle, &self.shared).await;
         // Or an older state would take the place of the last one.
         saver.finish().await;
-        if let Ok(state) = state {
-            self.hub.kept.keep_resume(self.id, state).await;
+        match state {
+            Ok(state) => self.hub.kept.keep_resume(self.id, state).await,
+            // The one before is still there. What has changed since is read.
+            Err(e) => warn!(id = %self.id, "the last state of the torrent isn't saved: {e}"),
         }
         // The last pieces can have come just before it was stopped, or while
         // it stopped.
         if end == End::Stopped
             && !is_complete
+            && !self.shared.do_files_go()
             && handle.stats().is_complete
             && let Err(failure) = self.complete(&handle, &storage).await
         {
@@ -735,6 +749,16 @@ impl TorrentTask {
         self.shared.set_trouble(None);
         self.tell(Step::Complete(Numbers::of(&handle.stats()), storage.have()));
         Ok(())
+    }
+}
+
+/// Has the session close the files of the torrent, and gives the state to
+/// keep. What has not been written yet is written first, unless the files are
+/// to go: that could take long on a slow disk, and for nothing.
+pub(crate) async fn stopped(handle: &TorrentHandle, shared: &Shared) -> Result<Vec<u8>, Error> {
+    match shared.do_files_go() {
+        true => handle.discard().await,
+        false => handle.stop().await,
     }
 }
 

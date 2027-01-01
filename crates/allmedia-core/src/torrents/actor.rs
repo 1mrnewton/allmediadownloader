@@ -1442,8 +1442,11 @@ impl Actor {
     /// Lets the session close the files of a torrent that is removed.
     /// `false`: it has none open.
     pub(super) async fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
-        if !self.torrents.live.contains_key(&id) {
+        let Some(live) = self.torrents.live.get(&id) else {
             return false;
+        };
+        if delete_files {
+            live.shared.let_files_go();
         }
         self.stop_torrent(id);
         self.note_removal(id, delete_files).await;

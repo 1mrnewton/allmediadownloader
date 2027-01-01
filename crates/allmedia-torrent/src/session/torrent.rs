@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{MissedTickBehavior, interval};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::config::{Enough, SeedLimit};
 use super::crowd::{Crowd, Work};
 use super::disk::{Disk, Done, Interest};
-use super::handle::{Command, TorrentState, TorrentStats};
+use super::handle::{Command, Rest, TorrentState, TorrentStats};
 use super::saved::Saved;
 use super::swarm::{Counters, Rules, Swarm};
 use super::{Error, TorrentStorage};
@@ -249,15 +249,15 @@ impl Torrent {
         let mut ticks = interval(TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let most_waiting = self.crowd.shared().disk_queue.saturating_mul(2);
-        let answer = loop {
+        let (rest, answer) = loop {
             // Peers have to wait as long as the disk is far behind.
             let may_read = self.disk.waiting() < most_waiting;
             tokio::select! {
                 command = self.channels.commands.recv() => match command {
-                    Some(Command::Stop(answer)) => break Some(answer),
+                    Some(Command::Stop(rest, answer)) => break (rest, Some(answer)),
                     Some(command) => self.command(command),
                     // The session has no torrents any more.
-                    None => break None,
+                    None => break (Rest::Written, None),
                 },
                 done = self.disk.next() => self.done(done),
                 news = self.crowd.next(may_read) => self.crowd.take(news),
@@ -265,10 +265,10 @@ impl Torrent {
             }
             self.settle();
             if self.enough.is_some() {
-                break None;
+                break (Rest::Written, None);
             }
         };
-        self.finish(answer).await;
+        self.finish(rest, answer).await;
     }
 
     fn piece_size(&self, piece: u32) -> u64 {
@@ -488,7 +488,7 @@ impl Torrent {
                 let _ = answer.send(Err(Error::AlreadyStarted));
             }
             // The loop has taken it.
-            Command::Stop(_) => {}
+            Command::Stop(..) => {}
         }
     }
 
@@ -710,21 +710,27 @@ impl Torrent {
 
     /// Leaves nothing behind but what is on the disk and the state for the
     /// next run.
-    async fn finish(mut self, answer: Option<oneshot::Sender<()>>) {
+    async fn finish(mut self, rest: Rest, answer: Option<oneshot::Sender<()>>) {
         self.pause();
         self.publish();
         self.crowd.hang_up().await;
+        if rest == Rest::Dropped {
+            self.disk.clear();
+            self.publish();
+        }
         // What has arrived is still written and checked. Nothing new comes.
         self.drain().await;
         // The last that anybody hears of the pieces.
         self.publish();
-        self.disk.apart(|storage| {
-            if let Err(error) = storage.sync() {
-                // The state is still good unless the power fails.
-                debug!(%error, "the files could not be flushed");
-            }
-            Special::Nothing
-        });
+        if rest == Rest::Written {
+            self.disk.apart(|storage| {
+                if let Err(error) = storage.sync() {
+                    // The state is still good unless the power fails.
+                    debug!(%error, "the files could not be flushed");
+                }
+                Special::Nothing
+            });
+        }
 
         let goodbye = self.crowd.say_goodbye();
         tokio::join!(goodbye, self.drain());
@@ -733,8 +739,14 @@ impl Torrent {
         self.save(to_us);
         self.drain().await;
         // Without it, everything is checked the next time.
-        if let Ok(Ok(state)) = saved.await {
-            let _ = self.channels.last_state.set(state);
+        match saved.await.unwrap_or(Err(Error::Crashed)) {
+            Ok(state) => {
+                let _ = self.channels.last_state.set(state);
+            }
+            Err(error) => {
+                let info_hash = self.info.info_hash();
+                warn!(%info_hash, %error, "there is no state of a torrent for the next run");
+            }
         }
         let stats = self.channels.stats.clone();
         // From here on the session has forgotten the torrent, and nobody uses

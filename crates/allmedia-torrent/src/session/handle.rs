@@ -203,7 +203,15 @@ pub(super) enum Command {
         Vec<Priority>,
         oneshot::Sender<Result<(), Error>>,
     ),
-    Stop(oneshot::Sender<()>),
+    Stop(Rest, oneshot::Sender<()>),
+}
+
+/// What becomes of the bytes that have arrived and are not written yet, when a
+/// torrent ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rest {
+    Written,
+    Dropped,
 }
 
 /// A torrent of a [`Session`](super::Session).
@@ -392,8 +400,20 @@ impl TorrentHandle {
     /// Gives the state to keep for the next run. If the torrent has ended
     /// already, that is the state at that time.
     pub async fn stop(&self) -> Result<Vec<u8>, Error> {
+        self.end(Rest::Written).await
+    }
+
+    /// Like [`stop`](Self::stop), for a torrent whose files are deleted next:
+    /// what has arrived and is not written yet is dropped, and nobody waits
+    /// until the disk has the rest. If it is ending already, this makes no
+    /// difference.
+    pub async fn discard(&self) -> Result<Vec<u8>, Error> {
+        self.end(Rest::Dropped).await
+    }
+
+    async fn end(&self, rest: Rest) -> Result<Vec<u8>, Error> {
         // If it is ending already, nobody answers.
-        let _ = self.ask(Command::Stop).await;
+        let _ = self.ask(|answer| Command::Stop(rest, answer)).await;
         self.commands.closed().await;
         self.last_state.get().cloned().ok_or(Error::Stopped)
     }
