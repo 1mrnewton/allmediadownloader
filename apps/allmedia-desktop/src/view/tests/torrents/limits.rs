@@ -62,6 +62,12 @@ impl Screen<'_> {
             rows.find(|row| row.name() == name).unwrap().job.id
         });
         self.until_state(id, "Seeding");
+        // The row says so as soon as the files are there. That it sends is
+        // told with the progress, a little later.
+        self.until("it to send", |view| {
+            let row = view.list.get(id).unwrap();
+            row.torrent().unwrap().is_seeding()
+        });
         id
     }
 
