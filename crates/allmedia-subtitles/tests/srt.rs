@@ -332,7 +332,7 @@ fn a_damaged_byte_anywhere_in_the_times() {
     let damaged = "00:00:40,000 --> 00:00:41,000";
     for has_numbers in [true, false] {
         for at in 0..damaged.len() {
-            for damage in ["\u{fffd}", "", "x", " ", "-", ">", ":"] {
+            for damage in ["\u{fffd}", "", "x", " ", "-", ">", ":", "0", ".", "<"] {
                 let mut text = String::new();
                 for cue in 0..10 {
                     if has_numbers {
@@ -352,5 +352,20 @@ fn a_damaged_byte_anywhere_in_the_times() {
                 assert_eq!(cues, others, "{what}");
             }
         }
+    }
+}
+
+/// The end of the line is damaged, so the words are where a place would be.
+#[test]
+fn a_cue_without_its_words_is_counted() {
+    for (cue, left_out) in [
+        ("00:00:01,000 --> 00:00:02,000 line 40", 1),
+        ("00:00:01,000 --> 00:00:02,000\tline 40\n", 1),
+        ("00:00:01,000 --> 00:00:02,000x", 1),
+        ("00:00:01,000 --> 00:00:02,000 X1:100 Y1:20 ", 0),
+        ("00:00:01,000 --> 00:00:02,000", 0),
+    ] {
+        let file = format!("1\n{cue}\n\n2\n00:00:03,000 --> 00:00:04,000\na\n");
+        check(&[(cue, &file, &["3000-4000 a"], left_out)], read_srt);
     }
 }

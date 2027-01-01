@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::{At, Error, ErrorKind};
 use crate::model::{Look, Text, TextBuilder, speaker};
-use crate::scan::{Line, Lines, References, decode, digits, take};
+use crate::scan::{Line, Lines, References, decode, digits, has_words, take};
 use crate::sink::{Found, LATEST, Sink};
 
 /// `X-TIMESTAMP-MAP`: which moment of the pictures' clock a time in the text
@@ -91,11 +91,15 @@ pub(crate) fn read(
             sink.step(line.text.len() + 1);
             span = Some((span.map_or(line.start, |(start, _)| start), line.end));
         }
-        let Some((start, end)) = timings(timing.text) else {
+        let Some((start, end, settings)) = timings(timing.text) else {
             sink.leave_out(at);
             continue;
         };
         let words = span.map_or("", |(start, end)| &text[start..end]);
+        if words.trim().is_empty() && has_words(settings) {
+            sink.leave_out(at);
+            continue;
+        }
         let text = cue_text(words, at, sink)?;
         let cue = Found {
             start: Some(start),
@@ -118,8 +122,8 @@ fn is_block(line: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
-/// `start --> end`. What follows are settings for the place on the screen.
-fn timings(line: &str) -> Option<(i64, i64)> {
+/// `start --> end`, and what follows: settings for the place on the screen.
+fn timings(line: &str) -> Option<(i64, i64, &str)> {
     let mut rest = line.trim_ascii_start();
     let start = timestamp(&mut rest)?;
     rest = rest
@@ -127,7 +131,7 @@ fn timings(line: &str) -> Option<(i64, i64)> {
         .strip_prefix("-->")?
         .trim_ascii_start();
     let end = timestamp(&mut rest)?;
-    Some((start, end))
+    Some((start, end, rest))
 }
 
 /// `[hours:]minutes:seconds.thousandths`. Hours may have any number of
@@ -200,13 +204,14 @@ enum Open {
 }
 
 /// Reads the words of a cue, as a file has them and as the samples of an MP4
-/// file do.
+/// file do. One that has none left because a damaged tag took them is counted.
 pub(crate) fn cue_text(raw: &str, at: At, sink: &mut Sink) -> Result<Text, Error> {
     sink.check_length(raw.len(), at)?;
     let mut builder = TextBuilder::default();
     let mut look = Look::default();
     // Each with the look around it, which comes back when it ends.
     let mut open: Vec<(Open, Look)> = Vec::new();
+    let mut has_lost_words = false;
     let mut rest = raw;
     while !rest.is_empty() {
         let words = &rest[..rest.find('<').unwrap_or(rest.len())];
@@ -218,9 +223,12 @@ pub(crate) fn cue_text(raw: &str, at: At, sink: &mut Sink) -> Result<Text, Error
         let Some(tag) = rest.strip_prefix('<') else {
             break;
         };
-        // A tag that does not end takes all there is.
-        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
-        sink.step(tag.len() + 2);
+        // A tag that does not end takes all there is, and one without its own
+        // `>` everything up to that of the next.
+        let end = tag.find('>');
+        let tag = &tag[..end.unwrap_or(tag.len())];
+        has_lost_words |= end.is_none() || tag.contains('<');
+        sink.step(2 * tag.len() + 2);
         rest = rest.get(tag.len() + 2..).unwrap_or_default();
 
         if let Some(name) = tag.strip_prefix('/') {
@@ -262,7 +270,11 @@ pub(crate) fn cue_text(raw: &str, at: At, sink: &mut Sink) -> Result<Text, Error
             builder.push(')', &look);
         }
     }
-    Ok(builder.finish())
+    let text = builder.finish();
+    if has_lost_words && text.is_empty() {
+        sink.leave_out(at);
+    }
+    Ok(text)
 }
 
 fn voice(annotation: &str) -> Option<Arc<str>> {

@@ -213,3 +213,72 @@ fn one_damaged_cue_of_a_hundred() {
     let place = subtitles.first_left_out.unwrap();
     assert_eq!((place.piece, place.at), (None, At::Line(3 + 40 * 4)));
 }
+
+/// Words that a damaged byte has made a part of a tag, or of the line with the
+/// times. Nothing is left of the cue, so it is counted.
+#[test]
+fn a_cue_without_its_words_is_counted() {
+    for (cue, left_out) in [
+        ("00:01.000 --> 00:02.000\n<v Ann\u{fffd}line 40</v>", 1),
+        ("00:01.000 --> 00:02.000\n<i\u{fffd}line 40</i>", 1),
+        ("00:01.000 --> 00:02.000\n<3 you", 1),
+        ("00:01.000 --> 00:02.000\u{fffd}line 40", 1),
+        ("00:01.000 --> 00:02.000 line 40", 1),
+        ("00:01.000 --> 00:02.000 line:0\tline 40\n \n", 1),
+        // Both is one cue all the same.
+        ("00:01.000 --> 00:02.000x\n<3 you", 1),
+        // These have nothing to say, and that is no damage.
+        ("00:01.000 --> 00:02.000", 0),
+        ("00:01.000 --> 00:02.000 line:0 align:start ", 0),
+        ("00:01.000 --> 00:02.000\n<i></i><v Ann></v><00:01.500>", 0),
+    ] {
+        let file = format!("WEBVTT\n\n{cue}\n\n00:03.000 --> 00:04.000\na\n");
+        check(&[(cue, &file, &["3000-4000 a"], left_out)], read_webvtt);
+    }
+    // One that has other words stays.
+    for cue in ["a\n<3 you", "<i>a</i> <v Ann\u{fffd}line 40</v>"] {
+        let subtitles = read_webvtt(&format!("WEBVTT\n\n00:01.000 --> 00:02.000\n{cue}\n"));
+        let subtitles = subtitles.unwrap();
+        assert_eq!(subtitles.track.cues[0].text.words(), "a", "{cue}");
+        assert_eq!(subtitles.left_out, 0, "{cue}");
+    }
+}
+
+/// One byte of a cue is replaced, at every place. The others are as they were,
+/// and the cue is there or counted.
+#[test]
+fn a_damaged_byte_anywhere_in_a_cue() {
+    for pattern in [
+        "{i}\n00:{b}.000 --> 00:{e}.000\n<v Ann>line {i}</v>",
+        "00:{b}.000 --> 00:{e}.000 line:0\nline\n<i>{i}</i>",
+        "00:{b}.000 --> 00:{e}.000\n{i}",
+    ] {
+        let cues: Vec<String> = (10..20)
+            .map(|number| {
+                pattern
+                    .replace("{i}", &number.to_string())
+                    .replace("{b}", &number.to_string())
+                    .replace("{e}", &(number + 1).to_string())
+            })
+            .collect();
+        let read =
+            |cues: &[String]| read_webvtt(&format!("WEBVTT\n\n{}\n", cues.join("\n\n"))).unwrap();
+        let mut others = read(&cues).track.cues;
+        assert_eq!(others.len(), 10);
+        others.remove(4);
+        for at in 0..cues[4].len() {
+            for damage in [
+                "\u{fffd}", "", "x", " ", "<", ">", "/", "&", "0", "-", ":", ".", "\n",
+            ] {
+                let mut cues = cues.clone();
+                cues[4].replace_range(at..=at, damage);
+                let what = &cues[4];
+                let mut damaged = read(&cues);
+                let count = damaged.track.cues.len();
+                assert!(count + damaged.left_out >= 10, "{what}");
+                damaged.track.cues.retain(|cue| others.contains(cue));
+                assert_eq!(damaged.track.cues, others, "{what}");
+            }
+        }
+    }
+}

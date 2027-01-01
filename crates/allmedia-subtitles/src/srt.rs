@@ -4,7 +4,7 @@
 
 use crate::error::{At, Error, ErrorKind};
 use crate::model::{Look, Style, Text, TextBuilder};
-use crate::scan::{Line, Lines, References, decode, digits, reference, take};
+use crate::scan::{Line, Lines, References, decode, digits, has_words, reference, take};
 use crate::sink::{Found, LATEST, Sink};
 
 /// Where the file has the numbers of its cues, by the last one that was found.
@@ -40,6 +40,8 @@ struct Open {
     at: At,
     /// None when the times cannot be read. The words are then left out too.
     times: Option<(i64, i64)>,
+    /// Whether words stand in the line with the times.
+    has_words_beside: bool,
     /// Where the words begin.
     words: usize,
 }
@@ -53,7 +55,7 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
     // The number that was last taken for words. If the next one goes on from
     // it, it was none.
     let mut passed_over = None;
-    let mut has_words = false;
+    let mut has_begun = false;
     let mut first_words = 1;
     let mut after_blank = true;
 
@@ -66,8 +68,8 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
             after_blank = true;
             continue;
         }
-        if !has_words {
-            has_words = true;
+        if !has_begun {
+            has_begun = true;
             first_words = line.number;
         }
         // A line with nothing but a number, and whether that is one that could
@@ -78,7 +80,8 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
             let goes_on = own == number + 1 || passed_over.is_some_and(|passed| own == passed + 1);
             Some((last, own, goes_on))
         });
-        let times = timing(line.text);
+        let timing = timing_and_rest(line.text);
+        let times = timing.map(|(start, end, _)| (start, end));
         let begins_cue = times.is_some()
             || is_like_timing(line.text)
             || numbered.is_some_and(|(last, _, goes_on)| {
@@ -137,12 +140,13 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
         open = Some(Open {
             at: At::Line(line.number),
             times,
+            has_words_beside: timing.is_some_and(|(.., rest)| has_words(rest)),
             words: line.end,
         });
         last = None;
         after_blank = false;
     }
-    if has_words && open.is_none() {
+    if has_begun && open.is_none() {
         return Err(sink.error(At::Line(first_words), ErrorKind::NotSrt));
     }
     finish(text, open, text.len(), sink)
@@ -150,17 +154,20 @@ pub(crate) fn read(text: &str, sink: &mut Sink) -> Result<(), Error> {
 
 /// Adds the cue whose words end at `end`.
 fn finish(text: &str, open: Option<Open>, end: usize, sink: &mut Sink) -> Result<(), Error> {
-    let Some(Open { at, times, words }) = open else {
+    let Some(open) = open else {
         return Ok(());
     };
-    let Some((start, stop)) = times else {
+    let at = open.at;
+    let words = text[open.words..end].trim();
+    let is_readable = !(open.has_words_beside && words.is_empty());
+    let Some((start, stop)) = open.times.filter(|_| is_readable) else {
         sink.leave_out(at);
         return Ok(());
     };
     let cue = Found {
         start: Some(start),
         end: Some(stop),
-        text: cue_text(text[words..end].trim(), at, sink)?,
+        text: cue_text(words, at, sink)?,
     };
     sink.add(cue, at)
 }
@@ -210,6 +217,10 @@ fn has_time(line: &str, is_wanted: impl Fn(Time) -> bool) -> bool {
 /// `start --> end`, with whatever space, and an arrow of any length. Behind it
 /// may stand a place on the screen.
 pub(crate) fn timing(line: &str) -> Option<(i64, i64)> {
+    timing_and_rest(line).map(|(start, end, _)| (start, end))
+}
+
+fn timing_and_rest(line: &str) -> Option<(i64, i64, &str)> {
     let mut rest = line.trim_start_matches('\u{feff}').trim_start();
     let start = time(&mut rest)?;
     rest = rest.trim_start();
@@ -219,7 +230,7 @@ pub(crate) fn timing(line: &str) -> Option<(i64, i64)> {
     }
     rest = arrow.strip_prefix('>')?.trim_start();
     let end = time(&mut rest)?;
-    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((start, end))
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((start, end, rest))
 }
 
 fn time(text: &mut &str) -> Option<i64> {

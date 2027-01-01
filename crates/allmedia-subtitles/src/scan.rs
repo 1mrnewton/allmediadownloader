@@ -88,6 +88,15 @@ pub(crate) fn take(text: &mut &str, character: char) -> bool {
     }
 }
 
+/// Whether there are words behind the times of a cue, where only settings like
+/// `line:0` or `X1:100` belong. Then the end of the line is damaged.
+pub(crate) fn has_words(settings: &str) -> bool {
+    settings.starts_with(|first: char| !first.is_whitespace())
+        || settings
+            .split_whitespace()
+            .any(|setting| !setting.contains(':'))
+}
+
 /// Which references are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum References {
