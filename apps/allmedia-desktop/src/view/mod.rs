@@ -156,6 +156,7 @@ pub(crate) struct MainView {
     logins: logins::Logins,
     /// The dialog that takes another link for a download.
     linking: Option<fresh::Linking>,
+    looks: fresh::Looks,
     /// Opens a page in the browser.
     open_page: OpenLink,
     more_places: menu::MorePlaces,
@@ -339,6 +340,7 @@ impl MainView {
             choosing: choosing::Choosing::new(cx),
             logins: logins::Logins::new(cookies, cx),
             linking: None,
+            looks: fresh::Looks::default(),
             open_page: Rc::new(|page, cx| cx.open_url(page)),
             more_places: menu::MorePlaces::default(),
             pictures,

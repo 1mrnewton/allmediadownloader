@@ -2,7 +2,7 @@
 //! lead to the page where the browser gets another one, and to a dialog that
 //! takes one the user has already.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use allmedia_core::{CoreError, FailureKind, FreshLink, JobId};
 use gpui::{
@@ -77,6 +77,19 @@ impl Downloads {
     }
 }
 
+/// The links that the user has confirmed, while they are looked at. The view
+/// keeps this and not the dialog, which can go with its window before there is
+/// an answer.
+#[derive(Default)]
+pub(super) struct Looks(Rc<()>);
+
+impl Looks {
+    /// Each look holds one of these until its end, whatever that is.
+    fn is_any(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+}
+
 /// The dialog that takes a link, while it is open.
 pub(super) struct Linking {
     dialog: Entity<LinkDialog>,
@@ -130,8 +143,11 @@ impl MainView {
             let core = core.clone();
             cx.background_spawn(async move { core.use_link(id, &link).await })
         };
-        let dialog =
-            cx.new(|cx| LinkDialog::open(&name, Box::new(go_on), Rc::new(refused), window, cx));
+        let looks = Rc::downgrade(&self.looks.0);
+        let dialog = cx.new(|cx| {
+            let (go_on, refused) = (Box::new(go_on), Rc::new(refused));
+            LinkDialog::open(&name, go_on, refused, looks, window, cx)
+        });
         let closed = cx.subscribe(&dialog, |this, _, _: &DismissEvent, cx| {
             this.linking = None;
             cx.notify();
@@ -143,10 +159,10 @@ impl MainView {
         cx.notify();
     }
 
-    /// Whether a link is being looked at that the user has confirmed.
-    pub(super) fn looks_at_link(&self, cx: &App) -> bool {
-        let dialog = self.linking.as_ref().map(|open| open.dialog.read(cx));
-        dialog.is_some_and(|dialog| dialog.looking.is_some())
+    /// Whether a link is being looked at that the user has confirmed, in this
+    /// window or in one that has closed.
+    pub(super) fn looks_at_link(&self) -> bool {
+        self.looks.is_any()
     }
 
     pub(super) fn link_dialog(&self) -> Option<Entity<LinkDialog>> {
@@ -179,6 +195,8 @@ pub(super) struct LinkDialog {
     /// The link is being looked at. Dropped with the dialog, that ends; see
     /// [`Linking::leave`].
     looking: Option<Task<()>>,
+    /// Of [`Looks`].
+    looks: Weak<()>,
     cancel: FocusHandle,
     action: FocusHandle,
     overlay: Overlay,
@@ -193,6 +211,7 @@ impl LinkDialog {
         name: &str,
         go_on: GoOn,
         refused: Refused,
+        looks: Weak<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -217,6 +236,7 @@ impl LinkDialog {
             go_on,
             refused,
             looking: None,
+            looks,
             cancel: cx.focus_handle(),
             action: cx.focus_handle(),
             _entered: entered,
@@ -244,7 +264,9 @@ impl LinkDialog {
             return self.refuse("Paste a link first.".to_owned(), cx);
         }
         let (answer, refused) = ((self.go_on)(link.clone(), cx), self.refused.clone());
+        let look = self.looks.upgrade();
         self.looking = Some(cx.spawn_in(window, async move |dialog, cx| {
+            let _look = look;
             let why = answer.await.err().map(|e| {
                 warn!("{e}");
                 words::link_error(&e, &link)

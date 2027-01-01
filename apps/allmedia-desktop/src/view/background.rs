@@ -115,6 +115,7 @@ impl MainView {
             picking: _,
             pick_files: _,
             picking_files: _,
+            looks: _,
             open_page: _,
             #[cfg(test)]
                 drags: _,
@@ -210,9 +211,9 @@ impl MainView {
     /// Whether the app goes on when its window is closed: the user wants it
     /// to, and there is something to go on with. That can be a link that a
     /// download may go on with.
-    pub(crate) fn goes_on(&self, cx: &App) -> bool {
+    pub(crate) fn goes_on(&self) -> bool {
         self.settings.on_close == OnClose::KeepRunning
-            && (tray::has_work(self.list.rows()) || self.looks_at_link(cx))
+            && (tray::has_work(self.list.rows()) || self.looks_at_link())
     }
 
     pub(crate) fn pause_all(&mut self, cx: &mut Context<Self>) {

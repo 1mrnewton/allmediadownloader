@@ -367,6 +367,30 @@ fn a_link_that_was_confirmed_is_used_without_the_window(cx: &mut TestAppContext)
     assert!(!screen.has_link_dialog());
 }
 
+/// The next window has no dialog for it, and may close as well before there is
+/// an answer.
+#[gpui::test]
+fn a_link_that_was_confirmed_is_used_though_the_next_window_closes_too(cx: &mut TestAppContext) {
+    let mut screen = open("closed-link-twice", cx);
+    let id = screen.expired("/film.bin?sig=1");
+    goes_on(&mut screen);
+    let whole = screen.server.add_file("/mirror/film.bin", 1 << 20, "\"a\"");
+    let slow = Slow::before(&screen, "/mirror/film.bin");
+    ask_with(&mut screen, id, &slow.link);
+    screen.press_and_close("enter");
+    screen.a_while();
+    slow.asked.recv_timeout(PATIENCE).unwrap();
+    screen.show_again();
+    assert!(!screen.has_link_dialog());
+    assert!(screen.read(|view| view.goes_on()));
+    screen.close();
+    assert!(screen.is_hidden());
+    slow.answers();
+    assert!(screen.file(id) == *whole);
+    // That was all there was to do.
+    screen.until("the end of the look", |view| !view.goes_on());
+}
+
 #[gpui::test]
 fn a_link_that_is_refused_without_the_window_is_told(cx: &mut TestAppContext) {
     let mut screen = open("closed-link-refused", cx);
