@@ -381,6 +381,10 @@ pub(super) const LIST_UNREADABLE: (&str, &str) = (
 /// Said when the clipboard has nothing that could be a link.
 pub(super) const NO_COPIED_LINK: &str = "There’s no link on the clipboard.";
 
+/// Said when a link from outside is for the link field, and that is in use.
+pub(super) const FIELD_IN_USE: &str =
+    "The link field already has text in it. Clear it, then open the link again.";
+
 /// The app's own list of downloads could not be written.
 pub(super) const NOT_SAVED: &str = "Couldn’t save the download list. Open the log for details.";
 

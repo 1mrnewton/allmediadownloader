@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Magnet links (M6). Off until the app takes them from the system. The app is
-  one to choose: the key "magnet" itself, which another program may have,
-  is not touched.
+  Magnet links. The app is one to choose: the key "magnet" itself, which
+  another program may have, is not touched.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Fragment>

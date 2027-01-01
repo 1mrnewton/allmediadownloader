@@ -241,6 +241,28 @@ class Licences(unittest.TestCase):
         with mock.patch.object(licences, "READ", {("b", "1.0.0")}):
             self.refused(self.crate("b", None), "has no licence file")
 
+    def test_what_a_crate_brings_along_is_in_it_with_its_licence(self):
+        inside = {"a": ("Contains Other, by Kofi", ("other/docs/TERMS",))}
+        files = {"other/docs/TERMS": "terms of Other"}
+        with mock.patch.object(licences, "CONTAINS", inside):
+            listed, texts = self.part(self.crate("a", files=files), self.crate("b"))
+            self.assertIn("Texts: 1, 2\n    Contains Other, by Kofi", listed)
+            self.assertEqual(listed.count("Contains"), 1)
+            self.assertIn("Text 2, of a 1.0.0\n", texts)
+            self.assertIn("terms of Other", texts)
+            os.remove(os.path.join(self.root, "a/other/docs/TERMS"))
+            self.refused(self.crate("a"), "has no other/docs/TERMS any more")
+
+    def test_freetype_is_in_it_as_its_licence_asks(self):
+        # The words of the FTL, and the files that LICENSE.TXT of FreeType names.
+        said, files = licences.CONTAINS["freetype-sys"]
+        self.assertRegex(
+            said,
+            r"Portions of this software are copyright © \d{4} The FreeType Project"
+            r" \(https://freetype\.org\)\. All rights reserved\.$",
+        )
+        self.assertIn("freetype2/docs/FTL.TXT", files)
+
     def test_a_crate_from_git_uses_the_licence_at_the_top(self):
         self.write("checkouts/all/rev/LICENSE-MIT", text("MIT", by="for all crates"))
         self.write("checkouts/all/LICENSE", "of something else")
