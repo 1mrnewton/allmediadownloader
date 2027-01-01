@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -423,18 +423,20 @@ async fn a_whole_file_piece_past_the_piece_limit_is_refused() {
     }
 }
 
-/// Lets everything through but the bytes of one piece, known by their number,
-/// and says when they are there.
+/// Lets everything through until `bytes` have come, in however many parts.
+/// Holds the last of those back, and says that they are there.
 #[derive(Debug)]
 struct Holds {
     bytes: u64,
+    seen: AtomicU64,
     there: Arc<Notify>,
 }
 
 impl Throttle for Holds {
     fn consume(&self, bytes: u64) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if bytes == self.bytes {
+            // Who is about to ask for something has no bytes yet.
+            if bytes > 0 && self.seen.fetch_add(bytes, Ordering::SeqCst) + bytes == self.bytes {
                 self.there.notify_one();
                 std::future::pending().await
             }
@@ -467,7 +469,8 @@ async fn a_piece_that_is_all_there_outlives_one_that_ends_the_fetch() {
     let options = FetchOptions {
         limits: limits.clone(),
         throttle: Some(Arc::new(Holds {
-            bytes: vod.segments[0].len() as u64,
+            bytes: (vod.playlist.len() + vod.segments[0].len()) as u64,
+            seen: AtomicU64::new(0),
             there: arrived,
         })),
         parallel: 2,
