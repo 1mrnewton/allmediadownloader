@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Tests of extension.py: python3 packaging/test_extension.py"""
 
+import hashlib
+import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+from unittest import mock
 
 sys.dont_write_bytecode = True
 import extension  # noqa: E402
@@ -31,6 +36,104 @@ def of(kind, files):
     """What is in one of the two folders."""
     start = kind + "/"
     return {n[len(start) :]: d for n, d in files.items() if n.startswith(start)}
+
+
+def unpacked(data):
+    """The files in an archive, by their names."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+def digests(folder):
+    return {n: hashlib.sha256(d).hexdigest() for n, d in written(folder).items()}
+
+
+# A file that is named in a script, a page or a style sheet: text in quotes or
+# brackets that ends like one.
+NAMED = re.compile(r"""["'`(]([^"'`()\s]+\.(?:js|mjs|html|css|png|svg|json|woff2?|wasm))["'`)]""")
+
+# What no add-on may have: code from elsewhere, or text that becomes code.
+FORBIDDEN = {
+    "code from text": r"\beval\b|\bnew Function\b|\bset(?:Timeout|Interval)\(\s*[\"'`]",
+    "a script from elsewhere": r"""(?:\bfrom|\bimport\(?|\bimportScripts\(|\bsrc=|<link\b[^>]*\bhref=)"""
+    r"""\s*["'`](?:\w+:|//)""",
+    "a script in the page itself": r"<script(?![^>]*\bsrc=)",
+}
+
+
+def of_manifest(value):
+    """Every value in a manifest that names a file."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [name for inside in value for name in of_manifest(inside)]
+    is_file = isinstance(value, str) and re.search(r"^[^*:]+\.(js|html|css|png|svg)$", value)
+    return [value] if is_file else []
+
+
+def faults(files):
+    """What is wrong with the files of an add-on."""
+    found = []
+    manifest = json.loads(files["manifest.json"])
+    named = [("manifest.json", name) for name in of_manifest(manifest)]
+    if "content_security_policy" in manifest:
+        found.append("manifest.json loosens what may run")
+    for name, data in files.items():
+        if name.startswith((".", "tests/", "tools/")) or "/." in name:
+            found.append("%s is of the workshop" % name)
+        if not re.search(r"\.(js|html|css|png|svg)$", name) and name != "manifest.json":
+            found.append("%s is no part of an add-on" % name)
+        if not name.endswith((".js", ".html", ".css")):
+            continue
+        text = data.decode("utf-8")
+        for what, pattern in FORBIDDEN.items():
+            if re.search(pattern, text):
+                found.append("%s has %s" % (name, what))
+        for other in NAMED.findall(text):
+            named.append((name, posixpath.normpath(posixpath.join(posixpath.dirname(name), other))))
+    found += ["%s names %s" % (by, name) for by, name in named if name not in files]
+    return found
+
+
+# The kinds of data that an add-on for Firefox may say it has to hand on. From
+# https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/
+# read on 2027-01-01. `technicalAndInteraction` can only be optional.
+PERSONAL = {
+    "authenticationInfo",
+    "bookmarksInfo",
+    "browsingActivity",
+    "financialAndPaymentInfo",
+    "healthInfo",
+    "locationInfo",
+    "personalCommunications",
+    "personallyIdentifyingInfo",
+    "searchTerms",
+    "websiteActivity",
+    "websiteContent",
+}
+
+
+def faults_for_firefox(manifest):
+    """What Mozilla would not sign, or what it asks for and is not there."""
+    found = []
+    gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
+    name = gecko.get("id", "")
+    if len(name) > 80 or not re.fullmatch(r"[a-zA-Z0-9-._]*@[a-zA-Z0-9-._]+", name):
+        found.append("id")
+    # The first that asks the user about the data itself. For an older one the
+    # add-on would need a page of its own for that.
+    least = re.fullmatch(r"(\d+)\.\d+", gecko.get("strict_min_version", ""))
+    if not least or int(least[1]) < 140:
+        found.append("strict_min_version")
+    data = gecko.get("data_collection_permissions", {})
+    required, optional = data.get("required", []), data.get("optional", [])
+    if not required or not (required == ["none"] or set(required) <= PERSONAL):
+        found.append("required")
+    if not set(optional) <= PERSONAL | {"technicalAndInteraction"}:
+        found.append("optional")
+    if not re.fullmatch(r"(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){0,3}", manifest.get("version", "")):
+        found.append("version")
+    return found
 
 
 class Extension(unittest.TestCase):
@@ -65,31 +168,127 @@ class Extension(unittest.TestCase):
         added = json.loads(firefox["manifest.json"])["browser_specific_settings"]
         self.assertEqual(added["gecko"]["id"], "allmedia@1mrnewton.github.io")
 
-    def test_what_the_manifests_name_is_there(self):
-        def named(value):
-            if isinstance(value, dict):
-                value = list(value.values())
-            if isinstance(value, list):
-                return [name for inside in value for name in named(inside)]
-            is_file = isinstance(value, str) and re.search(r"\.(js|html|png)$", value)
-            return [value] if is_file else []
+    def test_nothing_is_wrong_with_what_is_signed(self):
+        for name, data in extension.archives().items():
+            files = unpacked(data)
+            self.assertEqual((name, faults(files)), (name, []))
+            # It did look: the manifest, the page and the scripts name many.
+            self.assertGreater(len(of_manifest(json.loads(files["manifest.json"]))), 5)
+            self.assertGreater(len(NAMED.findall(files["popup.html"].decode())), 4)
+            self.assertGreater(len(NAMED.findall(files["lib/extension.js"].decode())), 4)
 
-        files = extension.files()
-        for kind in ("chromium", "firefox"):
-            names = named(json.loads(files[kind + "/manifest.json"]))
-            self.assertGreater(len(names), 5)
-            for name in names:
-                self.assertIn(kind + "/" + name, files)
+    def test_a_part_that_is_left_out_is_missed(self):
+        for part, by in [
+            ("background.js", "manifest.json"),
+            ("content", "manifest.json"),
+            ("icons", "manifest.json"),
+            ("popup.html", "manifest.json"),
+            ("popup.js", "popup.html"),
+            ("theme.css", "popup.html"),
+            ("lib", "background.js"),
+        ]:
+            parts = [one for one in extension.PARTS if one != part]
+            with self.subTest(part), mock.patch.object(extension, "PARTS", parts):
+                for data in extension.archives().values():
+                    missed = "\n".join(faults(unpacked(data)))
+                    self.assertIn("%s names %s" % (by, part), missed)
 
-    def test_nothing_of_the_workshop_is_in_it(self):
-        for name in extension.files():
-            self.assertNotRegex(name, r"/(tests|tools|README|package\.json|\.)")
+    def test_what_may_not_be_in_it_is_found(self):
+        good = of("firefox", extension.files())
+        for name, text in [
+            ("README.md", ""),
+            ("package.json", "{}"),
+            ("lib/.hidden.js", ""),
+            ("tests/login.test.js", ""),
+            ("tools/theme.js", ""),
+            ("lib/a.js", "eval(text)"),
+            ("lib/a.js", "new Function(text)"),
+            ("lib/a.js", "setTimeout('run()', 1)"),
+            ("lib/a.js", 'import "https://cdn.test/a.js";'),
+            ("lib/a.js", 'import { a } from "//cdn.test/a.js";'),
+            ("lib/a.js", 'await import("https://cdn.test/a");'),
+            ("lib/a.js", 'import { a } from "./not-there.js";'),
+            ("a.html", '<script src="https://cdn.test/a"></script>'),
+            ("a.html", "<script>run()</script>"),
+            ("a.html", '<link rel="stylesheet" href="https://cdn.test/a" />'),
+            ("a.css", "a { background: url(not-there.png); }"),
+        ]:
+            with self.subTest(name=name, text=text):
+                self.assertNotEqual(faults({**good, name: text.encode()}), [])
+
+    def test_firefox_gets_the_keys_it_asks_for(self):
+        def manifest(**changes):
+            made = json.loads(extension.manifest_for_firefox())
+            gecko = made["browser_specific_settings"]["gecko"]
+            gecko.update(changes)
+            return made
+
+        self.assertEqual(faults_for_firefox(manifest()), [])
+        for key, value, fault in [
+            ("id", "allmedia", "id"),
+            ("strict_min_version", "128.0", "strict_min_version"),
+            ("strict_min_version", "*", "strict_min_version"),
+            ("data_collection_permissions", {}, "required"),
+            ("data_collection_permissions", {"required": ["cookies"]}, "required"),
+            ("data_collection_permissions", {"required": ["none", "searchTerms"]}, "required"),
+            ("data_collection_permissions", {"required": ["technicalAndInteraction"]}, "required"),
+            ("data_collection_permissions", {"required": ["none"], "optional": ["none"]}, "optional"),
+        ]:
+            with self.subTest(key=key, value=value):
+                self.assertEqual(faults_for_firefox(manifest(**{key: value})), [fault])
+
+    def test_two_runs_give_the_same_archives(self):
+        script = os.path.join(extension.HERE, "extension.py")
+        runs = []
+        for zone in ("UTC", "Asia/Tokyo"):
+            folder = os.path.join(self.folder(), "new", "folder")
+            subprocess.run(
+                [sys.executable, script, "--zip", folder], check=True, env={**os.environ, "TZ": zone}
+            )
+            runs.append(digests(folder))
+        number = json.loads(extension.read("manifest.json"))["version"]
+        names = {"allmedia-%s-%s.zip" % (kind, number) for kind in ("chromium", "firefox")}
+        self.assertEqual(set(runs[0]), names)
+        self.assertEqual(runs[0], runs[1])
+
+    def test_an_archive_has_what_the_folder_has(self):
+        for name, data in extension.archives().items():
+            kind = name.split("-")[1]
+            self.assertEqual(unpacked(data), of(kind, extension.files()))
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertIsNone(archive.testzip())
+                entries = archive.infolist()
+            names = [entry.filename for entry in entries]
+            self.assertEqual(names, sorted(names))
+            self.assertIn("manifest.json", names)
+            for entry in entries:
+                self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual((entry.create_system, entry.external_attr >> 16), (3, 0o100644))
+
+    def test_the_version_is_that_of_the_app(self):
+        cargo = os.path.join(self.folder(), "Cargo.toml")
+        number = extension.version()
+        for text in [
+            '[workspace.package]\nversion = "%s.1"\n' % number,
+            '[workspace.package]\n\n[other]\nversion = "%s"\n' % number,
+        ]:
+            with open(cargo, "w", encoding="utf-8") as file:
+                file.write(text)
+            with mock.patch.object(extension, "WORKSPACE", cargo), self.assertRaises(SystemExit):
+                extension.archives()
 
     def test_the_program_writes_them(self):
         folder = os.path.join(self.folder(), "new", "folder")
         script = os.path.join(extension.HERE, "extension.py")
         subprocess.run([sys.executable, script, folder], check=True)
         self.assertEqual(written(folder), extension.files())
+
+    def test_it_says_how_to_call_it(self):
+        script = os.path.join(extension.HERE, "extension.py")
+        for words in ([], ["--zip"], ["--zap", "a"], ["--zip", "a", "b"], ["--zap"]):
+            run = subprocess.run([sys.executable, script, *words], capture_output=True, text=True)
+            self.assertEqual((words, run.returncode), (words, 1))
+            self.assertIn("--zip <folder>", run.stderr)
 
     def test_the_app_looks_for_these_folders(self):
         path = "apps/allmedia-desktop/src/browsers/folder.rs"

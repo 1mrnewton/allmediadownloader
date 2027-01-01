@@ -140,7 +140,7 @@ export async function open(document, api) {
 
     part("videos").replaceChildren(...view.rows.map(row));
     part("empty").hidden = view.rows.length > 0;
-    login(view.site);
+    login(view.loginSite);
     part("switches").replaceChildren(
       ...(view.site ? [check(`Catch videos on ${view.site}`, "site", view.siteOn && view.catchVideos, view.catchVideos)] : []),
       check("Catch videos on all sites", "catchVideos", view.catchVideos),
