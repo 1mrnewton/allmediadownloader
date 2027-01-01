@@ -503,6 +503,7 @@ async fn a_long_retry_after_is_not_followed_by_another_request() {
         assert!(!net.sits_out(wait));
         assert_eq!(refused.status(), Some(StatusCode::TOO_MANY_REQUESTS));
         assert_eq!(refused.retry_after(), Some(wait));
+        assert_eq!(refused.limit_words(), "127.0.0.1 is limiting downloads");
         assert!(net.limited().unwrap().wait > Duration::from_secs(20));
         assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
     }

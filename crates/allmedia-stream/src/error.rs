@@ -358,20 +358,6 @@ pub(crate) fn server_only(error: &NetError) -> NetError {
     }
 }
 
-/// Says that the server behind `answer` turns requests away.
-pub(crate) fn limits(f: &mut fmt::Formatter<'_>, answer: &NetError) -> fmt::Result {
-    let host = answer.url().and_then(|url| url.host_str());
-    let host = host.unwrap_or("the server");
-    match answer.status() {
-        Some(StatusCode::TOO_MANY_REQUESTS) | None => write!(f, "{host} is limiting downloads"),
-        Some(status) => write!(
-            f,
-            "{host} is too busy for now (it answered {})",
-            status.as_u16()
-        ),
-    }
-}
-
 /// The longest a name from a server may be in a message, in characters.
 const MAX_NAME_CHARS: usize = 64;
 
@@ -460,7 +446,7 @@ impl fmt::Display for StreamError {
                 status,
                 ..
             } => write!(f, "the link of {piece} has expired (status {status})"),
-            Self::RateLimited { answer, .. } => limits(f, answer),
+            Self::RateLimited { answer, .. } => f.write_str(&answer.limit_words()),
             Self::Piece {
                 piece,
                 tries,

@@ -25,7 +25,7 @@ use url::Url;
 use crate::{
     BoxFuture, Decryptor, EncryptedPiece, PieceId, StreamError, StreamRequest,
     answer::{is_busy, may_pass},
-    error::{limits, server_only},
+    error::server_only,
     queue::{Closed, Refused},
     request::{Sender, is_http},
 };
@@ -243,7 +243,7 @@ impl fmt::Display for Aes128Error {
             Self::KeyStatus { status } => {
                 write!(f, "the server answered {status} instead of the key")
             }
-            Self::KeyLimited { answer, .. } => limits(f, answer),
+            Self::KeyLimited { answer, .. } => f.write_str(&answer.limit_words()),
             Self::KeyTransport(_) => f.write_str("the connection failed while the key was fetched"),
             Self::KeyWebPage => f.write_str("the server sent a web page instead of the key"),
             Self::KeyLength { length, more } => {

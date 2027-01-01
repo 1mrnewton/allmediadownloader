@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{Net, NetError, ProxyFailure, StatusCode, Url};
+use allmedia_net::{Net, NetError, ProxyFailure, StatusCode};
 
 use crate::{limits::long_wait, probe::without_login};
 
@@ -208,16 +208,7 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Net(e) => e.fmt(f),
-            Self::RateLimited { answer, .. } => {
-                let host = answer.url().and_then(Url::host_str);
-                let host = host.unwrap_or("the server");
-                match answer.status() {
-                    Some(StatusCode::TOO_MANY_REQUESTS) | None => {
-                        write!(f, "{host} is limiting downloads")
-                    }
-                    Some(status) => write!(f, "{host} is too busy for now (it answered {status})"),
-                }
-            }
+            Self::RateLimited { answer, .. } => f.write_str(&answer.limit_words()),
             Self::Io(e) => write!(f, "disk error: {e}"),
             Self::DiskFull { needed, free } if free >= needed => {
                 write!(f, "the disk says it is full, but has {} free", size(*free))

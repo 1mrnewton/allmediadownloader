@@ -167,6 +167,21 @@ impl NetError {
         }
     }
 
+    /// The words for an answer that says that there are too many requests, for
+    /// now: 429, or another one with a wait. They name the server and nothing
+    /// else of the link.
+    pub fn limit_words(&self) -> String {
+        let host = self.url().and_then(Url::host_str);
+        let host = host.unwrap_or("the server");
+        match self.status() {
+            Some(StatusCode::TOO_MANY_REQUESTS) | None => format!("{host} is limiting downloads"),
+            Some(status) => {
+                let status = status.as_u16();
+                format!("{host} is too busy for now (it answered {status})")
+            }
+        }
+    }
+
     /// The link probably expired or lost its signature. Worth re-extracting
     /// rather than failing the job.
     pub fn is_link_expired(&self) -> bool {
