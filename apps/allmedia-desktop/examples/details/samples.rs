@@ -1,6 +1,9 @@
 //! Made-up downloads in every state the pane can show.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use crate::{
     details::{
@@ -365,7 +368,7 @@ fn media() -> Download {
             false,
         ),
     ];
-    let files = files.to_vec();
+    let files = Arc::new(files.to_vec());
     Download {
         id: 10,
         name: "Songs from the harbour".into(),
@@ -414,6 +417,8 @@ fn torrent() -> Download {
     let tracker = |address: &str, status, peers, next_check| Tracker {
         address: address.to_owned().into(),
         status,
+        message: matches!(status, Some(TrackerStatus::Refused))
+            .then(|| "unregistered torrent".into()),
         peers,
         next_check,
     };
@@ -428,7 +433,7 @@ fn torrent() -> Download {
         link: "magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Sintel".into(),
         ranges,
         speeds: speeds(SPEED_SAMPLES_GRAPH, sharing),
-        files: files.to_vec(),
+        files: Arc::new(files.to_vec()),
         torrent: Some(Torrent {
             peers: peers(12),
             trackers: vec![
@@ -452,7 +457,14 @@ fn torrent() -> Download {
                 ),
                 tracker("wss://tracker.example.io", None, None, None),
             ],
-            dht_peers: Some(1204),
+            dht: Some(tracker(
+                "DHT",
+                Some(TrackerStatus::Working),
+                Some(1204),
+                Some(4 * 60),
+            )),
+            exchange: Some(3),
+            ..Torrent::default()
         }),
         ..running()
     }
@@ -505,7 +517,7 @@ fn seeding() -> Download {
     at_rest(&mut download);
     download.connections = 5;
     download.done = download.total.unwrap_or(0);
-    for file in &mut download.files {
+    for file in Arc::make_mut(&mut download.files) {
         (file.done, file.ticked) = (file.size, true);
     }
     download
@@ -515,7 +527,7 @@ fn seeding() -> Download {
 fn many() -> Download {
     let mut download = torrent();
     download.id = 14;
-    download.files = (1..=20_000)
+    let files = (1..=20_000)
         .map(|ix| {
             let part = noise(ix * 3);
             file(
@@ -526,6 +538,7 @@ fn many() -> Download {
             )
         })
         .collect();
+    download.files = Arc::new(files);
     if let Some(torrent) = &mut download.torrent {
         torrent.peers = peers(400);
     }

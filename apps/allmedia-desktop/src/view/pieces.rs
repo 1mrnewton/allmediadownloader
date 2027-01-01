@@ -9,6 +9,7 @@ use gpui::Context;
 
 use super::{
     MainView,
+    lists::in_sight,
     model::{Downloads, Row, State},
 };
 
@@ -67,9 +68,10 @@ impl Row {
 }
 
 impl Downloads {
-    /// Notes the pieces of a torrent. Returns whether its bar has changed.
-    fn take_pieces(&mut self, id: JobId, details: TorrentDetails) -> bool {
-        let row = self.row_mut(id);
+    /// Notes the pieces of a torrent, if its bar needs them. Returns whether
+    /// that has changed.
+    pub(super) fn take_pieces(&mut self, id: JobId, details: TorrentDetails) -> bool {
+        let row = self.row_mut(id).filter(|row| row.wants_pieces());
         row.is_some_and(|row| row.pieces.take(details))
     }
 }
@@ -77,16 +79,22 @@ impl Downloads {
 impl MainView {
     /// Asks for the pieces of the torrents whose bars need them, unless the
     /// core is still to answer the last time, or there is no window to draw
-    /// them in.
+    /// them in. In one that nobody can see the question waits. Of the torrent
+    /// whose lists are open the pane asks for everything: see `lists.rs`.
     pub(super) fn ask_for_pieces(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.window.filter(|_| self.asking_pieces.is_none()) else {
+            return;
+        };
         let wanted = self.list.rows().iter().filter(|row| row.wants_pieces());
-        let wanted: Vec<JobId> = wanted.map(|row| row.job.id).collect();
-        if wanted.is_empty() || self.asking_pieces.is_some() || self.window.is_none() {
+        let wanted = wanted.map(|row| row.job.id);
+        let wanted: Vec<JobId> = wanted.filter(|id| !self.has_lists_asked(*id)).collect();
+        if wanted.is_empty() {
             return;
         }
         let core = self.core.clone();
         self.asking_pieces = Some(cx.spawn(async move |this, cx| {
-            for id in wanted {
+            let is_seen = in_sight(window, &this, cx).await.is_some();
+            for id in wanted.into_iter().filter(|_| is_seen) {
                 // It may be gone by now.
                 if let Ok(details) = core.torrent(id).await {
                     let told = this.update(cx, |this, cx| {

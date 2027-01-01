@@ -17,6 +17,8 @@ use gpui::{FileDropEvent, Point};
 use super::{super::model::State, choosing::Site, *};
 use crate::{theme::ThemeChoice, torrents::TorrentSheet};
 
+mod tabs;
+
 const KIB: usize = 1024;
 const PIECE: usize = 32 * KIB;
 /// With rows or without. A sheet covers it.

@@ -15,7 +15,7 @@ use crate::{
 const SECRETS: [&str; 5] = ["bob", "hunter2", "tok3n", "sess10n", "Cookie"];
 
 impl Screen<'_> {
-    fn pane<T>(&mut self, read: impl FnOnce(&DetailsPane) -> T) -> T {
+    pub(super) fn pane<T>(&mut self, read: impl FnOnce(&DetailsPane) -> T) -> T {
         let pane = self.read(|view| view.pane.view.clone());
         pane.read_with(self.cx, |pane, _| read(pane))
     }
@@ -23,7 +23,7 @@ impl Screen<'_> {
     /// Where it is now. gpui keeps what the last two frames say of that, and
     /// a view that has not changed is in only one of them.
     #[track_caller]
-    fn at(&mut self, name: &'static str) -> Bounds<Pixels> {
+    pub(super) fn at(&mut self, name: &'static str) -> Bounds<Pixels> {
         self.cx.run_until_parked();
         self.cx.update(|window, cx| {
             window.refresh();
@@ -32,7 +32,7 @@ impl Screen<'_> {
         self.place(name)
     }
 
-    fn tab(&mut self, name: &'static str) {
+    pub(super) fn tab(&mut self, name: &'static str) {
         let at = self.at(name).center();
         self.cx.simulate_click(at, Modifiers::default());
         self.cx.run_until_parked();
@@ -43,7 +43,7 @@ impl Screen<'_> {
     }
 
     /// What the pane says of the one download that is selected.
-    fn shown(&mut self) -> Download {
+    pub(super) fn shown(&mut self) -> Download {
         match self.pane(|pane| pane.shown().clone()) {
             Details::One(download) => *download,
             other => panic!("not one download: {other:?}"),
@@ -59,7 +59,7 @@ impl Screen<'_> {
     }
 
     /// How often the pane and the regions beside it were drawn.
-    fn drawn(&mut self) -> (usize, usize) {
+    pub(super) fn drawn(&mut self) -> (usize, usize) {
         let content = self.read(|view| view.content.clone());
         let content = content.read_with(self.cx, |content, _| content.drawn);
         (self.pane(|pane| pane.drawn), content)
@@ -116,7 +116,7 @@ impl Screen<'_> {
         self.cx.run_until_parked();
     }
 
-    fn second(&mut self) {
+    pub(super) fn second(&mut self) {
         let second = Duration::from_millis(MS_SPEED_SAMPLE);
         self.cx.executor().advance_clock(second);
         self.cx.run_until_parked();

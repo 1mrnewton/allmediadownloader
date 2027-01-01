@@ -1,7 +1,7 @@
 //! The pane as a person uses it: with keys and a mouse, in a window that is
 //! never on screen.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     Bounds, Entity, FocusHandle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseMoveEvent,
@@ -200,7 +200,7 @@ fn torrent(files: usize) -> Download {
     };
     Download {
         id: 2,
-        files: (0..files).map(file).collect(),
+        files: Arc::new((0..files).map(file).collect()),
         torrent: Some(Torrent::default()),
         ..plain()
     }
@@ -445,7 +445,7 @@ fn space_ticks_the_file_the_ring_is_on(cx: &mut TestAppContext) {
     // The pane shows what it is given: nothing has changed yet.
     pane.keys("space");
     assert_eq!(pane.events(), [tick(1, true)]);
-    pane.edit(|download| download.files[1].ticked = true);
+    pane.edit(|download| Arc::make_mut(&mut download.files)[1].ticked = true);
     pane.keys("space");
     assert_eq!(pane.events(), [tick(1, false)]);
     // The last row is the end.
@@ -518,7 +518,7 @@ fn the_ring_stays_in_view_among_thousands_of_files(cx: &mut TestAppContext) {
     assert!(first.top() > pane.bounds("tab Files").bottom());
     // With fewer files the ring is on one that is there.
     pane.keys("end");
-    pane.edit(|download| download.files.truncate(2));
+    pane.edit(|download| Arc::make_mut(&mut download.files).truncate(2));
     pane.events();
     pane.keys("space");
     let tick = DetailsEvent::TickFile { file: 1, on: true };

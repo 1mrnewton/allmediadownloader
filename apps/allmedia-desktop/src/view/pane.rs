@@ -18,6 +18,7 @@ use super::{
     MainView,
     commands::Command,
     keys::{self, LeaveDetails, TabPlace, TabPlaceExt},
+    lists::Lists,
     model::{Row, State},
     needs::Surroundings,
     row::bar_range,
@@ -39,6 +40,8 @@ pub(super) struct Pane {
     is_open: bool,
     /// When it was last given something else to show.
     given: Option<Instant>,
+    /// What a torrent has to show there.
+    pub(super) lists: Lists,
     /// The height that the regions have left it.
     pub(super) left: f32,
     /// Around all of its controls.
@@ -62,6 +65,7 @@ impl Pane {
             view,
             is_open: false,
             given: None,
+            lists: Lists::default(),
             left: 0.,
             focus: cx.focus_handle(),
             _changed: changed,
@@ -128,6 +132,7 @@ impl MainView {
         // is done by then has not just completed.
         let view = &self.pane.view;
         view.update(cx, |pane, cx| pane.set(Details::Nothing, cx));
+        self.follow_lists(cx);
         cx.notify();
     }
 
@@ -136,7 +141,7 @@ impl MainView {
     /// window, this is nothing.
     pub(super) fn refresh_details(&mut self, cx: &mut Context<Self>) {
         if !self.pane.is_open || self.window.is_none() {
-            return;
+            return self.follow_lists(cx);
         }
         let details = self.details();
         let now = cx.background_executor().now();
@@ -149,6 +154,8 @@ impl MainView {
                 self.pane.given = Some(now);
             }
         });
+        // By now the pane knows whether the tab is there.
+        self.follow_lists(cx);
     }
 
     /// The room for the pane under the list.
@@ -208,10 +215,10 @@ impl MainView {
             DetailsEvent::CopyLink => self.perform(Command::CopyLink, &selected, window, cx),
             DetailsEvent::OpenFolder => self.open_folder(&selected, cx),
             DetailsEvent::CopyLog => self.copy_log(&selected, cx),
-            // The pane keeps both.
-            DetailsEvent::TabChanged(_) | DetailsEvent::HeightChanged(_) => {}
-            // The tabs of a torrent are still to come.
-            DetailsEvent::TickFile { .. } => {}
+            DetailsEvent::TabChanged(_) => self.follow_lists(cx),
+            // The pane keeps it.
+            DetailsEvent::HeightChanged(_) => {}
+            DetailsEvent::TickFile { file, on } => self.tick_file(file, on, cx),
         }
     }
 
@@ -252,6 +259,8 @@ impl MainView {
             [row] => {
                 let mut download = download_of(row, &self.surroundings());
                 download.speeds.limit = self.list.speed_limit();
+                let finds_peers = self.settings.find_peers;
+                self.pane.lists.fill(row, finds_peers, &mut download);
                 Details::One(Box::new(download))
             }
             _ => Details::Several(several_of(&rows)),
@@ -259,8 +268,8 @@ impl MainView {
     }
 }
 
-/// What the window knows of a download. The core says nothing of the files of
-/// a list: each is a download of its own.
+/// What the window knows of any download. The core says nothing of the files
+/// of a list: each is a download of its own.
 fn download_of(row: &Row, around: &Surroundings) -> Download {
     let (job, details) = (&row.job, &row.job.details);
     let failure = row.failure(around);
@@ -301,9 +310,9 @@ fn download_of(row: &Row, around: &Surroundings) -> Download {
         link: allmedia_log::bare_link(&job.url).into(),
         ranges: ranges.unwrap_or_default(),
         speeds: row.history.speeds().clone(),
-        files: Vec::new(),
-        torrent: None,
         log: row.history.log().cloned().collect(),
+        // What a torrent has besides is asked for: see `lists.rs`.
+        ..Download::default()
     }
 }
 

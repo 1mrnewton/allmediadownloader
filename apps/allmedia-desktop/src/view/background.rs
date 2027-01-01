@@ -83,11 +83,11 @@ impl MainView {
             logins,
             dragged,
             toasts,
+            pane,
             // Done above.
             choosing: _,
-            // These hear from the next window: see `enter_window`.
+            // This hears from the next window: see `enter_window`.
             _window: _,
-            pane: _,
 
             // It is the app's, and goes on without a window.
             core: _,
@@ -148,6 +148,8 @@ impl MainView {
         *crashed = None;
         *linking = None;
         logins.leave_window(cx);
+        // The rest of the pane hears from the next window, as it is.
+        pane.lists.leave();
         // Files that hang over the window are let go somewhere else. gpui
         // would hand them to the next window, in place of those that are
         // dragged over that.

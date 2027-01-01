@@ -117,6 +117,13 @@ fn hyphens_are_narrow_and_figures_stand_in_columns(text: &Arc<TextSystem>) {
     assert!(same(first, second), "{first} {second}");
     let [first, second] = hashes.map(|hash| width(hash, data));
     assert!(first > second + 1., "{first} {second}");
+    // And so are the addresses of two peers.
+    let peers = ["203.0.118.94:51413", "111.1.111.11:11111"];
+    let [first, second] = peers.map(|peer| width(peer, columns));
+    assert_eq!(peers[0].len(), peers[1].len());
+    assert!(same(first, second), "{first} {second}");
+    let [first, second] = peers.map(|peer| width(peer, data));
+    assert!(first > second + 1., "{first} {second}");
 
     // The slashed zero is as wide as the other one, so the width says nothing
     // about it: only that it is asked for.

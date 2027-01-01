@@ -52,6 +52,7 @@ mod header;
 mod history;
 mod keys;
 mod list;
+mod lists;
 mod logins;
 mod menu;
 mod menus;

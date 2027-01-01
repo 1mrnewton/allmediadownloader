@@ -360,7 +360,6 @@ pub(crate) fn features_data() -> FontFeatures {
 }
 /// Hashes, and machine strings in a column of figures (peer addresses, piece
 /// numbers): the same with tabular figures.
-#[allow(dead_code)] // Until the peers and the pieces in the details use it. A test does.
 pub(crate) fn features_columns() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1), ("ss02".into(), 1)]))
 }
