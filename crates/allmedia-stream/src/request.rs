@@ -1,6 +1,6 @@
 //! The caller's link and headers, and every request built from them.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{
@@ -13,7 +13,7 @@ use allmedia_net::{
 };
 use url::Url;
 
-use crate::StreamError;
+use crate::{StreamError, queue};
 
 /// A playlist link and the headers its server needs (a referer, a user
 /// agent, cookies).
@@ -170,6 +170,17 @@ impl Sender {
     /// Sends a request that was built here.
     pub(crate) async fn send(&self, request: RequestBuilder) -> Result<NetResponse, NetError> {
         self.net.send_with(request.build()?, &self.options).await
+    }
+
+    /// See [`queue::long_wait`].
+    pub(crate) fn long_wait(&self, error: &NetError) -> Option<Duration> {
+        queue::long_wait(&self.net, error)
+    }
+
+    /// The end for a request that is not repeated: see
+    /// [`StreamError::rate_limited`].
+    pub(crate) fn rate_limited(&self, error: NetError) -> Result<StreamError, NetError> {
+        StreamError::rate_limited(&self.net, error)
     }
 
     /// The request for a playlist.

@@ -22,14 +22,18 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit, mpsc},
     time::Instant,
 };
+use url::Url;
 
 use crate::{
     Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError, Taken,
     aes::Aes128Error,
-    answer::{Expected, Failure, expect, is_web_page, refused, transport, with_retries},
+    answer::{Expected, Failure, Retries, expect, is_web_page, refused, transport, with_retries},
+    crowd::{Crowd, Turn},
     disk::{Disk, PartFile},
+    error::server_only,
     parts::{self, Partial, part_name},
     pieces::Piece,
+    queue::{Queue, Refused, Served, Server},
     request::Sender,
 };
 
@@ -57,10 +61,12 @@ pub(crate) struct Job {
     pub(crate) sender: Sender,
     pub(crate) folder: PathBuf,
     pub(crate) pieces: Vec<Piece>,
-    /// Indexes into `pieces` that are not on disk yet, in playback order.
-    pub(crate) todo: Vec<usize>,
-    /// The next entry of `todo` nobody has taken.
-    pub(crate) next: AtomicUsize,
+    /// Those that are not on disk yet.
+    pub(crate) queue: Queue,
+    /// How many bring them.
+    pub(crate) workers: usize,
+    /// The requests of theirs that are turned away.
+    crowd: Crowd,
     /// Set when the fetch ends early: no worker takes another piece, and each
     /// leaves the one it has.
     pub(crate) halt: Cancel,
@@ -89,7 +95,7 @@ pub(crate) struct Job {
 #[derive(Debug)]
 pub(crate) struct Start {
     pub(crate) pieces: Vec<Piece>,
-    /// See [`Job::todo`].
+    /// Indexes into `pieces` that are not on disk yet, in playback order.
     pub(crate) todo: Vec<usize>,
     /// The size of the complete pieces.
     pub(crate) complete: u64,
@@ -109,13 +115,15 @@ impl Job {
         let in_parts: u64 = start.parts.values().map(|part| part.bytes).sum();
         let listed = start.parts.iter().map(|(index, part)| (*index, part.bytes));
         let listed = listed.collect();
+        let workers = workers(&start, options.parallel);
         Self {
             goes_on: !start.parts.is_empty(),
             sender,
             folder,
             pieces: start.pieces,
-            todo: start.todo,
-            next: AtomicUsize::new(0),
+            queue: Queue::new(start.todo, workers),
+            workers,
+            crowd: Crowd::default(),
             halt: Cancel::new(),
             bytes: AtomicU64::new(start.complete + in_parts),
             active: AtomicUsize::new(0),
@@ -127,24 +135,6 @@ impl Job {
             options: options.clone(),
             last_may_be_missing: start.last_may_be_missing,
         }
-    }
-
-    /// How many workers it needs. Those whose piece waits for its key bring
-    /// nothing meanwhile, so there are as many again if pieces have one. More
-    /// are not worth it: what is all there and can't be read piles up on the
-    /// disk, for a key that may never come.
-    pub(crate) fn workers(&self) -> usize {
-        let places = self.options.parallel.max(1);
-        let has_keys = || {
-            self.todo
-                .iter()
-                .any(|index| self.pieces[*index].key.is_some())
-        };
-        let most = match self.todo.len() > places && has_keys() {
-            true => places.saturating_mul(2),
-            false => places,
-        };
-        most.min(self.todo.len())
     }
 
     /// Waits until a piece may be asked for.
@@ -273,14 +263,55 @@ impl Job {
     }
 }
 
-/// One worker: takes the next piece nobody has taken until none is left.
+/// How many workers a job needs. Those whose piece waits for its key bring
+/// nothing meanwhile, so there are as many again if pieces have one. More are
+/// not worth it: what is all there and can't be read piles up on the disk, for a
+/// key that may never come.
+fn workers(start: &Start, parallel: usize) -> usize {
+    let places = parallel.max(1);
+    let has_keys = || {
+        let mut todo = start.todo.iter();
+        todo.any(|index| start.pieces[*index].key.is_some())
+    };
+    let most = match start.todo.len() > places && has_keys() {
+        true => places.saturating_mul(2),
+        false => places,
+    };
+    most.min(start.todo.len())
+}
+
+/// Ends the fetch when a worker panics: the others would wait for its piece.
+struct AtWork<'a>(&'a Job);
+
+impl Drop for AtWork<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.halt.cancel();
+        }
+    }
+}
+
+/// One worker: takes the next piece nobody has taken until none is left. It
+/// gives one back whose server wants to be left alone, and then rests for as
+/// long as others get something from there.
 pub(crate) async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, disk: Disk) {
-    while !job.halt.is_cancelled() {
-        let taken = job.next.fetch_add(1, Ordering::SeqCst);
-        let Some(&index) = job.todo.get(taken) else {
-            return;
+    let _at_work = AtWork(&job);
+    let served = Served::default();
+    loop {
+        let taken = job.queue.take(&job.pieces, &served, &job.halt).await;
+        let brought = match taken {
+            Ok(Some(index)) => match fetch_piece(&job, index, &served, &events, &disk).await {
+                // The queue knows who is left alone.
+                Err(StreamError::RateLimited { wait: Some(_), .. }) => {
+                    job.queue.put_back(index);
+                    Ok(())
+                }
+                brought => brought,
+            },
+            Ok(None) => return,
+            Err(error) => Err(error),
         };
-        match fetch_piece(&job, index, &events, &disk).await {
+        match brought {
             Ok(()) => {}
             // Asked to stop.
             Err(StreamError::Cancelled) => return,
@@ -300,14 +331,20 @@ pub(crate) async fn work(job: Arc<Job>, events: mpsc::UnboundedSender<Event>, di
 async fn fetch_piece(
     job: &Arc<Job>,
     index: usize,
+    served: &Served,
     events: &mpsc::UnboundedSender<Event>,
     disk: &Disk,
 ) -> Result<(), StreamError> {
     let id = job.pieces[index].id;
-    let (retries, delay) = (job.options.piece_retries, job.options.retry_delay);
+    let retries = Retries {
+        most: job.options.piece_retries,
+        delay: job.options.retry_delay,
+        stop: &job.halt,
+        crowd: &job.crowd,
+    };
     let reached = || job.parts().get(&index).map_or(0, |part| part.bytes);
-    let brought = with_retries(id, retries, delay, &job.halt, reached, || {
-        try_piece(job, index, events, disk)
+    let brought = with_retries(id, retries, reached, |turn| {
+        try_piece(job, index, served, turn, events, disk)
     });
     match brought.await {
         Err(StreamError::Piece {
@@ -350,6 +387,8 @@ struct Answer {
 async fn try_piece(
     job: &Arc<Job>,
     index: usize,
+    served: &Served,
+    mut turn: Option<Turn>,
     events: &mpsc::UnboundedSender<Event>,
     disk: &Disk,
 ) -> Result<(), Failure> {
@@ -367,13 +406,13 @@ async fn try_piece(
         let file = reopened.map_err(failed)?;
         job.parts().remove(&index);
         let counted = Counted::resumed(&job.bytes, part.bytes);
-        return finish(job, index, file, counted, events, disk).await;
+        return finish(job, index, file, counted, turn, events, disk).await;
     }
 
     let place = job.place().await?;
     let answer = loop {
         let part = job.parts().get(&index).cloned();
-        match ask(job, index, part).await? {
+        match ask(job, index, part, served).await? {
             Some(answer) => break answer,
             None => job.start_over(index, disk).await?,
         }
@@ -384,6 +423,7 @@ async fn try_piece(
         from,
         part,
     } = answer;
+    job.crowd.served(turn.take());
     if let Some(exact) = expected.exact {
         job.sizes().settle(index, from + exact);
     }
@@ -419,6 +459,8 @@ async fn try_piece(
         _ => Ok(()),
     });
     if let Err(failure) = received {
+        // It may ask again, but not as one that is served.
+        served.set(None);
         let is_cut = matches!(
             failure,
             Failure::Retry(_) | Failure::Stop(StreamError::Cancelled)
@@ -442,14 +484,19 @@ async fn try_piece(
         return Err(failure);
     }
     drop(place);
-    finish(job, index, file, counted, events, disk).await
+    finish(job, index, file, counted, None, events, disk).await
 }
 
 /// Asks for a piece, or for what is missing of it when `part` of it is on
 /// disk. `None` when that part is of no use: the file is another one by now, or
 /// the server does not send parts any more. It has to be asked for as a whole
 /// then, which is no new try.
-async fn ask(job: &Job, index: usize, part: Option<Partial>) -> Result<Option<Answer>, Failure> {
+async fn ask(
+    job: &Job,
+    index: usize,
+    part: Option<Partial>,
+    served: &Served,
+) -> Result<Option<Answer>, Failure> {
     let piece = &job.pieces[index];
     // What is left to pay for the bytes of others is paid before more are
     // asked for.
@@ -462,13 +509,25 @@ async fn ask(job: &Job, index: usize, part: Option<Partial>) -> Result<Option<An
     if let Some(part) = &part {
         request = request.header(IF_RANGE, part.validator.as_str());
     }
+    // As late as can be: a worker may have waited for its place.
+    let may_ask = job.queue.may_ask(&piece.url, served);
+    may_ask.map_err(Failure::Stop)?;
     let response = match job.until_halt(job.sender.send(request)).await? {
-        Ok(response) => response,
+        Ok(response) => {
+            served.set(Server::of(&piece.url));
+            response
+        }
         // 416: the file is shorter than it was.
         Err(NetError::Status { status, .. }) if part.is_some() && status.as_u16() == 416 => {
             return Ok(None);
         }
-        Err(error) => return Err(refused(piece.id, error)),
+        Err(error) => {
+            if let Some(wait) = job.sender.long_wait(&error) {
+                let closed = job.queue.close(&piece.url, Refused::Piece, &error, wait);
+                return Err(Failure::Stop(closed));
+            }
+            return Err(refused(&job.sender, piece.id, error));
+        }
     };
     if piece.refuse_page && is_web_page(&response) {
         return Err(Failure::Final(PieceError::WebPage));
@@ -540,12 +599,14 @@ async fn receive(
     let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
     let every = job.options.sync_every;
     let (mut synced, mut wait) = (Instant::now(), every);
+    let receiving = job.crowd.receive();
     loop {
         let chunk = match job.until_halt(response.chunk()).await? {
             Ok(Some(chunk)) => chunk,
             Ok(None) => return Ok(()),
             Err(error) => return Err(Failure::Retry(transport(error))),
         };
+        receiving.add(chunk.len());
         // Checked before the chunk is written: the file never holds more
         // than the piece may have.
         if counted.bytes + chunk.len() as u64 > most {
@@ -585,12 +646,14 @@ async fn receive(
 
 /// Decrypts a piece that is all there, if it has to be, and gives it its
 /// name. Up to the moment in which its bytes begin to change, a failure or a
-/// stop leaves all of it for another try.
+/// stop leaves all of it for another try. `turn` is for a key that was turned
+/// away.
 async fn finish(
     job: &Arc<Job>,
     index: usize,
     mut file: PartFile,
     counted: Counted<'_>,
+    turn: Option<Turn>,
     events: &mpsc::UnboundedSender<Event>,
     disk: &Disk,
 ) -> Result<(), Failure> {
@@ -611,12 +674,13 @@ async fn finish(
             sequence: key.sequence,
         };
         let prepared = job.until_halt(decryptor.prepare(encrypted.clone())).await;
-        if let Err(failure) =
-            prepared.and_then(|key| key.map_err(|error| not_decrypted(&path, error)))
+        if let Err(failure) = prepared
+            .and_then(|done| done.map_err(|error| not_decrypted(job, &key.uri, &path, error)))
         {
             job.keep_whole(index, file, counted, disk).await;
             return Err(failure);
         }
+        job.crowd.served(turn);
         // The file holds either kind of bytes once the decryptor has begun.
         let taken_back = job.take_back(index, disk).await;
         taken_back.map_err(|error| job.list_failed(error))?;
@@ -630,7 +694,7 @@ async fn finish(
             job.keep_whole(index, file, counted, disk).await;
             return Err(Failure::Stop(StreamError::Cancelled));
         }
-        decrypted?.map_err(|error| not_decrypted(&path, error))?;
+        decrypted?.map_err(|error| not_decrypted(job, &key.uri, &path, error))?;
         let there = tokio::fs::metadata(file.path()).await;
         size = there.map_err(failed)?.len();
     }
@@ -658,13 +722,24 @@ async fn finish(
 /// A key that did not come for a reason that may pass is asked for again. A
 /// disk that did not take the plain bytes of the piece at `path` is a fault of
 /// the disk, as it is when the piece itself is written.
-fn not_decrypted(path: &Path, error: Box<dyn Error + Send + Sync>) -> Failure {
+///
+/// A key server that wants to be left alone is, by all workers.
+fn not_decrypted(
+    job: &Job,
+    key_uri: &Url,
+    path: &Path,
+    error: Box<dyn Error + Send + Sync>,
+) -> Failure {
     match error.downcast::<Aes128Error>().map(|error| *error) {
         Ok(Aes128Error::Io { source, .. }) => {
             let source = Arc::try_unwrap(source)
                 .unwrap_or_else(|shared| io::Error::new(shared.kind(), shared));
             Failure::Stop(StreamError::io(path, source))
         }
+        Ok(Aes128Error::KeyLimited { wait, answer }) => match wait {
+            Some(wait) => Failure::Stop(job.queue.close(key_uri, Refused::Key, &answer, wait)),
+            None => Failure::Busy(server_only(&answer)),
+        },
         Ok(error) if error.may_pass() => Failure::Retry(PieceError::Decrypt(error.into())),
         Ok(error) => Failure::Final(PieceError::Decrypt(error.into())),
         Err(error) => Failure::Final(PieceError::Decrypt(error)),

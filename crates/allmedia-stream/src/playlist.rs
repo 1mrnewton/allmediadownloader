@@ -149,7 +149,7 @@ pub(crate) async fn read(
         Err(error) if error.is_link_expired() => {
             return Err(StreamError::expired(None, error));
         }
-        Err(error) => return Err(StreamError::Net(error)),
+        Err(error) => return Err(sender.rate_limited(error).unwrap_or_else(StreamError::Net)),
     };
 
     // Every relative link in the playlist becomes as long as this address,

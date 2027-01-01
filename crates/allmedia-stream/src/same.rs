@@ -18,7 +18,7 @@ use allmedia_net::{Net, NetError, NetResponse};
 use crate::{
     FetchOptions, PieceError, PieceId, StreamError, StreamRequest,
     aes::Aes128,
-    answer::{Failure, expect, refused, transport},
+    answer::{Failure, expect, refused, transport, turned_away},
     aside::aside,
     fetch::read_playlist,
     parts::{self, part_name},
@@ -286,7 +286,7 @@ impl Sample {
         let response = match sender.send(request).await {
             Ok(response) => response,
             Err(NetError::Status { status, .. }) if status.as_u16() == 416 => return Ok(None),
-            Err(error) => return self.ended(refused(self.piece.id, error)),
+            Err(error) => return self.ended(refused(sender, self.piece.id, error)),
         };
         // A server that sends no parts sends the whole file.
         let is_whole = response.status().as_u16() == 200 && self.piece.range.is_none();
@@ -349,6 +349,7 @@ impl Sample {
     fn ended<T>(&self, failure: Failure) -> Result<Option<T>, StreamError> {
         match failure {
             Failure::Stop(error) => Err(error),
+            Failure::Busy(answer) => Err(turned_away(self.piece.id, 1, &answer)),
             Failure::Retry(PieceError::Short { .. })
             | Failure::Final(PieceError::Range(_) | PieceError::TooLarge { .. }) => Ok(None),
             Failure::Retry(cause) | Failure::Final(cause) => Err(self.failed(cause)),

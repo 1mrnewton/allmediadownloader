@@ -24,7 +24,8 @@ url.workspace = true
 
 [dev-dependencies]
 # The tests bring their own small HTTP server.
-tokio = { workspace = true, features = ["net"] }
+# `test-util` stops the runtime's clock, for what depends on long waits.
+tokio = { workspace = true, features = ["net", "test-util"] }
 
 [lints]
 workspace = true

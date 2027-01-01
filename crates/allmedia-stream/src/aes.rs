@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use allmedia_hls::{AesKey, Decrypter, KeyError, Padding};
@@ -23,7 +24,9 @@ use url::Url;
 
 use crate::{
     BoxFuture, Decryptor, EncryptedPiece, PieceId, StreamError, StreamRequest,
-    answer::may_pass,
+    answer::{is_busy, may_pass},
+    error::{limits, server_only},
+    queue::{Closed, Refused},
     request::{Sender, is_http},
 };
 
@@ -117,6 +120,7 @@ impl Aes128 {
             keys: Arc::new(Keys {
                 sender,
                 slots: Mutex::default(),
+                closed: Mutex::default(),
             }),
         }
     }
@@ -185,6 +189,16 @@ pub enum Aes128Error {
         /// The status the server answered with.
         status: u16,
     },
+    /// The server of the key wants to be left alone for now: see
+    /// [`StreamError::RateLimited`], which is how a fetch ends that gets no key
+    /// for this reason.
+    KeyLimited {
+        /// How long the server wants to be left alone, if that is longer than
+        /// the client sits out.
+        wait: Option<Duration>,
+        /// What it answered. [`NetError::url`] is only the server's address.
+        answer: Arc<NetError>,
+    },
     /// The connection to the key's server could not be made, or broke.
     KeyTransport(Arc<NetError>),
     /// A web page came in place of the key, most often a login page.
@@ -229,6 +243,7 @@ impl fmt::Display for Aes128Error {
             Self::KeyStatus { status } => {
                 write!(f, "the server answered {status} instead of the key")
             }
+            Self::KeyLimited { answer, .. } => limits(f, answer),
             Self::KeyTransport(_) => f.write_str("the connection failed while the key was fetched"),
             Self::KeyWebPage => f.write_str("the server sent a web page instead of the key"),
             Self::KeyLength { length, more } => {
@@ -251,7 +266,9 @@ impl fmt::Display for Aes128Error {
 impl Error for Aes128Error {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::KeyTransport(error) => Some(error.as_ref()),
+            Self::KeyTransport(error) | Self::KeyLimited { answer: error, .. } => {
+                Some(error.as_ref())
+            }
             Self::Io { source, .. } => Some(source.as_ref()),
             _ => None,
         }
@@ -263,6 +280,9 @@ struct Keys {
     sender: Sender,
     /// By link, the one used last at the end.
     slots: Mutex<Vec<(Url, Arc<Slot>)>>,
+    /// The servers that want to be left alone. A piece whose key comes from
+    /// there is told so without another request.
+    closed: Mutex<Vec<Closed>>,
 }
 
 /// The place of one key. It is locked while the key is on its way, so that
@@ -319,9 +339,42 @@ impl Keys {
     async fn fetch(&self, link: &Url) -> Result<AesKey, Aes128Error> {
         // Built like the request for a segment: the same headers, and only
         // those for every host to another one.
+        if let Some((wait, answer)) = self.closed(link) {
+            return Err(Aes128Error::KeyLimited {
+                wait: Some(wait),
+                answer: Arc::new(answer),
+            });
+        }
         let request = self.sender.piece(link, None);
-        let response = self.sender.send(request).await.map_err(refused)?;
-        read_key(response).await
+        match self.sender.send(request).await {
+            Ok(response) => read_key(response).await,
+            Err(error) => {
+                let wait = self.sender.long_wait(&error);
+                let closed = wait.and_then(|wait| Closed::new(link, Refused::Key, &error, wait));
+                if let Some(closed) = closed {
+                    closed.join(&mut self.all_closed());
+                }
+                if wait.is_some() || is_busy(&error) {
+                    return Err(Aes128Error::KeyLimited {
+                        wait,
+                        answer: Arc::new(server_only(&error)),
+                    });
+                }
+                Err(refused(error))
+            }
+        }
+    }
+
+    /// What is left of the wait that the server of `link` has asked for.
+    fn closed(&self, link: &Url) -> Option<(Duration, NetError)> {
+        let mut closed = self.all_closed();
+        closed.retain(|closed| !closed.is_over());
+        let here = closed.iter().find(|closed| closed.is_of(link));
+        here.map(Closed::rest)
+    }
+
+    fn all_closed(&self) -> MutexGuard<'_, Vec<Closed>> {
+        self.closed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

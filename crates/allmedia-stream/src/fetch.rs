@@ -58,7 +58,12 @@ pub struct FetchOptions {
     /// never got an answer, and of the time those take.
     ///
     /// A server that is there and has no such piece (404, or an answer without
-    /// a byte) is asked again three times at most.
+    /// a byte) is asked again three times at most. One that turns requests away
+    /// (429 or 503) is asked by one worker for all of them, for as long as
+    /// anything arrives for the others. Once nothing does, three such tries in
+    /// a row are the end, for the whole fetch and not for each piece. And one
+    /// that asks for a longer wait than the client sits out is not asked again
+    /// at all: see [`StreamError::RateLimited`].
     pub piece_retries: u32,
     /// How often what has arrived of a piece that takes long is synced to the
     /// disk and noted, so that the next fetch goes on from there if the
@@ -222,6 +227,10 @@ pub struct Fetched {
 /// - [`StreamError::Expired`] when the server refuses the playlist or a
 ///   piece with 401, 403 or 410. Plan again and fetch into the same folder,
 ///   with the same [`StreamRequest::identity`] as before.
+/// - [`StreamError::RateLimited`] when a server wants to be left alone for now.
+///   Pieces it still sends to other workers, and those of other servers that
+///   come before the one it refused, are brought first. Fetch into the same
+///   folder when the time is over.
 /// - [`StreamError::Piece`] when a piece is still missing after its
 ///   retries, with the piece's number.
 /// - [`StreamError::Busy`] when another fetch is writing into the folder and
@@ -394,7 +403,7 @@ async fn bring(
     let (events, mut inbox) = mpsc::unbounded_channel();
     let (disk, disk_idle): (Disk, DiskIdle) = Disk::new(lock);
     let mut workers = JoinSet::new();
-    for _ in 0..job.workers() {
+    for _ in 0..job.workers {
         workers.spawn(work(Arc::clone(&job), events.clone(), disk.clone()));
     }
     drop(events);
@@ -598,8 +607,7 @@ async fn put_away(
 ) -> Option<u64> {
     // A temporary file can be left by a try that failed, or by the work of a
     // decryptor. Only pieces that were taken can have one.
-    let taken = job.next.load(Ordering::SeqCst).min(job.todo.len());
-    let mut useless: Vec<usize> = (job.todo[..taken].iter().copied())
+    let mut useless: Vec<usize> = (job.queue.taken().iter().copied())
         .filter(|index| sizes[*index].is_none())
         .collect();
     let parts = std::mem::take(&mut *job.parts());

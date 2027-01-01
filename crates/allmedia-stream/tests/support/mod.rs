@@ -378,6 +378,42 @@ pub fn net() -> Net {
     .unwrap()
 }
 
+/// A client with the waits and repeats the apps have.
+pub fn patient_net() -> Net {
+    Net::new(&NetConfig {
+        // No test ends because a server that is held says nothing.
+        read_timeout: Duration::from_secs(60 * 60),
+        ..NetConfig::default()
+    })
+    .unwrap()
+}
+
+/// How often that client sends a request that is turned away.
+pub const ATTEMPTS: usize = 4;
+
+/// Waits for something that has to happen, in a test whose clock is stopped:
+/// it goes on by a few milliseconds whenever nobody has anything to do.
+pub async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    // Twenty minutes of that clock, and only for a test that hangs.
+    for _ in 0..240_000 {
+        let tick = Duration::from_millis(5);
+        if let Ok(value) = tokio::time::timeout(tick, &mut future).await {
+            return value;
+        }
+    }
+    panic!("never happened: {what}");
+}
+
+/// A server that turns a request away and asks for `wait` in `Retry-After`.
+pub fn turned_away(status: u16, wait: Option<&str>) -> Reply {
+    let reply = Reply::status(status);
+    match wait {
+        Some(wait) => reply.header("Retry-After", wait),
+        None => reply,
+    }
+}
+
 /// A folder of the test's own under `target/`, empty.
 pub fn folder(name: &str) -> std::path::PathBuf {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -148,7 +148,9 @@ link ends the fetch with the segment's number.
   connection, 408, 429, or 5xx other than 501), that is done after the last
   retry, and only when the folder holds no pieces of the file: they would be
   lost for nothing. When it does, the fetch ends in `StreamError::Index`, and
-  the next one carries on.
+  the next one carries on. A server that asks for a longer wait than the client
+  sits out is not asked for the file either: that is
+  `StreamError::RateLimited`.
 - A `BaseURL` that leads to a folder brings a web page. That is refused by its
   content type.
 - Numbered segments with nothing but a duration are counted from the length of
@@ -302,9 +304,12 @@ is missing.
 | What happens | What the fetch does |
 |---|---|
 | No answer, a timeout, 408, 429, 5xx | The client retries the request itself (`NetConfig::retry`) |
-| Any failure after that: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | What is missing of the piece is asked for again, `piece_retries` times in a row (6 by default), waiting 250 ms, then twice as long each time. A try that brought more of the piece than there was begins the count anew. With the client's own retries that bridges more than half a minute without a server |
+| 429 or 503 after that | As long as anything arrives, one worker asks again for all that were turned away, after 250 ms, then twice as long each time. Once nothing does, three such tries in a row are the end for the whole fetch: `StreamError::RateLimited` without a wait for 429, `StreamError::Piece` for 503. With six workers that is 32 requests |
+| A server asks with `Retry-After` for a longer wait than the client sits out (30 seconds by default) | It is not asked again before that. A worker that gets pieces from it goes on, also with the pieces the others were refused, and the others rest. When nobody gets anything any more, the fetch ends with `StreamError::RateLimited`, which has the rest of the wait |
+| Any other failure: a status such as 404, an answer that is not 200 or 206, a connection that breaks, a body that stops short or has no bytes at all | What is missing of the piece is asked for again, `piece_retries` times in a row (6 by default), waiting 250 ms, then twice as long each time. A try that brought more of the piece than there was begins the count anew. With the client's own retries that bridges more than half a minute without a server |
 | The server is there and has no such piece: 404 or another final status, an answer without a byte | The same, three times at most |
-| A key does not come: no answer, a proxy that fails, 408, 429, 5xx | It is asked for again as often as a piece is, and the piece waits on the disk. Any other answer, and a proxy that wants a login, is final |
+| A key server turns the request away with 429 or 503, or asks for a long wait | As for a piece. What has arrived waits on the disk for its key |
+| A key does not come: no answer, a proxy that fails, 408, another 5xx | It is asked for again as often as a piece is, and the piece waits on the disk. Any other answer, and a proxy that wants a login, is final |
 | The index of a DASH file still missing after the same retries | The file is fetched whole, or `StreamError::Index`: see [DASH](#dash) |
 | Still missing after the retries | `StreamError::Piece` with the piece's number, the number of tries and the last cause |
 | 401, 403 or 410, for the playlist or a piece | `StreamError::Expired` at once, with no retry. Look the stream up again and fetch into the same folder, with the same identity text as before. The error has the server's answer, with the link that was refused |

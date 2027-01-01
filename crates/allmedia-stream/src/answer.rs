@@ -9,16 +9,24 @@ use allmedia_net::{
     header::{CONTENT_RANGE, CONTENT_TYPE},
 };
 
-use crate::{Cancel, PieceError, PieceId, StreamError};
+use crate::{
+    Cancel, PieceError, PieceId, StreamError,
+    crowd::{Crowd, Turn},
+    error::server_only,
+    request::Sender,
+};
 
 /// The longest wait before a piece is asked for again.
-const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(10);
+pub(crate) const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// How one try at a piece failed.
 #[derive(Debug)]
 pub(crate) enum Failure {
     /// Worth another try.
     Retry(PieceError),
+    /// The server turned the request away with 429 or 503, and did not ask for a
+    /// wait that is too long to sit out.
+    Busy(NetError),
     /// This piece will not come, however often it is asked for.
     Final(PieceError),
     /// The whole fetch ends here.
@@ -28,6 +36,16 @@ pub(crate) enum Failure {
 /// The most retries of a piece that the server says it does not have.
 const RETRIES_OF_MISSING: u32 = 3;
 
+/// How often something is tried again: see [`with_retries`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Retries<'a> {
+    /// `retries`.
+    pub(crate) most: u32,
+    pub(crate) delay: Duration,
+    pub(crate) stop: &'a Cancel,
+    pub(crate) crowd: &'a Crowd,
+}
+
 /// Makes `attempt` until it succeeds, fails for good, or has been repeated
 /// `retries` times in a row without getting any further. `reached` says how
 /// far it is: a failure after more than ever before counts as the first one.
@@ -35,27 +53,45 @@ const RETRIES_OF_MISSING: u32 = 3;
 /// wait, and only that: an attempt watches it by itself.
 ///
 /// That is for a server that is away. One that is there and says that it has
-/// no such piece is asked only a few times.
+/// no such piece is asked only a few times. And one that turns requests away
+/// is asked by one for the whole `crowd`, for as long as that has an answer
+/// now and then: an attempt gets the [`Turn`] for it, if it is that one.
 pub(crate) async fn with_retries<T, F>(
     piece: PieceId,
-    retries: u32,
-    delay: Duration,
-    stop: &Cancel,
+    Retries {
+        most: retries,
+        delay,
+        stop,
+        crowd,
+    }: Retries<'_>,
     reached: impl Fn() -> u64,
-    mut attempt: impl FnMut() -> F,
+    mut attempt: impl FnMut(Option<Turn>) -> F,
 ) -> Result<T, StreamError>
 where
     F: Future<Output = Result<T, Failure>>,
 {
+    let mut turn = None;
     let mut tries = 0;
     let mut furthest = reached();
     // In a row, and how many of those said that there is no such piece.
     let (mut failures, mut missing) = (0, 0);
     loop {
         tries += 1;
-        let (cause, may_pass) = match attempt().await {
+        let had_turn = turn.is_some();
+        let (cause, may_pass) = match attempt(turn.take()).await {
             Ok(done) => return Ok(done),
             Err(Failure::Stop(error)) => return Err(error),
+            Err(Failure::Busy(answer)) => {
+                if crowd.refused(had_turn, retries, &answer) {
+                    return Err(turned_away(piece, tries, &answer));
+                }
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err(StreamError::Cancelled),
+                    next = crowd.turn(delay) => turn = Some(next),
+                }
+                continue;
+            }
             Err(Failure::Retry(cause)) => (cause, true),
             Err(Failure::Final(cause)) => (cause, false),
         };
@@ -81,6 +117,21 @@ where
             () = stop.cancelled() => return Err(StreamError::Cancelled),
             () = tokio::time::sleep(doubled.min(LONGEST_RETRY_DELAY)) => {}
         }
+    }
+}
+
+/// The end for a piece whose server turns requests away and names no time.
+pub(crate) fn turned_away(piece: PieceId, tries: u32, answer: &NetError) -> StreamError {
+    match answer.status() {
+        Some(status) if status != StatusCode::TOO_MANY_REQUESTS => StreamError::Piece {
+            piece,
+            tries,
+            cause: PieceError::Status(status.as_u16()),
+        },
+        _ => StreamError::RateLimited {
+            wait: None,
+            answer: server_only(answer),
+        },
     }
 }
 
@@ -211,12 +262,27 @@ fn content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     ))
 }
 
-/// A request that ended without a usable answer.
-pub(crate) fn refused(piece: PieceId, error: NetError) -> Failure {
+/// Whether a server says with this that it is asked too much.
+pub(crate) fn is_busy(error: &NetError) -> bool {
+    matches!(
+        error.status(),
+        Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE)
+    )
+}
+
+/// A request that `sender` sent and that ended without a usable answer.
+pub(crate) fn refused(sender: &Sender, piece: PieceId, error: NetError) -> Failure {
     if error.is_link_expired() {
         return Failure::Stop(StreamError::expired(Some(piece), error));
     }
+    if let Some(wait) = sender.long_wait(&error) {
+        return Failure::Stop(StreamError::RateLimited {
+            wait: Some(wait),
+            answer: server_only(&error),
+        });
+    }
     match error {
+        error if is_busy(&error) => Failure::Busy(error),
         NetError::Status { status, .. } => Failure::Retry(PieceError::Status(status.as_u16())),
         error if may_pass(&error) => Failure::Retry(transport(error)),
         // The client cannot send this request at all.
@@ -247,7 +313,10 @@ pub(crate) fn transport(error: NetError) -> PieceError {
 mod tests {
     use std::cell::Cell;
 
+    use allmedia_net::{Net, NetConfig};
+
     use super::*;
+    use crate::StreamRequest;
 
     /// The cause of a failure, and the bytes that are there after it.
     type Step = (fn() -> PieceError, u64);
@@ -256,14 +325,17 @@ mod tests {
     /// the tries it took, and whether it came in the end.
     async fn tried(steps: &[Step], retries: u32) -> (usize, bool) {
         let (at, bytes) = (Cell::new(0), Cell::new(0));
-        let stop = Cancel::new();
+        let (stop, crowd) = (Cancel::new(), Crowd::default());
         let result = with_retries(
             PieceId::Init,
-            retries,
-            Duration::ZERO,
-            &stop,
+            Retries {
+                most: retries,
+                delay: Duration::ZERO,
+                stop: &stop,
+                crowd: &crowd,
+            },
             || bytes.get(),
-            || {
+            |_| {
                 let step = steps.get(at.replace(at.get() + 1));
                 bytes.set(step.map_or(bytes.get(), |step| step.1));
                 async move { step.map_or(Ok(()), |step| Err(Failure::Retry(step.0()))) }
@@ -278,7 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_failures_in_a_row_without_a_new_byte_count() {
-        let away: fn() -> PieceError = || PieceError::Status(503);
+        let away: fn() -> PieceError = || PieceError::Status(500);
         let gone: fn() -> PieceError = || PieceError::Status(404);
         assert_eq!(tried(&[(away, 0); 5], 5).await, (6, true));
         assert_eq!(tried(&[(away, 0); 6], 5).await, (6, false));
@@ -294,6 +366,54 @@ mod tests {
         assert_eq!(tried(&[(gone, 0); 9], 1).await, (2, false));
         let steps = [[(away, 0); 5].as_slice(), &[(gone, 0); 3]].concat();
         assert_eq!(tried(&steps, 8).await, (9, true));
+    }
+
+    fn busy(status: StatusCode) -> Failure {
+        Failure::Busy(NetError::Status {
+            status,
+            url: Box::new("http://media.example/seg-1.ts?sig=s3cr3t".parse().unwrap()),
+            retry_after: None,
+        })
+    }
+
+    /// Four pieces of one fetch, whose server turns every request away.
+    /// Returns how many were made, and how the first ended.
+    async fn crowded(status: StatusCode, retries: u32) -> (usize, StreamError) {
+        let (stop, crowd, asked) = (Cancel::new(), Crowd::default(), Cell::new(0));
+        let piece = |index| {
+            let retries = Retries {
+                most: retries,
+                delay: Duration::from_millis(250),
+                stop: &stop,
+                crowd: &crowd,
+            };
+            let attempt = |_| {
+                asked.set(asked.get() + 1);
+                async { Err::<(), _>(busy(status)) }
+            };
+            with_retries(PieceId::Segment(index), retries, || 0, attempt)
+        };
+        let ended = tokio::select! {
+            ended = piece(0) => ended,
+            ended = piece(1) => ended,
+            ended = piece(2) => ended,
+            ended = piece(3) => ended,
+        };
+        (asked.get(), ended.unwrap_err())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_asks_for_all_when_a_server_turns_requests_away() {
+        let (asked, ended) = crowded(StatusCode::TOO_MANY_REQUESTS, 6).await;
+        assert_eq!(asked, 4 + 2);
+        assert!(matches!(ended, StreamError::RateLimited { wait: None, .. }));
+        assert_eq!(ended.to_string(), "media.example is limiting downloads");
+        assert!(!format!("{ended:?}").contains("s3cr3t"), "{ended:?}");
+
+        let (asked, ended) = crowded(StatusCode::SERVICE_UNAVAILABLE, 1).await;
+        assert_eq!(asked, 4 + 1);
+        let text = ended.to_string();
+        assert!(text.ends_with("the server answered 503"), "{text}");
     }
 
     #[test]
@@ -326,6 +446,9 @@ mod tests {
 
     #[test]
     fn a_proxy_is_tried_again_unless_it_wants_another_login() {
+        let net = Net::new(&NetConfig::default()).unwrap();
+        let request = StreamRequest::new("http://media.example/a.m3u8".parse().unwrap());
+        let sender = Sender::new(&net, &request).unwrap();
         for (failure, again) in [
             (ProxyFailure::Unreachable, true),
             (ProxyFailure::LoginRequired, false),
@@ -335,7 +458,7 @@ mod tests {
                 proxy: Box::new("http://proxy.example:3128".parse().unwrap()),
                 source: None,
             };
-            let refused = refused(PieceId::Init, error);
+            let refused = refused(&sender, PieceId::Init, error);
             assert_eq!(matches!(refused, Failure::Retry(_)), again, "{failure:?}");
         }
     }
