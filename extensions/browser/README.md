@@ -30,6 +30,9 @@ documentation, and has to be checked by hand.
   login to the app" in the popup, for posts that only a member can see. The app
   then asks whether to keep it; until the user says Import there, nothing is
   saved. See [The login of a site](#the-login-of-a-site).
+- **Does nothing by itself in a private window.** No download is taken over
+  there and no login handed over. Only a click on a video or in the menu sends
+  something.
 - **Off** per site or everywhere, in the popup.
 - **Says so where the click was** if the app did not take a link: "Not added: "
   and the app's reason, in the button's place or in the row of the popup.
@@ -64,12 +67,19 @@ the app's business: it gets the link of the page and the caught link.
 - The lists of the tabs, and the links that were sent without an answer, are in
   `storage.session`, which is not written to disk.
   Only the switches are in `storage.local`.
-- Every message says which browser this is and which version of the extension,
-  so that the app can show what it is connected to. Nothing else about the
-  browser is sent.
+- In Chrome, Edge and their like every message says which browser this is and
+  which version of the extension, so that the app can show what it is connected
+  to. **In Firefox no message says either**: the native host knows that Firefox
+  started it for this add-on, and the app does without the version. Of what the
+  browser says about itself only the `User-Agent` above goes along, as one of
+  the headers by which a site gives out its file.
 - Everything goes to the app on this computer and nowhere else.
 - In a private window the extension does nothing unless the user has allowed it
-  there in the browser's own settings.
+  there in the browser's own settings. Then it still does nothing by itself: it
+  lists videos in the popup and puts the button on players, and only a click on
+  one of them or in the menu sends something, and that alone. Downloads are
+  left to the browser, and the popup has no button for the login. It is the
+  same in Chrome, Edge and Firefox.
 
 ## The login of a site
 
@@ -80,7 +90,9 @@ click.
 - **Not everywhere.** On the film and TV services that protect all they play
   (`PROTECTED_HOSTS` in `lib/hosts.js`) there is no such button, and the
   background script refuses the message. Nothing can be downloaded there, so a
-  login would be handed over for nothing.
+  login would be handed over for nothing. Nor is there one in a private window,
+  and a message from there is refused as well: the app would keep what belongs
+  to a window that leaves nothing behind.
 - **Which cookies.** Those that the browser would send to this page's address.
   That includes the ones a parent of the host has set for all hosts below it:
   `.example.com` for a page of `www.example.com`. With them go the other
@@ -93,9 +105,9 @@ click.
 - **Where a site ends** the extension does not know: it has no list of the
   public suffixes, below which everybody can have a site of their own. Names
   are all it goes by. See the [known limits](#known-limits).
-- **From which window.** From the tab's own cookie store, so a private window
-  or a container of Firefox gives its own and no others. In a private window
-  the popup says that they stay in the app after it is closed.
+- **From which window.** From the tab's own cookie store, so a container of
+  Firefox gives its own and no others, and the cookies of a private window
+  never go along with those of another one.
 - **The way.** To the native host, which looks at the form and passes them on,
   and from there to the running app. The app is not started for it. It answers
   as soon as it asks the user, and that question is in the app. At most 400
@@ -148,8 +160,11 @@ Without a `kind`, as from the first builds of this extension, the app takes a
 link with a page and no page title for a `download` and every other one for
 `caught`.
 
-`from` is the browser (`chrome`, `edge`, `chromium`, `firefox`, or `other` for
-any other, such as Brave or Opera) and the version in this extension's manifest. The app
+`from` is the browser (`chrome`, `edge`, `chromium`, or `other` for any other,
+such as Brave or Opera) and the version in this extension's manifest. In Firefox
+there is no `from`: the host adds it, without a version, because Firefox names
+the add-on when it starts the host. It does so for the id in
+`manifest.firefox.json` only, and refuses every other add-on. The app
 keeps when it last heard from each. So that it does, the extension sends a
 ping when the browser starts, when it was installed or updated, when it was
 switched on again (Chrome says so since version 155), and when the popup opens,
@@ -252,14 +267,20 @@ Reload pages that were open before.
 9. Leave the browser alone for a minute with a caught video, so that it stops
    the background script (`chrome://extensions` then says "inactive"), and
    open the popup: the video is still listed.
-10. A private window: nothing happens there until it is allowed.
+10. A private window: nothing happens there until it is allowed. Allow it, and
+    with "Take over downloads from the browser" on download a file there: it
+    stays in the browser. The popup has no "Send this site's login to the app".
+    A caught video and the menu still bring their link to the app.
 11. "Send this site's login to the app", on a site where you are signed in with
     an account for tests. See whether the browser asks for the permission, and
     whether the first click then goes through or the popup closes. The app comes
     forward and asks; Cancel, and Settings, Cookies lists nothing. Click once
     more while the app still asks: the popup says to finish that first. Import,
-    and a post that needs the login downloads. The same in a private window, and
-    with the app closed.
+    and a post that needs the login downloads. The same with the app closed: the
+    popup says that it isn't running.
+12. Firefox only: its line in the app's settings says "Connected", though no
+    message names it, and the line in the file `browsers` has a `-` where the
+    others have a version.
 
 Worth a closer look, because the documentation leaves it open:
 
@@ -287,20 +308,25 @@ also those that are in no store. That is "self-distribution", or unlisted:
 Mozilla checks and signs the file, and it can't be found or installed on
 addons.mozilla.org.
 
-**Decide first.** [Mozilla's policies](https://extensionworkshop.com/documentation/publish/add-on-policies/)
+**What Mozilla asks.** [Its policies](https://extensionworkshop.com/documentation/publish/add-on-policies/)
 hold for unlisted add-ons too, and for what goes to a program on the same
-computer. Two things here may not fit them:
+computer. Two of them decided how the add-on behaves:
 
-- Every message names the browser and the version of the add-on. That may count
-  as `technicalAndInteraction`, which can only be optional: the user may
-  decline it, and everything has to work without it. The manifest does not name
-  it, and the app refuses a login from a sender that it can't tell.
-- "Data from private browsing sessions must not be stored." A login that is
-  sent from a private window stays in the app if the user says Import there.
+- Technical data has to be optional: the user may decline it, and everything
+  has to work without it. The add-on sends neither the name of the browser nor
+  its own version, so its manifest names no `technicalAndInteraction`, and
+  there is nothing to decline.
+- "Data from private browsing sessions must not be stored." From a private
+  window nothing is sent by itself and never a login. What a click there sends
+  is one link, with the headers it was loaded with, because the user wants that
+  very file kept.
+
+Whether Mozilla sees it the same way shows only when it looks at the add-on.
 
 **The files.** From the repository's folder, with everything committed:
 
 ```text
+(cd extensions/browser && bun test)
 python3 packaging/test_extension.py
 python3 packaging/extension.py --zip target/signing
 git archive --format=zip -o target/signing/sources.zip HEAD Cargo.toml packaging/extension.py extensions/browser apps/allmedia-desktop/src/theme.rs
@@ -334,6 +360,8 @@ is for Chrome and Edge and has no place at Mozilla.
 8. Try it: in Firefox, "Add-ons and themes", the cog, "Install Add-on From
    File", as in
    [Installing a self-distributed add-on](https://extensionworkshop.com/documentation/publish/install-self-distributed/).
+   Then go through [the list above](#then-in-each-browser), points 10 to 12 with
+   care: they are what was changed for Mozilla's policies.
 
 Mozilla may look at it again at any time later. The manifest has no
 `update_url`, so Firefox looks for a
@@ -375,6 +403,8 @@ that was uploaded.
 - On a page of a public suffix itself, such as `github.io`, the cookies of the
   sites below it go along, and those belong to strangers. Few such hosts have a
   page. The app still asks before it keeps anything.
+- "Catch videos on example.com", switched off in a private window, is remembered
+  for that site like in any other window: its name is then in `storage.local`.
 - Playlists are not read, only watched, so which one belongs to which master is
   a guess from place, name and time. The layouts where the guess fails are
   [listed below](#layouts-that-are-not-told-apart).
@@ -566,8 +596,11 @@ Read on 2026-12-25.
   A program on the same computer counts as outside: the
   [policies](https://extensionworkshop.com/documentation/publish/add-on-policies/)
   "apply to any data sent to the native application as well". So the manifest
-  names what the app may get. What it does not name yet is under
-  [signing](#for-the-maintainer-signing).
+  names what the app may get. Why it does not name `technicalAndInteraction`
+  is under [signing](#for-the-maintainer-signing).
+- That [the address of the add-on's files](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getURL)
+  tells Firefox, and that Firefox [starts the host](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
+  with the path of its manifest and the id of the add-on, read on 2027-01-01.
 - The names of the browsers, read on 2026-12-30: Microsoft on
   [detecting Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance),
   MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands),

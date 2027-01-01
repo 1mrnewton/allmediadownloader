@@ -13,7 +13,7 @@ Each message is a length of 32 bits in the machine's byte order, then that
 many bytes of JSON in UTF-8.
 
 From the extension; of a link only `url` is required, and `from` is optional in
-the first three:
+the first three. Firefox's add-on never sends it:
 
 ```text
 {"v":1,"id":7,"type":"ping","from":{"browser":"edge","version":"0.1.0"}}
@@ -60,8 +60,9 @@ To the extension:
   browsers' `cookies` interface: those above are required but for
   `expirationDate`, and `partitionKey` goes on as well. All of them are taken or
   none. The app says yes once it asks the user whether to keep them; what the
-  user says is not told. It never starts the app, and needs a `from`. This
-  program passes them on and keeps nothing.
+  user says is not told. It never starts the app, and the sender has to be
+  known: by its `from`, or because Firefox started this program. This program
+  passes them on and keeps nothing.
 - `add` and `show` start the app if it does not run and wait up to 15 seconds
   for it to listen. A running app has 15 seconds to answer.
 - From the browser at most 1 MiB is taken (`allmedia_ipc::MAX_FRAME`). A
@@ -75,11 +76,15 @@ To the extension:
   `download`. The extension's README has what each means. Any other word, and
   anything that is no word, counts as no kind: then the app goes by what else
   it knows of the link, as it did before there were kinds.
-- `from` says which browser the extension runs in (`chrome`, `edge`, `chromium`,
-  `firefox` or `other`) and the extension's own version: digits and dots, at
+- `from` says which browser the extension runs in (`chrome`, `edge`, `chromium`
+  or `other`) and, if it likes, the extension's own version: digits and dots, at
   most 32 of them. The app keeps it with the time. One that is anything else is
-  dropped whole, and never costs the message. It goes on with a ping as well, if the
-  app runs.
+  dropped whole, and never costs the message, but for that of cookies. It goes
+  on with a ping as well, if the app runs.
+- **Firefox is known by the arguments** and by nothing in a message, see
+  [who starts it](#who-starts-it). Its add-on has no `from`, and this program
+  adds `firefox` without a version. A `from` that says `firefox` in a program
+  that Firefox did not start is dropped.
 - `left_out` has the links that the app did not take while it took the others,
   each by its place in the message, the first being 1, and why. Sending the
   message again would add the others twice. An app that takes none of the links
@@ -98,6 +103,19 @@ To the extension:
 Stdout has nothing but these messages. Errors go to stderr, one line each,
 without a link, title, header or cookie in them. The program ends with code 0 when
 its input ends.
+
+## Who starts it
+
+| | Arguments | Messages |
+|---|---|---|
+| Firefox | The path of the manifest, and the id of the add-on | Taken from our add-on, `allmedia@1mrnewton.github.io`, as Firefox's. From any other id every message is a `bad_request` |
+| Chrome, Edge and others made from Chromium | The origin of the extension, `chrome-extension://…`, on Windows also the handle of a window | The browser is the one in `from` |
+| Anything else | | The same |
+
+Which extensions may start this program is up to the browser, which goes by the
+manifest. Nothing in a page or in a message changes the arguments. A program of
+the same user can start this one with any it likes, and could talk to the app
+without it just as well: see the README of `allmedia-ipc`.
 
 ## Where the app is
 
@@ -128,7 +146,8 @@ allmedia-native-host uninstall --browser firefox
 `<browser>` is `chrome`, `edge`, `chromium` or `firefox`. `manifest` prints
 the file, `install` writes it for the current user, and `uninstall` removes
 it. A file in its place that does not name this host is somebody else's: both
-leave it as it is and fail. `--host-path` is the program to start, if not this
+leave it as it is and fail. For Firefox only the id above is of use: a manifest
+for another one is written, and its messages are refused. `--host-path` is the program to start, if not this
 one. `--root` replaces the home folder, and on Windows the registry too; tests
 always use it. `uninstall` takes `--id` as well and does not look at it.
 
@@ -173,7 +192,7 @@ default value of a key of the user, under `HKEY_CURRENT_USER\SOFTWARE\`:
 
 ## Sources
 
-Read on 2026-12-25:
+Read on 2026-12-25, and the arguments of Firefox again on 2027-01-01:
 
 - Framing, 1 MB at most to the browser, the arguments (the extension's origin,
   on Windows also `--parent-window`), the manifest and its places for Chrome
@@ -186,9 +205,6 @@ Read on 2026-12-25:
   <https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests>
 - Places for Edge:
   <https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging>
-
-The arguments are not used: the browser has checked the extension against the
-manifest before it starts the program.
 
 ## What was not checked
 
