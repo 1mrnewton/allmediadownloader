@@ -100,6 +100,8 @@ impl MainView {
                     .size_full()
                     .flex()
                     .flex_col()
+                    // The last item stands off the line over the meter.
+                    .pb(px(SP_8))
                     .overflow_y_scroll()
                     .track_scroll(&self.nav_scroll)
                     .on_scroll_wheel(move |_, _, cx| scrollbar.update(cx, Scrollbar::show))
@@ -196,6 +198,7 @@ impl MainView {
         let (glyph, glyph_color) = glyph(item, self.category_of(item), ink, t);
         let label = SharedString::from(self.list.nav_label(item).to_owned());
         let name = self.nav_item_name(item);
+        let counted = format!("{name}: {count}");
         div()
             .id(id_of(item))
             .debug_selector(move || name)
@@ -231,8 +234,13 @@ impl MainView {
             })
             .child(ui::icon(glyph, glyph_color))
             .child(one_line(label, (!selected).then_some(primary)))
-            .children(ui::count(count, count_color).map(|count| count.text(count_text)))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_filter(item, cx)))
+            .children(
+                ui::count(count, count_color)
+                    .map(|count| count.text(count_text).debug_selector(move || counted)),
+            )
+            // The pointer is on it, so it is in sight: nothing moves away under
+            // the pointer to show more of its group.
+            .on_click(cx.listener(move |this, _, _, cx| this.choose(item, cx)))
     }
 
     fn category_of(&self, item: NavItem) -> Option<&Category> {
@@ -303,4 +311,36 @@ fn group_label(label: &'static str, t: &Theme) -> Div {
         .text(TEXT_SM_STRONG)
         .text_color(t.text_tertiary)
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use allmedia_core::settings::standard;
+
+    use super::*;
+
+    #[test]
+    fn a_kind_of_file_has_the_glyph_and_the_colour_of_its_rows() {
+        for t in [Theme::dark(), Theme::light()] {
+            let ink = t.text_secondary;
+            let shown = standard().into_iter().map(|one| {
+                let (icon, color) = glyph(NavItem::Category(0), Some(&one), ink, &t);
+                (one.name, icon, color)
+            });
+            let wanted = [
+                ("Video", "video", t.type_video),
+                ("Audio", "audio", t.type_audio),
+                ("Images", "image", t.type_image),
+                ("Archives", "archive", t.type_archive),
+                ("Documents", "document", t.type_document),
+                ("Programs", "app", t.type_app),
+            ];
+            assert!(shown.eq(wanted.map(|(name, icon, color)| (name.to_owned(), icon, color))));
+            let plain = |item| glyph(item, None, ink, &t);
+            assert_eq!(plain(NavItem::Other), ("file", t.type_other));
+            assert_eq!(plain(NavItem::Torrents), ("torrent", t.type_other));
+            // Only a filter goes by its label.
+            assert_eq!(plain(Filter::Done.into()), ("done", ink));
+        }
+    }
 }

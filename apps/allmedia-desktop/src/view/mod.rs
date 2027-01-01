@@ -888,12 +888,17 @@ impl MainView {
         }
     }
 
-    /// Shows what another item of the sidebar holds. The keyboard goes there
-    /// too, for the next time it comes to the sidebar.
+    /// Shows what another item of the sidebar holds, and the item itself.
     fn set_filter(&mut self, item: impl Into<NavItem>, cx: &mut Context<Self>) {
-        self.filter = item.into();
-        self.nav_at = self.filter;
+        self.choose(item.into(), cx);
         self.reveal_nav_item(cx);
+    }
+
+    /// The keyboard goes to the item too, for the next time it comes to the
+    /// sidebar.
+    fn choose(&mut self, item: NavItem, cx: &mut Context<Self>) {
+        self.filter = item;
+        self.nav_at = item;
         self.scroll_to(0, gpui::ScrollStrategy::Top, cx);
         cx.notify();
     }
