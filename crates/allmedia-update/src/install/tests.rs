@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{tools::Said, *};
-use crate::{Package, Sha256, System};
+use crate::{OsVersion, Package, Sha256, System};
 
 pub(super) const ID: &str = "example.app";
 /// No shell may see this name.
@@ -36,8 +36,12 @@ struct StandIn {
     cut: Option<Cut>,
     /// The copy is damaged on its way out of the image.
     bad_copy: bool,
+    /// What `ditto` says when it fails in the middle.
+    no_copy: Option<&'static str>,
     /// The first try to detach fails.
     in_use: AtomicBool,
+    /// The version of macOS.
+    os: Option<OsVersion>,
     /// What can't be deleted.
     stuck: Option<PathBuf>,
     /// What happens at a step, besides.
@@ -104,6 +108,9 @@ impl Tools for StandIn {
                         end_here();
                     }
                 })?;
+                if let Some(said) = self.no_copy {
+                    return Self::said(1, said);
+                }
                 if self.bad_copy {
                     fs::write(last.join("Contents/signature"), "broken not set")?;
                 }
@@ -154,6 +161,10 @@ impl Tools for StandIn {
             true => Err(failed(path)(io::ErrorKind::PermissionDenied.into())),
             false => place::remove(path),
         }
+    }
+
+    fn os_version(&self) -> Option<OsVersion> {
+        self.os
     }
 
     fn reached(&self, step: Step) {
@@ -239,6 +250,14 @@ pub(super) fn make_app(path: &Path, id: &str, version: &str, signature: Option<&
     }
 }
 
+/// Has an app ask for a version of macOS.
+pub(super) fn needs_os(app: &Path, version: &str) {
+    let list = app.join("Contents/Info.plist");
+    let text = fs::read_to_string(&list).unwrap();
+    let asks = format!("<key>LSMinimumSystemVersion</key><string>{version}</string>");
+    fs::write(&list, text.replace("</dict>", &format!("{asks}</dict>"))).unwrap();
+}
+
 fn file_as_ready(path: &Path, version: &str) -> Ready {
     let (size, sha256) = Sha256::of_file(path).unwrap();
     Ready {
@@ -276,6 +295,11 @@ impl Mac {
 
     pub(super) fn app(&self) -> PathBuf {
         self.0.join("apps").join(APP)
+    }
+
+    /// What is replaced.
+    pub(super) fn place(&self) -> Place {
+        Place::Bundle(self.app())
     }
 
     pub(super) fn theirs(&self) -> PathBuf {
@@ -356,7 +380,7 @@ fn an_app_is_replaced_by_the_one_in_the_image() {
         let aside = format!(".{APP}.update-old");
         assert_eq!(names(&mac.0.join("apps")), [aside.as_str(), APP]);
         assert_eq!(content(&mac.0.join("apps").join(aside)), old);
-        tidy(&*tools, &mac.updates(), Some(&mac.app())).unwrap();
+        tidy(&*tools, &mac.updates(), &mac.place()).unwrap();
         assert_eq!(names(&mac.0.join("apps")), [APP]);
 
         // The new one has its own name for the program; the path is ours.
@@ -415,7 +439,7 @@ fn what_is_not_the_next_version_of_this_app_is_refused() {
         (
             "no-list",
             |mac| fs::write(mac.theirs().join("Contents/Info.plist"), "bplist00").unwrap(),
-            |e| matches!(e, InstallError::Unreadable(_)),
+            |e| matches!(e, InstallError::UpdateUnreadable(_)),
         ),
         (
             "way-out",
@@ -424,7 +448,7 @@ fn what_is_not_the_next_version_of_this_app_is_refused() {
                 let text = fs::read_to_string(&list).unwrap();
                 fs::write(&list, text.replace(">run<", ">../../run<")).unwrap();
             },
-            |e| matches!(e, InstallError::Unreadable(_)),
+            |e| matches!(e, InstallError::UpdateUnreadable(_)),
         ),
     ];
     for (name, change, expected) in cases {
@@ -472,6 +496,27 @@ fn a_newer_app_at_the_place_stays() {
     };
     is_refused(&mac, tools);
 
+    // An app of somebody else is none of ours, whatever its version.
+    let mac = Mac::new("foreign-comes");
+    let (app, same) = (mac.app(), mac.0.join("same.app"));
+    make_app(&same, "com.other.editor", "0.0.5", None);
+    let foreign = content(&same);
+    let comes = move || {
+        fs::remove_dir_all(&app).unwrap();
+        fs::rename(&same, &app).unwrap();
+    };
+    let tools = StandIn {
+        at: Some((Step::CopyChecked, Box::new(comes))),
+        ..mac.tools()
+    };
+    let error = mac.install(tools).0.unwrap_err();
+    assert!(
+        matches!(error, InstallError::Gone { old: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(names(&mac.0.join("apps")), [APP]);
+    assert!(content(&mac.app()) == foreign);
+
     // One between the two is replaced, and so is the same one: it can be a
     // test version, which has the number of its release.
     for version in ["0.1.5", "0.2.0"] {
@@ -480,6 +525,64 @@ fn a_newer_app_at_the_place_stays() {
         let _ = mac.install(mac.tools()).0.unwrap();
         assert!(content(&mac.app()) == content(&mac.theirs()));
     }
+}
+
+/// The manifest of these tests asks for no version.
+#[test]
+fn an_app_that_would_not_start_on_this_mac_is_refused() {
+    let install = |name: &str, needs: &str, this: Option<&str>| {
+        let mac = Mac::new(&format!("os-{name}"));
+        needs_os(&mac.theirs(), needs);
+        // That of the app that is there is nobody's business.
+        needs_os(&mac.app(), "what?");
+        let tools = StandIn {
+            os: this.map(|this| this.parse().unwrap()),
+            ..mac.tools()
+        };
+        let (result, tools) = mac.install(tools);
+        if result.is_err() {
+            mac.is_untouched();
+            assert!(tools.calls(tools::DITTO).is_empty(), "nothing was copied");
+        }
+        result.map(drop)
+    };
+    for (name, needs, this) in [("same", "13.3", "13.3.0"), ("older", "11.0", "27.0.1")] {
+        install(name, needs, Some(this)).unwrap();
+    }
+    for (name, needs, this) in [
+        ("newer", "27.1", Some("27.0.1")),
+        ("much-newer", "99.0", Some("27.0.1")),
+        ("nobody-knows", "11.0", None),
+    ] {
+        let error = install(name, needs, this).unwrap_err();
+        let said = error.to_string();
+        let InstallError::NeedsOs { min, this: found } = error else {
+            panic!("{name}: {error:?}");
+        };
+        assert_eq!(min, needs.parse().unwrap());
+        assert_eq!(found, this.map(|this| this.parse().unwrap()));
+        for version in [Some(needs), this].into_iter().flatten() {
+            assert!(said.contains(&format!("macOS {version}")), "{said}");
+        }
+    }
+    for (name, needs) in [("none", ""), ("words", "11.x"), ("space", "11.0 ")] {
+        let error = install(name, needs, Some("27.0.1")).unwrap_err();
+        assert!(
+            matches!(&error, InstallError::UpdateUnreadable(said) if said.contains(&format!("{needs:?}"))),
+            "{error:?}"
+        );
+        // Not where the image was.
+        assert!(!error.to_string().contains('/'), "{error}");
+    }
+    // The app that is there is another matter: one can go and look.
+    let mac = Mac::new("no-list-of-ours");
+    fs::write(mac.app().join("Contents/Info.plist"), "bplist00").unwrap();
+    let error = mac.install(mac.tools()).0.unwrap_err();
+    let at = mac.app().canonicalize().unwrap();
+    assert!(
+        matches!(&error, InstallError::Unreadable(path) if *path == at),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -492,6 +595,30 @@ fn a_copy_that_was_damaged_on_the_way_is_not_used() {
     let error = mac.install(tools).0.unwrap_err();
     assert!(matches!(error, InstallError::BrokenSeal(_)), "{error:?}");
     mac.is_untouched();
+}
+
+/// Trying again helps with one of them only.
+#[test]
+fn a_full_disk_is_told_from_other_failures_of_the_copy() {
+    let fails = |name: &str, said| {
+        let mac = Mac::new(name);
+        let tools = StandIn {
+            no_copy: Some(said),
+            ..mac.tools()
+        };
+        let error = mac.install(tools).0.unwrap_err();
+        mac.is_untouched();
+        error
+    };
+    let full = "ditto: /x/Contents/a: No space left on device\nditto: /x: No such file\n";
+    let error = fails("full", full);
+    assert!(
+        matches!(&error, InstallError::Files(Error::Folder { source, .. })
+            if source.kind() == io::ErrorKind::StorageFull),
+        "{error:?}"
+    );
+    let error = fails("no-copy", "ditto: /x/Contents/a: Input/output error\n");
+    assert!(matches!(error, InstallError::Tool { .. }), "{error:?}");
 }
 
 #[test]
@@ -634,6 +761,110 @@ fn an_app_that_can_not_be_swapped_is_put_back() {
     mac.is_untouched();
 }
 
+/// Somebody puts something at the place while nothing is there.
+#[test]
+fn what_somebody_puts_at_the_place_between_is_left_alone() {
+    type Put = fn(&Path);
+    fn link(to: &str, place: &Path) {
+        std::os::unix::fs::symlink(to, place).unwrap();
+    }
+    let cases: [(&str, bool, Put); 9] = [
+        ("app", true, |place| {
+            make_app(place, ID, "0.9.0", Some("whole not set"));
+        }),
+        ("foreign-app", false, |place| {
+            make_app(place, "com.other.editor", "3.0.0", Some("whole not set"));
+        }),
+        ("no-list", false, |place| {
+            make_app(place, ID, "0.9.0", None);
+            fs::write(place.join("Contents/Info.plist"), "bplist00").unwrap();
+        }),
+        // An AppImage is one, and that is no app on a Mac.
+        ("file", false, |place| fs::write(place, "text").unwrap()),
+        // A rename would take the place of this one.
+        ("empty", false, |place| fs::create_dir(place).unwrap()),
+        ("folder", false, |place| {
+            fs::create_dir(place).unwrap();
+            fs::write(place.join("letter"), "text").unwrap();
+        }),
+        ("link", false, |place| link("nowhere", place)),
+        ("link-to-file", false, |place| link("../image.txt", place)),
+        ("link-to-app", false, |place| {
+            link("../image/New name.app", place)
+        }),
+    ];
+    for (name, is_an_app, put) in cases {
+        let mac = Mac::new(&format!("between-{name}"));
+        fs::write(mac.0.join("image.txt"), "text").unwrap();
+        let old = content(&mac.app());
+        // The same once more, to compare with.
+        fs::create_dir(mac.0.join("same")).unwrap();
+        let same = mac.0.join("same").join(APP);
+        put(&same);
+        let is_as_it_was = || {
+            let [there, same] = [mac.app(), same.clone()].map(|path| match path.read_link() {
+                Ok(to) => (Some(to), None, Content::new()),
+                Err(_) if path.is_file() => (None, fs::read(&path).ok(), Content::new()),
+                Err(_) => (None, None, content(&path)),
+            });
+            assert!(there == same, "{name}");
+        };
+        let apps = mac.0.join("apps").canonicalize().unwrap();
+        let hidden = format!(".{APP}.update-old");
+        let is_taken = |error: InstallError| {
+            let said = error.to_string();
+            let InstallError::PlaceTaken {
+                app,
+                old: aside,
+                is_app,
+            } = error
+            else {
+                panic!("{name}: {error:?}");
+            };
+            assert_eq!([&app, &aside], [&apps.join(APP), &apps.join(&hidden)]);
+            assert_eq!(is_app, is_an_app, "{name}");
+            let expected = match is_an_app {
+                true => "Another copy of",
+                false => "Something else is at the app’s place",
+            };
+            assert!(said.contains(expected), "{said}");
+            assert_eq!(said.contains(&hidden), !is_an_app, "{said}");
+            is_as_it_was();
+            assert_eq!(names(&apps), [&*hidden, APP], "{name}");
+            assert!(content(&aside) == old, "{name}");
+        };
+
+        let tools = between(&mac, move |apps| put(&apps.join(APP)));
+        is_taken(mac.install(tools).0.unwrap_err());
+        if is_an_app {
+            tidy(&mac.tools(), &mac.updates(), &mac.place()).unwrap();
+            is_as_it_was();
+            assert_eq!(names(&apps), [APP]);
+            let again = mac.install(mac.tools()).0.unwrap_err();
+            assert!(
+                matches!(again, InstallError::NewerInstalled { .. }),
+                "{again:?}"
+            );
+            continue;
+        }
+        // The old app is all there is, whatever is tried next.
+        for _ in 0..2 {
+            tidy(&mac.tools(), &mac.updates(), &mac.place()).unwrap();
+            // Through that link it is the other app that would be replaced.
+            if name != "link-to-app" {
+                is_taken(mac.install(mac.tools()).0.unwrap_err());
+            }
+            is_as_it_was();
+            assert!(content(&apps.join(&hidden)) == old, "{name}");
+        }
+        // As the sentence says.
+        place::remove(&mac.app()).unwrap();
+        fs::rename(apps.join(&hidden), mac.app()).unwrap();
+        let _ = mac.install(mac.tools()).0.unwrap();
+        assert!(content(&mac.app()) == content(&mac.theirs()), "{name}");
+    }
+}
+
 /// An app with folders that may not be changed, and a link out of it.
 #[test]
 fn a_version_before_that_may_not_be_changed_is_deleted() {
@@ -663,7 +894,7 @@ fn a_version_before_that_may_not_be_changed_is_deleted() {
         let aside = format!(".{APP}.update-old");
         assert_eq!(names(&mac.0.join("apps")), [aside.as_str(), APP]);
 
-        tidy(&*tools, &mac.updates(), Some(&mac.app())).unwrap();
+        tidy(&*tools, &mac.updates(), &mac.place()).unwrap();
         assert_eq!(names(&mac.0.join("apps")), [APP]);
         // Where the link led, nothing happened.
         assert_eq!(
@@ -701,13 +932,13 @@ fn what_can_not_be_deleted_is_in_nobodys_way() {
 
             // The next start says what stays, and removes the rest.
             let app = mac.app().canonicalize().unwrap();
-            let error = tidy(&*tools, &mac.updates(), Some(&app)).unwrap_err();
+            let error = tidy(&*tools, &mac.updates(), &Place::Bundle(app.clone())).unwrap_err();
             assert!(
                 matches!(&error, Error::Folder { path, .. } if *path == stuck_at),
                 "{error:?}"
             );
             assert_eq!(names(&apps), [&*stuck, APP]);
-            tidy(&Real, &mac.updates(), Some(&app)).unwrap();
+            tidy(&Real, &mac.updates(), &Place::Bundle(app.clone())).unwrap();
             assert_eq!(names(&apps), [APP]);
         }
     }
@@ -741,6 +972,39 @@ fn an_app_that_can_not_be_put_back_is_not_lost() {
     assert_eq!([app, at], [apps.join(APP), aside]);
     assert_eq!(copy, apps.join(format!(".{APP}.update-new")));
     both_are_beside_the_place(&mac, &old, &new);
+}
+
+/// A hidden copy that could not be deleted long ago has a higher number than
+/// the one that runs, which took the first name that was free.
+#[test]
+fn of_several_hidden_copies_the_one_that_runs_is_named() {
+    let mac = Mac::new("several");
+    let apps = mac.0.join("apps");
+    let hidden = |end: &str| apps.join(format!(".{APP}.update-old{end}"));
+    let named = |running: &str| {
+        let mut app = mac.running();
+        app.version = running.parse().unwrap();
+        let plan = Install::plan_with(&mac.ready(), &app, Arc::new(mac.tools()));
+        match plan.unwrap_err() {
+            InstallError::Gone { old, .. } => old,
+            InstallError::PlaceTaken { old, .. } => Some(old),
+            error => panic!("{error:?}"),
+        }
+    };
+    fs::rename(mac.app(), hidden("")).unwrap();
+    make_app(&hidden("-2"), ID, "0.0.1", None);
+    make_app(&hidden("-3"), ID, "0.1.5", None);
+    make_app(&hidden("-4"), ID, "0.1.2", None);
+    for taken in [false, true] {
+        if taken {
+            fs::write(mac.app(), "text").unwrap();
+        }
+        assert_eq!(named("0.1.0"), Some(hidden("")));
+        // Its list can't say that it is a test version.
+        assert_eq!(named("0.1.0-beta.1"), Some(hidden("")));
+        assert_eq!(named("0.0.1"), Some(hidden("-2")));
+        assert_eq!(named("0.1.1"), Some(hidden("-3")));
+    }
 }
 
 /// An AppImage in version 0.1.0, and the file of 0.2.0.
@@ -814,8 +1078,7 @@ fn an_appimage_that_is_not_ours_is_left_alone() {
     let foreign = Path::new("/etc/hosts").canonicalize().unwrap();
     let folder = linux.0.0.join("apps");
     let relative = Path::new("All.AppImage");
-    let nothing = folder.join("nothing");
-    for file in [&*link, &foreign, &folder, relative, &nothing] {
+    for file in [&*link, &foreign, &folder, relative] {
         let error = linux.plan(&linux.running(file), StandIn::default());
         let error = error.unwrap_err();
         assert!(
@@ -831,6 +1094,135 @@ fn an_appimage_that_is_not_ours_is_left_alone() {
     let error = error.unwrap_err();
     assert!(matches!(error, InstallError::NotWritable(_)), "{error:?}");
     assert_eq!(fs::read(linux.app()).unwrap(), b"program 0.1.0");
+}
+
+/// Before the plan, after it, and while the new one is made.
+#[test]
+fn an_app_that_was_moved_while_it_runs_has_a_reason_of_its_own() {
+    let is_gone = |error: InstallError, place: &Path| {
+        let said = error.to_string();
+        assert!(
+            matches!(&error, InstallError::Gone { app, old: None } if app == place),
+            "{error:?}"
+        );
+        assert!(said.contains("no longer at its place"), "{said}");
+    };
+    // Before the plan, or between it and the work.
+    for planned in [false, true] {
+        let mac = Mac::new(&format!("moved-{planned}"));
+        let old = content(&mac.app());
+        let moved = mac.0.join("Moved.app");
+        let tools = Arc::new(mac.tools());
+        let plan = || Install::plan_with(&mac.ready(), &mac.running(), tools.clone());
+        let early = planned.then(|| plan().unwrap());
+        let place = match &early {
+            // By now there are no links in it.
+            Some(plan) => plan.replaces().unwrap().to_owned(),
+            None => mac.app(),
+        };
+        fs::rename(mac.app(), &moved).unwrap();
+        let error = match early {
+            Some(plan) => plan.work().unwrap_err(),
+            None => plan().unwrap_err(),
+        };
+        is_gone(error, &place);
+        assert!(tools.log.lock().unwrap().is_empty());
+        assert_eq!(names(&mac.0.join("apps")), [""; 0]);
+        assert!(content(&moved) == old);
+    }
+
+    // While the new one is made, and with the folder it was in.
+    for with_folder in [false, true] {
+        for old_disk in [false, true] {
+            let mac = Mac::new(&format!("moved-late-{with_folder}-{old_disk}"));
+            let old = content(&mac.app());
+            let place = mac.app().canonicalize().unwrap();
+            let moved = mac.0.join("moved");
+            let (from, to) = match with_folder {
+                true => (mac.0.join("apps"), moved.clone()),
+                false => (mac.app(), moved.join(APP)),
+            };
+            let moves = move || {
+                fs::create_dir_all(to.parent().unwrap()).unwrap();
+                fs::rename(&from, &to).unwrap();
+            };
+            let tools = StandIn {
+                old_disk,
+                at: Some((Step::CopyChecked, Box::new(moves))),
+                ..mac.tools()
+            };
+            is_gone(mac.install(tools).0.unwrap_err(), &place);
+            assert!(content(&moved.join(APP)) == old);
+            if !with_folder {
+                assert_eq!(names(&mac.0.join("apps")), [""; 0]);
+            }
+        }
+    }
+
+    let linux = Linux::new("moved-appimage");
+    let app = linux.app();
+    let moved = linux.0.0.join("Moved.AppImage");
+    let (from, to) = (app.clone(), moved.clone());
+    let tools = StandIn {
+        at: Some((
+            Step::Copied,
+            Box::new(move || fs::rename(&from, &to).unwrap()),
+        )),
+        ..StandIn::default()
+    };
+    let plan = linux.plan(&linux.running(&app), tools).unwrap();
+    is_gone(plan.work().unwrap_err(), &app);
+    assert_eq!(names(&linux.0.0.join("apps")), [""; 0]);
+    assert_eq!(fs::read(&moved).unwrap(), b"program 0.1.0");
+    let error = linux.plan(&linux.running(&app), StandIn::default());
+    is_gone(error.unwrap_err(), &app);
+}
+
+/// The link is still there, and leads nowhere.
+#[test]
+fn an_app_that_was_started_through_a_link_and_moved_is_gone_too() {
+    for relative in [false, true] {
+        let mac = Mac::new(&format!("moved-link-{relative}"));
+        let link = mac.0.join("Link.app");
+        let to = match relative {
+            true => Path::new("apps").join(APP),
+            false => mac.app(),
+        };
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        let mut running = mac.running();
+        running.program = link.join("Contents/MacOS/run");
+        let plan = || Install::plan_with(&mac.ready(), &running, Arc::new(mac.tools()));
+        let replaces = plan().unwrap().replaces().unwrap().to_owned();
+        assert_eq!(replaces, mac.app().canonicalize().unwrap());
+
+        // First it is moved, and then it is where an install leaves it.
+        let hidden = mac.0.join("apps").join(format!(".{APP}.update-old"));
+        for (to, copy) in [
+            (mac.0.join("Moved.app"), None),
+            (hidden.clone(), Some(&hidden)),
+        ] {
+            fs::rename(mac.app(), &to).unwrap();
+            let error = plan().unwrap_err();
+            assert!(
+                matches!(&error, InstallError::Gone { app, old }
+                    if *app == mac.app() && old.as_ref() == copy),
+                "{error:?}"
+            );
+            assert!(link.is_symlink());
+            fs::rename(&to, mac.app()).unwrap();
+        }
+    }
+    // A file is there now, and no copy beside it.
+    let mac = Mac::new("moved-file");
+    fs::remove_dir_all(mac.app()).unwrap();
+    fs::write(mac.app(), "text").unwrap();
+    let plan = Install::plan_with(&mac.ready(), &mac.running(), Arc::new(mac.tools()));
+    let error = plan.unwrap_err();
+    assert!(
+        matches!(error, InstallError::Gone { old: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(mac.app()).unwrap(), b"text");
 }
 
 /// As far as it goes without Windows: the command line.
@@ -938,7 +1330,7 @@ fn a_crash_at_any_step_leaves_a_whole_app() {
 
             // The next start.
             let tools = mac.tools();
-            tidy(&tools, &mac.updates(), Some(&mac.app())).unwrap();
+            tidy(&tools, &mac.updates(), &mac.place()).unwrap();
             assert_eq!(names(&mac.0.join("apps")), [APP], "{kind} {cut:?}");
             let left = names(&mac.updates());
             assert_eq!(left, ["update-0.2.0-x.dmg"], "{kind} {cut:?}");
@@ -958,10 +1350,18 @@ fn both_are_beside_the_place(mac: &Mac, old: &Content, new: &Content) {
         assert!(content(&apps.join(copy)) == *new);
     };
     whole();
-    tidy(&mac.tools(), &mac.updates(), Some(&mac.app())).unwrap();
+    tidy(&mac.tools(), &mac.updates(), &mac.place()).unwrap();
     whole();
+    // The one that still runs is asked again, and says where it is.
     let error = mac.install(mac.tools()).0.unwrap_err();
-    assert!(matches!(error, InstallError::NotOurs(_)), "{error:?}");
+    let apps = mac.0.join("apps");
+    let aside = apps.join(format!(".{APP}.update-old"));
+    assert!(
+        matches!(&error, InstallError::Gone { app, old }
+            if *app == mac.app() && old.as_ref() == Some(&aside)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains(aside.to_str().unwrap()));
     whole();
 }
 
@@ -992,7 +1392,12 @@ fn a_crash_at_any_step_leaves_a_whole_appimage() {
         let version = if step == Step::Swapped { "0.2" } else { "0.1" };
         let expected = format!("program {version}.0");
         assert_eq!(fs::read_to_string(linux.app()).unwrap(), expected);
-        tidy(&StandIn::default(), &linux.0.updates(), Some(&linux.app())).unwrap();
+        tidy(
+            &StandIn::default(),
+            &linux.0.updates(),
+            &Place::AppImage(linux.app()),
+        )
+        .unwrap();
         assert_eq!(names(&linux.0.0.join("apps")), [Linux::NAME], "{cut:?}");
         assert_eq!(fs::read_to_string(linux.app()).unwrap(), expected);
     }

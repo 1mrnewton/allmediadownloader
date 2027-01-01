@@ -215,11 +215,21 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 | `WrongSystem` | the file does not end in `.dmg`, `.AppImage` or `.msi`, as this system needs |
 | `NotWritable` | the user can't change the folder the app is in. That includes an app that runs from the image it came in, or that macOS runs from a hidden place because it was never moved after the download |
 | `NotOurs` | the app belongs to another user, or `$APPIMAGE` is a link |
+| `Gone` | the app was moved, renamed or deleted since it was started. It names the hidden copy beside that place, if there is one |
+| `PlaceTaken` | an install was [cut off](#if-it-is-cut-off), and something else is at the place of the app now. It names the hidden copy |
 | `NotNewer` | that version or a later one runs already |
 
 `carry_out` takes a few seconds and reads the file once more. If it fails, the
-old app is at its place, whole, and what was begun is removed. There is
-[one exception](#if-it-is-cut-off), with an error of its own, `NotPutBack`.
+old app is at its place, whole, and what was begun is removed. On disks that
+can't exchange two names there are [two exceptions](#if-it-is-cut-off), with
+errors of their own, `NotPutBack` and `PlaceTaken`. An app that is moved away
+meanwhile is not followed: that is `Gone` as well.
+
+The text of an `InstallError` is for people and can be shown as it is: what
+happened, and what to do. What `codesign`, `hdiutil` or the system said is not in
+it. `{:?}` has that, for a log. The text has at most 100 characters, but for those
+that name a hidden copy of the app or a file with its whole path: give these room
+for about 150.
 
 On a Mac the app at the place need not be the one that runs: somebody can put a
 newer one there by hand and not start it yet. Then `carry_out` fails with
@@ -231,7 +241,11 @@ without being run, and on Windows this is up to the installer.
 - **macOS** (`.dmg`): `hdiutil` attaches the image read-only and unseen. There
   has to be one app at its top, with the bundle identifier of the running app
   and the version of the manifest (without its `-beta.1`, which Apple does not
-  allow there). `codesign` checks its seal. `ditto` copies it beside the running
+  allow there). `codesign` checks its seal. Its `LSMinimumSystemVersion`, if it
+  has one, must not be above the version of this Mac, whatever the manifest said
+  in `min_os`: an app that does not start never takes the place of one that does
+  (`NeedsOs`, with both versions). One whose list can't be read is refused with
+  `UpdateUnreadable`. `ditto` copies it beside the running
   app, the image is detached, and the copy is checked again. Then the two change
   names.
 - **Linux, AppImage**: the file is copied beside the one that `$APPIMAGE` names,
@@ -271,13 +285,21 @@ of those. So the rest gets its user's rights to its own folders first. If it
 still can't be deleted, `clean_after` says so each time, and the next install
 goes on beside it, with `-2` at the end of the name.
 
-One exception: a disk that can't exchange two names. APFS can, HFS+ and network
+The exception is a disk that can't exchange two names. APFS can, HFS+ and network
 drives may not. There it takes two renames. If the second fails, the first is
 undone. If the process ends just between them, or if the first can't be undone
 either, there is no app at its place, and both versions lie beside it, whole, as
 `.<name>.update-old` and `.<name>.update-new`. Nothing deletes them then: they
 are all there is of the app. `NotPutBack` says where they are, for the user, who
 has to rename one of them.
+
+Between those two renames somebody else can put something at the place. It is
+left alone, and the error is `PlaceTaken`. The old version is beside it then, as
+`.<name>.update-old`. If this app came there, in whatever version, the old one is
+deleted like any other. If it is anything else, such as a file, an empty folder,
+a link or an app with another bundle identifier, nothing deletes the old one, and
+every later `plan` is refused with `PlaceTaken` until the user has moved the
+other thing away and renamed the old one.
 
 One app goes with one folder of updates. Two that share an app and not the
 folder do not see each other's locks.

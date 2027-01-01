@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{InstallError, place};
-use crate::Error;
+use crate::{Error, OsVersion, folder};
 
 /// With their full paths, so that `$PATH` has no say. No shell sees any of
 /// this: what is handed over is a list of arguments, whatever is in them.
@@ -59,6 +59,11 @@ pub(crate) trait Tools: fmt::Debug + Send + Sync {
         place::remove(path)
     }
 
+    /// The version of the system, if it can be told.
+    fn os_version(&self) -> Option<OsVersion> {
+        OsVersion::current()
+    }
+
     /// A step is done. A test can end the process here.
     fn reached(&self, _step: Step) {}
 }
@@ -92,6 +97,23 @@ pub(crate) fn run(tools: &dyn Tools, program: &str, args: &[&OsStr]) -> Result<S
         true => Ok(said),
         false => Err(failed(program, said.last_line())),
     }
+}
+
+/// Copies an app with all that belongs to it.
+pub(crate) fn copy(tools: &dyn Tools, from: &Path, to: &Path) -> Result<(), InstallError> {
+    let said = ask(tools, DITTO, &[from.as_os_str(), to.as_os_str()])?;
+    if said.is_ok() {
+        return Ok(());
+    }
+    // It gives every failure the same number. The text is that of the system
+    // for this error, and was the same with a German locale.
+    let mut lines = said.errors.lines();
+    Err(
+        match lines.any(|line| line.trim_end().ends_with(": No space left on device")) {
+            true => folder::failed(to)(io::ErrorKind::StorageFull.into()).into(),
+            false => failed(DITTO, said.last_line()),
+        },
+    )
 }
 
 /// Runs `program`, whatever it answers.

@@ -12,9 +12,11 @@ use tracing::warn;
 
 use super::{
     InstallError,
+    bundle::About,
+    running::Place,
     tools::{Step, Tools},
 };
-use crate::{Error, folder::failed};
+use crate::{Error, Version, folder::failed};
 
 /// What is in the names beside an app: of the new one until it has the place,
 /// and of the old one from then on. A name that ends like this is no app to
@@ -57,11 +59,19 @@ fn free_beside(path: &Path, end: &str) -> Result<PathBuf, Error> {
     free.ok_or_else(|| failed(path)(io::ErrorKind::AlreadyExists.into()))
 }
 
-/// Removes what installs left beside `path`: the version before, or a copy
+/// Removes what installs left beside a place: the version before, or a copy
 /// that was never finished. What can't be removed keeps nothing else from it,
 /// and is the error.
-pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
-    if !path.exists() {
+pub(super) fn tidy(tools: &dyn Tools, place: &Place) -> Result<(), Error> {
+    let (path, is_there) = match place {
+        Place::Bundle(path) => (path, holds_bundle(path)),
+        Place::AppImage(path) => {
+            let about = path.symlink_metadata();
+            (path, about.is_ok_and(|about| about.is_file()))
+        }
+        Place::Installer => return Ok(()),
+    };
+    if !is_there {
         // Cut off in the middle of `swap_in_two`: what is beside it is all
         // there is of the app.
         warn!(path = %path.display(), "the app is not at its place");
@@ -70,6 +80,35 @@ pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
     let all = [NEW, OLD].into_iter().flat_map(|end| beside(path, end));
     let removed: Vec<_> = all.map(|path| tools.remove(&path)).collect();
     removed.into_iter().collect()
+}
+
+/// The old apps under the hidden names beside the bundle at `path`. One of them
+/// can be all there is of the app: see `swap_in_two`.
+fn olds_beside(path: &Path) -> impl Iterator<Item = (PathBuf, About)> {
+    beside(path, OLD).filter_map(|old| bundle_at(&old).map(|about| (old, about)))
+}
+
+/// The one of them that runs, in version `running`, or else the newest. The
+/// numbers in the names say nothing: a new one gets the first that is free.
+pub(super) fn old_beside(path: &Path, running: &Version) -> Option<PathBuf> {
+    let running = running.without_pre();
+    olds_beside(path)
+        .max_by_key(|(_, old)| (old.version == running, old.version.clone()))
+        .map(|(old, _)| old)
+}
+
+/// What the bundle at `path` says of itself. `None` if there is nothing or
+/// something else, which includes a link to one.
+fn bundle_at(path: &Path) -> Option<About> {
+    let about = path.symlink_metadata().ok()?;
+    about.is_dir().then(|| About::read(path).ok())?
+}
+
+/// Whether the app is at `path`, in whatever version, and not nothing,
+/// something else or the app of somebody else. What was moved aside from there
+/// tells which one it is.
+pub(super) fn holds_bundle(path: &Path) -> bool {
+    bundle_at(path).is_some_and(|here| olds_beside(path).all(|(_, old)| old.id == here.id))
 }
 
 /// Deletes a file or a folder with all that is in it, if it is there. A link
@@ -119,8 +158,8 @@ fn allow_changes(_: &Path) {}
 /// Puts the folder `new`, which is beside `path`, at `path`, and what was there
 /// aside.
 ///
-/// If it fails, the old app is at its place, but for one case:
-/// [`InstallError::NotPutBack`].
+/// If it fails, the old app is at its place, but for two cases:
+/// [`InstallError::NotPutBack`] and [`InstallError::PlaceTaken`].
 pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), InstallError> {
     let old = free_beside(path, OLD)?;
     match tools.exchange(new, path) {
@@ -152,21 +191,41 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), Ins
 fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), InstallError> {
     fs::rename(path, old).map_err(failed(path))?;
     tools.reached(Step::Between);
-    let Err(why) = fs::rename(new, path) else {
+    let Err(why) = rename_to_free(new, path) else {
         return Ok(());
     };
-    match fs::rename(old, path) {
-        Ok(()) => Err(failed(path)(why).into()),
-        Err(source) => {
-            warn!(path = %path.display(), error = %why, "the new app could not be put in place");
-            Err(InstallError::NotPutBack {
-                app: path.to_owned(),
-                old: old.to_owned(),
-                new: new.to_owned(),
-                source,
-            })
-        }
+    let Err(source) = rename_to_free(old, path) else {
+        return Err(failed(path)(why).into());
+    };
+    warn!(path = %path.display(), error = %why, "the new app could not be put in place");
+    if is_there(path) {
+        // Somebody was faster, and it is theirs.
+        return Err(InstallError::PlaceTaken {
+            app: path.to_owned(),
+            old: old.to_owned(),
+            is_app: holds_bundle(path),
+        });
     }
+    Err(InstallError::NotPutBack {
+        app: path.to_owned(),
+        old: old.to_owned(),
+        new: new.to_owned(),
+        source,
+    })
+}
+
+/// Renames a folder to a name that nothing has. A rename alone would also take
+/// the place of an empty folder.
+fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    match is_there(to) {
+        true => Err(io::ErrorKind::AlreadyExists.into()),
+        false => fs::rename(from, to),
+    }
+}
+
+/// Whether anything is at `path`, if only a link that leads nowhere.
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 /// Whether the system or the disk does not know how to exchange two names.

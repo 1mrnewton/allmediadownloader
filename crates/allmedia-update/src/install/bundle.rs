@@ -13,7 +13,7 @@ use super::{
     InstallError,
     tools::{CODESIGN, Tools, ask, failed},
 };
-use crate::Version;
+use crate::{OsVersion, Version};
 
 /// Longer than any `Info.plist`.
 const MAX_PLIST: u64 = 1024 * 1024;
@@ -26,6 +26,8 @@ pub(super) struct About {
     pub(super) version: Version,
     /// The name of the program that is started, in `Contents/MacOS`.
     program: String,
+    /// The lowest version of macOS it starts on, as it stands there.
+    min_os: Option<String>,
 }
 
 impl About {
@@ -47,9 +49,26 @@ impl About {
                 id: strings.remove("CFBundleIdentifier")?,
                 version: strings.remove("CFBundleShortVersionString")?.parse().ok()?,
                 program: is_name.then_some(program)?,
+                min_os: strings.remove("LSMinimumSystemVersion"),
             })
         };
         read().ok_or_else(|| InstallError::Unreadable(app.to_owned()))
+    }
+
+    /// Whether the app of an update, which this is about, starts on a Mac with
+    /// the version `this` of macOS.
+    pub(super) fn starts_on(&self, this: Option<OsVersion>) -> Result<(), InstallError> {
+        let Some(min) = &self.min_os else {
+            return Ok(());
+        };
+        let Ok(min) = min.parse::<OsVersion>() else {
+            let said = format!("LSMinimumSystemVersion is {min:?}");
+            return Err(InstallError::UpdateUnreadable(said));
+        };
+        match this.is_some_and(|this| min <= this) {
+            true => Ok(()),
+            false => Err(InstallError::NeedsOs { min, this }),
+        }
     }
 
     /// The program that starts the app.

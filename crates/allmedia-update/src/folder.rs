@@ -147,7 +147,7 @@ impl Folder {
                 Note::default()
             }),
             Err(e) => {
-                warn!(error = %e, "the note on updates can't be read");
+                warn!(error = ?e, "the note on updates can't be read");
                 Note::default()
             }
         }

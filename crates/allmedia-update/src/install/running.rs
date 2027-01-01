@@ -107,21 +107,51 @@ impl Place {
         }
     }
 
-    /// Whether this user may replace what is there.
-    pub(crate) fn check(&self) -> Result<(), InstallError> {
+    /// Whether the app is still there, and whether this user may replace it.
+    /// If an install was cut off between two renames, something else can be
+    /// there by now. `running` is the version that asks.
+    pub(crate) fn check(&self, running: &Version) -> Result<(), InstallError> {
         let Some(path) = self.path() else {
             return Ok(());
         };
         // The app on a Mac was looked for at the end of all links. The path of
         // an AppImage is what somebody wrote into a variable.
-        let is_right = match (self, path.symlink_metadata()) {
-            (_, Err(_)) => false,
-            (Self::AppImage(_), Ok(about)) => {
-                path.is_absolute() && about.is_file() && place::is_ours(&about)
-            }
-            (_, Ok(about)) => about.is_dir() && place::is_ours(&about),
+        if !path.is_absolute() {
+            return Err(InstallError::NotOurs(path.to_owned()));
+        }
+        let gone = |app: PathBuf| InstallError::Gone {
+            old: place::old_beside(&app, running),
+            app,
         };
-        if !is_right {
+        let about = path.symlink_metadata().map_err(|e| match is_nothing(&e) {
+            true => gone(path.to_owned()),
+            false => InstallError::NotWritable(path.to_owned()),
+        })?;
+        if matches!(self, Self::Bundle(_)) {
+            if !place::holds_bundle(path)
+                && let Some(old) = place::old_beside(path, running)
+            {
+                return Err(InstallError::PlaceTaken {
+                    app: path.to_owned(),
+                    old,
+                    is_app: false,
+                });
+            }
+            // Started through a link, and moved since: a link that leads
+            // somewhere was followed.
+            if path.metadata().is_err_and(|e| is_nothing(&e)) {
+                let to = path.read_link().unwrap_or_default();
+                return Err(gone(path.parent().unwrap_or(path).join(to)));
+            }
+            if about.is_file() {
+                return Err(gone(path.to_owned()));
+            }
+        }
+        let is_right = match self {
+            Self::AppImage(_) => about.is_file(),
+            _ => about.is_dir(),
+        };
+        if !is_right || !place::is_ours(&about) {
             return Err(InstallError::NotOurs(path.to_owned()));
         }
         match path.parent() {
@@ -129,6 +159,14 @@ impl Place {
             _ => Err(InstallError::NotWritable(path.to_owned())),
         }
     }
+}
+
+/// Whether an error says that nothing is at a path.
+fn is_nothing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 /// `App.app` for `App.app/Contents/MacOS/program`.

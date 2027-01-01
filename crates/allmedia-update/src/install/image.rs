@@ -83,7 +83,7 @@ impl Drop for Image<'_> {
     fn drop(&mut self) {
         // The next start tries it again.
         if let Err(e) = remove(self.tools, &self.folder) {
-            warn!(error = %e, "the disk image of the update is still attached");
+            warn!(error = ?e, "the disk image of the update is still attached");
         }
     }
 }
@@ -115,6 +115,6 @@ fn remove(tools: &dyn Tools, mount: &Path) -> Result<(), Error> {
     let detached = detach(&[]).or_else(|_| detach(&["-force"]));
     gone().map_err(|e| match detached {
         Ok(_) => failed(mount)(e),
-        Err(why) => failed(mount)(io::Error::other(why.to_string())),
+        Err(why) => failed(mount)(io::Error::other(format!("{why:?}"))),
     })
 }
