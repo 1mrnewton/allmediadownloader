@@ -5,34 +5,17 @@
 //! On Windows a file has the rights of its folder, and the folders of a
 //! user's profile are closed to other users.
 
+#[cfg(unix)]
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs::{self, OpenOptions},
     io,
     path::Path,
 };
 
-/// Makes `folder` for its owner only, if there is none. The folders above it
-/// are made as the system makes them. One that is there stays as it is: it
-/// may be a folder of the user's, who shares it with somebody.
-pub fn make_folder(folder: &Path) -> io::Result<()> {
-    if let Some(above) = folder.parent() {
-        fs::create_dir_all(above)?;
-    }
-    let builder = &mut DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    match builder.create(folder) {
-        Err(_) if folder.is_dir() => Ok(()),
-        made => made,
-    }
-}
-
-/// Whatever these options make, only its owner can read.
-pub fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
-    options
-}
+// For the callers that have these from here.
+pub use allmedia_files::private::{
+    close_folder_to_others, close_to_others, for_owner_only, make_folder,
+};
 
 /// Closes the database at `db` to others before SQLite opens it, along with
 /// what is beside it. If there is none, an empty file is made, which is a new
@@ -71,44 +54,6 @@ pub(crate) fn close_files(db: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Takes from others what an older version of the app left them of this file.
-/// It is fine if there is none, or something else than a file.
-pub fn close_to_others(path: &Path) -> io::Result<()> {
-    close(path, fs::Metadata::is_file)
-}
-
-/// The same for a folder, but not for what is in it.
-pub fn close_folder_to_others(path: &Path) -> io::Result<()> {
-    close(path, fs::Metadata::is_dir)
-}
-
-#[cfg(not(unix))]
-fn close(_: &Path, _: impl Fn(&fs::Metadata) -> bool) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn close(path: &Path, is_ours: impl Fn(&fs::Metadata) -> bool) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    const OTHERS: u32 = 0o077;
-
-    let about = match fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        about => about?,
-    };
-    let mode = about.permissions().mode();
-    if mode & OTHERS == 0 || !is_ours(&about) {
-        return Ok(());
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o700))?;
-    // Some file systems take the new rights and keep none.
-    if fs::metadata(path)?.permissions().mode() & OTHERS != 0 {
-        return Err(io::Error::other("this disk keeps no rights of files"));
-    }
-    Ok(())
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -140,17 +85,6 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// There is no moment at which others could open it.
-    #[test]
-    fn a_file_is_made_with_its_rights() {
-        let folder = TempFolder::new("made");
-        let file = folder.0.join("file");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        for_owner_only(&mut options).open(&file).unwrap();
-        assert_eq!(mode(&file), 0o600);
-    }
-
     #[test]
     fn a_new_database_is_there_before_sqlite_opens_it() {
         let folder = TempFolder::new("before");
@@ -166,26 +100,17 @@ mod tests {
     }
 
     #[test]
-    fn what_was_open_to_others_is_closed_and_nothing_else() {
+    fn a_database_that_others_could_read_is_closed_to_them() {
         let folder = TempFolder::new("older");
-        let (inner, file) = (folder.0.join("inner"), folder.0.join("inner/file"));
-        let give = |path: &Path, mode| {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        };
-        fs::create_dir(&inner).unwrap();
-        fs::write(&file, "kept").unwrap();
-        give(&inner, 0o755);
-        give(&file, 0o644);
-        // Each for its own kind.
-        close_folder_to_others(&file).unwrap();
-        close_to_others(&inner).unwrap();
-        assert_eq!((mode(&inner), mode(&file)), (0o755, 0o644));
-        close_folder_to_others(&inner).unwrap();
-        close_to_others(&file).unwrap();
-        assert_eq!((mode(&inner), mode(&file)), (0o700, 0o600));
-        assert_eq!(fs::read(&file).unwrap(), b"kept");
-        close_folder_to_others(&folder.0.join("none")).unwrap();
-        close_to_others(&folder.0.join("none")).unwrap();
+        let db = folder.0.join("amd.sqlite3");
+        let log = folder.0.join("amd.sqlite3-wal");
+        for file in [&db, &log] {
+            fs::write(file, "kept").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        close_files(&db).unwrap();
+        assert_eq!((mode(&db), mode(&log)), (0o600, 0o600));
+        assert_eq!(fs::read(&db).unwrap(), b"kept");
     }
 
     #[test]

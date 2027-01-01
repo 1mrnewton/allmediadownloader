@@ -421,6 +421,7 @@ dependencies = [
 name = "allmedia-store"
 version = "0.1.0"
 dependencies = [
+ "allmedia-files",
  "rusqlite",
  "serde",
  "serde_json",

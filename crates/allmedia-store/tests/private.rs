@@ -152,6 +152,20 @@ async fn a_database_behind_a_link_is_closed_where_it_is() {
     assert_eq!(mode(&real), OLD_FOLDER);
 }
 
+/// Where the app's data goes is up to the user.
+#[tokio::test]
+async fn a_data_folder_behind_a_link_is_used_and_keeps_its_rights() {
+    let folder = Folder::new("folder-link");
+    let (disk, data) = (folder.join("disk"), folder.join("data"));
+    fs::create_dir(&disk).unwrap();
+    allow(&disk, OLD_FOLDER);
+    symlink(&disk, &data).unwrap();
+    let store = Store::open(&data.join("amd.sqlite3")).unwrap();
+    assert_eq!(modes(&disk), private_files());
+    store.close().await;
+    assert_eq!(mode(&disk), OLD_FOLDER);
+}
+
 /// Rights are taken away and none are given.
 #[test]
 fn a_database_that_may_not_be_written_stays_so() {

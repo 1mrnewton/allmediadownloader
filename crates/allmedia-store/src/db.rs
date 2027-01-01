@@ -10,13 +10,15 @@ use std::{
     time::Duration,
 };
 
+use allmedia_files::private::make_chosen_folder;
 use rusqlite::Connection;
 use tokio::sync::{oneshot, watch};
 
+#[cfg(unix)]
+use crate::private;
 use crate::{
     StoreError,
     lock::{Closing, DbLock},
-    private,
 };
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -85,7 +87,9 @@ impl Db {
         let lock = match path {
             Some(path) => {
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                    private::make_folder(dir)
+                    // The folder of all data, which may be a link of the
+                    // user's to another disk.
+                    make_chosen_folder(dir)
                         .map_err(|e| StoreError::Io(format!("{}: {e}", dir.display())))?;
                 }
                 let lock = DbLock::take(path)?;

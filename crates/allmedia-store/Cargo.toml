@@ -12,6 +12,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+# Who may read the database, and the file of its lock.
+allmedia-files = { path = "../allmedia-files", version = "0.1.0" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
