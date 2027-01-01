@@ -98,6 +98,13 @@ enum Kind {
 
 impl Kind {
     fn of(tag: &Tag<'_>, prefix: &str) -> Self {
+        // `div:region` was `div region`. What is in it are cues, and not a
+        // region.
+        let own = prefix_of(tag.name);
+        let was = local(own.strip_suffix(':').unwrap_or(own));
+        if own != prefix && matches!(was, "body" | "div" | "p" | "span") {
+            return Self::Foreign;
+        }
         match local(tag.name) {
             "p" => Self::Paragraph,
             "tt" | "head" | "styling" | "body" | "div" | "span" => Self::Known,
@@ -138,6 +145,9 @@ struct Open<'a> {
     /// With `in_sequence`, when the last child ended.
     reached: Micros,
     keeps_space: bool,
+    /// Whether it is in metadata, and names without a prefix are not TTML's
+    /// in it.
+    is_renamed: bool,
     look: Look,
     /// Whether it has a cue of its own.
     has_cue: bool,
@@ -197,8 +207,16 @@ struct Wanted<'a> {
     container: Option<&'a str>,
     space: Option<&'a str>,
     id: Option<&'a str>,
+    /// Whether names without a prefix are somebody else's from here on.
+    is_renamed: bool,
     /// Those the element names, and over them those it writes itself.
     style: StyleChange,
+}
+
+impl Wanted<'_> {
+    fn is_timed(&self) -> bool {
+        self.begin.or(self.end).or(self.duration).is_some()
+    }
 }
 
 struct Reader<'a, 's> {
@@ -240,6 +258,7 @@ impl<'a> Reader<'a, '_> {
         let mut written = StyleChange::default();
         for (name, value) in tag.attributes() {
             match local(name) {
+                "xmlns" => wanted.is_renamed = !value.contains("/ttml") && !value.contains("/ttaf"),
                 "begin" => wanted.begin = Some(value),
                 "end" => wanted.end = Some(value),
                 "dur" => wanted.duration = Some(value),
@@ -269,10 +288,50 @@ impl<'a> Reader<'a, '_> {
         wanted
     }
 
+    /// The element that is open though its end must be missing, if the tag is
+    /// one of TTML's that are never inside it.
+    fn without_end(&self, tag: &Tag<'a>, wanted: &Wanted<'_>) -> Option<usize> {
+        let parent = self.open.last()?;
+        let name = local(tag.name);
+        let is_own = prefix_of(tag.name) == self.prefix;
+        let is_renamed = parent.is_renamed || wanted.is_renamed;
+        match parent.kind {
+            // Metadata and animation have none of these in them. Only the head
+            // is left alone, because there are no cues in it.
+            Kind::Aside => {
+                let is_wanted = matches!(name, "body" | "div" | "p" | "span")
+                    && (wanted.is_timed() || (is_own && !is_renamed));
+                let part = self
+                    .open
+                    .iter()
+                    .rfind(|open| matches!(local(open.name), "head" | "body"));
+                let is_in_head = part.is_some_and(|open| local(open.name) == "head");
+                (is_wanted && !is_in_head)
+                    .then(|| self.open.iter().position(|open| open.kind == Kind::Aside))?
+            }
+            // A span that is a cue, in a paragraph full of them.
+            Kind::Foreign if name == "span" && is_own && wanted.is_timed() => {
+                let cue = self.open.iter().rposition(|open| open.has_cue)?;
+                let mut inside = self.open[cue..].iter();
+                let first = inside.position(|open| open.kind == Kind::Foreign)?;
+                Some(cue + first)
+            }
+            _ => None,
+        }
+    }
+
     fn start(&mut self, tag: &Tag<'a>) -> Result<(), Error> {
         self.has_root_ended = false;
         let at = self.at();
         let name = local(tag.name);
+        let wanted = self.wanted(tag);
+        if let Some(index) = self.without_end(tag, &wanted) {
+            // Words of the cue may have been behind the end that is missing.
+            if self.open[index].kind == Kind::Aside && self.has_aside_words {
+                self.lose_words_of_cue();
+            }
+            self.close_to(index)?;
+        }
         let parent_kind = self.open.last().map_or(Kind::Known, |parent| parent.kind);
         let kind = match (parent_kind, Kind::of(tag, self.prefix)) {
             (Kind::Aside, _) => Kind::Aside,
@@ -312,7 +371,6 @@ impl<'a> Reader<'a, '_> {
             self.in_stray_words = false;
         }
 
-        let wanted = self.wanted(tag);
         if name == "style"
             && let Some(id) = wanted.id
         {
@@ -322,12 +380,9 @@ impl<'a> Reader<'a, '_> {
             self.styles.insert(id, wanted.style);
         }
         let mut element = self.timed(tag, kind, &wanted);
-        let is_timed_inside = [wanted.begin, wanted.end, wanted.duration]
-            .iter()
-            .any(Option::is_some);
         // Inside a span that is a cue, one that begins when that is over could
         // never be seen. So it is the next, and the end of the last is missing.
-        if is_timed_inside
+        if wanted.is_timed()
             && let Some(last) = self.open.iter().rposition(|open| open.has_cue)
             && self.open[last].kind != Kind::Paragraph
             && self.open[last]
@@ -338,7 +393,7 @@ impl<'a> Reader<'a, '_> {
             element = self.timed(tag, kind, &wanted);
         }
         // The same is true of a part of the document inside another.
-        if is_timed_inside
+        if wanted.is_timed()
             && name == "div"
             && let Some(last) = self
                 .open
@@ -354,7 +409,7 @@ impl<'a> Reader<'a, '_> {
         element.has_cue = kind == Kind::Paragraph
             || ((name == "span" || kind == Kind::Unknown)
                 && kind.is_shown()
-                && is_timed_inside
+                && wanted.is_timed()
                 && self.cues.last().is_some_and(|cue| !cue.is_timed));
 
         // The name may have taken words with it.
@@ -437,6 +492,9 @@ impl<'a> Reader<'a, '_> {
                 Some("default") => false,
                 _ => parent.is_some_and(|parent| parent.keeps_space),
             },
+            is_renamed: parent.is_some_and(|parent| {
+                parent.is_renamed || (parent.kind == Kind::Aside && wanted.is_renamed)
+            }),
             look: Look {
                 style: wanted.style.apply(look.style),
                 ..look

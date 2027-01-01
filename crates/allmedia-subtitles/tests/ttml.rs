@@ -125,8 +125,8 @@ fn times() {
             "metadata without an end",
             "<div><metadata><title>x</title><p begin='1s' end='2s'>a</p></div>\
              <p begin='2s' end='3s'>b</p>",
-            &["2000-3000 b"],
-            1,
+            &["1000-2000 a", "2000-3000 b"],
+            0,
         ),
     ];
     for (name, text, cues, left_out) in cases {
@@ -345,6 +345,40 @@ fn a_damaged_byte_anywhere_in_a_cue() {
             "<tt:p begin='{b}s' end='{e}s'><tt:span>line</tt:span> {n}</tt:p>\n",
             "</tt:div>",
         ),
+        // Metadata and animation, in front of each cue and inside of it.
+        (
+            "<div>",
+            "<metadata><ttm:desc>x</ttm:desc></metadata>\
+             <p region='r' begin='{b}s' end='{e}s'>line {n}</p>\n",
+            "</div>",
+        ),
+        (
+            "<div><ttm:desc>x</ttm:desc>",
+            "<ttm:desc>x</ttm:desc><p begin='{b}s' end='{e}s'>line {n}</p>\
+             <set tts:color='red'/>\n",
+            "</div>",
+        ),
+        (
+            "<div>",
+            "<p begin='{b}s' end='{e}s'><metadata>x</metadata><set tts:color='red'/>line {n}</p>",
+            "</div>",
+        ),
+        (
+            "<tt:div>",
+            "<tt:metadata><ttm:desc>x</ttm:desc></tt:metadata>\
+             <tt:p begin='{b}s' end='{e}s'>line {n}</tt:p><tt:set tts:color='red'/>\n",
+            "</tt:div>",
+        ),
+        (
+            "<p>",
+            "<metadata>x</metadata><x:y></x:y><span begin='{b}s' end='{e}s'>line {n}</span> ",
+            "</p>",
+        ),
+        (
+            "",
+            "<div region='r' begin='{b}s' end='{e}s'><metadata>x</metadata><p>line {n}</p></div>\n",
+            "",
+        ),
         // Each in a part of its own.
         (
             "",
@@ -526,6 +560,75 @@ fn a_broken_tag_around_the_cues() {
     }
 }
 
+/// Metadata and animation stand between the cues of good files. Without their
+/// end they take none of them.
+#[test]
+fn metadata_without_its_end() {
+    const CUE: &str = "<p begin='{b}s' end='{e}s'>line {b}</p>\n";
+    let first: fn(&str) -> String = |cues| {
+        body(&format!(
+            "<div><metadata><ttm:desc>x</ttm:desc></metadata>{cues}</div>"
+        ))
+    };
+    let styled: fn(&str) -> String = |cues| {
+        let text = body(&format!("<div region='r'>{cues}</div>"));
+        text.replace("<body>", "<body style='s'>")
+    };
+    let all: Vec<u64> = (0..100).collect();
+    for (around, from, to) in [
+        (first, "</metadata>", "\u{fffd}/metadata>"),
+        (first, "</metadata>", "<\u{fffd}metadata>"),
+        (first, "</metadata>", "<metadata>"),
+        (first, "<metadata>", "<metadata \u{fffd}>"),
+        (styled, "<body style", "<body:style"),
+        (styled, "<div region", "<div:region"),
+        (body, "<p begin='40s'", "<metadata>x<p begin='40s'"),
+        (
+            body,
+            "<p begin='40s'",
+            "<ttm:desc>x</ttm:desc <p begin='40s'",
+        ),
+        (
+            body,
+            "<p begin='40s'",
+            "<set tts:color='red'\u{fffd}><p begin='40s'",
+        ),
+    ] {
+        assert_eq!(hundred(CUE, around, from, to), (all.clone(), 0), "{to}");
+    }
+    // One in front of every cue, and cues that have their times from around
+    // them, or have another prefix than the root.
+    for cue in [
+        "<metadata>x</metadata><p begin='{b}s' end='{e}s'>line {b}</p>",
+        "<div begin='{b}s' end='{e}s'><metadata>x</metadata><p>line {b}</p></div>",
+        "<div begin='{b}s' end='{e}s'><metadata>x</metadata><div><p>line {b}</p></div></div>",
+        "<metadata>x</metadata><t:p begin='{b}s' end='{e}s'>line {b}</t:p>",
+        "<p><metadata>x</metadata><span begin='{b}s' end='{e}s'>line {b}</span></p>",
+    ] {
+        let (read, _) = hundred(cue, body, "</metadata>", "</metadat\u{fffd}>");
+        // The first is the damaged one.
+        assert_eq!(read, all, "{cue}");
+    }
+}
+
+/// What a whole element of metadata says is not for the screen, also when it
+/// has the names of another language in it.
+#[test]
+fn metadata_with_its_end() {
+    const HTML: &str = "xmlns='http://www.w3.org/1999/xhtml'";
+    for inside in [
+        format!("<p {HTML}>x</p>"),
+        format!("<div {HTML}><p>x <span>x</span></p></div>"),
+        "<h:div><h:p>x</h:p></h:div>".to_owned(),
+        "<ttm:desc>x<br/>x</ttm:desc>".to_owned(),
+    ] {
+        let text = body(&format!(
+            "<div begin='1s' end='9s'><metadata>{inside}</metadata><p>a</p></div>"
+        ));
+        check(&[(&inside, &text, &["1000-9000 a"], 0)], read_ttml);
+    }
+}
+
 /// What the README says is not undone, so that it stays true.
 #[test]
 fn damage_that_is_not_undone() {
@@ -544,6 +647,15 @@ fn damage_that_is_not_undone() {
                      <div begin='20s'><p begin='0s' end='1s'>b</p></div>",
                 ),
                 &["10000-11000 a", "30000-31000 b"],
+                0,
+            ),
+            (
+                "the beginning of a part inside a part with times",
+                &body(
+                    "<div begin='10s'><d\u{fffd}v><p begin='0s' end='1s'>a</p></div>\
+                     <p begin='1s' end='2s'>b</p></div>",
+                ),
+                &["1000-2000 b", "10000-11000 a"],
                 0,
             ),
             (
