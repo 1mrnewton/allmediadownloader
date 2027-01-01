@@ -524,15 +524,20 @@ fn expected(job: &Job, sources: &Sources, probe: &Ffprobe) -> Result<Reading, St
             .collect(),
         ..Reading::default()
     };
+    let mut mp3 = None;
     for wanted in &job.tracks {
         let source = probe.read(&sources.file(wanted.file))?;
+        // What is left out at the end of an MP3 is in its header alone.
+        if source.format == "mp3" {
+            mp3 = source.length;
+        }
         expected.format.clone_from(&source.format);
         expected.tracks.push(track(wanted, &source)?);
     }
     if job.twice {
         again(&mut expected);
     }
-    expected.length = expected.plays();
+    expected.length = mp3.or_else(|| expected.plays());
     // The length of a track that is made anew is that of its source, and
     // that is all its samples are good for. Subtitles say the same words in
     // any form.

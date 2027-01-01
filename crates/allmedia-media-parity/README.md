@@ -43,6 +43,7 @@ extract AAC from MP4 into M4A                                pass     pass    sa
 extract AAC from fragmented MP4 into M4A                     pass     pass    same
 extract AAC from MP4 into raw AAC                            pass     pass    same
 convert AAC from MP4 into MP3                                pass     pass    same
+convert AAC from MP4 with a title into MP3                   pass     pass    same
 extract Opus from WebM into Ogg                              pass     pass    same
 extract Opus from WebM with a title into Ogg                 pass     pass    same
 extract Opus in 5.1 from WebM into Ogg                       pass     pass    same
@@ -60,6 +61,7 @@ write tags and a cover into MP4                              pass     pass    sa
 write tags and a PNG into an MP4 that starts with its index  pass     pass    same
 write tags and a cover into an MP4 with a title              pass     pass    same
 write tags and a cover into M4A                              pass     pass    same
+write tags and a cover into MP3                              pass     pass    same
 merge H.264 + AAC + WebVTT into MP4                          -        pass    -
 merge VP9 + Opus + SRT into MKV                              -        pass    -
 merge VP8 + Vorbis into WebM                                 pass     pass    same

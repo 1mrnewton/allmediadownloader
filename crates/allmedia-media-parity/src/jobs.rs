@@ -641,6 +641,16 @@ pub fn all() -> Vec<Job> {
         )
         .encoded("mp3"),
         extract(
+            "convert AAC from MP4 with a title into MP3",
+            "titled.mp4",
+            vec![h264(), aac()],
+            Container::Mp3,
+            Some(AudioTarget::new(Mp3).at_kbps(192)),
+        )
+        .needs(&[Made::Titled])
+        .encoded("mp3")
+        .tagged(BEFORE),
+        extract(
             "extract Opus from WebM into Ogg",
             "opus.webm",
             vec![opus().1],
@@ -761,6 +771,15 @@ pub fn all() -> Vec<Job> {
             M4a,
         )
         .sound("aac.m4a")
+        .track(Kind::Cover, "cover.jpg"),
+        tag(
+            "write tags and a cover into MP3",
+            ("sound.mp3", vec![stream(Mp3, Container::Mp3)]),
+            "cover.jpg",
+            Container::Mp3,
+        )
+        .needs(&[Made::Mp3])
+        .sound("sound.mp3")
         .track(Kind::Cover, "cover.jpg"),
         subtitles(
             "merge H.264 + AAC + WebVTT into MP4",

@@ -37,6 +37,8 @@ pub enum Made {
     Titled,
     /// The pieces of an HLS stream in MP4 whose init piece has a title.
     TitledPieces,
+    /// `sound.mp3`
+    Mp3,
     /// `front.mp4`: a file with its description in front of its media.
     Front,
     /// `vp9.webm`
@@ -50,7 +52,7 @@ pub enum Made {
 }
 
 impl Made {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Dash,
         Self::Ts,
         Self::Cmaf,
@@ -63,6 +65,7 @@ impl Made {
         Self::Vp9,
         Self::Opus,
         Self::TitledPieces,
+        Self::Mp3,
         Self::Front,
         Self::Mkv,
         Self::WebmDash,
@@ -101,6 +104,7 @@ impl Made {
                  -hls_segment_type fmp4 -hls_fmp4_init_filename titled-init.mp4 \
                  -hls_segment_filename titled%d.m4s titled.m3u8"
             }
+            Self::Mp3 => "-i aac.m4a -c:a libmp3lame -b:a 64k sound.mp3",
             Self::Front => "-i av.mp4 -c copy -movflags +faststart front.mp4",
             Self::Vp9 => {
                 "-f lavfi -i testsrc=size=64x48:rate=25 -t 1 -pix_fmt yuv420p -c:v libvpx-vp9 \
