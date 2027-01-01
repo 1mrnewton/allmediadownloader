@@ -77,13 +77,22 @@ One click hands over the cookies of the site in the current tab, once. There is
 no list of sites, nothing is sent again later, and another site needs another
 click.
 
-- **Which cookies.** Those that the browser would send with the page itself,
-  which includes those that `example.com` has for `www.example.com`, and those
-  of the page's host and of the hosts below it. The browser matches them and
-  knows where a site ends. On a page of `www.example.com` that leaves out what
-  belongs to `api.example.com` alone. Cookies that a site keeps in a part of
-  its own (`Partitioned`) come along where the browser can name the part of a
-  tab: Chrome and Edge since 132.
+- **Not everywhere.** On the film and TV services that protect all they play
+  (`PROTECTED_HOSTS` in `lib/hosts.js`) there is no such button, and the
+  background script refuses the message. Nothing can be downloaded there, so a
+  login would be handed over for nothing.
+- **Which cookies.** Those that the browser would send to this page's address.
+  That includes the ones a parent of the host has set for all hosts below it:
+  `.example.com` for a page of `www.example.com`. With them go the other
+  cookies of the page's own host, those for other paths, and those of the hosts
+  below it. What belongs to another host below the same parent never goes
+  along: nothing of `api.example.com` from `www.example.com`, and nothing of
+  `b.github.io` from `a.github.io`. Cookies that a site keeps in a part of its
+  own (`Partitioned`) come along where the browser can name the part of a tab:
+  Chrome and Edge since 132.
+- **Where a site ends** the extension does not know: it has no list of the
+  public suffixes, below which everybody can have a site of their own. Names
+  are all it goes by. See the [known limits](#known-limits).
 - **From which window.** From the tab's own cookie store, so a private window
   or a container of Firefox gives its own and no others. In a private window
   the popup says that they stay in the app after it is closed.
@@ -278,6 +287,9 @@ Worth a closer look, because the documentation leaves it open:
   one beside it, `www.example.com` and `api.example.com`, lacks the cookies that
   belong to the second host alone. Firefox gives no `Partitioned` cookies, and
   none at all where its setting for "first-party isolation" is on.
+- On a page of a public suffix itself, such as `github.io`, the cookies of the
+  sites below it go along, and those belong to strangers. Few such hosts have a
+  page. The app still asks before it keeps anything.
 - Playlists are not read, only watched, so which one belongs to which master is
   a guess from place, name and time. The layouts where the guess fails are
   [listed below](#layouts-that-are-not-told-apart).

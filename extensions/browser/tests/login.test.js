@@ -68,6 +68,29 @@ test("a page gets what its parents have for it, and what lies below", async () =
   }
 });
 
+test("two sites below one shared suffix: neither gets the cookies of the other", async () => {
+  const all = [
+    cookie("a.github.io", "a"),
+    cookie(".a.github.io", "a and below"),
+    cookie("www.a.github.io", "below a"),
+    cookie("b.github.io", "b"),
+    cookie(".b.github.io", "b and below"),
+    cookie("a.b.github.io", "a below b"),
+    cookie("ba.github.io", "alike"),
+    cookie("github.io", "the suffix itself"),
+  ];
+  const sent = async (url) => {
+    const browser = await site(url);
+    browser.cookies = all;
+    await (await popup(browser)).click("send");
+    return names(browser.messages("cookies")[0]);
+  };
+  expect(await sent("https://a.github.io/")).toEqual(["a", "a and below", "below a"]);
+  expect(await sent("https://b.github.io/")).toEqual(["a below b", "b", "b and below"]);
+  // A known limit, in the README: the page of the suffix itself has them all below it.
+  expect(await sent("https://github.io/")).toHaveLength(all.length);
+});
+
 test("without the permission nothing reaches for a cookie", async () => {
   const browser = await site();
   await browser.request(1, "https://cdn.test/a.mp4", { type: "media", mime: "video/mp4" });
