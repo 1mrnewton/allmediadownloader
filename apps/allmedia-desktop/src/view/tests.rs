@@ -227,6 +227,15 @@ impl Screen<'_> {
         self.cx.debug_bounds(name).is_some()
     }
 
+    /// Draws every region of the window anew. gpui keeps what was drawn of the
+    /// last two frames apart, and a frame that takes a region from the one
+    /// before has nothing of it in its own: what was drawn once can't be found
+    /// after the next frame.
+    fn draw_again(&mut self) {
+        self.view.update(self.cx, |_, cx| cx.notify());
+        self.cx.run_until_parked();
+    }
+
     fn press(&mut self, name: &'static str, button: MouseButton) {
         let at = self.place(name).center();
         self.cx.simulate_mouse_move(at, None, Modifiers::default());
