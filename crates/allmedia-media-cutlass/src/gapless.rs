@@ -23,7 +23,10 @@
 
 use cutlass_isobmff::Gapless;
 
-use crate::timing::{Cut, NORMAL_RATE};
+use crate::{
+    boxes::boxed,
+    timing::{Cut, NORMAL_RATE},
+};
 
 /// The part of a track that is played, as an edit that is counted in the
 /// track's own ticks. `None` for a note by which nothing is.
@@ -59,10 +62,12 @@ pub(crate) fn note(note: Gapless) -> Vec<u8> {
 }
 
 /// Boxes for the table of a track with so many samples that say of each that
-/// it needs the one before it.
-pub(crate) fn roll(samples: u32) -> Vec<u8> {
-    // Version 1, the kind, two bytes to an entry, one entry: one back.
-    let group = boxed(b"sgpd", b"\x01\0\0\0roll\0\0\0\x02\0\0\0\x01\xFF\xFF");
+/// it needs so many before it.
+pub(crate) fn roll(samples: u32, before: u16) -> Vec<u8> {
+    let back = 0i16.saturating_sub_unsigned(before).to_be_bytes();
+    // Version 1, the kind, two bytes to an entry, one entry: so far back.
+    let group = b"\x01\0\0\0roll\0\0\0\x02\0\0\0\x01";
+    let group = boxed(b"sgpd", &[&group[..], &back].concat());
     // The kind, one run: all samples are in the first group.
     let run = [
         b"\0\0\0\0roll\0\0\0\x01",
@@ -70,12 +75,6 @@ pub(crate) fn roll(samples: u32) -> Vec<u8> {
         &[0, 0, 0, 1],
     ];
     [group, boxed(b"sbgp", &run.concat())].concat()
-}
-
-/// All of these are small.
-fn boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
-    let size = u32::try_from(contents.len() + 8).unwrap_or(u32::MAX);
-    [&size.to_be_bytes(), &kind[..], contents].concat()
 }
 
 #[cfg(test)]

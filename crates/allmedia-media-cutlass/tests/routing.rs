@@ -41,6 +41,8 @@ fn it_is_called_cutlass() {
 #[test]
 fn it_says_yes_to_what_it_does() {
     let (mp4, m4a, ts) = (Container::Mp4, Container::M4a, Container::Ts);
+    let (webm, ogg) = (Container::WebM, Container::Ogg);
+    let opus = |container| audio(AudioCodec::Opus, container);
     let yes = [
         OpSpec::new(OpKind::Merge, vec![h264(mp4), aac(m4a)], mp4),
         OpSpec::new(
@@ -68,6 +70,19 @@ fn it_says_yes_to_what_it_does() {
         OpSpec::new(OpKind::Remux, vec![aac(m4a)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![h264(mp4), aac(mp4)], m4a),
         OpSpec::new(OpKind::ExtractAudio, vec![aac(m4a)], m4a),
+        OpSpec::new(OpKind::Tag, vec![aac(m4a)], m4a),
+        OpSpec::new(OpKind::Merge, vec![h264(mp4), opus(webm)], mp4),
+        OpSpec::new(OpKind::Merge, vec![h264(mp4), opus(ogg)], mp4),
+        OpSpec::new(
+            OpKind::ExtractAudio,
+            vec![video(VideoCodec::Vp9, webm), opus(webm)],
+            ogg,
+        ),
+        OpSpec::new(OpKind::Remux, vec![opus(webm)], mp4),
+        OpSpec::new(OpKind::Remux, vec![opus(ogg)], webm),
+        OpSpec::new(OpKind::Remux, vec![opus(ogg)], Container::Mkv),
+        OpSpec::new(OpKind::JoinSegments, vec![opus(webm)], ogg),
+        OpSpec::new(OpKind::Tag, vec![h264(mp4), aac(mp4)], mp4).with_cover(),
         OpSpec::new(
             OpKind::ExtractAudio,
             vec![h264(mp4), aac(mp4)],
@@ -124,8 +139,21 @@ fn it_gives_a_readable_reason_for_what_it_does_not_do() {
     );
     assert_eq!(reason(&opus_in_mp4), "Can't copy Opus audio yet");
 
-    let tag = OpSpec::new(OpKind::Tag, vec![aac(m4a)], m4a);
-    assert_eq!(reason(&tag), "Can't write tags yet");
+    let opus_in_m4a = OpSpec::new(
+        OpKind::ExtractAudio,
+        vec![audio(AudioCodec::Opus, webm)],
+        m4a,
+    );
+    assert_eq!(reason(&opus_in_m4a), "M4A can't hold Opus");
+    let vorbis = OpSpec::new(
+        OpKind::ExtractAudio,
+        vec![audio(AudioCodec::Vorbis, webm)],
+        Container::Ogg,
+    );
+    assert_eq!(reason(&vorbis), "Can't copy Vorbis audio into Ogg yet");
+
+    let tag = OpSpec::new(OpKind::Tag, vec![audio(AudioCodec::Opus, webm)], webm);
+    assert_eq!(reason(&tag), "Can't write tags into WebM yet");
 
     let subtitled = OpSpec::new(
         OpKind::Merge,
@@ -223,19 +251,16 @@ fn asked_directly_for_what_it_refuses_it_refuses_again() {
     );
 
     let tag = MediaOp::Tag {
-        input: Input::new(
-            place("aac.m4a", &dir).expect("place"),
-            vec![aac(Container::M4a)],
-        ),
-        out: Output::new(dir.join("aac.m4a"), Container::M4a),
+        input: Input::new(dir.join("in.webm"), vec![audio(AudioCodec::Opus, webm)]),
+        out: Output::new(dir.join("in.webm"), webm),
         tags: Tags::default(),
         cover: None,
     };
     let error = support::run(tag).expect_err("refused");
     assert!(
         matches!(&error, MediaError::Unsupported(refused)
-            if refused.refusals[0].reason == "Can't write tags yet"),
+            if refused.refusals[0].reason == "Can't write tags into WebM yet"),
         "{error:?}"
     );
-    assert_eq!(support::listing(&dir), ["aac.m4a", "in.webm"]);
+    assert_eq!(support::listing(&dir), ["in.webm"]);
 }

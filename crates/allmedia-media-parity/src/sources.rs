@@ -32,14 +32,19 @@ pub enum Made {
     Mirrored,
     /// `transposed.mp4`: one that is turned as well.
     Transposed,
-    /// `titled.mp4`: a file with a title.
+    /// `titled.mp4`, `titled.h264.mp4` and `titled.webm`: files with a title and
+    /// an artist.
     Titled,
+    /// The pieces of an HLS stream in MP4 whose init piece has a title.
+    TitledPieces,
+    /// `sound.mp3`
+    Mp3,
+    /// `front.mp4`: a file with its description in front of its media.
+    Front,
     /// `vp9.webm`
     Vp9,
     /// `opus.webm`
     Opus,
-    /// `cover.jpg`
-    Cover,
     /// `vp9.mkv`: `av.webm` as a Matroska file.
     Mkv,
     /// The picture and the sound of a DASH stream in WebM, each in pieces.
@@ -47,7 +52,7 @@ pub enum Made {
 }
 
 impl Made {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::Dash,
         Self::Ts,
         Self::Cmaf,
@@ -59,7 +64,9 @@ impl Made {
         Self::Titled,
         Self::Vp9,
         Self::Opus,
-        Self::Cover,
+        Self::TitledPieces,
+        Self::Mp3,
+        Self::Front,
         Self::Mkv,
         Self::WebmDash,
     ];
@@ -86,7 +93,19 @@ impl Made {
             Self::Transposed => {
                 "-display_rotation 90 -display_hflip -i av.mp4 -c copy transposed.mp4"
             }
-            Self::Titled => "-i av.mp4 -c copy -metadata title=Before titled.mp4",
+            Self::Titled => {
+                "-i av.mp4 -i av.webm \
+                 -map 0 -c copy -metadata title=Before -metadata artist=Somebody titled.mp4 \
+                 -map 0:v -c copy -metadata title=Before titled.h264.mp4 \
+                 -map 1 -c copy -metadata title=Before -metadata artist=Somebody titled.webm"
+            }
+            Self::TitledPieces => {
+                "-i av.mp4 -c copy -metadata title=Before -f hls -hls_time 0.4 \
+                 -hls_segment_type fmp4 -hls_fmp4_init_filename titled-init.mp4 \
+                 -hls_segment_filename titled%d.m4s titled.m3u8"
+            }
+            Self::Mp3 => "-i aac.m4a -c:a libmp3lame -b:a 64k sound.mp3",
+            Self::Front => "-i av.mp4 -c copy -movflags +faststart front.mp4",
             Self::Vp9 => {
                 "-f lavfi -i testsrc=size=64x48:rate=25 -t 1 -pix_fmt yuv420p -c:v libvpx-vp9 \
                  -deadline realtime -cpu-used 8 -g 12 vp9.webm"
@@ -95,7 +114,6 @@ impl Made {
                 "-f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -c:a libopus -b:a 32k \
                  opus.webm"
             }
-            Self::Cover => "-f lavfi -i color=red:size=32x32 -frames:v 1 cover.jpg",
             Self::Mkv => "-i av.webm -c copy vp9.mkv",
             Self::WebmDash => {
                 "-i av.webm -c copy -f dash -seg_duration 0.3 -dash_segment_type webm \
@@ -117,11 +135,21 @@ const WORDS: [(&str, &str); 2] = [
 
 /// Pieces laid end to end, which any reader takes as one file: what a
 /// join is measured against, and files whose clock does not start at zero.
-const JOINED: [(&str, Option<Made>, &[&str]); 10] = [
+const JOINED: [(&str, Option<Made>, &[&str]); 11] = [
     (
         "stream.mp4",
         None,
         &[INIT, "seg0.m4s", "seg1.m4s", "seg2.m4s"],
+    ),
+    (
+        "titled-pieces.mp4",
+        Some(Made::TitledPieces),
+        &[
+            "titled-init.mp4",
+            "titled0.m4s",
+            "titled1.m4s",
+            "titled2.m4s",
+        ],
     ),
     ("middle.mp4", None, &[INIT, "seg1.m4s", "seg2.m4s"]),
     ("hole.mp4", None, &[INIT, "seg0.m4s", "seg2.m4s"]),
@@ -198,8 +226,8 @@ impl Sources {
         fs::create_dir_all(&folder)?;
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../allmedia-media-cutlass/tests/fixtures");
-        // Two of the last folder make way for those of `Made`.
-        let more = ["segments", "webm"].map(|name| fixtures.join(name));
+        // Two of the second folder make way for those of `Made`.
+        let more = ["segments", "webm", "ogg"].map(|name| fixtures.join(name));
         for from in [fixtures.clone()].into_iter().chain(more) {
             for entry in fs::read_dir(&from)? {
                 let path = entry?.path();

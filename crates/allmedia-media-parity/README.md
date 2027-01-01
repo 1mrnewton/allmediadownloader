@@ -13,65 +13,78 @@ cargo test -p allmedia-media-parity -- --nocapture
 prints which backend does what. This is the table as it is today:
 
 ```text
-job                                                       cutlass  ffmpeg  compared
-merge H.264 + AAC into MP4                                pass     pass    same
-merge fragmented H.264 + AAC, in French, into MP4         pass     pass    same
-merge CMAF H.264 + AAC into MP4                           pass     known   known
-merge HEVC + AAC into MP4                                 pass     pass    same
-merge HEVC named hev1 + AAC into MP4                      pass     pass    same
-merge AV1 + AAC into MP4                                  pass     pass    same
-merge H.264 + AAC that start late and apart into MP4      pass     known   known
-join HLS pieces (fMP4) into MP4                           pass     pass    same
-join HLS pieces (fMP4) from the middle into MP4           pass     pass    same
-join HLS pieces (fMP4) with one missing into MP4          pass     pass    same
-join HLS pieces (fMP4) whose clock starts again into MP4  pass     known   known
-join DASH pieces (picture) into MP4                       pass     pass    same
-join DASH pieces (sound) into M4A                         pass     pass    same
-remux fragmented MP4 into MP4                             pass     pass    same
-remux MP4 into MP4                                        pass     pass    same
-remux MP4 whose pixels are not square into MP4            pass     pass    same
-remux MP4 whose pixels are a little wide into MP4         pass     pass    same
-remux MP4 whose picture is turned into MP4                pass     pass    same
-remux MP4 whose picture is mirrored into MP4              pass     pass    same
-remux MP4 whose picture is mirrored and turned into MP4   pass     pass    same
-remux MP4 with a title into MP4                           known    pass    known
-remux fragmented M4A into M4A                             pass     pass    same
-extract AAC from MP4 into M4A                             pass     pass    same
-extract AAC from fragmented MP4 into M4A                  pass     pass    same
-extract AAC from MP4 into raw AAC                         pass     pass    same
-convert AAC from MP4 into MP3                             pass     pass    same
-extract Opus from WebM into Ogg                           -        pass    -
-merge H.264 + Opus into MP4                               -        pass    -
-merge VP9 + Opus into WebM                                pass     pass    same
-merge VP9 + Opus into MKV                                 pass     pass    same
-merge AV1 + Opus into WebM                                pass     pass    same
-join HLS pieces (MPEG-TS) into MP4                        pass     pass    same
-join HLS pieces (MPEG-TS), the sound alone, into M4A      pass     pass    same
-write tags and a cover into MP4                           -        pass    -
-write tags and a cover into M4A                           -        pass    -
-merge H.264 + AAC + WebVTT into MP4                       -        pass    -
-merge VP9 + Opus + SRT into MKV                           -        pass    -
-merge VP8 + Vorbis into WebM                              pass     pass    same
-merge AV1 from WebM + Opus into WebM                      pass     pass    same
-merge VP9 in HDR that is turned + Opus into WebM          pass     pass    same
-merge H.264 + Opus into MKV                               pass     pass    same
-merge HEVC + Opus, in French, into MKV                    pass     known   known
-merge VP9 + AAC into MKV                                  pass     known   known
-remux WebM into MKV                                       pass     pass    same
-remux VP9 in HDR10 into MKV                               pass     pass    same
-remux VP9 that is see-through into MKV                    pass     pass    same
-remux MKV into WebM                                       pass     pass    same
-remux MKV with H.264 + AAC into MKV                       pass     pass    same
-remux MP4 into MKV                                        pass     known   known
-remux MP4 whose picture is turned into MKV                pass     known   known
-remux MP4 whose picture is mirrored and turned into MKV   pass     known   known
-remux MP4 whose pixels are not square into MKV            pass     known   known
-extract Opus from WebM into WebM                          pass     pass    same
-extract AAC from MKV into MKV                             pass     pass    same
-join WebM pieces (picture) into WebM                      pass     pass    same
-join WebM pieces (picture) with one missing into WebM     pass     pass    same
-join WebM pieces (sound) into WebM                        pass     pass    same
-join WebM pieces whose clock starts again into WebM       pass     known   known
+job                                                          cutlass  ffmpeg  compared
+merge H.264 + AAC into MP4                                   pass     pass    same
+merge fragmented H.264 + AAC, in French, into MP4            pass     pass    same
+merge CMAF H.264 + AAC into MP4                              pass     known   known
+merge HEVC + AAC into MP4                                    pass     pass    same
+merge HEVC named hev1 + AAC into MP4                         pass     pass    same
+merge AV1 + AAC into MP4                                     pass     pass    same
+merge H.264 + AAC that start late and apart into MP4         pass     known   known
+join HLS pieces (fMP4) into MP4                              pass     pass    same
+join HLS pieces (fMP4) from the middle into MP4              pass     pass    same
+join HLS pieces (fMP4) with one missing into MP4             pass     pass    same
+join HLS pieces (fMP4) whose clock starts again into MP4     pass     known   known
+join DASH pieces (picture) into MP4                          pass     pass    same
+join DASH pieces (sound) into M4A                            pass     pass    same
+remux fragmented MP4 into MP4                                pass     pass    same
+remux MP4 into MP4                                           pass     pass    same
+remux MP4 whose pixels are not square into MP4               pass     pass    same
+remux MP4 whose pixels are a little wide into MP4            pass     pass    same
+remux MP4 whose picture is turned into MP4                   pass     pass    same
+remux MP4 whose picture is mirrored into MP4                 pass     pass    same
+remux MP4 whose picture is mirrored and turned into MP4      pass     pass    same
+remux MP4 with a title into MP4                              pass     pass    same
+merge H.264 with a title + AAC into MP4                      pass     pass    same
+join HLS pieces (fMP4) with a title into MP4                 pass     pass    same
+extract AAC from MP4 with a title into M4A                   pass     pass    same
+remux fragmented M4A into M4A                                pass     pass    same
+extract AAC from MP4 into M4A                                pass     pass    same
+extract AAC from fragmented MP4 into M4A                     pass     pass    same
+extract AAC from MP4 into raw AAC                            pass     pass    same
+convert AAC from MP4 into MP3                                pass     pass    same
+convert AAC from MP4 with a title into MP3                   pass     pass    same
+extract Opus from WebM into Ogg                              pass     pass    same
+extract Opus from WebM with a title into Ogg                 pass     pass    same
+extract Opus in 5.1 from WebM into Ogg                       pass     pass    same
+merge H.264 + Opus into MP4                                  pass     pass    same
+merge H.264 + Opus in 5.1 into MP4                           pass     pass    same
+merge H.264 + Opus from Ogg, with a title, into MP4          pass     known   known
+remux Ogg with a title into WebM                             pass     pass    same
+remux Ogg with a title into MP4                              pass     pass    same
+merge VP9 + Opus into WebM                                   pass     pass    same
+merge VP9 + Opus into MKV                                    pass     pass    same
+merge AV1 + Opus into WebM                                   pass     pass    same
+join HLS pieces (MPEG-TS) into MP4                           pass     pass    same
+join HLS pieces (MPEG-TS), the sound alone, into M4A         pass     pass    same
+write tags and a cover into MP4                              pass     pass    same
+write tags and a PNG into an MP4 that starts with its index  pass     pass    same
+write tags and a cover into an MP4 with a title              pass     pass    same
+write tags and a cover into M4A                              pass     pass    same
+write tags and a cover into MP3                              pass     pass    same
+merge H.264 + AAC + WebVTT into MP4                          -        pass    -
+merge VP9 + Opus + SRT into MKV                              -        pass    -
+merge VP8 + Vorbis into WebM                                 pass     pass    same
+merge AV1 from WebM + Opus into WebM                         pass     pass    same
+merge VP9 in HDR that is turned + Opus into WebM             pass     pass    same
+merge H.264 + Opus into MKV                                  pass     pass    same
+merge HEVC + Opus, in French, into MKV                       pass     known   known
+merge VP9 + AAC into MKV                                     pass     known   known
+remux WebM into MKV                                          pass     pass    same
+remux VP9 in HDR10 into MKV                                  pass     pass    same
+remux VP9 that is see-through into MKV                       pass     pass    same
+remux MKV into WebM                                          pass     pass    same
+remux MKV with H.264 + AAC into MKV                          pass     pass    same
+remux MP4 into MKV                                           pass     known   known
+remux MP4 whose picture is turned into MKV                   pass     known   known
+remux MP4 whose picture is mirrored and turned into MKV      pass     known   known
+remux MP4 whose pixels are not square into MKV               pass     known   known
+extract Opus from WebM into WebM                             pass     pass    same
+extract AAC from MKV into MKV                                pass     pass    same
+join WebM pieces (picture) into WebM                         pass     pass    same
+join WebM pieces (picture) with one missing into WebM        pass     pass    same
+join WebM pieces (sound) into WebM                           pass     pass    same
+join WebM pieces whose clock starts again into WebM          pass     known   known
 ```
 
 - `pass`: the output is what its inputs say it should be.
@@ -165,8 +178,8 @@ the table and the test passes.
 
 | Job | Wrong in | What happens |
 | --- | --- | --- |
-| remux a file with a title | Cutlass | The title is lost: its writer has no place for text. |
 | merge a picture in CMAF fragments | ffmpeg | The picture comes a frame or more late. |
+| merge a picture with sound that has a title | ffmpeg | The title is lost: only the first input is asked. |
 | merge tracks that start late and apart | ffmpeg | The first packet of sound, some 20 ms, is not heard. |
 | join fMP4 or WebM pieces whose clock starts again | ffmpeg | All that follows is squeezed into an instant. |
 | put HEVC into MKV | ffmpeg | The mark is taken off that says the parameter sets in the header are all there are. The sets are the same. |

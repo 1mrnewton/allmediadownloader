@@ -9,7 +9,7 @@ use allmedia_media::{
     AudioCodec, Container, OpKind, OpSpec, StreamDesc, StreamKind, Support, VideoCodec,
 };
 
-use crate::{audio, matroska};
+use crate::{audio, matroska, opus};
 
 /// The answer to [`MediaBackend::supports`](allmedia_media::MediaBackend::supports).
 pub(crate) fn supports(spec: &OpSpec) -> Support {
@@ -26,7 +26,7 @@ pub(crate) fn supports(spec: &OpSpec) -> Support {
 /// goes in (subtitles, a container that cannot be read, a codec).
 fn refusal(spec: &OpSpec) -> Option<String> {
     if spec.kind == OpKind::Tag {
-        return Some("Can't write tags yet".into());
+        return untaggable(spec);
     }
     if audio::is_one(spec) {
         return audio::refusal(spec);
@@ -34,6 +34,7 @@ fn refusal(spec: &OpSpec) -> Option<String> {
     match spec.out {
         Container::Mp4 | Container::M4a => {}
         Container::WebM | Container::Mkv => return matroska::refusal(spec),
+        Container::Ogg => return opus::refusal(spec),
         other => return Some(format!("Can't write {other} yet")),
     }
     if spec
@@ -63,7 +64,7 @@ fn refusal(spec: &OpSpec) -> Option<String> {
         let Some(audio) = audios().next() else {
             return Some("The input has no audio".into());
         };
-        if let Some(reason) = uncopyable(audio) {
+        if let Some(reason) = uncopyable(audio, spec.out) {
             return Some(reason);
         }
         return match spec.out {
@@ -72,7 +73,7 @@ fn refusal(spec: &OpSpec) -> Option<String> {
         };
     }
 
-    if let Some(reason) = spec.inputs.iter().find_map(uncopyable) {
+    if let Some(reason) = spec.inputs.iter().find_map(|s| uncopyable(s, spec.out)) {
         return Some(reason);
     }
     if videos().count() > 1 {
@@ -85,6 +86,29 @@ fn refusal(spec: &OpSpec) -> Option<String> {
         return Some("A merge takes one video and one audio stream".into());
     }
     if spec.out == Container::M4a && videos().count() > 0 {
+        return Some("M4A holds audio only".into());
+    }
+    None
+}
+
+/// Why a file cannot be given tags or a cover, if it cannot. What its streams
+/// are is no matter: they are not looked at.
+fn untaggable(spec: &OpSpec) -> Option<String> {
+    let is_mp4 = |container| matches!(container, Container::Mp4 | Container::M4a);
+    let is_mp3 = spec.out == Container::Mp3;
+    if !is_mp4(spec.out) && !is_mp3 {
+        return Some(format!("Can't write tags into {} yet", spec.out));
+    }
+    if spec.inputs.is_empty() {
+        return Some("The streams of the input are not known".into());
+    }
+    let is_such = |from| is_mp4(from) && !is_mp3 || from == spec.out;
+    let mut containers = spec.inputs.iter().map(|stream| stream.container);
+    if containers.any(|container| container.is_some_and(|from| !is_such(from))) {
+        return Some("Can't change the container and the tags at once".into());
+    }
+    let is_video = |stream: &StreamDesc| stream.kind() == StreamKind::Video;
+    if spec.out == Container::M4a && spec.inputs.iter().any(is_video) {
         return Some("M4A holds audio only".into());
     }
     None
@@ -106,16 +130,22 @@ fn unreadable(kind: OpKind, stream: &StreamDesc) -> Option<String> {
         },
         // A raw AAC file holds one track of sound and is a whole file.
         Some(Container::Aac) if matches!(kind, OpKind::ExtractAudio | OpKind::Remux) => None,
-        Some(from @ (Container::WebM | Container::Mkv)) => {
-            Some(format!("Can't put {from} into an MP4 yet"))
+        Some(Container::Ogg) if kind == OpKind::JoinSegments => {
+            Some("Can't join pieces of Ogg yet".into())
+        }
+        // Opus is taken out of them and nothing else.
+        Some(from @ (Container::WebM | Container::Mkv | Container::Ogg)) => {
+            let is_opus = stream.audio_codec() == Some(AudioCodec::Opus);
+            (!is_opus).then(|| format!("Can't put {from} into an MP4 yet"))
         }
         Some(other) => Some(format!("Can't read {other} yet")),
         None => Some("The container of the input is not known".into()),
     }
 }
 
-/// Why a stream cannot be copied into an MP4 file, if it cannot.
-fn uncopyable(stream: &StreamDesc) -> Option<String> {
+/// Why a stream cannot be copied into an MP4 or M4A file, if it cannot.
+fn uncopyable(stream: &StreamDesc, out: Container) -> Option<String> {
+    let is_mp4 = matches!(stream.container, Some(Container::Mp4 | Container::M4a));
     match stream.kind() {
         StreamKind::Video => match stream.video_codec() {
             Some(VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1) => None,
@@ -124,6 +154,10 @@ fn uncopyable(stream: &StreamDesc) -> Option<String> {
         },
         StreamKind::Audio => match stream.audio_codec() {
             Some(AudioCodec::Aac) => None,
+            // Few of the players that open an M4A know it there.
+            Some(AudioCodec::Opus) if !is_mp4 => {
+                (out == Container::M4a).then(|| "M4A can't hold Opus".into())
+            }
             Some(other) => Some(format!("Can't copy {other} audio yet")),
             None => Some("The audio codec is not known".into()),
         },
@@ -238,7 +272,29 @@ mod tests {
         let webm = spec(OpKind::Remux, vec![h264(), aac()], Container::WebM);
         assert_eq!(reason(&webm), "WebM can't hold H.264");
         let ogg = spec(OpKind::Remux, vec![aac()], Container::Ogg);
-        assert_eq!(reason(&ogg), "Can't write Ogg yet");
+        assert_eq!(reason(&ogg), "Can't put M4A into Ogg yet");
+    }
+
+    #[test]
+    fn opus_goes_into_an_mp4_and_not_into_an_m4a() {
+        for from in [Container::WebM, Container::Mkv, Container::Ogg] {
+            let opus = || audio(AudioCodec::Opus, from);
+            let merge = spec(OpKind::Merge, vec![h264(), opus()], Container::Mp4);
+            assert_eq!(supports(&merge), Support::Yes);
+            let alone = spec(OpKind::Remux, vec![opus()], Container::Mp4);
+            assert_eq!(supports(&alone), Support::Yes);
+            let m4a = spec(OpKind::ExtractAudio, vec![opus()], Container::M4a);
+            assert_eq!(reason(&m4a), "M4A can't hold Opus");
+        }
+        let in_ogg = vec![audio(AudioCodec::Opus, Container::Ogg)];
+        let pieces = spec(OpKind::JoinSegments, in_ogg, Container::Mp4);
+        assert_eq!(reason(&pieces), "Can't join pieces of Ogg yet");
+        let in_mp4 = vec![audio(AudioCodec::Opus, Container::Mp4)];
+        let remux = spec(OpKind::Remux, in_mp4, Container::Mp4);
+        assert_eq!(reason(&remux), "Can't copy Opus audio yet");
+        let vorbis = vec![h264(), audio(AudioCodec::Vorbis, Container::WebM)];
+        let merge = spec(OpKind::Merge, vorbis, Container::Mp4);
+        assert_eq!(reason(&merge), "Can't put WebM into an MP4 yet");
     }
 
     #[test]
@@ -428,10 +484,47 @@ mod tests {
     }
 
     #[test]
-    fn tags_and_subtitles_are_refused_in_words() {
-        let tag = spec(OpKind::Tag, vec![aac()], Container::M4a);
-        assert_eq!(reason(&tag), "Can't write tags yet");
-        assert_eq!(reason(&tag.with_cover()), "Can't write tags yet");
+    fn tags_and_covers_go_into_mp4_and_mp3_files() {
+        let strange = video(VideoCodec::Vp9, Container::Mp4);
+        for tag in [
+            spec(OpKind::Tag, vec![aac()], Container::M4a),
+            spec(OpKind::Tag, vec![h264(), aac()], Container::Mp4),
+            spec(OpKind::Tag, vec![strange], Container::Mp4),
+        ] {
+            assert_eq!(supports(&tag), Support::Yes, "{tag}");
+            assert_eq!(supports(&tag.with_cover()), Support::Yes);
+        }
+        let mp3 = audio(AudioCodec::Mp3, Container::Mp3);
+        let tag = spec(OpKind::Tag, vec![mp3.clone()], Container::Mp3);
+        assert_eq!(supports(&tag.with_cover()), Support::Yes);
+        let refused = |streams, out| reason(&spec(OpKind::Tag, streams, out));
+        for (stream, out) in [(mp3, Container::M4a), (aac(), Container::Mp3)] {
+            assert_eq!(
+                refused(vec![stream], out),
+                "Can't change the container and the tags at once"
+            );
+        }
+        let webm = vec![video(VideoCodec::Vp9, Container::WebM)];
+        assert_eq!(
+            refused(webm.clone(), Container::WebM),
+            "Can't write tags into WebM yet"
+        );
+        assert_eq!(
+            refused(webm, Container::Mp4),
+            "Can't change the container and the tags at once"
+        );
+        assert_eq!(
+            refused(vec![h264(), aac()], Container::M4a),
+            "M4A holds audio only"
+        );
+        assert_eq!(
+            refused(vec![], Container::Mp4),
+            "The streams of the input are not known"
+        );
+    }
+
+    #[test]
+    fn subtitles_are_refused_in_words() {
         let subtitled = spec(
             OpKind::Merge,
             vec![h264(), aac(), StreamDesc::subtitle(SubtitleFormat::WebVtt)],
@@ -470,7 +563,7 @@ mod tests {
     #[test]
     fn reasons_are_short_and_have_no_full_stop() {
         let refused = [
-            spec(OpKind::Tag, vec![aac()], Container::M4a),
+            spec(OpKind::Tag, vec![aac()], Container::Mkv),
             spec(OpKind::Remux, vec![h264()], Container::WebM),
             spec(
                 OpKind::ExtractAudio,

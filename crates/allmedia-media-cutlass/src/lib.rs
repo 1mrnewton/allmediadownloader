@@ -14,11 +14,17 @@
 //! - **Remux**: a fragmented MP4 into a plain one, or an MPEG-TS file into
 //!   an MP4.
 //! - **Extract audio**: the AAC track of an MP4 into an M4A, unconverted.
+//! - **Tag**: a title, an artist, an album, a date, a comment and a cover into a
+//!   finished MP4 or M4A, and into an MP3.
 //!
 //! Into WebM, from WebM and Matroska files: VP8, VP9 and AV1 with Opus and
 //! Vorbis. Into Matroska (MKV) the same, and H.264, HEVC and AAC beside them,
 //! also from MP4 files. A merge, a remux, the pieces of a WebM stream, and the
 //! sound of a file alone.
+//!
+//! Opus goes from WebM, Matroska and Ogg files into all three of them and into an
+//! MP4, packet for packet. What an input says about itself, its title above all,
+//! goes along with every copy.
 //!
 //! And sound on its own, out of an MP4, an MPEG-TS file or a raw AAC file:
 //!
@@ -26,11 +32,11 @@
 //! - **MP3**: AAC-LC decoded and encoded again, or an MP3 file as it is.
 //!
 //! Everything else gets a reason in plain words from
-//! [`supports`](allmedia_media::MediaBackend::supports): Opus into an MP4,
-//! tags, subtitles, any other conversion. The answer comes from the
-//! operation's shape alone; no file is opened to give it. Sound that turns out
-//! to be of a kind that can't be taken, HE-AAC for instance, is
-//! [`MediaError::InputUnfit`] before anything is written.
+//! [`supports`](allmedia_media::MediaBackend::supports): VP9 into an MP4,
+//! subtitles, any other conversion. The answer comes from the operation's shape
+//! alone; no file is opened to give it. Sound that turns out to be of a kind that
+//! can't be taken, HE-AAC for instance, is [`MediaError::InputUnfit`] before
+//! anything is written.
 //!
 //! ```
 //! use allmedia_media::{
@@ -90,6 +96,7 @@
 //! decrypts.
 
 mod audio;
+mod boxes;
 mod clock;
 mod copy;
 mod entry;
@@ -103,7 +110,9 @@ mod job;
 mod language;
 mod matroska;
 mod mp4;
+mod opus;
 mod support;
+mod tags;
 mod timing;
 mod ts;
 
@@ -164,9 +173,27 @@ impl MediaBackend for CutlassBackend {
                 return job::start(move |control| audio::run(&job, control), progress, cancel)?
                     .await;
             }
+            if let MediaOp::Tag {
+                input,
+                out,
+                tags: text,
+                cover,
+            } = op
+            {
+                let job = tags::Job {
+                    input: input.path,
+                    streams: input.streams,
+                    out,
+                    text,
+                    cover,
+                };
+                return job::start(move |control| tags::run(&job, control), progress, cancel)?
+                    .await;
+            }
             let job = job(op).ok_or_else(unknown)?;
             let run = match job.out.container {
                 Container::WebM | Container::Mkv => matroska::run,
+                Container::Ogg => opus::run,
                 _ => copy::run,
             };
             job::start(move |control| run(&job, control), progress, cancel)?.await

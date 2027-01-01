@@ -119,7 +119,7 @@ fn without_ffmpeg_the_suite_passes_and_says_what_it_skipped() {
     assert_eq!(parity.backends(), ["cutlass"]);
     let passed = |row: &&Row| matches!(row.cells[..], [Cell::Pass { .. }]);
     let passed = parity.rows().iter().filter(passed).count();
-    assert!(passed >= 11, "{text}");
+    assert!(passed >= 30, "{text}: {passed}");
     assert!(parity.rows().iter().all(|row| row.compared.is_none()));
 
     // And what was not done is said.

@@ -48,6 +48,7 @@ use super::{
 use crate::{
     NAME,
     files::Sink,
+    tags::id3,
     timing::{Cut, NORMAL_RATE},
 };
 
@@ -208,6 +209,8 @@ pub(super) struct Converter {
     decoder: AacDecoder,
     encoder: Mp3Encoder,
     file: Mp3Mux<Sink>,
+    /// What was written before anything else, if the input had words.
+    tag: Vec<u8>,
     /// The samples that are played, counted from the first there is.
     played: Range<u64>,
     /// How many there were up to here.
@@ -231,7 +234,8 @@ impl Converter {
         settings: &AudioConfig,
         first: Option<&Frame>,
         kbps: Option<u32>,
-        sink: Sink,
+        tag: Vec<u8>,
+        mut sink: Sink,
     ) -> Result<Self, Failed> {
         let rate = settings.sample_rate;
         let channels = settings.layout.len();
@@ -247,6 +251,8 @@ impl Converter {
         })
         .map_err(|error| output(error.to_string()))?;
 
+        // Cutlass puts a tag of its own behind this one.
+        sink.write_all(&tag)?;
         let mut file = Mp3Mux::new(sink);
         let count = u16::try_from(channels).unwrap_or(u16::MAX);
         file.add_stream(CodecParams::audio(CodecId::Mp3, rate, count))
@@ -276,6 +282,7 @@ impl Converter {
             timescale: sound.timescale(),
             encoder,
             file,
+            tag,
             played: start..end,
             at: 0,
             taken: 0,
@@ -428,6 +435,7 @@ impl Writer for Converter {
         if self.taken == 0 {
             return Err(Failed::Unfit("none of its sound is played".into()));
         }
+        let tag = std::mem::take(&mut self.tag);
         let last = self.encoder.drain();
         let padding = self.write(last)?;
         let mut sink = self
@@ -436,9 +444,29 @@ impl Writer for Converter {
             .and_then(|()| self.file.finish())
             .and_then(|()| self.file.into_inner())
             .map_err(|error| Failed::Output(error.to_string()))?;
+        join_tags(&mut sink, &tag)?;
         rename_header(&mut sink)?;
         Ok(sink)
     }
+}
+
+/// Makes one of the tag with the words of the input and the one that Cutlass
+/// writes for players that go by `iTunSMPB`.
+fn join_tags(sink: &mut Sink, first: &[u8]) -> Result<(), Failed> {
+    if first.is_empty() {
+        return Ok(());
+    }
+    let at = u64::try_from(first.len()).unwrap_or(0);
+    let mut head = [0; id3::HEAD];
+    sink.read_back(at, &mut head)?;
+    let len = id3v2_tag_bytes(&head).ok().flatten().unwrap_or(0);
+    let mut second = vec![0; usize::try_from(len).unwrap_or(0)];
+    sink.read_back(at, &mut second)?;
+    if let Some(one) = id3::joined(first, &second) {
+        sink.seek(SeekFrom::Start(0))?;
+        sink.write_all(&one)?;
+    }
+    Ok(())
 }
 
 /// Puts the name that players know into the header of a finished file. Where

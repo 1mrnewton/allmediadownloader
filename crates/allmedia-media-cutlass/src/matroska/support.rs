@@ -3,7 +3,7 @@
 //! The rules of [`crate::support`] hold here as well: no file is opened, and
 //! the reasons are short, in plain words and without a full stop.
 
-use allmedia_media::{Codec, Container, OpKind, OpSpec, StreamDesc, StreamKind};
+use allmedia_media::{AudioCodec, Codec, Container, OpKind, OpSpec, StreamDesc, StreamKind};
 
 use super::names;
 
@@ -58,6 +58,9 @@ fn unreadable(kind: OpKind, stream: &StreamDesc) -> Option<String> {
             }
             _ => None,
         },
+        Some(Container::Ogg) if stream.audio_codec() == Some(AudioCodec::Opus) => {
+            (kind == OpKind::JoinSegments).then(|| "Can't join pieces of Ogg yet".into())
+        }
         Some(other) => Some(format!("Can't put {other} into MKV or WebM yet")),
         None => Some("The container of the input is not known".into()),
     }
@@ -95,7 +98,7 @@ fn uncopyable(out: Container, stream: &StreamDesc) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_media::{AudioCodec, SubtitleFormat, VideoCodec};
+    use allmedia_media::{SubtitleFormat, VideoCodec};
 
     use super::*;
 

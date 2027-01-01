@@ -26,7 +26,7 @@ const ENTRIES: &str = "format=format_name,duration:format_tags\
      width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries,\
      sample_rate,channels\
      :stream_side_data=displaymatrix\
-     :stream_tags=language,handler_name:stream_disposition=attached_pic\
+     :stream_tags=language,handler_name,title,artist,album,date,comment:stream_disposition=attached_pic\
      :packet=stream_index,pts_time,duration_time,size,pos,flags,data,data_hash";
 
 /// Those of a stream that say what is to be shown, whatever the samples are.
@@ -290,16 +290,19 @@ impl Reading {
             "FORMAT" => {
                 self.format = owned("format_name");
                 self.length = seconds("duration");
-                self.tags = section
-                    .iter()
-                    .filter_map(|(key, value)| Some((key.strip_prefix("TAG:")?, value)))
-                    .map(|(key, value)| (key.to_lowercase(), (*value).to_owned()))
-                    .collect();
+                // Elsewhere those of a stream are about that alone.
+                if self.format != "ogg" {
+                    self.tags.clear();
+                }
+                self.tags.extend(tags(section));
             }
             "STREAM" => {
                 if whole("index") != Some(self.tracks.len()) {
                     return Err("the streams are not in order".into());
                 }
+                // An Ogg file says it all with its only stream. The file comes
+                // after its streams.
+                self.tags.extend(tags(section));
                 let kind = match text("codec_type") {
                     _ if text("DISPOSITION:attached_pic") == Some("1") => Kind::Cover,
                     Some("video") => Kind::Video,
@@ -382,6 +385,14 @@ impl Reading {
     pub fn plays(&self) -> Option<f64> {
         self.shown().map(|(from, to)| to - from)
     }
+}
+
+/// What a section says with its tags, by their names in small letters.
+fn tags<'a>(section: &'a BTreeMap<&str, &str>) -> impl Iterator<Item = (String, String)> + use<'a> {
+    let tags = section
+        .iter()
+        .filter_map(|(key, value)| Some((key.strip_prefix("TAG:")?, value)));
+    tags.map(|(key, value)| (key.to_lowercase(), (*value).to_owned()))
 }
 
 /// The words of a subtitle in an MP4. Their length stands before them, and how

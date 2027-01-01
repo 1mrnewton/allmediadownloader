@@ -230,6 +230,8 @@ pub(super) enum Start {
     Piece,
     /// An MP4 file, or a piece of one.
     Movie,
+    /// An Ogg file.
+    Ogg,
     Other,
 }
 
@@ -238,6 +240,8 @@ pub(super) fn kind(path: &Path) -> Result<Start, MediaError> {
     let head = first_bytes(path)?;
     Ok(if head.starts_with(&MAGIC) {
         Start::Whole
+    } else if head.starts_with(b"OggS") {
+        Start::Ogg
     } else if starts_an_element(&head) {
         Start::Piece
     } else if matches!(
@@ -274,7 +278,7 @@ pub(super) fn open<'a>(
     let path = paths.first().cloned().unwrap_or_default();
 
     let in_pieces = input.paths.len() > 1;
-    let (outline, first, clusters) = {
+    let (outline, first, clusters, said) = {
         let mut file = Stitched::open(Vec::new(), &path, watch.control)?;
         let len = file.len();
         let outline = Outline::read(&mut file, len);
@@ -285,7 +289,9 @@ pub(super) fn open<'a>(
             let checked = outline.check(&mut file, len, None, watch.control);
             checked.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?
         };
-        (outline, len, clusters)
+        let said = outline.said(&mut file, len, &clusters);
+        let said = said.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?;
+        (outline, len, clusters, said)
     };
     let Some(described) = &outline.tracks else {
         return Err(if outline.has_media() {
@@ -359,12 +365,7 @@ pub(super) fn open<'a>(
         }
         let (codec, copied) = copyable(entry, stream.params()).map_err(unfit)?;
         if !names::may_hold(out, codec) {
-            let what = names::codec(codec);
-            return Err(unfit(format!(
-                "its {} is {what}, which {out} can't hold",
-                names::kind(kind)
-            ))
-            .into());
+            return Err(unfit(names::refused(out, codec)).into());
         }
         let raw = Children::new(&webm.entries)
             .flatten()
@@ -411,6 +412,7 @@ pub(super) fn open<'a>(
     Ok(Opened {
         blocks: Box::new(webm),
         tracks,
+        said,
     })
 }
 

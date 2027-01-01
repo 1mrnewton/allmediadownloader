@@ -17,6 +17,7 @@ use crate::{
     files::Pieces,
     input::{self, Found, Input, Opened, Samples, Step, Stop},
     job::Control,
+    tags::Said,
 };
 
 /// The samples in one frame.
@@ -90,6 +91,7 @@ pub(crate) fn open<'a>(
             wrote,
         }],
         holds,
+        said: Said::default(),
     })
 }
 

@@ -15,6 +15,7 @@ use crate::{
     input::{self, Found, Input, Known, Opened, Samples, Step, Stop, Take},
     job::Control,
     language,
+    tags::list,
     timing::Cut,
     ts::Codec,
 };
@@ -153,6 +154,11 @@ pub(crate) fn open<'a>(
     }
 
     let movie = heads::movie(&mut pieces, control)?;
+    let mut said = list::read(&movie);
+    if input.take == Take::FirstAudio {
+        // The picture is often that of the video.
+        said.cover = None;
+    }
     let mut ids = Vec::new();
     let mut tracks = Vec::new();
     let mut all_settings = Vec::new();
@@ -235,6 +241,7 @@ pub(crate) fn open<'a>(
         movie_timescale,
         tracks,
         holds,
+        said,
     })
 }
 

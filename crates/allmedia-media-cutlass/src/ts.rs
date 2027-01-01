@@ -65,6 +65,7 @@ use crate::{
     input::{self, Found, Input, Known, Opened, Stop, Take},
     job::Control,
     language,
+    tags::Said,
 };
 
 /// The largest picture that is taken for one.
@@ -264,6 +265,7 @@ pub(crate) fn open<'a>(
         movie_timescale: TIMESCALE,
         tracks,
         holds,
+        said: Said::default(),
     })
 }
 

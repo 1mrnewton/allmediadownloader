@@ -296,11 +296,20 @@ pub(crate) fn extract(
     .sound(file)
 }
 
-const TITLE: &str = "A test pattern";
+const TITLE: &str = "Éloïse – 試験 🎬";
 const ARTIST: &str = "Nobody";
 const DATE: &str = "2024-05-17";
 
-fn tag(name: &'static str, file: &'static str, streams: Vec<StreamDesc>, to: Container) -> Job {
+/// What some inputs say about themselves.
+const BEFORE: &[(&str, &str)] = &[("title", "Before"), ("artist", "Somebody")];
+const IN_OGG: &[(&str, &str)] = &[("title", "Zoë 東京"), ("artist", "someone")];
+
+fn tag(
+    name: &'static str,
+    (file, streams): (&'static str, Vec<StreamDesc>),
+    cover: &'static str,
+    to: Container,
+) -> Job {
     Job::new(name, move |sources, dir| {
         let mut tags = Tags::default();
         tags.title = Some(TITLE.into());
@@ -310,10 +319,9 @@ fn tag(name: &'static str, file: &'static str, streams: Vec<StreamDesc>, to: Con
             input: Input::new(sources.place(file, dir)?, streams.clone()),
             out: out(dir, to),
             tags,
-            cover: Some(sources.place("cover.jpg", dir)?),
+            cover: Some(sources.place(cover, dir)?),
         })
     })
-    .needs(&[Made::Cover])
     .tagged(&[("title", TITLE), ("artist", ARTIST), ("date", DATE)])
 }
 
@@ -367,7 +375,8 @@ pub fn all() -> Vec<Job> {
     };
     let ts = || -> Vec<String> { (0..PIECES).map(|n| format!("piece{n}.ts")).collect() };
 
-    let mut all = vec![
+    let mut all =
+        vec![
         merge(
             "merge H.264 + AAC into MP4",
             ("h264.mp4", h264()),
@@ -565,12 +574,35 @@ pub fn all() -> Vec<Job> {
         .needs(&[Made::Titled])
         .picture("titled.mp4")
         .sound("titled.mp4")
-        .tagged(&[("title", "Before")])
-        .known(
-            "cutlass",
-            &[About::Tags],
-            "it leaves out what an input says about itself, since its writer has no place for text",
-        ),
+        .tagged(BEFORE),
+        merge(
+            "merge H.264 with a title + AAC into MP4",
+            ("titled.h264.mp4", h264()),
+            sound(),
+            Mp4,
+        )
+        .needs(&[Made::Titled])
+        .tagged(&BEFORE[..1]),
+        join(
+            "join HLS pieces (fMP4) with a title into MP4",
+            "titled-init.mp4",
+            (0..PIECES).map(|n| format!("titled{n}.m4s")).collect(),
+            vec![h264(), aac()],
+            Mp4,
+        )
+        .needs(&[Made::TitledPieces])
+        .picture("titled-pieces.mp4")
+        .sound("titled-pieces.mp4")
+        .tagged(&BEFORE[..1]),
+        extract(
+            "extract AAC from MP4 with a title into M4A",
+            "titled.mp4",
+            vec![h264(), aac()],
+            M4a,
+            None,
+        )
+        .needs(&[Made::Titled])
+        .tagged(BEFORE),
         remux(
             "remux fragmented M4A into M4A",
             "aac.frag.m4a",
@@ -609,6 +641,16 @@ pub fn all() -> Vec<Job> {
         )
         .encoded("mp3"),
         extract(
+            "convert AAC from MP4 with a title into MP3",
+            "titled.mp4",
+            vec![h264(), aac()],
+            Container::Mp3,
+            Some(AudioTarget::new(Mp3).at_kbps(192)),
+        )
+        .needs(&[Made::Titled])
+        .encoded("mp3")
+        .tagged(BEFORE),
+        extract(
             "extract Opus from WebM into Ogg",
             "opus.webm",
             vec![opus().1],
@@ -616,6 +658,22 @@ pub fn all() -> Vec<Job> {
             None,
         )
         .needs(&[Made::Opus]),
+        extract(
+            "extract Opus from WebM with a title into Ogg",
+            "titled.webm",
+            vec![vp9().1, opus().1],
+            Ogg,
+            None,
+        )
+        .needs(&[Made::Titled])
+        .tagged(BEFORE),
+        extract(
+            "extract Opus in 5.1 from WebM into Ogg",
+            "surround.webm",
+            vec![opus().1],
+            Ogg,
+            None,
+        ),
         merge(
             "merge H.264 + Opus into MP4",
             ("h264.mp4", h264()),
@@ -623,6 +681,30 @@ pub fn all() -> Vec<Job> {
             Mp4,
         )
         .needs(&[Made::Opus]),
+        merge(
+            "merge H.264 + Opus in 5.1 into MP4",
+            ("h264.mp4", h264()),
+            ("surround.webm", stream(Opus, WebM)),
+            Mp4,
+        ),
+        merge(
+            "merge H.264 + Opus from Ogg, with a title, into MP4",
+            ("h264.mp4", h264()),
+            ("opus.ogg", stream(Opus, Ogg)),
+            Mp4,
+        )
+        .tagged(IN_OGG)
+        .known_of_ffmpeg(
+            &[About::Tags],
+            "it takes what the first input says about itself, and that one says nothing here; the \
+             title of the second is lost",
+        ),
+        remux("remux Ogg with a title into WebM", "opus.ogg", vec![stream(Opus, Ogg)], WebM)
+            .sound("opus.ogg")
+            .tagged(IN_OGG),
+        remux("remux Ogg with a title into MP4", "opus.ogg", vec![stream(Opus, Ogg)], Mp4)
+            .sound("opus.ogg")
+            .tagged(IN_OGG),
         merge("merge VP9 + Opus into WebM", vp9(), opus(), WebM).needs(&[Made::Vp9, Made::Opus]),
         merge("merge VP9 + Opus into MKV", vp9(), opus(), Mkv).needs(&[Made::Vp9, Made::Opus]),
         merge(
@@ -655,20 +737,49 @@ pub fn all() -> Vec<Job> {
         .bare(),
         tag(
             "write tags and a cover into MP4",
-            "av.mp4",
-            vec![h264(), aac()],
+            ("av.mp4", vec![h264(), aac()]),
+            "cover.jpg",
             Mp4,
         )
         .picture("av.mp4")
         .sound("av.mp4")
         .track(Kind::Cover, "cover.jpg"),
         tag(
+            "write tags and a PNG into an MP4 that starts with its index",
+            ("front.mp4", vec![h264(), aac()]),
+            "cover.png",
+            Mp4,
+        )
+        .needs(&[Made::Front])
+        .picture("av.mp4")
+        .sound("av.mp4")
+        .track(Kind::Cover, "cover.png"),
+        tag(
+            "write tags and a cover into an MP4 with a title",
+            ("titled.mp4", vec![h264(), aac()]),
+            "cover.jpg",
+            Mp4,
+        )
+        .needs(&[Made::Titled])
+        .picture("titled.mp4")
+        .sound("titled.mp4")
+        .track(Kind::Cover, "cover.jpg"),
+        tag(
             "write tags and a cover into M4A",
-            "aac.m4a",
-            vec![stream(Aac, M4a)],
+            ("aac.m4a", vec![stream(Aac, M4a)]),
+            "cover.jpg",
             M4a,
         )
         .sound("aac.m4a")
+        .track(Kind::Cover, "cover.jpg"),
+        tag(
+            "write tags and a cover into MP3",
+            ("sound.mp3", vec![stream(Mp3, Container::Mp3)]),
+            "cover.jpg",
+            Container::Mp3,
+        )
+        .needs(&[Made::Mp3])
+        .sound("sound.mp3")
         .track(Kind::Cover, "cover.jpg"),
         subtitles(
             "merge H.264 + AAC + WebVTT into MP4",
