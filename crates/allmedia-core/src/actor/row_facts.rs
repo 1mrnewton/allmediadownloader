@@ -680,6 +680,10 @@ mod tests {
         ends_unreached(&mut actor, a).await;
         ends_unreached(&mut actor, b).await;
         assert!(actor.jobs[&a].waits_for_network() && actor.jobs[&b].waits_for_network());
+        // Nor is a new link looked at before that.
+        let new = AddRequest::new("http://127.0.0.1:9/new.bin");
+        let new = actor.add(new).await.unwrap();
+        assert_eq!(actor.jobs[&new].rec.state, JobState::Queued);
         // Bytes of another download, in the same moment.
         actor.row_facts.network.answered();
         actor.max_active = 1;
@@ -687,6 +691,7 @@ mod tests {
         let states = [a, b, queued].map(|id| actor.jobs[&id].rec.state.clone());
         let want = [JobState::Probing, JobState::Queued, JobState::Queued];
         assert_eq!(states, want);
+        assert!(actor.jobs[&new].is_reading());
         let told = std::iter::from_fn(|| heard.try_recv().ok());
         let told = told.filter_map(|event| match event {
             CoreEvent::Conditions(now) => Some(now.no_network),
