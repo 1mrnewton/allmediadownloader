@@ -733,6 +733,19 @@ fn the_tags_of_other_programs_are_changed_or_left_alone() {
             .ends_with(&sound[sound.len() - 99..])
     );
 
+    // Both: what only the old kind says is not lost with it.
+    let both = b"ID3\x03\0\0\0\0\0\x0CTSSE\0\0\0\x02\0\0\0x";
+    let got = run(both, &end).expect("tagged");
+    assert_eq!(
+        got,
+        [
+            old("TSSE", b"\0x"),
+            old("TPE1", b"\0she"),
+            old("TCON", b"\0(17)"),
+            title()
+        ]
+    );
+
     // The newer version keeps its own way to write.
     let newer = b"ID3\x04\0\0\0\0\0\x18TPE1\0\0\0\x04\0\0\x03she\0\0\0\0\0\0\0\0\0\0";
     let got = run(newer, b"").expect("tagged");

@@ -8,8 +8,8 @@
 //! (UTF-16 in 2.3, UTF-8 in 2.4) and the date, which is a year and a day in 2.3.
 //!
 //! Older files have their words in the last 128 bytes, ID3v1, with room for
-//! 30 letters each. A file with both would say two things, so these go. Where
-//! they are all there is, they move into the new tag.
+//! 30 letters each. A file with both would say two things, so these go. What
+//! only they say moves into the tag.
 
 use allmedia_media::MediaError;
 use cutlass_isobmff::Source as _;
@@ -29,6 +29,7 @@ const ALBUM: &[u8; 4] = b"TALB";
 const COMMENT: &[u8; 4] = b"COMM";
 const COVER: &[u8; 4] = b"APIC";
 const GENRE: &[u8; 4] = b"TCON";
+const TRACK: &[u8; 4] = b"TRCK";
 /// The year and the day of 2.3, and the time of that day.
 const DATE: [&[u8; 4]; 3] = [b"TYER", b"TDAT", b"TIME"];
 /// The whole date of 2.4.
@@ -194,14 +195,13 @@ pub(crate) fn joined(first: &[u8], second: &[u8]) -> Option<Vec<u8>> {
     Some(tag(Version::Three, &all))
 }
 
-/// Whether the new words take the place of this frame.
-fn is_replaced(name: [u8; 4], contents: &[u8], said: &Said) -> bool {
-    let [title, artist, album, date, comment] = fields(&said.text).map(|text| text.is_some());
+/// Which of [`fields`] a frame is about.
+fn field(name: [u8; 4], contents: &[u8]) -> Option<usize> {
     match &name {
-        TITLE => title,
-        ARTIST => artist,
-        ALBUM => album,
-        name if name == WHOLE_DATE || DATE.contains(&name) => date,
+        TITLE => Some(0),
+        ARTIST => Some(1),
+        ALBUM => Some(2),
+        name if name == WHOLE_DATE || DATE.contains(&name) => Some(3),
         // Those with a name are about something else.
         COMMENT => {
             let wide = matches!(contents.first(), Some(1 | 2));
@@ -213,24 +213,36 @@ fn is_replaced(name: [u8; 4], contents: &[u8], said: &Said) -> bool {
                 ),
                 false => name.first() == Some(&0),
             };
-            comment && is_bare
+            is_bare.then_some(4)
         }
-        COVER => said.cover.is_some(),
-        _ => false,
+        _ => None,
     }
+}
+
+/// What stays of a tag.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Kept {
+    frames: Vec<u8>,
+    /// Which of [`fields`] are among them.
+    fields: [bool; 5],
+    genre: bool,
+    track: bool,
+}
+
+fn is_name(name: [u8; 4]) -> bool {
+    name.iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
 /// The frames of a tag that stay. The list ends at free space, or where it is
 /// broken. `None` when it is written in a way that is not known here.
-fn kept(version: Version, mut list: &[u8], said: &Said) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+fn kept(version: Version, mut list: &[u8], said: &Said) -> Option<Kept> {
+    let new = fields(&said.text);
+    let mut kept = Kept::default();
     while let Some((head, rest)) = list.split_first_chunk::<HEAD>() {
         let [a, b, c, d, size @ .., _, _] = *head;
         let name = [a, b, c, d];
-        if !name
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-        {
+        if !is_name(name) {
             break;
         }
         let size = match version {
@@ -240,13 +252,23 @@ fn kept(version: Version, mut list: &[u8], said: &Said) -> Option<Vec<u8>> {
         let Some((contents, next)) = rest.split_at_checked(size) else {
             break;
         };
-        if !is_replaced(name, contents, said) {
-            out.extend(head);
-            out.extend(contents);
-        }
         list = next;
+        let field = field(name, contents);
+        if field.is_some_and(|field| new[field].is_some()) || name == *COVER && said.cover.is_some()
+        {
+            continue;
+        }
+        if let Some(field) = field {
+            kept.fields[field] = true;
+        }
+        kept.genre |= name == *GENRE;
+        kept.track |= name == *TRACK;
+        kept.frames.extend(name);
+        kept.frames.extend(version.size(size));
+        kept.frames.extend(&head[8..]);
+        kept.frames.extend(contents);
     }
-    Some(out)
+    Some(kept)
 }
 
 /// What the last 128 bytes say, in the letters of western Europe.
@@ -291,7 +313,7 @@ pub(crate) fn plan(pieces: &mut Pieces<'_>, said: &Said) -> Result<Change, Media
     let mut head = [0; HEAD];
     read(0, &mut head)?;
     let old = id3v2_tag_bytes(&head).ok().flatten();
-    let (mut version, mut stay, start) = (Version::Three, Vec::new(), old.unwrap_or(0));
+    let (mut version, mut stay, start) = (Version::Three, Kept::default(), old.unwrap_or(0));
     if let Some(old) = old {
         // Flags are for tags that are packed or go on at the end.
         version = match head {
@@ -315,12 +337,11 @@ pub(crate) fn plan(pieces: &mut Pieces<'_>, said: &Said) -> Result<Change, Media
         read(at, &mut end)?;
         if end.starts_with(b"TAG") {
             media.end = at;
-            if old.is_none() {
-                stay = moved(&end, said);
-            }
+            let words = moved(&end, version, &stay, said);
+            stay.frames.extend(words);
         }
     }
-    let frames = [stay, frames(said, version)].concat();
+    let frames = [stay.frames, frames(said, version)].concat();
     let new = match frames.is_empty() {
         true => frames,
         false => tag(version, &frames),
@@ -339,21 +360,29 @@ pub(crate) fn plan(pieces: &mut Pieces<'_>, said: &Said) -> Result<Change, Media
     Ok(Change { new, media })
 }
 
-/// The frames for what the end of a file says and the new words do not.
-fn moved(end: &[u8; V1], said: &Said) -> Vec<u8> {
+/// The frames for what the end of a file says, and neither the frames that stay
+/// nor the new words do.
+fn moved(end: &[u8; V1], version: Version, stay: &Kept, said: &Said) -> Vec<u8> {
     let (mut old, genre) = of_v1(end);
-    for (old, new) in fields_mut(&mut old.text)
-        .into_iter()
-        .zip(fields(&said.text))
-    {
-        if new.is_some() {
+    let others = stay.fields.iter().zip(fields(&said.text));
+    for (old, (stays, new)) in fields_mut(&mut old.text).into_iter().zip(others) {
+        if *stays || new.is_some() {
             *old = None;
         }
     }
-    let mut out = frames(&old, Version::Three);
-    if let Some(genre) = genre {
-        let text = Version::Three.text(b"", &format!("({genre})"));
-        put(&mut out, Version::Three, GENRE, &text);
+    let mut out = frames(&old, version);
+    // The last byte of a comment that is over before it.
+    let track = (end[125] == 0 && end[126] != 0).then_some(end[126]);
+    if let Some(track) = track.filter(|_| !stay.track) {
+        let text = version.text(b"", &track.to_string());
+        put(&mut out, version, TRACK, &text);
+    }
+    if let Some(genre) = genre.filter(|_| !stay.genre) {
+        let text = match version {
+            Version::Three => format!("({genre})"),
+            Version::Four => genre.to_string(),
+        };
+        put(&mut out, version, GENRE, &version.text(b"", &text));
     }
     out
 }
@@ -410,7 +439,7 @@ mod tests {
         put(&mut list, Version::Three, COMMENT, b"\0eng\0words");
         let mut new = said("new");
         new.text.comment = Some(String::new());
-        let kept = |list: &[u8]| kept(Version::Three, list, &new);
+        let kept = |list: &[u8]| kept(Version::Three, list, &new).map(|kept| kept.frames);
         assert_eq!(kept(&list), Some(others.clone()));
         list.extend([0; 40]);
         assert_eq!(kept(&list), Some(others.clone()));
@@ -441,6 +470,7 @@ mod tests {
         end[3..6].copy_from_slice(b"old");
         end[33..38].copy_from_slice(b"Zo\xEB  ");
         end[127] = 8;
+        end[126] = 5;
         let mut new = said("new");
         new.text.date = Some("2024".into());
         let want = [
@@ -452,8 +482,20 @@ mod tests {
                 },
                 Version::Three,
             ),
+            b"TRCK\0\0\0\x02\0\0\x005".to_vec(),
             b"TCON\0\0\0\x04\0\0\0(8)".to_vec(),
         ];
-        assert_eq!(moved(&end, &new), want.concat());
+        let none = Kept::default();
+        assert_eq!(moved(&end, Version::Three, &none, &new), want.concat());
+        // What the tag has already counts, and the rest is added to it.
+        let mut stay = Kept {
+            track: true,
+            ..Kept::default()
+        };
+        let four = b"TPE1\0\0\0\x05\0\0\x03Zo\xC3\xABTCON\0\0\0\x02\0\0\x038";
+        assert_eq!(moved(&end, Version::Four, &stay, &new), four);
+        stay.fields[1] = true;
+        stay.genre = true;
+        assert_eq!(moved(&end, Version::Four, &stay, &new), b"");
     }
 }
