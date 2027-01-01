@@ -80,12 +80,24 @@ occasions.
    Nothing has to be published yet. An address where there is no file (404 or
    410) is no failure, and the app looks again hours later. For a kind of file
    that you never want to publish, write `None` for its address.
-5. Keep the public half of `allmedia-updates.key` until the app can update
-   itself. No app looks for updates yet, so there is no place for it. It will go
-   into `Config::keys` of `allmedia-update`, and the address of `update.signed`
-   into `Config::sources`. Never put it into `BUILT_IN`, nor the other one there:
-   a key can sign every kind of file, so what keeps the two apart is only which
-   one the app trusts for what.
+5. Put the public half of `allmedia-updates.key` into the desktop app, with the
+   address where you will publish `update.signed`. That goes into another
+   `BUILT_IN`, in `apps/allmedia-desktop/src/updates/built_in.rs`:
+
+   ```rust
+   const BUILT_IN: Option<BuiltIn> = Some(BuiltIn {
+       keys: &["<the 64 digits after `public key:`>"],
+       manifests: &["https://<address>/update.signed"],
+   });
+   ```
+
+   That is all here, too. The next release looks there, and until then the app
+   says nothing of updates. Only a release build does: one for work on the app
+   asks nobody. `cargo test -p allmedia-desktop built_in` fails if the key or the
+   address can't be read, or the address is not `https`.
+
+   Never put one key into the place of the other: a key can sign every kind of
+   file, so what keeps the two apart is only which one the app trusts for what.
 
 ## Each patch: sign and publish
 
@@ -199,12 +211,15 @@ To delete the file is not enough here either.
 
    ```
    allmedia-sign manifest --version 0.2.0 --date 2026-12-25 \
-       --notes https://files.example/0.2.0.html \
+       --notes https://github.com/1mrnewton/allmediadownloader/releases/tag/v0.2.0 \
        --base https://files.example/v0.2.0/ \
        --min-macos 11.0 \
        --macos-aarch64 dist/AllMedia-0.2.0-arm64.dmg \
        --windows-x86_64 dist/AllMedia-0.2.0-x64.msi > update.json
    ```
+
+   The app shows "What’s new" only for a page of the project on GitHub, and
+   leaves the button out for any other.
 
    It fills in size and SHA-256. The address of a file is the base, which ends
    with a slash, plus its name. So two different files with one name, from two

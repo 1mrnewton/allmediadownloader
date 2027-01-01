@@ -30,7 +30,7 @@ struct BuiltIn {
 ///
 /// ```text
 /// Some(BuiltIn {
-///     keys: &["<the 64 digits of the public half of allmedia-update.key>"],
+///     keys: &["<the 64 digits of the public half of allmedia-updates.key>"],
 ///     manifests: &["https://<address>/update.signed"],
 /// })
 /// ```
