@@ -151,8 +151,10 @@ it:
 |---|---|
 | The word `WEBVTT`, the name of the root element `tt`, or a sign in front of it that becomes a tag | The file is refused as something else, with an error |
 | One digit of a time becomes another | The cue is shown at that time |
-| The name of a time, like `b?gin`, on a `body` or `div` | It is passed over, and the cues inside count from the wrong moment |
+| The name of a time, like `b?gin`, on a `body`, a `div`, or a `p` whose spans are the cues. Or the beginning of a `body` or `div` with times, like `?div` | It is passed over, and the cues inside count from the wrong moment |
 | A `body` or `div` with times has lost a quote or its `>`, or the root with its frame rate | The times of the cues in it cannot be known. All of them are left out, and counted |
+| The start tag of a `p` that says when it begins, and whose spans are the cues | The same: its spans are left out, and counted |
+| The `<` of a span's end tag, when the next span begins before this one is over | The words of the next are shown with this one |
 | The end tag of a `div` with times, when what comes next could be inside it: a `p`, a `div` that begins before the other is over, or any when it has no end or stands in a `seq` | What follows counts from the beginning of that `div`, and is left out where that ends |
 | The end of a comment between two cues, when words further on have a bare `-->` and no other comment is in between | The cues up to there are taken for the comment |
 | A comment inside a comment, which XML forbids | The outer one ends where the inner one begins, and what follows is read |
