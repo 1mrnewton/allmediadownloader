@@ -22,7 +22,10 @@ const HEADER: usize = 7;
 /// Apple's name for the tag that comes with the encrypted samples of sound.
 const ENCRYPTED: &[u8] = b"com.apple.streaming.audioDescription";
 
-/// How much of a tag is looked through for [`ENCRYPTED`].
+/// Apple's name for the tag that says when the first frame of a segment plays.
+const TIMESTAMP: &[u8] = b"com.apple.streaming.transportStreamTimestamp\0";
+
+/// How much of the tags is looked through for these two.
 const LONGEST_MARK: u64 = 64 * 1024;
 
 /// How many tags are passed over in front of the first frame. One is what a
@@ -57,19 +60,66 @@ fn tag(head: &[u8]) -> Option<u64> {
     Some(size + 10 + foot)
 }
 
+/// What a frame of sound without a container says of itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PackedFrame {
+    /// Its length in bytes, with its header.
+    pub len: usize,
+    /// How many samples of each channel it holds.
+    pub samples: u32,
+    /// How many of these play in a second.
+    pub rate: u32,
+    /// Whether it has one channel. `None`: it doesn't say how many there are.
+    pub is_mono: Option<bool>,
+}
+
+impl PackedFrame {
+    /// How many bytes [`PackedFrame::read`] wants to see.
+    pub const HEADER: usize = HEADER;
+
+    /// The frame that `head` begins with, of sound that is `kind`. `None` when
+    /// none begins there, and for every kind but AAC and MP3.
+    pub fn read(head: &[u8], kind: Container) -> Option<Self> {
+        match kind {
+            Container::Aac => aac_header(head),
+            Container::Mp3 => mp3_header(head),
+            _ => None,
+        }
+    }
+}
+
 /// How long the frame of AAC is that `head` begins with, its header included.
 pub(crate) fn aac_frame(head: &[u8]) -> Option<usize> {
-    let head = head.first_chunk::<7>()?;
-    let is_start = head[0] == 0xFF && head[1] & 0xF6 == 0xF0;
-    // The sampling rates after the 13th are not in use.
-    let has_rate = (head[2] >> 2) & 0xF < 13;
-    let [high, middle, low] = [head[3] & 3, head[4], head[5] >> 5].map(usize::from);
-    let len = high << 11 | middle << 3 | low;
-    (is_start && has_rate && len > head.len()).then_some(len)
+    aac_header(head).map(|frame| frame.len)
 }
 
 /// How long the frame of MP3 is that `head` begins with.
 pub(crate) fn mp3_frame(head: &[u8]) -> Option<usize> {
+    mp3_header(head).map(|frame| frame.len)
+}
+
+fn aac_header(head: &[u8]) -> Option<PackedFrame> {
+    /// After the 13th they are not in use.
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    let head = head.first_chunk::<HEADER>()?;
+    let is_start = head[0] == 0xFF && head[1] & 0xF6 == 0xF0;
+    let rate = *RATES.get(usize::from((head[2] >> 2) & 0xF))?;
+    let [high, middle, low] = [head[3] & 3, head[4], head[5] >> 5].map(usize::from);
+    let len = high << 11 | middle << 3 | low;
+    let channels = (head[2] & 1) << 2 | head[3] >> 6;
+    (is_start && len > head.len()).then_some(PackedFrame {
+        len,
+        samples: 1024 * (u32::from(head[6] & 3) + 1),
+        rate,
+        is_mono: (channels > 0).then_some(channels == 1),
+    })
+}
+
+fn mp3_header(head: &[u8]) -> Option<PackedFrame> {
     /// In kbit/s, for MPEG-1 and for the lower sampling rates.
     const RATES: [[usize; 15]; 2] = [
         [
@@ -95,21 +145,35 @@ pub(crate) fn mp3_frame(head: &[u8]) -> Option<usize> {
         .get(usize::from(head[2] >> 4))
         .filter(|kbps| **kbps > 0)?;
     let padding = usize::from((head[2] >> 1) & 1);
-    Some([144_000, 72_000][low] * kbps / hertz + padding)
+    Some(PackedFrame {
+        len: [144_000, 72_000][low] * kbps / hertz + padding,
+        samples: [1152, 576][low],
+        rate: hertz as u32,
+        is_mono: Some(head[3] >> 6 == 3),
+    })
 }
 
 /// Whether the frame of MP3 that `head` begins with has no sound in it, but
 /// the number of the frames that follow.
 fn is_index(head: &[u8]) -> bool {
-    let is_first = head.get(1).is_some_and(|byte| (byte >> 3) & 3 == 3);
-    let is_mono = head.get(3).is_some_and(|byte| byte >> 6 == 3);
-    let side = match (is_first, is_mono) {
+    let Some(side) = mp3_side(head) else {
+        return false;
+    };
+    let has = |at: usize, name: &[u8]| head.get(at..at + 4) == Some(name);
+    // Some have a checksum behind the header, which not every writer counts.
+    let is_there = |name: &[u8]| has(4 + side, name) || has(6 + side, name);
+    is_there(b"Xing") || is_there(b"Info") || has(36, b"VBRI")
+}
+
+/// How long the side information of the MP3 frame is that `head` begins with.
+/// The number of all frames is written behind it, where a file has one.
+pub fn mp3_side(head: &[u8]) -> Option<usize> {
+    let head = head.first_chunk::<4>()?;
+    Some(match ((head[1] >> 3) & 3 == 3, head[3] >> 6 == 3) {
         (true, false) => 32,
         (true, true) | (false, false) => 17,
         (false, true) => 9,
-    };
-    let has = |at: usize, name: &[u8]| head.get(at..at + 4) == Some(name);
-    has(4 + side, b"Xing") || has(4 + side, b"Info") || has(36, b"VBRI")
+    })
 }
 
 /// A segment of a stream whose sound is in no container.
@@ -122,6 +186,10 @@ pub struct PackedSegment {
     /// frame in which an MP3 says how long it is, as it would speak for one
     /// segment only.
     pub sound: Range<u64>,
+    /// When the first frame plays, if a tag says so: in ticks of 90 000 a
+    /// second on the clock of a transport stream, which starts anew after 33
+    /// bits. Pictures that go with the sound are on the same clock.
+    pub time: Option<u64>,
 }
 
 /// What a segment turned out to be.
@@ -135,6 +203,9 @@ pub enum Holds {
     /// Something that servers send in place of media, in words that go behind
     /// "it is".
     Foreign(&'static str),
+    /// It ends inside a tag in front of it: it is cut short, or the tag says a
+    /// length that is wrong. Nobody knows where its sound would begin.
+    CutInTag,
     /// Sound whose samples are encrypted, as HLS has it with a DRM system.
     Protected,
     Unknown,
@@ -150,10 +221,14 @@ impl PackedSegment {
     pub fn read(segment: &mut (impl Read + Seek)) -> io::Result<Self> {
         let mut end = segment.seek(SeekFrom::End(0))?;
         let (start, mut head) = behind_tags(segment)?;
-        // One that is cut short ends before its tag does.
+        let is_cut = start > end;
         let mut start = start.min(end);
-        let holds = if is_encrypted(segment, start)? {
+        let mut tags = Vec::new();
+        read_at(segment, 0, start.min(LONGEST_MARK), &mut tags)?;
+        let holds = if place_of(ENCRYPTED, &tags).is_some() {
             Holds::Protected
+        } else if is_cut {
+            Holds::CutInTag
         } else {
             found(segment, start, end, &head)?
         };
@@ -169,15 +244,23 @@ impl PackedSegment {
         Ok(Self {
             holds,
             sound: start..end,
+            time: time(&tags),
         })
     }
 }
 
-/// Whether the tags, which end at `end`, say that the sound is encrypted.
-fn is_encrypted(segment: &mut (impl Read + Seek), end: u64) -> io::Result<bool> {
-    let mut tags = Vec::new();
-    read_at(segment, 0, end.min(LONGEST_MARK), &mut tags)?;
-    Ok(tags.windows(ENCRYPTED.len()).any(|here| here == ENCRYPTED))
+/// Where what follows `name` is in `tags`.
+fn place_of(name: &[u8], tags: &[u8]) -> Option<usize> {
+    let mut all = tags.windows(name.len());
+    all.position(|here| here == name).map(|at| at + name.len())
+}
+
+/// See [`PackedSegment::time`].
+fn time(tags: &[u8]) -> Option<u64> {
+    let said = tags.get(place_of(TIMESTAMP, tags)?..)?;
+    let ticks = u64::from_be_bytes(*said.first_chunk()?);
+    // The clock has no more.
+    (ticks < 1 << 33).then_some(ticks)
 }
 
 /// What is between `start` and `end`, where `head` is the beginning of it.
@@ -317,6 +400,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_frame_says_how_long_it_plays() {
+        let frame = |len, samples, rate, is_mono| {
+            Some(PackedFrame {
+                len,
+                samples,
+                rate,
+                is_mono,
+            })
+        };
+        for (head, is) in [
+            (
+                [0xFF, 0xFB, 0x90, 0x00],
+                frame(417, 1152, 44_100, Some(false)),
+            ),
+            (
+                [0xFF, 0xFB, 0x90, 0xC0],
+                frame(417, 1152, 44_100, Some(true)),
+            ),
+            (
+                [0xFF, 0xF3, 0x80, 0x00],
+                frame(208, 576, 22_050, Some(false)),
+            ),
+            ([0xFF, 0xE3, 0x18, 0xC0], frame(72, 576, 8_000, Some(true))),
+        ] {
+            assert_eq!(PackedFrame::read(&head, Container::Mp3), is);
+        }
+        for (head, is) in [
+            (
+                [0xFF, 0xF1, 0x50, 0x80, 0x19, 0x1F, 0xFC],
+                frame(200, 1024, 44_100, Some(false)),
+            ),
+            // Mono, and two blocks. Then channels that are described inside.
+            (
+                [0xFF, 0xF1, 0x4C, 0x40, 0x19, 0x1F, 0xFD],
+                frame(200, 2048, 48_000, Some(true)),
+            ),
+            (
+                [0xFF, 0xF1, 0x50, 0x00, 0x19, 0x1F, 0xFC],
+                frame(200, 1024, 44_100, None),
+            ),
+        ] {
+            assert_eq!(PackedFrame::read(&head, Container::Aac), is);
+            assert_eq!(PackedFrame::read(&head, Container::MpegTs), None);
+        }
+    }
+
+    /// The tag of HLS that says when a segment plays.
+    fn timed(ticks: u64) -> Vec<u8> {
+        let said = [TIMESTAMP, &ticks.to_be_bytes()].concat();
+        let mut tag = id3(63);
+        tag[10..20].copy_from_slice(b"PRIV\0\0\0\x35\0\0");
+        tag[20..73].copy_from_slice(&said);
+        tag
+    }
+
+    #[test]
+    fn a_tag_says_when_a_segment_plays() {
+        let sound = mp3(b"").repeat(2);
+        let last = (1 << 33) - 1;
+        for (tags, time) in [
+            (vec![], None),
+            (id3(63), None),
+            (timed(0), Some(0)),
+            (timed(900_000), Some(900_000)),
+            (timed(last), Some(last)),
+            // More than the clock has.
+            (timed(last + 1), None),
+            (timed(u64::MAX), None),
+            ([id3(200), timed(5)].concat(), Some(5)),
+        ] {
+            let found = read(&[&tags[..], &sound].concat());
+            assert_eq!(found.time, time);
+            assert_eq!(found.holds, Holds::Media(Container::Mp3));
+        }
+        // Cut in the middle of the number, and a size that no tag has.
+        assert_eq!(read(&timed(5)[..70]).time, None);
+        let mut huge = [timed(5), sound].concat();
+        huge[6..10].fill(0x7F);
+        let found = read(&huge);
+        assert_eq!((found.time, found.holds), (Some(5), Holds::CutInTag));
+        assert!(found.sound.is_empty());
+    }
+
     fn read(all: &[u8]) -> PackedSegment {
         PackedSegment::read(&mut Cursor::new(all)).expect("read")
     }
@@ -334,6 +501,7 @@ mod tests {
                 old.clone(),
             ),
             (mp3(b"Xing"), vec![]),
+            (mp3(b"\0\0Xing"), vec![]),
             (mp3(b"VBRI"), vec![]),
         ] {
             let found = read(&[&before[..], &sound, &after].concat());
@@ -342,10 +510,15 @@ mod tests {
             assert_eq!(found.holds, Holds::Media(Container::Mp3));
         }
         // Nothing but a tag, and one that is cut short.
-        for empty in [&b""[..], &id3(63), &id3(63)[..40], &old] {
+        for (empty, holds) in [
+            (&b""[..], Holds::Nothing),
+            (&id3(63), Holds::Nothing),
+            (&id3(63)[..40], Holds::CutInTag),
+            (&old, Holds::Nothing),
+        ] {
             let found = read(empty);
             assert!(found.sound.is_empty(), "{found:?}");
-            assert_eq!(found.holds, Holds::Nothing);
+            assert_eq!(found.holds, holds);
         }
     }
 
