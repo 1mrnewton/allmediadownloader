@@ -9,7 +9,7 @@ use crate::{
     AddRequest, Choice, CoreConfig, Failure, FailureFacts, FailureKind, Unreached,
     actor::{Phase, Run},
     choice::Offer,
-    task::Internal,
+    task::{Ended, Internal},
 };
 
 /// An actor nobody runs, with a queue for one and `N` jobs in it. Nothing has
@@ -162,6 +162,29 @@ async fn an_end_is_an_end_in_a_stopped_queue() {
         actor.start_now(id).await.unwrap();
         actor.schedule().await;
         assert_eq!(states(&actor), [JobState::Probing], "{end}");
+    }
+}
+
+/// The pause has not come through when it is taken back. It is one all the
+/// same, and the same whether the queue was stopped before it or after.
+#[tokio::test]
+async fn a_pause_that_was_taken_back_is_an_end_too() {
+    for is_stopped_first in [true, false] {
+        let (mut actor, queue, [id]) = with_jobs().await;
+        actor.stop_queue(queue, false).await.unwrap();
+        run(&mut actor, id).await;
+        let of_job = actor.jobs.get_mut(&id).unwrap().run.as_mut();
+        of_job.unwrap().phase = Phase::Starting;
+        if is_stopped_first {
+            actor.stop_queue(queue, true).await.unwrap();
+            actor.pause(id).await.unwrap();
+        } else {
+            actor.pause(id).await.unwrap();
+            actor.stop_queue(queue, true).await.unwrap();
+        }
+        actor.resume(id).await.unwrap();
+        actor.finished(id, Ok(Ended::Paused(None))).await;
+        assert_eq!(states(&actor), [JobState::Queued], "{is_stopped_first}");
     }
 }
 

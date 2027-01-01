@@ -773,26 +773,18 @@ async fn what_ran_when_its_queue_was_stopped_goes_on_when_it_is_time_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pause_that_is_taken_back_at_once_ends_it_in_a_stopped_queue() {
     let mut s = Setup::new("queues-pause", 1).await;
-    for is_stopped_first in [true, false] {
-        let a = s.add(&format!("a{is_stopped_first}"), MAIN).await;
-        wait_for(&s.core, a, "the download", is(JobState::Downloading)).await;
-        s.gates[&a].holds(1).await;
-        if is_stopped_first {
-            s.core.stop_queue(MAIN).await.unwrap();
-        }
-        // The download has not stopped yet when the user has second thoughts.
-        let (pause, other, resume) = match is_stopped_first {
-            true => tokio::join!(s.core.pause(a), async { Ok(()) }, s.core.resume(a)),
-            false => tokio::join!(s.core.pause(a), s.core.stop_queue(MAIN), s.core.resume(a)),
-        };
-        pause.unwrap();
-        other.unwrap();
-        resume.unwrap();
-        wait_for(&s.core, a, "the stop", is(JobState::Queued)).await;
-        assert_eq!(s.is_in(MAIN).await, (vec![], vec![a]));
-        s.core.start_queue(MAIN).await.unwrap();
-        s.complete(a).await;
-    }
+    let a = s.add("a", MAIN).await;
+    wait_for(&s.core, a, "the download", is(JobState::Downloading)).await;
+    s.gates[&a].holds(1).await;
+    s.core.stop_queue(MAIN).await.unwrap();
+    // The download may not have stopped yet when the user has second thoughts.
+    let (pause, resume) = tokio::join!(s.core.pause(a), s.core.resume(a));
+    pause.unwrap();
+    resume.unwrap();
+    wait_for(&s.core, a, "the stop", is(JobState::Queued)).await;
+    assert_eq!(s.is_in(MAIN).await, (vec![], vec![a]));
+    s.core.start_queue(MAIN).await.unwrap();
+    s.complete(a).await;
     s.core.shutdown().await.unwrap();
 }
 
