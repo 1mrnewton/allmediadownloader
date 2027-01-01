@@ -894,7 +894,12 @@ async fn a_stream_without_a_description_becomes_one_file_with_the_real_ffmpeg() 
         let done = s.completes(id).await;
         let file = done.dest.unwrap();
         assert_eq!(codecs(&file), wanted, "{name}");
-        let made = if name == "ts-mp2" { "mkv" } else { "mp4" };
+        let made = match name {
+            "aac" => "m4a",
+            "mp3" => "mp3",
+            "ts-mp2" => "mkv",
+            _ => "mp4",
+        };
         assert_eq!(file.extension().unwrap(), made, "{name}");
         assert_eq!(s.files(), [done.name], "{name}");
         s.core.remove(id, true).await.unwrap();
