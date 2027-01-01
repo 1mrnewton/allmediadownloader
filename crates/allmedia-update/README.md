@@ -117,7 +117,8 @@ in the folder. What it returns holds no lock: while a banner with "Restart to
 update" stands for hours, other calls and other processes go on, and `clean`
 deletes the file once a newer manifest no longer offers it. So call `ready`
 again right before the file is used; `carry_out` reads and checks it once more.
-It gives out only what the newest manifest seen offers. To take back a release,
+It gives out only what the newest manifest seen offers, and `Ready::news` has the
+page that manifest names, also after a restart. To take back a release,
 publish a manifest with a higher number and an older version, or with the
 repaired one.
 

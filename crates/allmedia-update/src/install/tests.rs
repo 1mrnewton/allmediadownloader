@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{tools::Said, *};
-use crate::{OsVersion, Package, Sha256, System};
+use crate::{News, OsVersion, Package, Sha256, System};
 
 pub(super) const ID: &str = "example.app";
 /// No shell may see this name.
@@ -260,9 +260,15 @@ pub(super) fn needs_os(app: &Path, version: &str) {
 
 fn file_as_ready(path: &Path, version: &str) -> Ready {
     let (size, sha256) = Sha256::of_file(path).unwrap();
+    let version: Version = version.parse().unwrap();
     Ready {
         path: path.to_owned(),
-        version: version.parse().unwrap(),
+        version: version.clone(),
+        news: News {
+            version,
+            date: "2026-12-25".to_owned(),
+            notes: "https://files.example/notes".parse().unwrap(),
+        },
         package: Package {
             url: "https://files.example/app".parse().unwrap(),
             size,

@@ -74,6 +74,7 @@ async fn a_release_is_downloaded_once_and_found_after_a_restart() {
     assert_eq!(sent.header("accept-encoding"), Some("identity"));
 
     assert_eq!(ready_after_a_restart(&site).await, Some(got.clone()));
+    assert_eq!(got.news(), release.news());
     // Asked for again, it is there.
     assert_eq!(site.download().await.unwrap(), got);
     assert_eq!(site.asked().len(), 1);

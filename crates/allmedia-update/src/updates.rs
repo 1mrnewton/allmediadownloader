@@ -192,9 +192,17 @@ impl Release {
 pub struct Ready {
     pub path: PathBuf,
     pub version: Version,
+    pub(crate) news: News,
     /// What the manifest says of the file, so that it can be checked again
     /// when it is put in place.
     pub(crate) package: Package,
+}
+
+impl Ready {
+    /// What the manifest tells people about it, known without a request.
+    pub fn news(&self) -> &News {
+        &self.news
+    }
 }
 
 /// Finds, downloads and checks new versions. Cheap to clone; clones are the
@@ -478,6 +486,7 @@ impl Inner {
             Some(true) => Ok(Some(Ready {
                 path,
                 version: release.version().clone(),
+                news: release.news.clone(),
                 package: release.package.clone(),
             })),
             // To delete it takes the lock, and another look: it may have been
@@ -498,6 +507,7 @@ impl Inner {
             Some(true) => Ok(Some(Ready {
                 path,
                 version: release.version().clone(),
+                news: release.news.clone(),
                 package: release.package.clone(),
             })),
             Some(false) => {
