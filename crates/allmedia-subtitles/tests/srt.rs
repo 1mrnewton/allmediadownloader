@@ -449,6 +449,28 @@ fn damage_that_is_not_undone() {
                 0,
             ),
             (
+                "the same, with numbers that do not count on",
+                "100\n00:00:01,000 --> 00:00:02,000\na\n\n113\n00:00:03,000 --\n 00:00:04,000\nb\n\n\
+                 126\n00:00:05,000 --> 00:00:06,000\nc\n",
+                &[
+                    "1000-2000 a/113/00:00:03,000 --/00:00:04,000/b",
+                    "5000-6000 c",
+                ],
+                0,
+            ),
+            (
+                "the same, in a first cue whose number is not 1",
+                "7\n00:00:01,000 --\n 00:00:02,000\na\n\n8\n00:00:03,000 --> 00:00:04,000\nb\n",
+                &["3000-4000 b"],
+                0,
+            ),
+            (
+                "a line break in front of the arrow, with numbers that do not count on",
+                "100\n00:00:01,000 --> 00:00:02,000\na\n\n113\n00:00:03,000\n --> 00:00:04,000\nb\n",
+                &["1000-2000 a/113/00:00:03,000"],
+                1,
+            ),
+            (
                 "a number that is damaged, without an empty line in front of it",
                 "1\n00:00:01,000 --> 00:00:02,000\na\n\u{fffd}\n\
                  00:00:03,000 --> 00:00:04,000\nb\n",
