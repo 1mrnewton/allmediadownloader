@@ -1353,6 +1353,8 @@ impl FormatSheet {
         let available = why_not.is_none();
         let ink = |ink| if available { ink } else { t.text_disabled };
         let ticked = Check::from(self.chosen.is_ticked(&self.offer, ix));
+        // Who can't have the video is told why, and has no use for more.
+        let beside = video.left_out.clone().filter(|_| available);
         // The box for all is row 0.
         let place = ix + 1;
         row(
@@ -1379,14 +1381,24 @@ impl FormatSheet {
                 Some(link) => link_title(&video.title, link.clone()),
             }
             .flex_1()
+            .debug_selector(|| format!("title {ix}"))
             .text(TEXT_MD)
             .features(features_name())
             .text_color(ink(t.text_primary)),
         )
+        // As wide as the title, whose words would else leave it no room.
+        .children(beside.map(|what| {
+            cut_text("left out", what, 1)
+                .flex_1()
+                .debug_selector(|| format!("left out {ix}"))
+                .features(features_name())
+                .text_color(t.text_secondary)
+        }))
         .child(match why_not {
             Some(reason) => parts::reason(reason, t),
             None => cell(LIST_COL_DURATION)
                 .justify_end()
+                .debug_selector(|| format!("length {ix}"))
                 .text_color(t.text_secondary)
                 .children(video.duration.map(words::media_length)),
         })

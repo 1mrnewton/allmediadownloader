@@ -16,7 +16,10 @@ use gpui::{
 
 use super::{names::Names, *};
 use crate::{
-    theme::{PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_MIN},
+    theme::{
+        PRESET_ROW_H, ReduceMotion, SHEET_WINDOW_MARGIN, TABLE_ROW_H, Theme, WINDOW_DEFAULT,
+        WINDOW_MIN,
+    },
     ui::keyboard_root,
 };
 
@@ -267,6 +270,7 @@ fn several(n: usize) -> Offer {
         host: None,
         fits: vec![fit.clone(); 4],
         reason: None,
+        left_out: None,
     };
     Offer {
         contents: Contents::Several((0..n).map(video).collect()),
@@ -976,6 +980,41 @@ fn what_the_list_could_not_hold_is_not_part_of_the_answer(cx: &mut TestAppContex
     assert_eq!(sheet.chosen(), items(&[0, 1]));
     sheet.click("video 2");
     assert_eq!(sheet.chosen(), items(&[0]));
+}
+
+/// Of several links, one leads to the page of a protected film.
+#[gpui::test]
+fn what_a_page_has_besides_stands_beside_its_video(cx: &mut TestAppContext) {
+    let missing = "1 video is DRM-protected and can’t be downloaded";
+    let mut offer = several(3);
+    let long = "A title with so many words in it that it takes all the room there is in its line";
+    for video in &mut videos(&mut offer)[..2] {
+        (video.title, video.left_out) = (long.into(), Some(missing.into()));
+    }
+    // What can't be had at all says that, and nothing else.
+    videos(&mut offer)[1].reason = Some(Reason::Protected);
+    let mut sheet = open(offer, cx);
+    for theme in [Theme::dark(), Theme::light()] {
+        sheet.cx.update(|window, cx| {
+            cx.set_global(theme);
+            window.refresh();
+        });
+        for (width, height) in [WINDOW_MIN, WINDOW_DEFAULT] {
+            sheet.cx.simulate_resize(size(px(width), px(height)));
+            sheet.cx.run_until_parked();
+            let names = ["video 0", "title 0", "left out 0", "length 0"];
+            let [row, title, line, length] = names.map(|name| sheet.bounds(name));
+            assert!(title.left() > row.left() && title.size.width > px(0.));
+            assert!(title.right() <= line.left() && line.right() <= length.left());
+            assert!(line.size.width >= title.size.width && length.right() <= row.right());
+            assert!(line.top() >= row.top() && line.bottom() <= row.bottom());
+        }
+    }
+    for other in ["left out 1", "left out 2"] {
+        assert!(sheet.cx.debug_bounds(other).is_none(), "{other}");
+    }
+    sheet.rest_on("left out 0");
+    sheet.bounds("tip 1 video is DRM-protected and can’t be downloaded");
 }
 
 #[gpui::test]

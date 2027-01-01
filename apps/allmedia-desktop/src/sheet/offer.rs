@@ -120,7 +120,8 @@ pub(crate) struct Offer {
     /// The browser the link was caught in, by its name.
     pub(crate) caught_in: Option<SharedString>,
     /// What else the page of a single video has, and why it is not here. Of a
-    /// list, it stands in the list.
+    /// list, it stands in the list, and of the page of one of several links at
+    /// its video ([`VideoOffer::left_out`]).
     pub(crate) left_out: Option<SharedString>,
     /// The file with the picture of a video, which is the caller's to get. It
     /// may come later ([`super::FormatSheet::set_picture`]).
@@ -223,6 +224,8 @@ pub(crate) struct VideoOffer {
     pub(crate) fits: Vec<Fit>,
     /// Why it can't be had at all.
     pub(crate) reason: Option<Reason>,
+    /// What else its own page has, and why that is not here.
+    pub(crate) left_out: Option<SharedString>,
 }
 
 impl VideoOffer {
@@ -433,6 +436,7 @@ impl Offer {
                 })
                 .collect(),
             reason: common(presets.chain(formats)),
+            left_out: self.left_out.clone(),
         }
     }
 
@@ -652,6 +656,7 @@ fn video_offer(info: &MediaInfo, answers: &Answers) -> VideoOffer {
         host: None,
         fits: fits.collect(),
         reason,
+        left_out: words::left_out(&info.left_out).map(Into::into),
     }
 }
 
@@ -669,6 +674,7 @@ fn unread(url: &Url, name: Option<&str>, title: Option<links::Title>) -> VideoOf
         host: None,
         fits: Vec::new(),
         reason: None,
+        left_out: None,
     }
 }
 
@@ -684,6 +690,7 @@ fn missing(gone: &LeftOut) -> VideoOffer {
         host: None,
         fits: Vec::new(),
         reason: Some(Reason::of_left_out(gone.reason)),
+        left_out: None,
     }
 }
 
@@ -1439,6 +1446,25 @@ mod tests {
         assert_eq!(small.why_not(Some(0)), None);
         assert_eq!(small.why_not(Some(1)), Some(&Reason::not_offered()));
         assert_eq!(small.why_not(None), None);
+    }
+
+    #[test]
+    fn what_the_page_of_one_link_has_besides_stands_at_its_video() {
+        let mut trailer = media(vec![format("a", FormatKind::Muxed)]);
+        let film = LeftOut::new("/film", 0, LeftOutReason::Protected, "");
+        trailer.left_out = vec![film];
+        let other = media(vec![format("b", FormatKind::Muxed)]);
+        let missing = Some("1 video is DRM-protected and can’t be downloaded".into());
+        let said = |offer: &Offer| {
+            assert_eq!(offer.left_out, None);
+            let videos = offer.videos().iter();
+            videos.map(|it| it.left_out.clone()).collect::<Vec<_>>()
+        };
+        let infos = [trailer, other];
+        assert_eq!(said(&batch(&infos)), [missing.clone(), None]);
+        let entries = infos.map(|info| PlaylistEntry::Media(Box::new(info)));
+        let list = Offer::from_playlist(&playlist(entries.into()), &first_format());
+        assert_eq!(said(&list), [missing, None]);
     }
 
     #[test]
