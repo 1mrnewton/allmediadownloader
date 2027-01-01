@@ -3,8 +3,8 @@
 A media backend for [`allmedia-media`](../allmedia-media) written on
 [Cutlass](https://github.com/1mrnewton/cutlass)'s container crates. It does
 the MP4, WebM and Matroska work of a download, turns HLS streams in MPEG-TS
-pieces into an MP4, and makes raw AAC and MP3 of their sound, in pure Rust with
-no external program:
+pieces into an MP4, makes raw AAC and MP3 of their sound, puts Opus into Ogg, and
+writes titles and covers, in pure Rust with no external program:
 
 | Operation | What it takes | What it writes |
 |---|---|---|
@@ -22,6 +22,10 @@ no external program:
 | `JoinSegments` | the pieces of a WebM stream: its description and its clusters | one WebM or MKV |
 | `Remux` | a WebM or MKV file; an MP4 with AV1, or for MKV with H.264, HEVC or AAC | a WebM or MKV with an index |
 | `ExtractAudio` | a WebM, MKV or MP4 with Opus, Vorbis or AAC | that track alone, unconverted, as WebM or MKV |
+| `ExtractAudio`, `Remux`, `JoinSegments` | Opus from a WebM or MKV file, or from its pieces | Ogg, or an MP4 (`Remux` and `JoinSegments`) |
+| `ExtractAudio`, `Remux` | an Ogg file with Opus | WebM, MKV or Ogg, and an MP4 (`Remux`) |
+| `Merge` | H.264, HEVC or AV1 from an MP4 and Opus from a WebM, MKV or Ogg file | one plain MP4 |
+| `Tag` | a finished MP4, M4A or MOV with any media in it, or an MP3 | the same file with a title, an artist, an album, a date, a comment and a JPEG or PNG cover |
 
 But for the MP3 made of AAC, nothing is decoded or encoded; see [Raw AAC and
 MP3](#raw-aac-and-mp3). Every sample goes into the output byte for
@@ -46,7 +50,8 @@ answered from the operation's shape alone, with no file opened:
 |---|---|
 | VP9 + Opus into MP4 | `Can't put WebM into an MP4 yet` |
 | H.264 into WebM | `WebM can't hold H.264` |
-| Opus into Ogg | `Can't write Ogg yet` |
+| Opus into an M4A | `M4A can't hold Opus` |
+| Anything but Opus into Ogg | `Can't copy Vorbis audio into Ogg yet` |
 | MPEG-TS into MKV | `Can't put MPEG-TS into MKV or WebM yet` |
 | MP4 pieces into MKV, which are joined into an MP4 first | `Can't join MP4 pieces into MKV or WebM yet` |
 | Audio converted to anything but MP3 | `Can't convert audio to Opus yet` |
@@ -56,7 +61,7 @@ answered from the operation's shape alone, with no file opened:
 | A merge of MPEG-TS files, which are joined first instead | `Can't merge MPEG-TS files yet` |
 | The audio track taken out of an MPEG-TS file into an M4A (raw AAC and MP3 are fine) | `Can't take the audio out of MPEG-TS yet` |
 | Opus audio in an MP4 | `Can't copy Opus audio yet` |
-| Title, artist, cover art | `Can't write tags yet` |
+| Title, artist and cover into a finished WebM, MKV or Ogg file | `Can't write tags into WebM yet` |
 | Subtitles | `Can't put subtitles into a file yet` |
 | A stream whose codec or container is not known | `The video codec is not known`, `The container of the input is not known` |
 | More than one video or audio stream | `Can't put more than one audio track in a file yet` |
@@ -78,11 +83,11 @@ but whether it handles real files from sites is not known.
 | HLS with fMP4 segments | `cutlass-isobmff` | **Ready, done here** | Run, including a missing piece and pieces from the middle of a stream. |
 | Extract audio → M4A (no re-encode) | `cutlass-isobmff` | **Ready, done here** | Run, from plain and fragmented MP4. Writes the `M4A ` brand. |
 | Extract audio → raw AAC | `cutlass-adts` (`AdtsMuxer`), `cutlass-aac` (to look at the first frames) | **Ready, done here** | Run, from plain and fragmented MP4, MPEG-TS and raw AAC. AAC-LC with channel layouts 1 to 7 at the thirteen rates of the header; the rest is refused. Frames compared by MD5, and the files read and decoded by ffmpeg. The writer keeps all it is given in memory, so there is a new one for every 32 KiB. |
-| Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Ready, done here** for AAC-LC with one or two channels | Run. Length, place and error against ffmpeg's decoder and encoder. The AAC decoder does not do HE-AAC (SBR, PS) or xHE-AAC, and there is no resampler or downmix among these crates. No ID3 tag writer was found; the MP3 container crate writes one note for Apple's players and measures other tags to skip them. |
-| Opus audio | `cutlass-opus` (decoder, encoder), `cutlass-ogg` (`OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **WebM and MKV done here**, MP4 and Ogg not | Copying Opus needs no codec, only a container. WebM and MKV are run, see the next row. The rest was read: the MP4 reader and writer have the entry, and the writer adds the pre-skip edit; `cutlass-ogg` has a writer. |
+| Convert audio → MP3 | `cutlass-aac` (decoder), `cutlass-mp3` (`Mp3Encoder`), `cutlass-mp3-container` (`Mp3Mux`) | **Ready, done here** for AAC-LC with one or two channels | Run. Length, place and error against ffmpeg's decoder and encoder. The AAC decoder does not do HE-AAC (SBR, PS) or xHE-AAC, and there is no resampler or downmix among these crates. The MP3 container crate writes one note for Apple's players and measures other tags to skip them; the title is put in here, see [Titles and covers](#titles-and-covers). |
+| Opus audio | `cutlass-ogg` (`OggDemux`, `OggMux`), `cutlass-isobmff` (`Opus` entry with `dOps`), `cutlass-matroska` (`A_OPUS`) | **Ready, done here**, but for Opus out of an MP4 | Run. From WebM, MKV and Ogg into all three and into MP4, with one channel and with six. Every packet, the pre-skip and the number of samples compared, and an ffmpeg decode of every output. Copying needs no codec, so `cutlass-opus` is not used and nothing is encoded. See [Opus](#opus). |
 | VP9/AV1/VP8 + Opus/Vorbis → WebM/MKV, H.264/HEVC + AAC → MKV | `cutlass-matroska` (`MatroskaDemux`, `MatroskaMux`) | **Ready, done here** | Run. Every pair in the table at the top, from files of ffmpeg with libvpx, SVT-AV1, x264, x265, libopus and its own Vorbis and AAC. Every packet compared, read by ffprobe without a warning, and decoded by ffmpeg to the end. What Cutlass does not write is put in here, see [WebM and Matroska](#webm-and-matroska). No subtitles. |
 | HLS with MPEG-TS segments → MP4 | `cutlass-mpegts` (packets, tables, PES, access units), `cutlass-codec` (`avcC`, `hvcC`) | **Ready, done here** | Run. H.264 and HEVC with AAC, with and without B-frames, from ffmpeg's packager with libx264, libx265 and Apple's hardware encoders. Every sample compared with the MP4 the pieces were cut from, and an ffmpeg decode of both. `TsDemux` itself is not used, see [Transport streams](#transport-streams). |
-| Embed title/artist/cover art in MP4/M4A | `cutlass-isobmff` | **Partly: cover only** | Read. The writer embeds a JPEG cover (`set_cover_art`, `ilst`/`covr`) and reads and writes the `iTunSMPB` gapless note. It writes no text tags: no title, artist, album or date. PNG covers are refused. |
+| Embed title/artist/cover art in MP4/M4A | none | **Ready, done here** | Run. Cutlass's writer has a place for a JPEG cover and none for text, so the list is read and written here, in a finished file. Title, artist, album, date, comment, JPEG and PNG, with the description before the media and behind it, read back by ffprobe. See [Titles and covers](#titles-and-covers). |
 | Embed subtitles | none | **Missing** | Read. `cutlass-isobmff` has no text sample entry (`tx3g`, `wvtt`, `stpp`), and `cutlass-matroska` lists subtitle tracks as not supported. |
 
 None of these crates depends on an editor, GPU or UI crate. The container
@@ -100,9 +105,9 @@ cutlass-isobmff = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c5
 
 The others come from the same commit in the same way, each with its reason
 beside it: `cutlass-mpegts` and `cutlass-codec` for the above,
-`cutlass-matroska` and `cutlass-container` for WebM and Matroska, `cutlass-adts`
-for raw AAC, and `cutlass-aac`, `cutlass-mp3`, `cutlass-mp3-container`,
-`cutlass-decode` and `cutlass-encode` for MP3. That is eleven Cutlass crates,
+`cutlass-matroska` and `cutlass-container` for WebM and Matroska, `cutlass-ogg`
+for Ogg, `cutlass-adts` for raw AAC, and `cutlass-aac`, `cutlass-mp3`, `cutlass-mp3-container`,
+`cutlass-decode` and `cutlass-encode` for MP3. That is twelve Cutlass crates,
 all under MIT or Apache-2.0, and nothing from crates.io. The repository can be
 fetched without signing in. The first build downloads the whole repository,
 about 100 MB, into cargo's own cache; later builds do not.
@@ -546,6 +551,70 @@ minutes of stereo at 44.1 kHz in a release build: 11 to 13 s with the bitrate
 left open and 15 to 16 s with 192 kbit/s, 37 to 54 times faster than it plays.
 ffmpeg 8.1.1 took 4 to 7 s and 8 s. Raw AAC takes well under a second.
 
+### Opus
+
+Opus is copied, packet for packet, and never decoded or encoded. What has to be
+right is what of it is heard (`src/opus.rs`):
+
+- **The start.** An encoder puts some samples in front, mostly 312, that are not
+  to be heard (the pre-skip). Every kind of file has them in the settings of the
+  track. An MP4 has an edit list as well.
+- **The end.** The last packet is filled up. Ogg says how many samples count by the
+  position of its last page, WebM with `DiscardPadding`, and an MP4 with the
+  length of the last sample and the edit list.
+- **The time between.** The times of a WebM are in milliseconds and rounded, those
+  of Ogg are exact. A packet says itself how long it is, so that is what is counted,
+  and the milliseconds are asked only whether something is missing.
+
+| | |
+|---|---|
+| A packet or more is missing in a WebM | In an MP4 and a WebM the hole stays where it is. Ogg has no word for one, so that is left to another backend |
+| Sound that starts later than the picture | It does so in the output as well. Alone it starts at once |
+| A page of an Ogg file is spoiled or missing | Refused: the sum of every page is checked, and they are numbered |
+| An Ogg file ends inside a page or a packet | Refused as cut short |
+| It ends after a whole page that does not say that it is the last | Left to another backend: a live recording can be like that, and so can half a file |
+| Several streams in an Ogg file, side by side or one after the other, or Vorbis in it | Left to another backend |
+| One or two channels, and up to eight in the order that Vorbis has for them (mapping families 0 and 1) | Copied |
+| Channels in any other order (families 2, 3 and 255) | Left to another backend |
+
+ffmpeg 8.1.1 plays the last packet of Opus in an MP4 to its end, those of its own
+files as well; its ffprobe says the right length.
+
+### Titles and covers
+
+Cutlass's readers pass over what a file says about itself, and its writers have
+no place for text. So it is done here (`src/tags.rs`), for five fields, title,
+artist, album, date and comment, and a cover:
+
+| File | Where | `Tag` | A copy |
+|---|---|---|---|
+| MP4, M4A, MOV | `moov/udta/meta/ilst`, the list of iTunes | yes | keeps the fields, and the cover when the file is not sound taken out of another |
+| MP3 | ID3v2.3, or 2.4 where the file has that | yes | the same file; one made of AAC gets the fields |
+| WebM, MKV | `Tags` | left to another backend | keeps the fields |
+| Ogg | `OpusTags` | left to another backend | keeps the fields |
+
+**In a finished file** everything else stays: other items of the list, the note
+for gapless playing, every byte of the media. A second time replaces and does not
+double. A field that is set to nothing is taken away. The new file is written
+beside the old one and takes its place at the end, like every output.
+
+**Where the media moves** because the description in front of it grows, every
+table that says where it is is corrected: `stco`, `co64`, and in fragmented files
+`tfhd` and `tfra`. A `stco` whose places get too large for it becomes a `co64`. Free
+space behind the description is used first, and then nothing moves.
+
+**What an input says goes into the copy**, from the first input that has a title,
+or if none has one, from the first that says anything. ffmpeg asks the first
+input alone.
+
+**A list may come from anybody.** One that is broken, or has more than 4096 items,
+is left out, and the file is copied without it. A text goes up to 256 KiB and a
+cover to 16 MB. A cover that is larger, or neither JPEG nor PNG by its first bytes,
+is refused by name.
+
+**Left to another backend:** an MP4 with its words in the list that has names of
+any length (`mdta`), and an MP3 with a tag of version 2.2 or one that is packed.
+
 ### WebM and Matroska
 
 **What Cutlass's crate can do.** This was read in its code and then run by the
@@ -639,8 +708,8 @@ states no size for what is missing. That is so between two clusters, and
 between two blocks of a cluster of unknown size. A piece of no bytes at all is
 passed over.
 
-**What is left out without saying:** names and marks of tracks, tags, chapters,
-attachments, subtitles, and the Dolby Vision settings of an MP4 whose picture
+**What is left out without saying:** names and marks of tracks, chapters,
+attachments, tags other than [the five](#titles-and-covers) that are carried over, subtitles, and the Dolby Vision settings of an MP4 whose picture
 plays without them. When the sound of an MP4 is cut off by more than its last
 packet, the packets behind it stay and are heard. What is silent in the middle
 of a file stays so in Opus whose blocks state their lengths, and is heard
@@ -681,9 +750,11 @@ and for the rest:
 
 - Tracks that are neither video nor audio: chapters, timecode, metadata.
 - For raw AAC and MP3, the language of the sound: neither has a place for it.
-- Tags and cover art of the input, its title among them. Cutlass's writer has
-  no place for text, and the operations other than `Tag`, which is not done
-  here, have none for a title either.
+- Of what an input says about itself, all but its title, artist, album, date,
+  comment and cover. `Tag` leaves everything in the file that it does not
+  replace.
+- The cover of an input, in a WebM, an MKV or an Ogg file, and in the sound that is
+  taken out of a file.
 
 ## Tests
 
@@ -694,11 +765,12 @@ cargo test -p allmedia-media-cutlass --test audio_damage -- --ignored  # needs f
 cargo test -p allmedia-media-cutlass --test encoded -- --ignored   # needs ffmpeg with x264 and x265
 cargo test -p allmedia-media-cutlass --test fidelity -- --ignored  # the same, and a Mac for a part
 cargo test -p allmedia-media-cutlass --test matroska -- --ignored  # needs ffmpeg with libvpx, SVT-AV1, x264, x265 and libopus
+cargo test -p allmedia-media-cutlass --test opus --test tags -- --ignored  # needs ffprobe and ffmpeg
 cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocapture  # needs a gigabyte of disk
 ```
 
 - `tests/conformance.rs` runs the shared harness of `allmedia-media` over
-  twenty-one operations and reads every output back with Cutlass's reader: stream
+  twenty-six operations and reads every output back with Cutlass's reader: stream
   count, codecs, sample count, every sample's bytes and times, and length
   within a frame.
 - `tests/routing.rs`: what is taken, what is refused and why, and a router
@@ -713,6 +785,17 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   file that can be read. The ignored test has ffprobe read them.
 - `tests/audio_memory.rs`: two hours of sound through every way there is, in a
   process that grows by less than 16 MiB over what two minutes take.
+- `tests/opus.rs`: Opus from and into every kind of file, one after the other,
+  with every packet, the pre-skip and the number of samples compared; beside a
+  picture, late, with a hole, in pieces; Ogg files cut at the ends of their pages and
+  between, with single bytes changed, with pages lost, and with several streams. The
+  ignored test has ffmpeg decode them all.
+- `tests/tags.rs`: words in several scripts and both kinds of cover in files with
+  their description in front and behind, with free space, with 64-bit places, in
+  fragments and in MP3; what was there already, a second time, titles that go along
+  in a copy, broken lists. The ignored tests have ffprobe read them.
+- `tests/tags_memory.rs`: 300 MB of a file, a cover of 100 MB, 100,000 items and a
+  list with no end, in a process that grows by less than 16 MiB.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, slides alone in
   a piece with the sound of theirs in others, clips that end in a packet with no
   room to spare in front of one with a count of its own, or are cut there,
@@ -788,7 +871,7 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   and ignored by default, 527 MB.
 
 The fixtures in `tests/fixtures` are one second of a test pattern and a
-tone, under 100 kB together, in `webm` the same for WebM and MKV, under 45 kB, and in `ts` three seconds as an MP4 and as the
+tone, under 100 kB together, in `webm` the same for WebM and MKV, under 47 kB, in `ogg` a tone in Opus, 2 kB, and in `ts` three seconds as an MP4 and as the
 transport stream cut from it, under 180 kB. `tests/fixtures/make.sh` says how each was
 made. ffmpeg made them; neither the crate nor the tests that run by default
 use it. The sound of the audio tests is made while they run, with Cutlass's own
