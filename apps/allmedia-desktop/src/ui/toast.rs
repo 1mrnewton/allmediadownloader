@@ -468,13 +468,13 @@ pub(crate) fn toast_card(
         .gap(px(SP_8))
         .w(px(TOAST_W))
         .p(px(SP_12))
+        // Many name a file or a host.
+        .features(features_name())
         .child(on_first_line().child(icon(kind.icon(), kind.ink(t))))
         .child(
             cut_text("text", text, TOAST_MAX_LINES)
                 .flex_1()
                 .text(TEXT_MD)
-                // Many name a file or a host.
-                .features(features_name())
                 .text_color(t.text_primary),
         )
         .children(action.map(|action| {
@@ -687,5 +687,13 @@ mod tests {
         assert_eq!(ids(&queue), [again]);
         assert!(!leaving(&queue, again));
         assert_ne!(first, again);
+    }
+
+    #[test]
+    fn the_hyphen_in_a_toast_is_no_wider_than_a_hyphen() {
+        let text = "Couldn’t open “a-b.zip”.".into();
+        let mut card = toast_card(ToastKind::Error, text, None, &Theme::dark(), |_, _, _| {});
+        let style = card.text_style().clone().expect("a text style");
+        assert_eq!(style.font_features, Some(features_name()));
     }
 }

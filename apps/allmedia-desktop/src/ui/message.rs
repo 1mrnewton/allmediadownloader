@@ -39,3 +39,17 @@ pub(crate) fn message(danger: bool, text: impl Into<SharedString>, t: &Theme) ->
         .child(sign)
         .child(cut_text("message", text, LINES).flex_1())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hyphen_in_a_message_is_no_wider_than_a_hyphen() {
+        for danger in [true, false] {
+            let mut message = message(danger, "This video is DRM-protected.", &Theme::dark());
+            let style = message.text_style().clone().expect("a text style");
+            assert_eq!(style.font_features, Some(features_name()));
+        }
+    }
+}
