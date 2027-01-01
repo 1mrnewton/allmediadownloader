@@ -3,6 +3,7 @@
 //! thread, and never looks for it again.
 
 use std::{
+    fmt::Display,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -11,6 +12,7 @@ use gpui::{
     App, Context, DispatchPhase, Div, DragMoveEvent, ExternalPaths, FileDropEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Task, canvas, div, prelude::*, px,
 };
+use tracing::warn;
 
 use super::MainView;
 use crate::{
@@ -18,8 +20,14 @@ use crate::{
     theme::{MARKER, R_LG, SP_4, SP_8, TEXT_LG, TextExt, Theme},
 };
 
-/// Asks the user for torrent files. None when they choose nothing.
-pub(super) type PickFiles = Rc<dyn Fn(&mut App) -> Task<Vec<PathBuf>>>;
+const NO_PICKER: &str = "Couldn’t open the file picker.";
+
+/// The files that the user has picked: none when they choose nothing. Or why
+/// they could not be asked, for the log.
+type Picked = Result<Vec<PathBuf>, String>;
+
+/// Asks the user for torrent files.
+pub(super) type PickFiles = Rc<dyn Fn(&mut App) -> Task<Picked>>;
 
 /// The system's own picker. It can't be told to show torrent files only.
 pub(super) fn system_picker() -> PickFiles {
@@ -30,11 +38,19 @@ pub(super) fn system_picker() -> PickFiles {
             multiple: true,
             prompt: None,
         });
-        cx.spawn(async move |_| match picked.await {
-            Ok(Ok(Some(files))) => files,
-            _ => Vec::new(),
-        })
+        cx.spawn(async move |_| answer(picked.await))
     })
+}
+
+/// What gpui's answer means. On Linux it can be that there is nothing that
+/// would show a picker: the desktop portal is a package of its own.
+fn answer(picked: Result<Result<Option<Vec<PathBuf>>, impl Display>, impl Display>) -> Picked {
+    match picked {
+        Ok(Ok(files)) => Ok(files.unwrap_or_default()),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        // It has gone without a word.
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn has_torrent<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> bool {
@@ -74,10 +90,16 @@ impl MainView {
         }
         let picked = (self.pick_files.clone())(cx);
         self.picking_files = Some(cx.spawn(async move |this, cx| {
-            let files = picked.await;
+            let picked = picked.await;
             let _ = this.update(cx, |this, cx| {
                 this.picking_files = None;
-                this.add_files(files, cx);
+                match picked {
+                    Ok(files) => this.add_files(files, cx),
+                    Err(e) => {
+                        warn!("the file picker can't be opened: {e}");
+                        this.complain(NO_PICKER, cx);
+                    }
+                }
             });
         }));
     }
@@ -180,4 +202,22 @@ fn ends_of_drags(cx: &mut Context<MainView>) -> impl IntoElement {
 pub(super) fn name_of(file: &Path) -> String {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     crate::torrents::shown(&name).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picker_that_fails_is_not_one_where_nothing_was_picked() {
+        type Answer = Result<Result<Option<Vec<PathBuf>>, &'static str>, &'static str>;
+        let files = || vec![PathBuf::from("/a.torrent")];
+        let picked: Answer = Ok(Ok(Some(files())));
+        assert_eq!(answer(picked), Ok(files()));
+        let cancelled: Answer = Ok(Ok(None));
+        assert_eq!(answer(cancelled), Ok(Vec::new()));
+        for failed in [Ok(Err("no portal")), Err("no portal")] as [Answer; 2] {
+            assert_eq!(answer(failed), Err("no portal".to_owned()));
+        }
+    }
 }

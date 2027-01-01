@@ -459,6 +459,27 @@ fn several_get_their_quality_though_the_window_closed_at_once(cx: &mut TestAppCo
 
 // ---- the files of a torrent -------------------------------------------------
 
+/// Not about a window that has closed, but the log is read here.
+#[gpui::test]
+fn a_file_picker_that_does_not_open_is_told(cx: &mut TestAppContext) {
+    let mut screen = open("no-picker", cx);
+    let log = Log::default();
+    let _listens = tracing::subscriber::set_default(log.clone());
+    let why = Rc::new(RefCell::new(Some("no portal".to_owned())));
+    let answers = why.clone();
+    screen.view.update(screen.cx, |view, _| {
+        view.pick_files =
+            Rc::new(move |_| Task::ready(answers.borrow_mut().take().map_or(Ok(Vec::new()), Err)));
+    });
+    screen.keys("secondary-o");
+    assert_eq!(screen.told(), ["Couldn’t open the file picker."]);
+    assert!(log.says("no portal"));
+    // It is asked for again, and nobody picks anything.
+    screen.keys("secondary-o");
+    assert!(why.borrow().is_none());
+    assert_eq!(screen.told().len(), 1);
+}
+
 #[gpui::test]
 fn files_that_are_refused_without_a_window_are_told(cx: &mut TestAppContext) {
     let (mut screen, _site) = open_torrents("closed-files", cx);

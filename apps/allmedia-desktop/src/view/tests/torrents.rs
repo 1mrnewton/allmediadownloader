@@ -387,7 +387,7 @@ fn torrent_files_are_picked_and_each_is_a_download(cx: &mut TestAppContext) {
     screen.view.update(screen.cx, |view, _| {
         view.pick_files = Rc::new(move |_| {
             count.set(count.get() + 1);
-            Task::ready(picked.clone())
+            Task::ready(Ok(picked.clone()))
         });
     });
     screen.keys("secondary-o");
