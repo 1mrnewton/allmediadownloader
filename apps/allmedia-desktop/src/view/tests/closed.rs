@@ -4,7 +4,9 @@
 use std::{
     cell::RefCell,
     fmt::{self, Write as _},
-    sync::{Arc, Mutex},
+    io::{Read, Write as _},
+    net::TcpListener,
+    sync::{Arc, Mutex, mpsc},
 };
 
 use allmedia_core::{
@@ -286,6 +288,124 @@ fn the_dialog_for_another_link_goes_with_its_window(cx: &mut TestAppContext) {
     screen.keys("escape");
     screen.a_while();
     assert!(!screen.has_link_dialog());
+}
+
+/// A server that takes its time: it leads to this path of the other one, and
+/// says so when it is let.
+struct Slow {
+    link: String,
+    asked: mpsc::Receiver<()>,
+    may_answer: mpsc::Sender<()>,
+}
+
+impl Slow {
+    fn before(screen: &Screen, path: &str) -> Self {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}{path}", server.local_addr().unwrap());
+        let to = screen.server.url_for(path);
+        let (ask, asked) = mpsc::channel();
+        let (may_answer, may) = mpsc::channel();
+        thread::spawn(move || {
+            for client in server.incoming() {
+                let (mut client, mut request) = (client.unwrap(), [0; 4096]);
+                // Whoever has gone away meanwhile is no matter of this.
+                let _ = client.read(&mut request);
+                // The test is over.
+                if ask.send(()).is_err() || may.recv().is_err() {
+                    return;
+                }
+                let _ = write!(
+                    client,
+                    "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n"
+                );
+            }
+        });
+        Self {
+            link,
+            asked,
+            may_answer,
+        }
+    }
+
+    /// Lets it answer whoever asks from now on.
+    fn answers(&self) {
+        for _ in 0..100 {
+            let _ = self.may_answer.send(());
+        }
+    }
+}
+
+/// Opens the dialog for a download whose link has expired, with this in it.
+fn ask_with(screen: &mut Screen, id: JobId, link: &str) {
+    screen.view.update_in(screen.cx, |view, window, cx| {
+        view.use_another_link(&[id], window, cx);
+    });
+    screen.cx.run_until_parked();
+    screen.cx.simulate_input(link);
+}
+
+/// Nothing else is going on: the app would quit with its window.
+#[gpui::test]
+fn a_link_that_was_confirmed_is_used_without_the_window(cx: &mut TestAppContext) {
+    let mut screen = open("closed-link-used", cx);
+    let id = screen.expired("/film.bin?sig=1");
+    goes_on(&mut screen);
+    let whole = screen.server.add_file("/mirror/film.bin", 1 << 20, "\"a\"");
+    let slow = Slow::before(&screen, "/mirror/film.bin");
+    ask_with(&mut screen, id, &slow.link);
+    screen.press_and_close("enter");
+    // The core looks at the link only now.
+    screen.a_while();
+    slow.asked.recv_timeout(PATIENCE).unwrap();
+    assert!(screen.read(|view| view.list.get(id).unwrap().has_failed()));
+    slow.answers();
+    assert!(screen.file(id) == *whole);
+    let refused = |told: &[String]| told.iter().any(|text| text.contains("another link"));
+    assert!(screen.is_hidden() && !refused(&screen.told()));
+    screen.show_again();
+    assert!(!screen.has_link_dialog());
+}
+
+#[gpui::test]
+fn a_link_that_is_refused_without_the_window_is_told(cx: &mut TestAppContext) {
+    let mut screen = open("closed-link-refused", cx);
+    let id = screen.expired("/film.bin?sig=1");
+    goes_on(&mut screen);
+    screen.server.add_file("/other.bin", 1 << 19, "\"a\"");
+    let link = screen.server.url_for("/other.bin");
+    ask_with(&mut screen, id, link.as_str());
+    screen.press_and_close("enter");
+    let told = "This link leads to another file: 512 KB instead of 1.00 MB. \
+                “film.bin” still needs another link.";
+    screen.until_it_says(told);
+    assert!(screen.is_hidden());
+    screen.show_again();
+    assert!(screen.told().iter().any(|text| text == told));
+    assert!(!screen.has_link_dialog());
+    assert!(screen.read(|view| view.list.get(id).unwrap().has_failed()));
+}
+
+/// Who cancels has not confirmed anything, whatever becomes of the window.
+#[gpui::test]
+fn a_link_that_was_cancelled_is_not_used(cx: &mut TestAppContext) {
+    let mut screen = open("closed-link-cancelled", cx);
+    let id = screen.expired("/film.bin?sig=1");
+    screen.works();
+    screen.server.add_file("/mirror/film.bin", 1 << 20, "\"a\"");
+    let slow = Slow::before(&screen, "/mirror/film.bin");
+    ask_with(&mut screen, id, &slow.link);
+    screen.keys("enter");
+    slow.asked.recv_timeout(PATIENCE).unwrap();
+    screen.press_and_close("escape");
+    screen.a_while();
+    slow.answers();
+    screen.a_while();
+    screen.show_again();
+    assert!(!screen.has_link_dialog());
+    assert!(screen.read(|view| view.list.get(id).unwrap().has_failed()));
+    let asked = screen.server.state.requests_to("/mirror/film.bin");
+    assert!(asked.is_empty(), "{asked:?}");
 }
 
 // ---- a copied link ----------------------------------------------------------

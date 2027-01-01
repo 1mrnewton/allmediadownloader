@@ -579,11 +579,14 @@ impl Desk<'_> {
             Row::OnClose => {
                 self.screen
                     .download("/on.bin", 4 << 20, JobState::Downloading);
-                assert!(self.screen.read(MainView::goes_on));
+                let goes_on =
+                    |screen: &mut Screen| screen.view.read_with(screen.cx, MainView::goes_on);
+                assert!(goes_on(&mut self.screen));
                 pane.keys("tab tab tab enter down enter");
                 self.until_set("the way out", |now| now.on_close == OnClose::Quit);
                 self.screen
-                    .until("the change", |view| !MainView::goes_on(view));
+                    .until("the change", |view| view.settings.on_close == OnClose::Quit);
+                assert!(!goes_on(&mut self.screen));
                 self.remove_all();
             }
             Row::ReduceMotion => {

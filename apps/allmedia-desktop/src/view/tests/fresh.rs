@@ -44,7 +44,7 @@ impl Screen<'_> {
     }
 
     /// A download from the server whose link expires on the way.
-    fn expired(&mut self, path: &str) -> JobId {
+    pub(super) fn expired(&mut self, path: &str) -> JobId {
         self.server
             .state
             .expired_status

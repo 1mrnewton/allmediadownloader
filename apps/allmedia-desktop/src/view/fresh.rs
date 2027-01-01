@@ -2,11 +2,13 @@
 //! lead to the page where the browser gets another one, and to a dialog that
 //! takes one the user has already.
 
+use std::rc::Rc;
+
 use allmedia_core::{CoreError, FailureKind, FreshLink, JobId};
 use gpui::{
-    AppContext, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, Window, div,
-    prelude::*, px,
+    App, AppContext, AsyncApp, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
+    Task, Window, div, prelude::*, px,
 };
 use tracing::warn;
 
@@ -116,12 +118,20 @@ impl MainView {
         };
         let (id, name, core) = (row.job.id, row.name().into_owned(), self.core.clone());
         let main = cx.weak_entity();
+        let refused = {
+            let (main, name) = (main.clone(), name.clone());
+            move |why: String, cx: &mut App| {
+                let text = words::link_refused(&why, &name);
+                let _ = main.update(cx, |this, cx| this.complain(text, cx));
+            }
+        };
         let go_on = move |link: String, cx: &mut Context<LinkDialog>| {
             let _ = main.update(cx, |this, cx| this.user_has_more(cx));
             let core = core.clone();
             cx.background_spawn(async move { core.use_link(id, &link).await })
         };
-        let dialog = cx.new(|cx| LinkDialog::open(&name, Box::new(go_on), window, cx));
+        let dialog =
+            cx.new(|cx| LinkDialog::open(&name, Box::new(go_on), Rc::new(refused), window, cx));
         let closed = cx.subscribe(&dialog, |this, _, _: &DismissEvent, cx| {
             this.linking = None;
             cx.notify();
@@ -133,10 +143,30 @@ impl MainView {
         cx.notify();
     }
 
+    /// Whether a link is being looked at that the user has confirmed.
+    pub(super) fn looks_at_link(&self, cx: &App) -> bool {
+        let dialog = self.linking.as_ref().map(|open| open.dialog.read(cx));
+        dialog.is_some_and(|dialog| dialog.looking.is_some())
+    }
+
     pub(super) fn link_dialog(&self) -> Option<Entity<LinkDialog>> {
         self.linking.as_ref().map(|open| open.dialog.clone())
     }
 }
+
+impl Linking {
+    /// The window goes, and the dialog with it. A link that was confirmed
+    /// counts all the same.
+    pub(super) fn leave(self, cx: &mut App) {
+        let looking = self.dialog.update(cx, |dialog, _| dialog.looking.take());
+        if let Some(looking) = looking {
+            looking.detach();
+        }
+    }
+}
+
+/// Says why a download did not go on with a link, where the dialog can't.
+type Refused = Rc<dyn Fn(String, &mut App)>;
 
 /// Goes on with a link, or says why not.
 type GoOn = Box<dyn Fn(String, &mut Context<LinkDialog>) -> Task<Result<(), CoreError>>>;
@@ -145,7 +175,9 @@ pub(super) struct LinkDialog {
     title: String,
     link: Entity<Field>,
     go_on: GoOn,
-    /// The link is being looked at. Dropped with the dialog, that ends.
+    refused: Refused,
+    /// The link is being looked at. Dropped with the dialog, that ends; see
+    /// [`Linking::leave`].
     looking: Option<Task<()>>,
     cancel: FocusHandle,
     action: FocusHandle,
@@ -157,7 +189,13 @@ impl EventEmitter<DismissEvent> for LinkDialog {}
 
 impl LinkDialog {
     /// An open menu closes, and the field has the focus.
-    fn open(name: &str, go_on: GoOn, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn open(
+        name: &str,
+        go_on: GoOn,
+        refused: Refused,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         close_open_menu(window, cx);
         let look = FieldLook {
             data: true,
@@ -177,6 +215,7 @@ impl LinkDialog {
             overlay: Overlay::open(&link.focus_handle(cx), window, cx),
             link,
             go_on,
+            refused,
             looking: None,
             cancel: cx.focus_handle(),
             action: cx.focus_handle(),
@@ -204,23 +243,30 @@ impl LinkDialog {
             window.focus(&self.link.focus_handle(cx));
             return self.refuse("Paste a link first.".to_owned(), cx);
         }
-        let answer = (self.go_on)(link.clone(), cx);
+        let (answer, refused) = ((self.go_on)(link.clone(), cx), self.refused.clone());
         self.looking = Some(cx.spawn_in(window, async move |dialog, cx| {
-            let answer = answer.await;
-            let _ = dialog.update_in(cx, |dialog, window, cx| {
+            let why = answer.await.err().map(|e| {
+                warn!("{e}");
+                words::link_error(&e, &link)
+            });
+            let in_dialog = dialog.update_in(cx, |dialog, window, cx| {
                 dialog.looking = None;
-                match answer {
-                    Ok(()) => dialog.overlay.close(window, cx),
-                    Err(e) => {
-                        warn!("{e}");
-                        // Another one may stand there by now.
-                        if dialog.link.read(cx).text(cx).trim() == link {
-                            dialog.refuse(words::link_error(&e, &link), cx);
-                        }
+                match &why {
+                    None => dialog.overlay.close(window, cx),
+                    // Another one may stand there by now.
+                    Some(why) if dialog.link.read(cx).text(cx).trim() == link => {
+                        dialog.refuse(why.clone(), cx);
                     }
+                    Some(_) => {}
                 }
                 cx.notify();
             });
+            // The window has closed. That it goes on can be seen in the list.
+            if let (Err(_), Some(why)) = (in_dialog, why) {
+                // What goes through `cx` itself needs the window.
+                let app: &mut AsyncApp = cx;
+                let _ = app.update(|cx| refused(why, cx));
+            }
         }));
         cx.notify();
     }

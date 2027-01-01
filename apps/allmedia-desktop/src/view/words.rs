@@ -461,6 +461,15 @@ pub(super) fn link_error(error: &CoreError, link: &str) -> String {
     }
 }
 
+/// The same where the dialog that the link was typed in has gone. What it was
+/// for is less than why it was not taken.
+pub(super) fn link_refused(why: &str, name: &str) -> String {
+    format!(
+        "{why} “{}” still needs another link.",
+        format::cut_to(name, 32)
+    )
+}
+
 /// The error does not say which host it was, so the sentence can't either.
 fn net_text(status: Option<u16>) -> String {
     match status {

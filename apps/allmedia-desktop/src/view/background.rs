@@ -146,7 +146,9 @@ impl MainView {
         *row_menu = None;
         *asking = None;
         *crashed = None;
-        *linking = None;
+        if let Some(linking) = linking.take() {
+            linking.leave(cx);
+        }
         logins.leave_window(cx);
         // Files that hang over the window are let go somewhere else. gpui
         // would hand them to the next window, in place of those that are
@@ -206,9 +208,11 @@ impl MainView {
     }
 
     /// Whether the app goes on when its window is closed: the user wants it
-    /// to, and there is something to go on with.
-    pub(crate) fn goes_on(&self) -> bool {
-        self.settings.on_close == OnClose::KeepRunning && tray::has_work(self.list.rows())
+    /// to, and there is something to go on with. That can be a link that a
+    /// download may go on with.
+    pub(crate) fn goes_on(&self, cx: &App) -> bool {
+        self.settings.on_close == OnClose::KeepRunning
+            && (tray::has_work(self.list.rows()) || self.looks_at_link(cx))
     }
 
     pub(crate) fn pause_all(&mut self, cx: &mut Context<Self>) {
