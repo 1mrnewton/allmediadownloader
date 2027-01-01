@@ -30,9 +30,9 @@ pub enum InstallError {
     Gone {
         /// Where it was started from. If that was a link, where it led.
         app: PathBuf,
-        /// An old version of it under a hidden name beside that, if there is
-        /// one: the one that runs, as after [`InstallError::NotPutBack`], or
-        /// else the newest.
+        /// The version that runs, if it is under a hidden name beside that, as
+        /// after [`InstallError::NotPutBack`]. A leftover of another version is
+        /// not named: the app is somewhere else then.
         old: Option<PathBuf>,
     },
     /// The file has changed since [`Updates::ready`](crate::Updates::ready)
@@ -84,7 +84,8 @@ pub enum InstallError {
     /// The old app was moved aside, and before the new one could be put in its
     /// place, somebody else put something there. That was left alone. The old
     /// app is whole at `old`, under a hidden name. Only on a disk that can't
-    /// exchange two names. Every later try says the same as long as it is so.
+    /// exchange two names. Every later try of the version at `old` says the
+    /// same as long as it is so.
     PlaceTaken {
         app: PathBuf,
         /// Nothing deletes it if `is_app` is false. Otherwise the next install

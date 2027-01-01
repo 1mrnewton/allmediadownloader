@@ -84,16 +84,17 @@ pub(super) fn tidy(tools: &dyn Tools, place: &Place) -> Result<(), Error> {
 
 /// The old apps under the hidden names beside the bundle at `path`. One of them
 /// can be all there is of the app: see `swap_in_two`.
-fn olds_beside(path: &Path) -> impl Iterator<Item = (PathBuf, About)> {
+pub(super) fn olds_beside(path: &Path) -> impl Iterator<Item = (PathBuf, About)> {
     beside(path, OLD).filter_map(|old| bundle_at(&old).map(|about| (old, about)))
 }
 
-/// The one of them that runs, in version `running`, or else the newest. The
-/// numbers in the names say nothing: a new one gets the first that is free.
+/// The one of them that runs, in version `running`. Any other is a leftover
+/// that could not be deleted, and nobody is to get that one back. The numbers
+/// in the names say nothing: a new one gets the first that is free.
 pub(super) fn old_beside(path: &Path, running: &Version) -> Option<PathBuf> {
     let running = running.without_pre();
     olds_beside(path)
-        .max_by_key(|(_, old)| (old.version == running, old.version.clone()))
+        .find(|(_, old)| old.version == running)
         .map(|(old, _)| old)
 }
 

@@ -215,7 +215,7 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 | `WrongSystem` | the file does not end in `.dmg`, `.AppImage` or `.msi`, as this system needs |
 | `NotWritable` | the user can't change the folder the app is in. That includes an app that runs from the image it came in, or that macOS runs from a hidden place because it was never moved after the download |
 | `NotOurs` | the app belongs to another user, or `$APPIMAGE` is a link |
-| `Gone` | the app was moved, renamed or deleted since it was started. It names the hidden copy beside that place, if there is one |
+| `Gone` | the app was moved, renamed or deleted since it was started. It names the hidden copy beside that place, if that is the version that runs |
 | `PlaceTaken` | an install was [cut off](#if-it-is-cut-off), and something else is at the place of the app now. It names the hidden copy |
 | `NotNewer` | that version or a later one runs already |
 
@@ -298,8 +298,10 @@ left alone, and the error is `PlaceTaken`. The old version is beside it then, as
 `.<name>.update-old`. If this app came there, in whatever version, the old one is
 deleted like any other. If it is anything else, such as a file, an empty folder,
 a link or an app with another bundle identifier, nothing deletes the old one, and
-every later `plan` is refused with `PlaceTaken` until the user has moved the
-other thing away and renamed the old one.
+every later `plan` of that version is refused with `PlaceTaken` until the user
+has moved the other thing away and renamed the old one. A hidden copy in another
+version than the one that runs is a leftover that could not be deleted. Nobody is
+told to rename that one: the answer is `Gone` then.
 
 One app goes with one folder of updates. Two that share an app and not the
 folder do not see each other's locks.

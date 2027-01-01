@@ -128,9 +128,8 @@ impl Place {
             false => InstallError::NotWritable(path.to_owned()),
         })?;
         if matches!(self, Self::Bundle(_)) {
-            if !place::holds_bundle(path)
-                && let Some(old) = place::old_beside(path, running)
-            {
+            let is_held = place::holds_bundle(path);
+            if !is_held && let Some(old) = place::old_beside(path, running) {
                 return Err(InstallError::PlaceTaken {
                     app: path.to_owned(),
                     old,
@@ -143,7 +142,9 @@ impl Place {
                 let to = path.read_link().unwrap_or_default();
                 return Err(gone(path.parent().unwrap_or(path).join(to)));
             }
-            if about.is_file() {
+            // The leftovers beside it can tell that an app is not ours.
+            let is_foreign = !is_held && place::olds_beside(path).next().is_some();
+            if about.is_file() || (about.is_dir() && is_foreign) {
                 return Err(gone(path.to_owned()));
             }
         }
