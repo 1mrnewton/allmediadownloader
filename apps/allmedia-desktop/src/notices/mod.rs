@@ -133,8 +133,10 @@ struct Notices {
     /// To what follows the last download.
     countdown: Option<Countdown>,
     question: Option<Question>,
-    /// It is over, and everything is being saved.
+    /// One was over, and the core has stopped for it or is about to.
     is_ending: bool,
+    /// The user leaves the app.
+    has_quit: bool,
     _heard: [Subscription; 2],
 }
 
@@ -158,6 +160,7 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         countdown: None,
         question: None,
         is_ending: false,
+        has_quit: false,
         _heard: [
             cx.subscribe(view, |_, news: &News, cx| hear(news, cx)),
             cx.observe(view, |_, cx| follow(cx)),
@@ -231,7 +234,7 @@ fn follow(cx: &mut App) {
         }
         // A computer that nobody touches is not to sleep in the middle of it,
         // either.
-        let is_needed = comes_in || notices.countdown.is_some() || notices.is_ending;
+        let is_needed = comes_in || notices.countdown.is_some();
         if !is_needed {
             notices.awake = None;
         } else if notices.awake.is_none() {
@@ -260,6 +263,7 @@ pub(crate) fn leave_window(cx: &mut App) {
 
 /// The user leaves the app, and nothing is to happen to the computer any more.
 pub(crate) fn quits(cx: &mut App) {
+    with(cx, |notices| notices.has_quit = true);
     countdown::stop(cx);
 }
 
@@ -279,7 +283,14 @@ pub(crate) fn dialog(cx: &App) -> Option<Entity<Dialog>> {
 /// it. It goes on until then, with its window or without.
 pub(crate) fn counts_down(cx: &App) -> bool {
     let notices = cx.try_global::<Notices>();
-    notices.is_some_and(|notices| notices.countdown.is_some() || notices.is_ending)
+    notices.is_some_and(|notices| notices.countdown.is_some())
+}
+
+/// Whether the core has stopped for the end of a countdown, or is about to. The
+/// app can only be left then, whatever is in the list.
+pub(crate) fn is_ending(cx: &App) -> bool {
+    let notices = cx.try_global::<Notices>();
+    notices.is_some_and(|notices| notices.is_ending)
 }
 
 // ---- notifications ----------------------------------------------------------

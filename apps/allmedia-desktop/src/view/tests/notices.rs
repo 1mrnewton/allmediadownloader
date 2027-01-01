@@ -15,6 +15,7 @@ use allmedia_core::{
 use allmedia_notify::{Note, Unavailable};
 use allmedia_testkit::Gate;
 use gpui::App;
+use tokio::sync::{mpsc::unbounded_channel, oneshot};
 
 use super::{
     settings::{config, start},
@@ -22,7 +23,9 @@ use super::{
 };
 use crate::{
     notices::{self, End, Setup, System},
+    open_links,
     quit::{LastSave, QUIT_WAIT},
+    ui::DialogEvent,
 };
 
 /// A little more than the end of a batch.
@@ -42,6 +45,10 @@ pub(super) struct StandIn {
     revealed: RefCell<Vec<PathBuf>>,
     /// The save, sleeping or shutting down, and quitting, as they came.
     done: RefCell<Vec<String>>,
+    /// Comes once the save is asked for, before the core stops for it.
+    before_save: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Everything is saved, and the save goes on until this is there.
+    holds_save: RefCell<Option<oneshot::Receiver<()>>>,
     cant_save: Cell<bool>,
     /// What the system says when it can't sleep.
     cant_end: Cell<Option<&'static str>>,
@@ -127,10 +134,17 @@ impl Screen<'_> {
             save: Rc::new({
                 let (system, last_save) = (system.clone(), last_save.clone());
                 move |cx| {
+                    if let Some(first) = system.before_save.take() {
+                        first();
+                    }
                     let saved = crate::save(last_save.clone(), cx);
                     let system = system.clone();
                     cx.spawn(async move |_| {
                         let is_saved = saved.await && !system.cant_save.get();
+                        let held = system.holds_save.take();
+                        if let Some(held) = held {
+                            let _ = held.await;
+                        }
                         system.done.borrow_mut().push("saved".to_owned());
                         is_saved
                     })
@@ -606,6 +620,30 @@ impl Screen<'_> {
     }
 }
 
+impl Screen<'_> {
+    /// Waits until this was done since the last time. The core answers from
+    /// threads of its own, and is asked before the save.
+    fn until_done(&mut self, system: &StandIn, done: &[&str]) {
+        let end = Instant::now() + PATIENCE;
+        while system.done.borrow().len() < done.len() {
+            assert!(Instant::now() < end, "timed out waiting for {done:?}");
+            self.cx.run_until_parked();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(system.done(), done);
+    }
+
+    /// Waits until everything is saved, and the save held.
+    fn until_held(&mut self, system: &StandIn) {
+        let end = Instant::now() + PATIENCE;
+        while system.holds_save.borrow().is_some() {
+            assert!(Instant::now() < end, "timed out waiting for the save");
+            self.cx.run_until_parked();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl StandIn {
     fn done(&self) -> Vec<String> {
         self.done.take()
@@ -660,7 +698,7 @@ fn the_computer_sleeps_after_sixty_seconds_and_the_save(cx: &mut TestAppContext)
     assert!(system.done().is_empty() && !screen.has_stopped());
 
     screen.passes(Duration::from_millis(1));
-    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+    screen.until_done(&system, &["saved", "Sleep", "quit"]);
     assert!(screen.has_stopped());
     assert_eq!(screen.asks_about_the_end(), None);
     assert_eq!(system.awake.get()[0], 0);
@@ -675,7 +713,7 @@ fn the_button_does_it_at_once_and_only_once(cx: &mut TestAppContext) {
     let at = screen.place("dialog action").center();
     crate::testing::double_click(at, screen.cx);
     screen.cx.run_until_parked();
-    assert_eq!(system.done(), ["saved", "ShutDown", "quit"]);
+    screen.until_done(&system, &["saved", "ShutDown", "quit"]);
     screen.passes(SECOND * 600);
     assert!(system.done().is_empty());
 }
@@ -690,7 +728,7 @@ fn return_is_no_yes_to_a_question_that_nobody_expects(cx: &mut TestAppContext) {
     screen.keys("secondary-l b");
     assert_eq!(screen.typed(), "");
     screen.keys("tab enter");
-    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+    screen.until_done(&system, &["saved", "Sleep", "quit"]);
 }
 
 #[gpui::test]
@@ -732,6 +770,158 @@ fn a_new_link_takes_the_question_back(cx: &mut TestAppContext) {
     });
     screen.a_while();
     assert_eq!(screen.asks_about_the_end(), None);
+}
+
+/// The core has nothing to say about any of these: it refuses them. So they
+/// show that nobody waits for its word.
+#[gpui::test]
+fn what_the_user_has_go_on_is_an_answer_at_once(cx: &mut TestAppContext) {
+    type Way = fn(&mut MainView, JobId, &mut Context<MainView>);
+    let ways: [(&str, Way); 7] = [
+        ("a link", |view, _, cx| {
+            view.add_links("no-link", false, cx);
+        }),
+        ("a file", |view, _, cx| {
+            view.add_files(vec!["/nowhere/a.torrent".into()], cx);
+        }),
+        ("one is resumed", |view, id, cx| {
+            view.resume_each(vec![id], cx);
+        }),
+        ("all are resumed", |view, _, cx| view.resume_all(cx)),
+        ("one starts now", |view, id, cx| {
+            view.start_now(vec![id], cx);
+        }),
+        ("a fresh link is wanted", |view, id, cx| {
+            view.get_fresh_link(&[id], cx);
+        }),
+        ("a link is offered", |view, _, cx| {
+            let offered = ["https://files.test/a.zip".to_owned()];
+            let window = view.window.unwrap();
+            let view = cx.entity();
+            cx.defer(move |cx| {
+                let offer = |_: gpui::AnyView, window: &mut Window, cx: &mut App| {
+                    view.update(cx, |view, cx| view.offer_links(&offered, window, cx));
+                };
+                window.update(cx, offer).unwrap();
+            });
+        }),
+    ];
+    let (mut screen, system) = app("end-ways", cx);
+    screen.when_all_done(WhenAllDone::Sleep);
+    let id = screen.show_expired("old.zip", FailureKind::LinkExpired, Some(true));
+    for (at, (what, way)) in ways.into_iter().enumerate() {
+        let path = format!("/{at}.bin");
+        screen.download(&path, 2000, JobState::Completed);
+        screen.until_the_end_is_asked();
+        screen.passes(SECOND * 59);
+        let view = screen.view.clone();
+        view.update(screen.cx, |view, cx| way(view, id, cx));
+        screen.passes(SECOND * 2);
+        assert_eq!(screen.asks_about_the_end(), None, "{what}");
+        assert!(system.done().is_empty() && !screen.has_stopped(), "{what}");
+        assert_eq!(system.awake.get()[0], 0, "{what}");
+    }
+}
+
+#[gpui::test]
+fn a_link_that_the_system_opens_is_an_answer_at_once(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-opened", WhenAllDone::Sleep, cx);
+    let (opens, opened) = unbounded_channel();
+    let core = screen.core();
+    screen.app(|cx| open_links::serve(Vec::new(), opened, core, cx));
+    screen.passes(SECOND * 58);
+    // Who only looks has not answered.
+    opens.send(vec!["allmedia:".to_owned()]).unwrap();
+    screen.passes(SECOND);
+    assert_eq!(screen.asks_about_the_end(), Some(sleep("1 second")));
+    // The core refuses this one, and says nothing to everybody else.
+    opens.send(vec!["http://".to_owned()]).unwrap();
+    screen.cx.run_until_parked();
+    assert_eq!(screen.asks_about_the_end(), None);
+    screen.passes(SECOND * 2);
+    assert!(system.done().is_empty() && !screen.has_stopped());
+}
+
+/// The core has the link, and its word has not been heard yet when the time is
+/// up.
+#[gpui::test]
+fn a_link_that_the_core_has_in_time_keeps_it_going(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-in-time", WhenAllDone::ShutDown, cx);
+    let gate = screen.hold("/more.bin");
+    let (core, link) = (screen.core(), screen.server.url_for("/more.bin"));
+    // Nothing else gets its turn between the two.
+    screen.app(|cx| {
+        wait_for(core.add(AddRequest::new(link)), PATIENCE)
+            .unwrap()
+            .unwrap();
+        let dialog = notices::dialog(cx).unwrap();
+        dialog.update(cx, |_, cx| {
+            cx.emit(DialogEvent::Confirmed { option: false });
+        });
+    });
+    screen.a_while();
+    // The core has not even stopped, so the download goes on.
+    assert!(system.done().is_empty() && !screen.has_stopped());
+    screen.passes(SECOND * 120);
+    assert!(system.done().is_empty());
+    assert_eq!(screen.asks_about_the_end(), None);
+
+    // The next time it is asked anew.
+    gate.open();
+    screen.until_the_end_is_asked();
+    screen.passes(SECOND * 60);
+    screen.until_done(&system, &["saved", "ShutDown", "quit"]);
+}
+
+/// Nobody could do more for it: the core has stopped by then.
+const STAYS_ON: &str = "There is something new to do, so the computer stays on.";
+
+impl Screen<'_> {
+    /// The app says that the computer stays on, and can only be left.
+    fn stays_on(&mut self, system: &StandIn) {
+        self.until_done(system, &["saved"]);
+        assert!(self.told().iter().any(|told| told.starts_with(STAYS_ON)));
+        assert_eq!(system.awake.get()[0], 0);
+        self.passes(SECOND * 600);
+        assert!(system.done().is_empty() && self.asks_about_the_end().is_none());
+        // Without the core there is nothing to go on with.
+        self.close();
+        assert!(!self.is_hidden());
+        self.click("toast action");
+        assert_eq!(system.done(), ["quit"]);
+    }
+}
+
+#[gpui::test]
+fn a_link_that_comes_during_the_save_keeps_the_computer_on(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-saving", WhenAllDone::ShutDown, cx);
+    let _gate = screen.hold("/more.bin");
+    let (core, link) = (screen.core(), screen.server.url_for("/more.bin"));
+    *system.before_save.borrow_mut() = Some(Box::new(move || {
+        wait_for(core.add(AddRequest::new(link)), PATIENCE)
+            .unwrap()
+            .unwrap();
+    }));
+    screen.passes(SECOND * 60);
+    screen.stays_on(&system);
+}
+
+#[gpui::test]
+fn what_the_user_does_during_the_save_keeps_the_computer_on(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-saved", WhenAllDone::Sleep, cx);
+    let (saved, held) = oneshot::channel();
+    *system.holds_save.borrow_mut() = Some(held);
+    screen.passes(SECOND * 60);
+    screen.until_held(&system);
+    assert!(system.done().is_empty() && screen.has_stopped());
+    // It does not go to sleep by itself in the middle of it.
+    assert_eq!(system.awake.get()[0], 1);
+    screen.copy("https://files.test/a.zip");
+    let view = screen.view.clone();
+    view.update(screen.cx, |view, cx| view.add_from_clipboard(cx));
+    saved.send(()).unwrap();
+    screen.cx.run_until_parked();
+    screen.stays_on(&system);
 }
 
 #[gpui::test]
@@ -791,7 +981,7 @@ fn the_computer_sleeps_also_without_the_window(cx: &mut TestAppContext) {
     screen.close();
     assert!(screen.is_hidden());
     screen.passes(SECOND * 60);
-    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+    screen.until_done(&system, &["saved", "Sleep", "quit"]);
 }
 
 #[gpui::test]
@@ -806,7 +996,7 @@ fn the_window_stays_where_nobody_could_get_it_back(cx: &mut TestAppContext) {
     assert!(!screen.is_hidden());
     assert_eq!(screen.asks_about_the_end(), Some(sleep("60 seconds")));
     screen.passes(SECOND * 60);
-    assert_eq!(system.done(), ["saved", "Sleep", "quit"]);
+    screen.until_done(&system, &["saved", "Sleep", "quit"]);
 }
 
 #[gpui::test]
@@ -816,7 +1006,7 @@ fn a_system_that_refuses_is_quoted(cx: &mut TestAppContext) {
     screen.close();
     screen.passes(SECOND * 60);
     // It is there to say so, and the user decides what comes next.
-    assert_eq!(system.done(), ["saved", "ShutDown"]);
+    screen.until_done(&system, &["saved", "ShutDown"]);
     screen.follow();
     let why = "Couldn’t shut down the computer. Not authorized. (-1743)";
     assert_eq!(screen.told().last().unwrap(), why);
@@ -830,7 +1020,7 @@ fn without_the_save_the_computer_stays_on(cx: &mut TestAppContext) {
     let (mut screen, system) = ended("end-unsaved", WhenAllDone::ShutDown, cx);
     system.cant_save.set(true);
     screen.passes(SECOND * 60);
-    assert_eq!(system.done(), ["saved"]);
+    screen.until_done(&system, &["saved"]);
     let why = "Couldn’t save every download, so the computer stays on.";
     assert_eq!(screen.told(), [why]);
 }

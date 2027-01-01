@@ -106,7 +106,8 @@ pub(crate) fn close(cx: &mut App) {
     // Dock, nobody could get at the app any more.
     let is_in_reach = keeper.setup.system.has_dock || keeper.has_icon();
     let counts_down = notices::counts_down(cx);
-    if is_in_reach && (counts_down || keeper.view.read(cx).goes_on()) {
+    let goes_on = || !notices::is_ending(cx) && keeper.view.read(cx).goes_on();
+    if is_in_reach && (counts_down || goes_on()) {
         hide(cx);
     } else if counts_down {
         // Closing it is no answer to the question, and nobody could get at the
