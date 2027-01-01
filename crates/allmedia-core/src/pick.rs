@@ -613,7 +613,14 @@ pub(crate) fn is_whole_manifest(format: &Format) -> bool {
 }
 
 /// The container a stream is taken to come in until its playlist has been
-/// read. That of a DASH track is in its extension, and MP3 mostly has none.
+/// read. MP3 mostly has none.
+///
+/// It is a hope and good for a yes only, never a thing to go by once the
+/// playlist is there. The extension of a DASH track is that of its pieces as
+/// the extractor gives it, and that of the result after
+/// [`Media`](crate::media::Media) has put it right. So a track of VP9 or Opus that
+/// says `webm` may still come in MP4 pieces. Its manifest tells, and is read
+/// before anything is offered or downloaded.
 pub(crate) fn hoped_for(format: &Format) -> Container {
     let sound = format.acodec.as_deref().and_then(AudioCodec::parse);
     if !format.kind.has_video() && sound == Some(AudioCodec::Mp3) {

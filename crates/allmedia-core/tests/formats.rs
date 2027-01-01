@@ -340,6 +340,50 @@ async fn the_kind_of_file_is_the_same_with_a_real_ffmpeg() {
     the_kind_is_kept("kind-real", || None).await;
 }
 
+/// VP9 and Opus are in MP4 pieces now and then, and only ffmpeg gets them out.
+/// They are listed as the WebM that they become, and that doesn't make the
+/// offer take them for what Cutlass can read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kind_that_is_listed_is_not_taken_for_that_of_the_pieces() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let tracks = [
+        ("av1.mp4", "video/mp4", "vp09.00.10.08"),
+        ("aac.m4a", "audio/mp4", "opus"),
+    ];
+    let link = stream_of(&server, "/vp9/", &tracks);
+    let ffmpeg = Tape::default();
+    for (name, media, has_ffmpeg) in [
+        ("pieces-without", config(Path::new("")).media, false),
+        ("pieces-with", Some(ffmpeg.behind_cutlass()), true),
+    ] {
+        let dir = temp_dir(name);
+        let mut cfg = config(&dir);
+        cfg.extractors = CoreConfig::new("").extractors;
+        cfg.media = media;
+        let core = Core::spawn(cfg).await.unwrap();
+        let mut request = AddRequest::new(link.as_str());
+        request.ask = Ask::Always;
+        let id = core.add(request).await.unwrap();
+        wait_for(&core, id, "the question", |j| j.details.awaiting_choice).await;
+        let Offers::Media { info, formats, .. } = core.offers(id, vec![]).await.unwrap() else {
+            panic!("no media at {link}");
+        };
+        for (format, offer) in info.formats.iter().zip(formats) {
+            assert_eq!(format.ext, "webm");
+            for offered in [Some(offer.alone), offer.with_sound].into_iter().flatten() {
+                match offered {
+                    Ok(pick) => assert!(has_ffmpeg && pick.label.contains("webm"), "{pick:?}"),
+                    Err(why) => {
+                        assert!(!has_ffmpeg, "{why:?}");
+                        assert_eq!(why.kind, FailureKind::NeedsFfmpeg);
+                    }
+                }
+            }
+        }
+        core.shutdown().await.unwrap();
+    }
+}
+
 /// A file of `fixtures/sound`.
 fn sound(name: &str) -> Vec<u8> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sound");
