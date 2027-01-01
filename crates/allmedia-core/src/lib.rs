@@ -1281,6 +1281,10 @@ impl CoreHandle {
     /// is paused. After that it goes by the times and by its queue like the
     /// others.
     ///
+    /// Only for the look at its link, if nobody has looked yet, it may have to
+    /// wait: that is the next one, but three are looked at already. The job is
+    /// [`JobState::Queued`] until one of those is over.
+    ///
     /// The items of a list that is started like this don't go by the times
     /// either. But each waits for its turn, for a list can be long: no more
     /// of them start than are to run at once, and none in a stopped queue.
