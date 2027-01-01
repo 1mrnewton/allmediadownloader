@@ -50,7 +50,7 @@ impl Screen<'_> {
         }
     }
 
-    fn pane_has_focus(&mut self) -> bool {
+    pub(super) fn pane_has_focus(&mut self) -> bool {
         let view = self.view.clone();
         self.cx.update(|window, cx| {
             let pane = &view.read(cx).pane;

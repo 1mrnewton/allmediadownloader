@@ -325,3 +325,170 @@ fn nothing_is_said_before_it_is_known(cx: &mut TestAppContext) {
     let shown = screen.until_details("the files", is_told);
     assert_eq!(shown.files.len(), 3);
 }
+
+/// Somebody who connects to nobody, sends nothing of the torrent, and says
+/// that their program has this name.
+fn stranger(torrent: &Torrent, name: &str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let hash = *torrent.metainfo.info().info_hash().as_bytes();
+    let hello = [
+        &format!("d1:v{}:", name.len()).into_bytes()[..],
+        name.as_bytes(),
+        b"e",
+    ]
+    .concat();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            if stream.read_exact(&mut [0; 68]).is_err() {
+                continue;
+            }
+            let mut answer = b"\x13BitTorrent protocol".to_vec();
+            // It speaks the extensions.
+            answer.extend([0, 0, 0, 0, 0, 0x10, 0, 0]);
+            answer.extend(hash);
+            answer.extend(b"-XX0000-abcdefghijkl");
+            answer.extend((hello.len() as u32 + 2).to_be_bytes());
+            answer.extend([20, 0]);
+            answer.extend(&hello);
+            let _ = stream.write_all(&answer);
+            // Until the other side has enough.
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    address
+}
+
+#[gpui::test]
+fn names_that_strangers_give_are_neutralised_and_cut(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-tabs-names", cx);
+    // Of these the file's is as long as a disk takes.
+    let long = format!("a\u{202E}gpj.{}", "x".repeat(200));
+    let torrent = Torrent::new("names", &[(&long, 40 * KIB), ("sub/b.bin", 40 * KIB)]);
+    let name = format!("\u{202E}Evil\u{2066}\n{}", "y".repeat(10_000));
+    let address = stranger(&torrent, &name);
+    let file = write(&screen, "x.torrent", &torrent.bytes_with(address));
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_state(id, "Downloading");
+    screen.select(&[id]);
+    screen.keys("secondary-i");
+    screen.tab("tab Peers");
+    let shown = screen.until_details("the stranger", |it| {
+        let torrent = it.torrent.as_ref().unwrap();
+        let first = torrent.peers.first();
+        first.is_some_and(|peer| peer.client.is_some())
+    });
+    let client = shown.torrent.unwrap().peers[0].client.clone().unwrap();
+    assert!(client.starts_with("Evil\u{FFFD}yyy"), "{client}");
+    assert!(client.chars().count() <= 301);
+    let names = shown.files.iter().map(|file| file.name.to_string());
+    let names: Vec<_> = names.collect();
+    assert_eq!(
+        names,
+        [long.replace('\u{202E}', ""), "sub/b.bin".to_owned()]
+    );
+}
+
+#[test]
+fn a_client_with_a_name_of_any_length_is_shown_cut() {
+    // The torrent crate keeps little of it. What the window does holds for
+    // all of it too.
+    let name = format!("\u{202E}\u{2067}{}\u{200F}", "y".repeat(10_000));
+    let shown = crate::torrents::title(&name);
+    assert_eq!(shown, format!("{}…", "y".repeat(300)));
+}
+
+#[gpui::test]
+fn a_private_torrent_says_that_it_uses_trackers_only(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-tabs-private", cx);
+    let mut torrent = Torrent::three("private");
+    let secret = Item::from(1).encode();
+    let bytes = torrent.bytes();
+    let bytes = bytes.strip_suffix(b"ee").unwrap();
+    let bytes = [bytes, b"7:private", &secret, b"ee"].concat();
+    torrent.metainfo = Metainfo::from_bytes(&bytes).unwrap();
+    let seeder = Seeder::new(&screen, &[&Torrent::three("other")]);
+    let file = write(&screen, "x.torrent", &torrent.bytes_with(seeder.address));
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_state(id, "Downloading");
+    screen.select(&[id]);
+    screen.keys("secondary-i");
+    screen.tab("tab Trackers");
+    let shown = screen.until_details("the trackers", is_told);
+    let lists = shown.torrent.unwrap();
+    assert!(lists.is_private);
+    assert_eq!(
+        (lists.trackers.len(), lists.dht, lists.exchange),
+        (1, None, None)
+    );
+    // So it stays while it rests, where others wait for the DHT.
+    let core = screen.read_core();
+    wait_for(core.pause(id), PATIENCE).unwrap().unwrap();
+    screen.until_state(id, "Paused");
+    let lists = screen.shown().torrent.unwrap();
+    assert_eq!((lists.dht, lists.exchange), (None, None));
+}
+
+#[gpui::test]
+fn the_keys_go_through_the_tabs_of_a_torrent(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-tabs-keys", cx);
+    let file = write(&screen, "x.torrent", &Torrent::three("keys").bytes());
+    screen.drop_files(&[file]);
+    let id = screen.until_row();
+    screen.until_files();
+    screen.keys("enter");
+    screen.until_state(id, "Downloading");
+    screen.select(&[id]);
+    for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
+        screen.cx.update(|window, cx| {
+            cx.set_global(theme.theme(window.appearance()));
+            window.refresh();
+        });
+        screen.focus_list();
+        screen.keys("secondary-i");
+        // The button of the row, and then the pane.
+        while !screen.pane_has_focus() {
+            screen.keys("tab");
+        }
+        screen.keys("right right");
+        assert_eq!(screen.pane(|pane| pane.tab()), Tab::Files);
+        screen.until_details("the files", |it| it.files.len() == 3);
+        // All files are one stop, with the ring on one of them.
+        screen.keys("tab down down");
+        let (ring, row) = (screen.at("ring file"), screen.at("file 2"));
+        assert!(row.contains(&ring.center()) && ring.size.width <= row.size.width);
+        screen.keys("space");
+        assert_eq!(screen.ticked(), [true, true, false]);
+        screen.keys("space up up");
+        assert_eq!(screen.ticked(), [true; 3]);
+        // What only is to be read has no stop: after the tabs comes Close.
+        for tab in [Tab::Peers, Tab::Trackers] {
+            screen.keys(if tab == Tab::Peers {
+                "shift-tab right"
+            } else {
+                "right"
+            });
+            assert_eq!(screen.pane(|pane| pane.tab()), tab);
+            screen.until_details("the lists", is_told);
+            screen.keys("tab");
+            assert!(screen.pane_has_focus());
+            screen.keys("tab");
+            assert!(screen.field_has_focus());
+            screen.keys("shift-tab shift-tab");
+            assert!(screen.pane_has_focus());
+        }
+        // Escape goes back to the list, and the pane stays.
+        screen.keys("escape");
+        assert!(screen.list_has_focus());
+        assert!(screen.read(|view| view.pane.is_open()));
+        screen.tab("tab Overview");
+        screen.keys("secondary-i");
+        assert!(!screen.read(|view| view.pane.is_open()));
+    }
+}

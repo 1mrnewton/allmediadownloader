@@ -124,7 +124,10 @@ impl DetailsPane {
                     )
                     .child(right(COMPACT_PERCENT_W).child(words::percent(file.done, file.size))),
             )
-            .when(has_ring, |row| row.child(focus_ring(Ring::Inside, 0., cx)));
+            .when(has_ring, |row| {
+                let ring = focus_ring(Ring::Inside, 0., cx);
+                row.child(ring.debug_selector(|| "ring file".into()))
+            });
         Some(row.into_any_element())
     }
 
