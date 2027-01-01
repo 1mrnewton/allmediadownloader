@@ -1,15 +1,26 @@
 //! Posts on X (x.com, twitter.com). See `docs/extractors/x.md`.
 
+use std::time::Duration;
+
 use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches,
     manifest::no_sound,
-    types::{Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Thumbnail},
+    types::{
+        Author, FileInfo, Format, FormatKind, MediaInfo, Playlist, PlaylistEntry, Protocol,
+        Thumbnail,
+    },
     util::{
         TITLE_CHARS, ext_from_mime, ext_from_url, link, month_number, new_format, new_media,
         number, small_number, title_from_text, unix_time,
     },
 };
+use allmedia_net::{
+    Method, Net, SendOptions,
+    header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
+};
 use serde_json::Value;
+use tokio::{task::JoinSet, time::timeout};
+use tracing::debug;
 
 use crate::{items, names::x as name, streams};
 
@@ -54,6 +65,14 @@ const FEATURES: &str = concat!(
 );
 const FIELD_TOGGLES: &str = r#"{"withArticleRichContentState":false}"#;
 const PICTURE_SIZE: &str = "orig";
+
+/// How long asking for the sizes of a post's files may take, all together. The
+/// post is known by then and can be downloaded without them.
+const SIZES_WAIT: Duration = Duration::from_secs(3);
+/// How many files are asked for their size at the same time.
+const SIZES_AT_ONCE: usize = 6;
+/// Of a post with more videos than this, only the first ones are asked.
+const SIZED_VIDEOS: usize = 4;
 
 /// Where posts and profiles live.
 const SITE: &str = "https://x.com";
@@ -183,7 +202,10 @@ impl Extractor for X {
             match classify(url) {
                 Some(Link::Post { id, item }) => {
                     let reply = fetch(cx, &id).await?;
-                    streams::open(cx, from_json(&reply, item, cx.patches())?).await
+                    let found = from_json(&reply, item, cx.patches())?;
+                    let mut found = streams::open(cx, found).await?;
+                    ask_sizes(cx.net(), &mut found).await;
+                    Ok(found)
                 }
                 Some(Link::Live) => Err(ExtractError::NotSupported(LIVE_KINDS)),
                 Some(Link::Profile) => Err(ExtractError::NotSupported(PROFILES)),
@@ -235,6 +257,80 @@ fn turned_away(error: ExtractError) -> ExtractError {
         }
         _ => error,
     }
+}
+
+/// Puts the real sizes on the MP4 files in `found`. The site says only a
+/// bitrate for each, and a file can be a third of what that comes to. Where the
+/// server doesn't tell in time, that stays the estimate.
+async fn ask_sizes(net: &Net, found: &mut Extraction) {
+    let videos: Vec<&mut MediaInfo> = match found {
+        Extraction::Media(info) => vec![info],
+        Extraction::Playlist(list) => {
+            let videos = list.entries.iter_mut().filter_map(|entry| match entry {
+                PlaylistEntry::Media(info) => Some(&mut **info),
+                _ => None,
+            });
+            videos.take(SIZED_VIDEOS).collect()
+        }
+        _ => return,
+    };
+    let formats = videos.into_iter().flat_map(|info| &mut info.formats);
+    let mut files: Vec<&mut Format> = formats
+        .filter(|f| f.protocol == Protocol::Http && f.filesize.is_none())
+        .collect();
+    let links: Vec<Url> = files.iter().map(|f| f.url.clone()).collect();
+    let mut links = links.into_iter().enumerate();
+
+    let asking = async {
+        // What still runs when the time is up ends with this.
+        let mut running = JoinSet::new();
+        loop {
+            while running.len() < SIZES_AT_ONCE
+                && let Some((place, url)) = links.next()
+            {
+                let net = net.clone();
+                running.spawn(async move { (place, size_of(&net, url).await) });
+            }
+            match running.join_next().await {
+                Some(Ok((place, size))) => files[place].filesize = size,
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+    };
+    if timeout(SIZES_WAIT, asking).await.is_err() {
+        debug!("no time left to ask for the sizes of this post's files");
+    }
+}
+
+/// The length of the file at `url`, if its server tells it without sending the
+/// file.
+///
+/// The server has the files for everybody. So this goes to the client below
+/// [`ExtractCx`], which would add the user's cookies, and would ask again after
+/// a failure: that is not worth it here.
+async fn size_of(net: &Net, url: Url) -> Option<u64> {
+    let request = net
+        .request(Method::HEAD, url)
+        // The length of the file, and not of a packed one.
+        .header(ACCEPT_ENCODING, "identity");
+    let reply = net
+        .send_with(request.build().ok()?, &SendOptions::new().once())
+        .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => {
+            debug!(%error, "the size of a file of the post is not known");
+            return None;
+        }
+    };
+    let text = |name| reply.headers().get(name)?.to_str().ok();
+    // A page that stands in for the file has a length too.
+    if text(CONTENT_TYPE).is_some_and(|kind| kind.trim_start().starts_with("text/")) {
+        return None;
+    }
+    let length = text(CONTENT_LENGTH)?.trim().parse().ok()?;
+    (length > 0).then_some(length)
 }
 
 /// Where to ask for a guest token.
@@ -943,6 +1039,34 @@ mod tests {
         ] {
             assert_eq!(classify(&url(link)), want, "{link}");
         }
+    }
+
+    /// On a clock that stands still while there is something to do.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_costs_the_limit_and_no_more() {
+        use allmedia_net::NetConfig;
+        use tokio::{net::TcpListener, time::Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let silent = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(listener.accept().await.expect("connection"));
+            }
+        });
+        // With the app's own patience for a server, which is longer.
+        let net = Net::new(&NetConfig::default()).expect("net");
+        for post in [VIDEO, VIDEOS] {
+            let reply = post.replace("https://video.twimg.com", &base);
+            let mut found = parse(&reply, None).expect("post");
+            let before = found.clone();
+            let start = Instant::now();
+            ask_sizes(&net, &mut found).await;
+            assert_eq!(start.elapsed(), SIZES_WAIT);
+            assert_eq!(found, before);
+        }
+        silent.abort();
     }
 
     #[test]

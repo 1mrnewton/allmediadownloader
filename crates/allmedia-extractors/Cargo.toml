@@ -17,13 +17,16 @@ allmedia-extract.workspace = true
 allmedia-net.workspace = true
 serde_json.workspace = true
 # The limit on how long a look at a file for the size of its picture may take.
-tokio = { workspace = true, features = ["time"] }
+# And for asking several files for their lengths at once.
+tokio = { workspace = true, features = ["rt", "time"] }
 # Says in the log when a list of files is not complete.
 tracing.workspace = true
 
 [dev-dependencies]
 allmedia-testkit.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+# `test-util` stops the clock, so that a test about a limit does not depend on
+# how fast the machine is.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

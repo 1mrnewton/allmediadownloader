@@ -12,8 +12,15 @@ use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, PatchSet, Url,
     types::{Format, FormatKind, MediaInfo, PlaylistEntry, Protocol},
 };
-use allmedia_net::Net;
+use allmedia_net::{
+    HopHeaders, Net,
+    header::{COOKIE, HeaderMap, HeaderValue},
+};
 use allmedia_testkit::{Page, PageServer, serve_pages, serve_pages_logged};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Barrier,
+};
 
 mod common;
 use common::{UNREADABLE, default_choice, ids, no_retries};
@@ -24,6 +31,7 @@ const MIXED: &str = include_str!("fixtures/x-mixed.json");
 const PICTURE: &str = include_str!("fixtures/x-picture.json");
 const SIGN_IN: &str = include_str!("fixtures/x-sign-in.json");
 const VIDEO: &str = include_str!("fixtures/x-video.json");
+const VIDEOS: &str = include_str!("fixtures/x-videos.json");
 
 /// A context whose X requests go to `base` instead of the site, with a
 /// query short enough to serve by its exact address.
@@ -494,9 +502,10 @@ async fn a_file_whose_link_does_not_tell_its_size() {
     assert!(ids(&info).starts_with(&["hls-270p-192", "hls-1080p-1402"]));
     assert!(ids(&info).ends_with(&["http-288", "http-832", "http-2176"]));
     assert_eq!(default_choice(&info), "hls-1080p-1402+hls-audio-audio-3");
-    // It is not the best file, so it is not asked for its size.
+    // It is not the best file, so nothing of it is read to learn its frame.
     let log = videos.request_log.lock().expect("log");
-    assert!(log.iter().all(|r| !r.path.contains(".mp4")), "{log:?}");
+    let of_files = log.iter().filter(|r| r.path.contains(".mp4"));
+    assert!(of_files.map(|r| &r.method).all(|m| m == "HEAD"), "{log:?}");
 }
 
 #[tokio::test]
@@ -542,4 +551,212 @@ fn keep_streams(value: &mut serde_json::Value) -> usize {
         _ => {}
     }
     removed
+}
+
+/// Where [`VIDEO`] has its files, by their bitrate.
+const FILES: [(&str, &str); 3] = [
+    ("http-288", "272x270/Vd01011cccDDDD"),
+    ("http-832", "364x360/Vd01012cccDDDD"),
+    ("http-2176", "728x720/Vd01010cccDDDD"),
+];
+
+fn file_path(name: &str) -> String {
+    format!("/amplify_video/1700000000000000101/vid/avc1/{name}.mp4?tag=14")
+}
+
+/// The sizes of the files, and what is shown of them: where the server doesn't
+/// tell, the estimate.
+fn sizes(info: &MediaInfo) -> Vec<(&str, Option<u64>, Option<u64>)> {
+    let files = info.formats.iter().filter(|f| f.protocol == Protocol::Http);
+    files
+        .map(|f| (&*f.id, f.filesize, f.estimated_size(info.duration_ms)))
+        .collect()
+}
+
+#[tokio::test]
+async fn files_have_the_size_that_their_server_tells() {
+    let file = |n: usize, len: usize| {
+        let (_, name) = FILES[n];
+        Page::new(&file_path(name), "video/mp4", vec![0; len])
+    };
+    let missing = Page::new(&file_path(FILES[1].1), "text/plain", "gone").with_status(404);
+    let videos = serve_pages_logged(vec![file(0, 70_001), missing, file(2, 1_404_023)]).await;
+    let reply = VIDEO.replace("https://video.twimg.com", &videos.base);
+    let base = api(&[(POST, &reply)]).await;
+
+    // The user's own headers for the post, and the cookies of every site.
+    let link = url(&format!("https://x.com/sample_creator/status/{POST}"));
+    let own = [("Cookie".to_owned(), "own=1".to_owned())];
+    let cx = cx(&base)
+        .with_link_headers(&url(&videos.base), &own)
+        .with_hop_headers(HopHeaders::new(|_, _| {
+            HeaderMap::from_iter([(COOKIE, HeaderValue::from_static("saved=1"))])
+        }));
+    let registry = allmedia_extractors::registry();
+    let Extraction::Media(info) = registry.extract(&cx, &link).await.expect("post") else {
+        panic!("expected media");
+    };
+    // 832 kbit/s for 15.488 s.
+    let estimate = 832 * 15_488 / 8;
+    assert_eq!(
+        sizes(&info),
+        [
+            ("http-288", Some(70_001), Some(70_001)),
+            ("http-832", None, Some(estimate)),
+            ("http-2176", Some(1_404_023), Some(1_404_023)),
+        ]
+    );
+
+    // Each is asked once, and nobody is told who asks.
+    for (_, name) in FILES {
+        let asked = videos.requests_to(&file_path(name));
+        let [asked] = asked.as_slice() else {
+            panic!("expected one request, got {asked:?}");
+        };
+        assert_eq!(asked.method, "HEAD");
+        for name in ["Cookie", "Authorization", "x-guest-token", "Referer"] {
+            assert_eq!(asked.header(name), None, "{name}");
+        }
+    }
+}
+
+/// What has a length and is not the file: a page in its place, one that says
+/// it is empty, and one that comes packed.
+#[tokio::test]
+async fn a_length_that_is_not_that_of_the_file_does_not_count() {
+    let page = |n: usize, kind: &str, body: &str| Page::new(&file_path(FILES[n].1), kind, body);
+    let (info, _) = video_post(
+        VIDEO,
+        vec![
+            page(0, "text/html; charset=utf-8", "<html>Sorry</html>"),
+            page(1, "video/mp4", ""),
+            page(2, "video/mp4", "packed").with_header("Content-Encoding", "gzip"),
+        ],
+    )
+    .await;
+    let info = info.expect("extract");
+    assert!(
+        sizes(&info)
+            .iter()
+            .all(|(_, real, shown)| real.is_none() && shown.is_some()),
+        "{info:?}"
+    );
+}
+
+/// The files of the servers that answer have their sizes, also when another
+/// one keeps the app waiting until the time is up.
+#[tokio::test]
+async fn what_came_before_the_time_was_up_counts() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let silent_base = format!("http://{}", silent.local_addr().expect("address"));
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            open.push(silent.accept().await);
+        }
+    });
+    let pages = [0, 2].map(|n| Page::new(&file_path(FILES[n].1), "video/mp4", vec![0; 1000 + n]));
+    let silent_file = file_path(FILES[1].1);
+    let reply = VIDEO.replace(
+        &format!("https://video.twimg.com{silent_file}"),
+        &format!("{silent_base}{silent_file}"),
+    );
+    assert_ne!(reply, VIDEO);
+    // It would take half a minute if only the connection had a limit.
+    let post = video_post(&reply, pages.into());
+    let (info, _) = tokio::time::timeout(std::time::Duration::from_secs(25), post)
+        .await
+        .expect("the limit for all sizes");
+    let info = info.expect("extract");
+    let known: Vec<_> = sizes(&info).iter().map(|(_, real, _)| *real).collect();
+    assert_eq!(known, [Some(1000), None, Some(1002)]);
+}
+
+/// Of a post with six videos the first four are asked, six files at a time.
+/// The server answers only when six are waiting for it.
+#[tokio::test]
+async fn a_post_with_many_videos() {
+    const ID: &str = "1700000000000000002";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    // How many are waiting now, the most there were, and who was asked for.
+    let seen = Arc::new(Mutex::new((0, 0, Vec::new())));
+    let (six, log) = (Arc::new(Barrier::new(6)), seen.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (six, log) = (six.clone(), log.clone());
+            tokio::spawn(async move {
+                let mut head = vec![0; 4096];
+                let read = socket.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..read]).into_owned();
+                let mut answer = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n";
+                if let Some(path) = head.strip_prefix("HEAD ") {
+                    {
+                        let (now, most, asked) = &mut *log.lock().expect("lock");
+                        *now += 1;
+                        *most = (*most).max(*now);
+                        asked.push(path.split(' ').next().unwrap_or_default().to_owned());
+                    }
+                    six.wait().await;
+                    log.lock().expect("lock").0 -= 1;
+                    answer = "HTTP/1.1 200 OK\r\nContent-Length: 4321\r\n";
+                }
+                let answer = format!("{answer}Connection: close\r\n\r\n");
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut post: serde_json::Value = serde_json::from_str(VIDEOS).expect("json");
+    let media = &mut post["data"]["tweetResult"]["result"]["legacy"]["extended_entities"]["media"];
+    let media = media.as_array_mut().expect("videos");
+    let first = media[0].to_string();
+    for n in 3..=6 {
+        let next = first.replace("1700000000000000201", &format!("170000000000000020{n}"));
+        media.push(serde_json::from_str(&next).expect("json"));
+    }
+    let post = post.to_string().replace("https://video.twimg.com", &base);
+    let api = api(&[(ID, &post)]).await;
+    let (cx, registry) = (cx(&api), allmedia_extractors::registry());
+    let link = format!("https://x.com/sample_creator/status/{ID}");
+
+    let Extraction::Playlist(list) = registry.extract(&cx, &url(&link)).await.expect("post") else {
+        panic!("expected a list");
+    };
+    let known = list.entries.iter().map(|entry| match entry {
+        PlaylistEntry::Media(info) => sizes(info).iter().filter(|s| s.1 == Some(4321)).count(),
+        other => panic!("expected a video, got {other:?}"),
+    });
+    assert_eq!(known.collect::<Vec<_>>(), [3, 3, 3, 3, 0, 0]);
+    let (_, most, asked) = std::mem::take(&mut *seen.lock().expect("lock"));
+    assert_eq!((most, asked.len()), (6, 12), "{asked:?}");
+}
+
+/// Of the video that a link picks, all files are asked, wherever it stands.
+#[tokio::test]
+async fn the_chosen_video_has_its_sizes() {
+    const ID: &str = "1700000000000000002";
+    let videos = serve_pages_logged(vec![Page::new(
+        "/ext_tw_video/1700000000000000202/pu/vid/720x1280/Vd02020cccDDDD.mp4?tag=14",
+        "video/mp4",
+        vec![0; 2345],
+    )])
+    .await;
+    let reply = VIDEOS.replace("https://video.twimg.com", &videos.base);
+    let base = api(&[(ID, &reply)]).await;
+    let link = url(&format!("https://x.com/sample_creator/status/{ID}/video/2"));
+    let found = allmedia_extractors::registry()
+        .extract(&cx(&base), &link)
+        .await;
+    let Ok(Extraction::Media(info)) = found else {
+        panic!("expected a video, got {found:?}");
+    };
+    let known: Vec<_> = sizes(&info).iter().map(|(_, real, _)| *real).collect();
+    assert_eq!(known, [None, None, Some(2345)]);
+    let log = videos.request_log.lock().expect("log");
+    assert!(log.iter().all(|r| !r.path.contains("0000201")), "{log:?}");
 }
