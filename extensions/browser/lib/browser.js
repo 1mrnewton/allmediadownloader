@@ -1,5 +1,12 @@
 // Which browser this is, for the list of browsers in the app's settings.
-// Nothing here behaves differently because of it.
+// Nothing here behaves differently because of it, but that Firefox is not named.
+
+/**
+ * By the address of the extension's own files, which no setting changes, as
+ * some do with the user agent:
+ * https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getURL
+ */
+export const isFirefox = (api) => api.runtime.getURL("").startsWith("moz-extension:");
 
 /**
  * What the browsers call themselves in `navigator.userAgentData.brands`.
@@ -21,8 +28,8 @@ const BRANDS = { "Microsoft Edge": "edge", "Google Chrome": "chrome" };
 const MADE_UP = /^\s*Not[^a-z]A[^a-z]Brand$/i;
 
 /**
- * "chrome", "edge", "chromium", "firefox" or "other". Firefox has no
- * `userAgentData`, so there the user agent has to tell, by the tokens in
+ * "chrome", "edge", "chromium" or "other", for all but Firefox. Without
+ * `userAgentData` the user agent has to tell, by the tokens in
  * https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent
  * and, for Edge, on Microsoft's page.
  */
@@ -34,7 +41,6 @@ export function browserName({ userAgentData, userAgent = "" }) {
     const real = brands.filter((brand) => !MADE_UP.test(brand));
     return real.length && real.every((brand) => brand === "Chromium") ? "chromium" : "other";
   }
-  if (/\bFirefox\//.test(userAgent) && !/\bSeamonkey\//i.test(userAgent)) return "firefox";
   if (/\bEdg\//.test(userAgent)) return "edge";
   if (/\b(Edg\w*|OPR)\//.test(userAgent)) return "other";
   if (/\bChromium\//.test(userAgent)) return "chromium";

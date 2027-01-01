@@ -1,12 +1,59 @@
 //! The file by which a browser finds this program and knows which extensions
 //! may start it. The README names the browsers' own pages about it.
 
-use std::{fs, io, path::Path};
+use std::{ffi::OsString, fs, io, path::Path};
 
+use allmedia_ipc::Extension;
 use serde::{Deserialize, Serialize};
 
 /// What the extension calls this program.
 pub(crate) const NAME: &str = "app.allmedia.host";
+
+/// The id of our add-on for Firefox, from its own manifest.
+const FIREFOX_ID: &str = "allmedia@1mrnewton.github.io";
+
+/// Who started this program, by its arguments. Firefox passes the path of the
+/// manifest and the id of the add-on. The others pass the origin of the
+/// extension, and on Windows the handle of a window after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Starter {
+    /// Firefox, for our add-on.
+    Firefox,
+    /// Firefox or something like it, for an add-on that is not ours.
+    Stranger,
+    /// A browser made from Chromium, whose extension says which one it is. Or
+    /// anything else.
+    Other,
+}
+
+impl Starter {
+    pub(crate) fn from_args(args: &[OsString]) -> Self {
+        match args {
+            [origin, ..] if origin.to_string_lossy().starts_with("chrome-extension://") => {
+                Self::Other
+            }
+            [_, id, ..] if id == FIREFOX_ID => Self::Firefox,
+            [_, _, ..] => Self::Stranger,
+            _ => Self::Other,
+        }
+    }
+
+    /// Who sent a message in which `said` stands. Only the arguments tell that
+    /// it is Firefox, whose add-on does not say so. What else says it is not
+    /// believed.
+    pub(crate) fn sender(self, said: Option<Extension>) -> Option<Extension> {
+        use allmedia_ipc::Browser::Firefox;
+
+        let is_firefox = said.as_ref().map(|said| said.browser() == Firefox);
+        match self {
+            // One of the first builds, which said it with its version.
+            Self::Firefox if is_firefox == Some(true) => said,
+            Self::Firefox => Some(Extension::without_version(Firefox)),
+            Self::Other if is_firefox == Some(false) => said,
+            Self::Other | Self::Stranger => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Browser {
@@ -199,6 +246,67 @@ mod tests {
             serde_json::json!(["amd@example.org"])
         );
         assert!(manifest.get("allowed_origins").is_none());
+    }
+
+    #[test]
+    fn the_arguments_say_who_started_it() {
+        let origin = "chrome-extension://knldjmfmopnpolahpmmgbagdohdnhkik/";
+        let path = "/Users/a b/Mozilla/NativeMessagingHosts/app.allmedia.host.json";
+        for (args, starter) in [
+            (&[path, FIREFOX_ID][..], Starter::Firefox),
+            (
+                &[r"C:\a\app.allmedia.host.json", FIREFOX_ID],
+                Starter::Firefox,
+            ),
+            (&[path, "other@example.org"], Starter::Stranger),
+            (
+                &[path, "allmedia@1mrnewton.github.io.example"],
+                Starter::Stranger,
+            ),
+            (&[path, ""], Starter::Stranger),
+            (&[path, "other@example.org", FIREFOX_ID], Starter::Stranger),
+            (&[origin], Starter::Other),
+            (&[origin, "--parent-window=0"], Starter::Other),
+            (&[origin, FIREFOX_ID], Starter::Other),
+            // The id has its place.
+            (&[FIREFOX_ID], Starter::Other),
+            (&[path], Starter::Other),
+            (&[], Starter::Other),
+        ] {
+            let words: Vec<OsString> = args.iter().map(OsString::from).collect();
+            assert_eq!(Starter::from_args(&words), starter, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_add_on_has_the_id_of_its_own_manifest() {
+        let manifest = include_str!("../../../extensions/browser/manifest.firefox.json");
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        let id = &manifest["browser_specific_settings"]["gecko"]["id"];
+        assert_eq!(id, FIREFOX_ID);
+    }
+
+    #[test]
+    fn firefox_is_who_was_started_by_it_and_nobody_else() {
+        use allmedia_ipc::Browser::{Edge, Firefox};
+
+        let edge = Extension::new(Edge, "1");
+        let named = Extension::new(Firefox, "1");
+        let firefox = Some(Extension::without_version(Firefox));
+        for (starter, said, sender) in [
+            (Starter::Firefox, &None, &firefox),
+            (Starter::Firefox, &edge, &firefox),
+            (Starter::Firefox, &named, &named),
+            (Starter::Other, &None, &None),
+            (Starter::Other, &edge, &edge),
+            (Starter::Other, &named, &None),
+            (Starter::Stranger, &None, &None),
+            (Starter::Stranger, &edge, &None),
+            (Starter::Stranger, &named, &None),
+        ] {
+            let is = starter.sender(said.clone());
+            assert_eq!(&is, sender, "{starter:?} {said:?}");
+        }
     }
 
     #[test]

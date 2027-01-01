@@ -23,14 +23,15 @@ use allmedia_ipc::MAX_FRAME;
 use crate::{
     command::Command,
     frame::Frame,
+    manifest::Starter,
     message::{Answer, Code},
     relay::{Limits, Relay, report},
 };
 
 fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    if let Some(command) = args.next().as_ref().and_then(Command::from_arg) {
-        return match command::run(command, args) {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if let Some(command) = args.first().and_then(Command::from_arg) {
+        return match command::run(command, args.into_iter().skip(1)) {
             Ok(text) => done(io::stdout().write_all(text.as_bytes())),
             Err(problem) => {
                 report(&problem.text);
@@ -47,7 +48,7 @@ fn main() -> ExitCode {
         let _ = io::stderr().write_all(command::USAGE.as_bytes());
         return ExitCode::from(2);
     }
-    done(serve())
+    done(serve(Starter::from_args(&args)))
 }
 
 fn done(result: io::Result<()>) -> ExitCode {
@@ -64,7 +65,7 @@ fn done(result: io::Result<()>) -> ExitCode {
 
 /// Answers one message after the other until the browser closes stdin. From
 /// here on only [`frame::write`] may write to stdout.
-fn serve() -> io::Result<()> {
+fn serve(starter: Starter) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -77,7 +78,7 @@ fn serve() -> io::Result<()> {
     loop {
         match frame::read(&mut input, MAX_FRAME)? {
             Frame::Message(body) => {
-                let answer = runtime.block_on(relay.answer(message::read(&body)));
+                let answer = runtime.block_on(relay.answer(message::read(&body, starter)));
                 frame::write(&mut output, &answer.json()?)?;
             }
             Frame::TooLong(length) => {

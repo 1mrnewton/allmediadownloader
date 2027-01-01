@@ -6,7 +6,6 @@
 import { start } from "../lib/extension.js";
 
 const ID = "abcdefghijklmnopabcdefghijklmnop";
-const OWN = `chrome-extension://${ID}/`;
 
 const brands = (...names) => ({ userAgentData: { brands: names.map((brand) => ({ brand, version: "120" })) } });
 
@@ -89,6 +88,10 @@ export class Browser {
   /** Whether the browser is one that knows "extraHeaders". */
   chrome = true;
   navigator = NAVIGATORS.chrome;
+  /** The address of the extension's own files. In Firefox it has a number made for this browser alone. */
+  get own() {
+    return this.navigator === NAVIGATORS.firefox ? "moz-extension://2c127fa4-62c7-7e4f-90e5-472b45eecfdc/" : `chrome-extension://${ID}/`;
+  }
   #requests = 0;
   #clock = Date.now();
 
@@ -118,7 +121,7 @@ export class Browser {
         id: ID,
         ...signals("onMessage", "onInstalled", "onStartup", ...(this.chrome ? ["onEnabled"] : [])),
         getManifest: () => ({ manifest_version: 3, version: "0.1.0" }),
-        getURL: (path) => OWN + path,
+        getURL: (path) => browser.own + path,
         lastError: undefined,
         connectNative(name) {
           return browser.#connect(this, name);
@@ -335,7 +338,7 @@ export class Browser {
   }
 
   popup(tabId, message) {
-    return this.#message({ ...message, tabId }, { url: `${OWN}popup.html` });
+    return this.#message({ ...message, tabId }, { url: `${this.own}popup.html` });
   }
 
   rows = async (tabId) => (await this.popup(tabId, { type: "view" })).rows;

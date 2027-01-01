@@ -2,7 +2,9 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{self, Child, ChildStdin, Command, Stdio},
@@ -18,6 +20,9 @@ use allmedia_ipc::{Claim, Endpoint, Listener, claim};
 use serde_json::{Value, json};
 
 pub(crate) const HOST: &str = env!("CARGO_BIN_EXE_allmedia-native-host");
+
+/// Our add-on for Firefox.
+pub(crate) const ADD_ON: &str = "allmedia@1mrnewton.github.io";
 
 /// Longer than the host takes for anything.
 pub(crate) const LIMIT: Duration = Duration::from_secs(60);
@@ -85,10 +90,26 @@ impl Host {
         Self::run(Self::command(folder))
     }
 
+    /// As Firefox starts it for the add-on `id`.
+    pub(crate) fn for_add_on(folder: &Folder, id: &str) -> Self {
+        let manifest = folder.path().join("app.allmedia.host.json");
+        Self::run(Self::command_with(
+            folder,
+            [manifest.as_os_str(), id.as_ref()],
+        ))
+    }
+
     pub(crate) fn command(folder: &Folder) -> Command {
+        Self::command_with(
+            folder,
+            ["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"],
+        )
+    }
+
+    fn command_with(folder: &Folder, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Command {
         let mut command = Command::new(HOST);
         command
-            .arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+            .args(args)
             .env("ALLMEDIA_DATA_DIR", folder.path())
             .env("ALLMEDIA_APP", folder.path().join("no-such-app"));
         command

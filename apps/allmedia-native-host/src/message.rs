@@ -7,6 +7,8 @@ use allmedia_ipc::{Cookie, Extension, Header, LeftOut, Link, MAX_FILE_NAME, MAX_
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::manifest::Starter;
+
 /// The version of these messages.
 const VERSION: u32 = 1;
 
@@ -35,7 +37,7 @@ const MAX_TEXT: usize = 500;
 pub(crate) struct Incoming {
     /// `None` if the message is too broken to have one.
     pub(crate) id: Option<i64>,
-    /// Who sent it, if it says so in a way that is understood.
+    /// Who sent it, if that is known.
     pub(crate) from: Option<Extension>,
     /// What it asks for, or why it can't be understood.
     pub(crate) request: Result<Request, String>,
@@ -80,8 +82,9 @@ struct Found<'a> {
     headers: Option<&'a RawValue>,
 }
 
-/// Reads a message. No text that comes back repeats what is in it.
-pub(crate) fn read(body: &[u8]) -> Incoming {
+/// Reads a message to this program, which `starter` has started. No text that
+/// comes back repeats what is in it.
+pub(crate) fn read(body: &[u8], starter: Starter) -> Incoming {
     let Ok(parts) = serde_json::from_slice::<Parts>(body) else {
         return Incoming {
             id: None,
@@ -89,14 +92,20 @@ pub(crate) fn read(body: &[u8]) -> Incoming {
             request: Err("The message is not valid.".to_owned()),
         };
     };
+    let from = starter.sender(parse(parts.from));
+    let request = match starter {
+        // The manifest lets in no other. This is for one that somebody changed.
+        Starter::Stranger => Err("The message is not from the add-on of All Media Downloader."),
+        Starter::Firefox | Starter::Other => request(&parts, from.as_ref()),
+    };
     Incoming {
         id: parse(parts.id),
-        from: parse(parts.from),
-        request: request(&parts).map_err(str::to_owned),
+        from,
+        request: request.map_err(str::to_owned),
     }
 }
 
-fn request(parts: &Parts) -> Result<Request, &'static str> {
+fn request(parts: &Parts, from: Option<&Extension>) -> Result<Request, &'static str> {
     if parse::<i64>(parts.id).is_none() {
         return Err("The message has no valid id.");
     }
@@ -114,15 +123,15 @@ fn request(parts: &Parts) -> Result<Request, &'static str> {
             let links = links.into_iter().map(link).collect();
             Ok(Request::Add { links })
         }
-        Some("cookies") => cookies(parts),
+        Some("cookies") => cookies(parts, from),
         _ => Err("This kind of message is not known."),
     }
 }
 
 /// The cookies of a site. Unlike links they are taken as a whole or not at all,
-/// and only from an extension that says which one it is.
-fn cookies(parts: &Parts) -> Result<Request, &'static str> {
-    if parse::<Extension>(parts.from).is_none() {
+/// and only if it is known which extension sent them.
+fn cookies(parts: &Parts, from: Option<&Extension>) -> Result<Request, &'static str> {
+    if from.is_none() {
         return Err("The message does not say which browser it comes from.");
     }
     Ok(Request::Cookies {
@@ -314,6 +323,11 @@ mod tests {
 
     use super::*;
 
+    /// As from a browser made from Chromium.
+    fn read(body: &[u8]) -> Incoming {
+        super::read(body, Starter::Other)
+    }
+
     fn links(message: &str) -> Vec<Link> {
         match read(message.as_bytes()).request {
             Ok(Request::Add { links }) => links,
@@ -393,8 +407,14 @@ mod tests {
             (r#"{"browser":"s3cr3t","version":"1"}"#, None),
             (r#"{"browser":"edge","version":1}"#, None),
             (r#"{"browser":"edge","version":"\ud83d"}"#, None),
-            (r#"{"browser":"edge"}"#, None),
+            (
+                r#"{"browser":"edge"}"#,
+                Some(Extension::without_version(Browser::Edge)),
+            ),
             (r#""edge""#, None),
+            // Only the arguments of this program say that.
+            (r#"{"browser":"firefox","version":"0.1.0"}"#, None),
+            (r#"{"browser":"firefox"}"#, None),
             ("[]", None),
             ("null", None),
             ("7", None),
@@ -619,7 +639,12 @@ mod tests {
             problem
         };
         let (site, good) = (r#""a.example""#, format!("[{COOKIE}]"));
-        for from in ["", r#","from":"edge""#, r#","from":{"browser":"edge"}"#] {
+        for from in [
+            "",
+            r#","from":"edge""#,
+            r#","from":{"version":"1"}"#,
+            r#","from":{"browser":"firefox","version":"0.1.0"}"#,
+        ] {
             assert_eq!(
                 refused(from, site, &good),
                 "The message does not say which browser it comes from."
@@ -645,6 +670,33 @@ mod tests {
         }
         for list in ["null", "{}", r#""s3cr3t""#, r#"["s3cr3t"]"#] {
             assert_eq!(refused(EDGE, site, list), "The cookies are not valid.");
+        }
+    }
+
+    #[test]
+    fn an_add_on_that_is_not_ours_gets_nothing_through() {
+        let cookies = format!(r#""type":"cookies","site":"a.example","cookies":[{COOKIE}]"#);
+        for body in [
+            r#""type":"ping""#,
+            r#""type":"show""#,
+            r#""type":"add","links":[{"url":"a"}]"#,
+            &cookies,
+        ] {
+            for from in ["", EDGE] {
+                let message = format!(r#"{{"v":1,"id":5,{body}{from}}}"#);
+                let incoming = super::read(message.as_bytes(), Starter::Stranger);
+                assert_eq!((incoming.id, incoming.from), (Some(5), None));
+                let problem = incoming.request.unwrap_err();
+                assert_eq!(
+                    problem,
+                    "The message is not from the add-on of All Media Downloader."
+                );
+                // From ours it is understood.
+                let ours = super::read(message.as_bytes(), Starter::Firefox);
+                let firefox = Extension::without_version(Browser::Firefox);
+                assert_eq!(ours.from, Some(firefox), "{message}");
+                assert!(ours.request.is_ok(), "{message}");
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Browser, FAILURES, NAVIGATORS, failing, without } from "./browser.js";
+import { Browser, cookie, FAILURES, NAVIGATORS, failing, without } from "./browser.js";
 import { browserName } from "../lib/browser.js";
 import { became, Host, link } from "../lib/host.js";
 import { make } from "../tools/messages.js";
@@ -71,6 +71,27 @@ test("the app hears of the extension when the browser starts, when it is new, an
   expect(browser.api.runtime.onEnabled).toBeUndefined();
 });
 
+test("Firefox sends neither its name nor the version of the add-on, with no message", async () => {
+  const browser = new Browser({ takeOver: true, navigator: NAVIGATORS.firefox });
+  expect(browser.greeting.map(({ message }) => message)).toEqual([{ v: 1, id: 1, type: "ping" }]);
+  browser.granted.add("cookies");
+  browser.cookies = [cookie("site.test", "own")];
+  await browser.visit(1, "https://site.test/");
+  await browser.request(1, "https://cdn.test/a.mp4", { type: "media", mime: "video/mp4" });
+  await browser.popup(1, { type: "ping" });
+  await browser.popup(1, { type: "show" });
+  await browser.popup(1, { type: "download", id: (await browser.rows(1))[0].id });
+  await browser.choose(1, { linkUrl: "https://files.test/a.pdf" });
+  await browser.download({ id: 7 });
+  await browser.popup(1, { type: "login", site: "site.test" });
+
+  const fields = browser.sent.map(({ message }) => Object.keys(message).join(" "));
+  const add = "v id type links";
+  expect(fields).toEqual(["v id type", "v id type", add, add, add, "v id type site cookies"]);
+  // Nor anywhere inside. The links have the headers of the page's own request.
+  for (const { message } of browser.sent) expect(JSON.stringify(message)).not.toMatch(/firefox|0\.1\.0/i);
+});
+
 test("the browsers are told apart by what they call themselves", () => {
   const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)";
   const agent = (rest) => ({ userAgent: `${mac} ${rest}` });
@@ -78,7 +99,6 @@ test("the browsers are told apart by what they call themselves", () => {
   const all = [
     [NAVIGATORS.chrome, "chrome"],
     [NAVIGATORS.edge, "edge"],
-    [NAVIGATORS.firefox, "firefox"],
     // The order of the brands changes.
     [brands("Microsoft Edge", "Not_A Brand", "Chromium"), "edge"],
     [brands("Chromium", "Brave", "Not_A Brand"), "other"],
@@ -97,7 +117,8 @@ test("the browsers are told apart by what they call themselves", () => {
     [agent("Ubuntu Chromium/120.0.0.0 Chrome/120.0.0.0 Safari/537.36"), "chromium"],
     [agent("Ubuntu Chromium/120.0.0.0 Chrome/120.0.0.0 Safari/537.36 OPR/106.0.0.0"), "other"],
     [agent("Version/17.0 Safari/605.1.15"), "other"],
-    [{ userAgent: `${NAVIGATORS.firefox.userAgent} Seamonkey/2.53` }, "other"],
+    // It never gets that far, and is told by something better.
+    [NAVIGATORS.firefox, "other"],
     [{}, "other"],
   ];
   for (const [navigator, name] of all) expect([navigator, browserName(navigator)]).toEqual([navigator, name]);

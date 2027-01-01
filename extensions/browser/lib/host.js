@@ -1,6 +1,6 @@
 // The way to the app: messages to the native host `app.allmedia.host`.
 
-import { browserName } from "./browser.js";
+import { browserName, isFirefox } from "./browser.js";
 import { MAX_URL } from "./media.js";
 import { web } from "./hosts.js";
 
@@ -57,13 +57,17 @@ export function became(answer, number = 1) {
 
 export class Host {
   #api;
-  /** Goes with every message: the app shows which browsers it has heard from. */
+  /**
+   * Goes with every message: the app shows which browsers it has heard from.
+   * In Firefox it is left out. There the two words may count as data that a
+   * user can decline, and the host knows by itself that Firefox started it.
+   */
   #from;
   #nextId = 1;
 
   constructor(api, navigator) {
     this.#api = api;
-    this.#from = { browser: browserName(navigator), version: api.runtime.getManifest().version };
+    this.#from = isFirefox(api) ? null : { browser: browserName(navigator), version: api.runtime.getManifest().version };
   }
 
   ping = () => this.#ask({ type: "ping" });
@@ -104,7 +108,7 @@ export class Host {
         failed(gone?.error?.message ?? this.#api.runtime.lastError?.message);
       });
       try {
-        port.postMessage({ v: VERSION, id, ...body, from: this.#from });
+        port.postMessage({ v: VERSION, id, ...body, ...(this.#from && { from: this.#from }) });
       } catch {
         failed(null);
       }

@@ -17,7 +17,7 @@ use allmedia_ipc::{
     MAX_FILE_NAME, MAX_TITLE, Reply, Request, claim,
 };
 use serde_json::{Value, json};
-use support::{Folder, Host, LIMIT, add, assert_failed, cookies};
+use support::{ADD_ON, Folder, Host, LIMIT, add, assert_failed, cookies};
 use tokio::{sync::mpsc, time::timeout};
 
 /// What the helper does after it was started.
@@ -153,16 +153,22 @@ const LOGIN_FROM_EXTENSION: &str = include_str!("cookies-from-extension.json");
 async fn what_the_extension_writes_arrives_as_it_is() {
     let folder = Folder::new();
     let mut listener = folder.listen().await;
-    let mut host = Host::start(&folder);
+    let mut chromium = Host::start(&folder);
+    let mut firefox = Host::for_add_on(&folder, ADD_ON);
     let messages: Vec<Value> = serde_json::from_str(FROM_EXTENSION).unwrap();
     let mut kinds = Vec::new();
     for message in messages {
+        let sent = &message["from"];
+        // The add-on for Firefox does not say what it is.
+        let (host, browser) = match sent["browser"].as_str() {
+            Some(browser) => (&mut chromium, browser),
+            None => (&mut firefox, "firefox"),
+        };
         host.send(&message);
         let Some(Event::Heard(from)) = listener.next().await else {
             panic!("it does not say who sent it");
         };
-        let sent = &message["from"];
-        assert_eq!(sent["browser"], from.browser().name());
+        assert_eq!(browser, from.browser().name());
         assert_eq!(sent["version"], json!(from.version()));
         let Some(Event::Request {
             request: Request::Add { links },
@@ -196,7 +202,56 @@ async fn what_the_extension_writes_arrives_as_it_is() {
     for kind in [LinkKind::Caught, LinkKind::Chosen, LinkKind::Download] {
         assert!(kinds.contains(&kind), "none is {kind:?}");
     }
+    assert_eq!(chromium.finish(), "");
+    assert_eq!(firefox.finish(), "");
+}
+
+/// The app knows it by how this program was started, and by nothing else: for
+/// the list of browsers in its settings, and to ask the user about a login.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_add_on_for_firefox_is_known_without_saying_so() {
+    let folder = Folder::new();
+    let mut listener = folder.listen().await;
+    let mut login: Value = serde_json::from_str(LOGIN_FROM_EXTENSION).unwrap();
+    login.as_object_mut().unwrap().remove("from");
+    let id = login["id"].clone();
+    let firefox = Extension::without_version(Browser::Firefox);
+
+    let mut host = Host::for_add_on(&folder, ADD_ON);
+    assert_eq!(host.ask(&ping(1)), pong(1, true));
+    assert!(matches!(listener.next().await, Some(Event::Heard(from)) if from == firefox));
+    host.send(&login);
+    assert!(matches!(listener.next().await, Some(Event::Heard(from)) if from == firefox));
+    let Some(Event::Request {
+        request: Request::Cookies { site, cookies },
+        answer,
+    }) = listener.next().await
+    else {
+        panic!("no cookies");
+    };
+    assert_eq!(site, "www.example.com");
+    assert_eq!(serde_json::to_value(cookies).unwrap(), login["cookies"]);
+    answer.accept();
+    assert_eq!(host.answer(), json!({"id": id, "ok": true}));
     assert_eq!(host.finish(), "");
+
+    // One that is not ours is refused, and so is one of another browser that
+    // says it is Firefox.
+    login["from"] = json!({"browser": "firefox", "version": "0.1.0"});
+    let mut stranger = Host::for_add_on(&folder, "other@example.org");
+    for message in [&login, &add(5), &ping(6)] {
+        assert_failed(&stranger.ask(message), message["id"].clone(), "bad_request");
+    }
+    assert_eq!(stranger.finish().lines().count(), 3);
+    let mut chromium = Host::start(&folder);
+    assert_failed(&chromium.ask(&login), id, "bad_request");
+    chromium.finish();
+
+    // Nothing of these has come to the app: what it hears next is this.
+    let mut host = Host::for_add_on(&folder, ADD_ON);
+    assert_eq!(host.ask(&ping(7)), pong(7, true));
+    assert!(matches!(listener.next().await, Some(Event::Heard(from)) if from == firefox));
+    host.finish();
 }
 
 /// Messages as the first builds of the extension wrote them, and of ones that
