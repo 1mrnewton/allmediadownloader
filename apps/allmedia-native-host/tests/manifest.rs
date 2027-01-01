@@ -1,5 +1,5 @@
-//! `manifest`, `install` and `uninstall`, always with a home folder of the
-//! test's own.
+//! `manifest`, `install`, `installed` and `uninstall`, always with a home folder
+//! of the test's own.
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -90,6 +90,9 @@ fn a_manifest_is_installed_and_removed() {
             path.canonicalize().unwrap(),
             Path::new(HOST).canonicalize().unwrap()
         );
+        let output = run("installed", home.path(), &["--browser", browser]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, format!("{id}\n").as_bytes());
         // Nothing half-written stays behind.
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
 
@@ -99,6 +102,8 @@ fn a_manifest_is_installed_and_removed() {
             assert!(output.status.success(), "{output:?}");
             assert!(!folder.join(FILE).exists());
         }
+        let output = run("installed", home.path(), &["--browser", browser]);
+        assert!(output.status.success() && output.stdout.is_empty());
         assert!(other.exists());
     }
 }
@@ -121,6 +126,9 @@ fn a_file_that_names_another_host_is_kept_and_named() {
             assert_eq!(fs::read_to_string(&place).unwrap(), text);
             assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
         }
+        // None of ours is there.
+        let output = run("installed", home.path(), &options[..2]);
+        assert!(output.status.success() && output.stdout.is_empty());
     }
 }
 
@@ -159,6 +167,7 @@ fn a_command_that_can_not_work_is_an_error_and_writes_nothing() {
             ],
         ),
         ("manifest", &["--browser", "chrome"]),
+        ("installed", &["--id", "abc"]),
         ("uninstall", &["--id", "abc"]),
     ] {
         let output = run(command, home.path(), options);
@@ -188,6 +197,8 @@ fn a_manifest_is_installed_and_removed_with_its_key() {
             let output = run("install", home.path(), &options);
             assert!(output.status.success(), "{output:?}");
         }
+        let output = run("installed", home.path(), &options[..2]);
+        assert_eq!(output.stdout, format!("{id}\n").as_bytes());
         let place = fs::read_to_string(&key).unwrap();
         assert!(Path::new(&place).starts_with(home.path().join(r"AppData\Local")));
         let manifest: Value = serde_json::from_slice(&fs::read(&place).unwrap()).unwrap();

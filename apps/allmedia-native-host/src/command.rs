@@ -20,6 +20,7 @@ Browsers start this program to hand links to All Media Downloader.
 
   allmedia-native-host manifest  --browser <browser> --id <extension id> [--host-path <path>]
   allmedia-native-host install   --browser <browser> --id <extension id> [--host-path <path>] [--root <folder>]
+  allmedia-native-host installed --browser <browser> [--root <folder>]
   allmedia-native-host uninstall --browser <browser> [--root <folder>]
 
 <browser> is chrome, edge, chromium or firefox.
@@ -77,6 +78,7 @@ pub(crate) enum Command {
     Help,
     Manifest,
     Install,
+    Installed,
     Uninstall,
 }
 
@@ -88,6 +90,7 @@ impl Command {
             "help" | "--help" | "-h" => Self::Help,
             "manifest" => Self::Manifest,
             "install" => Self::Install,
+            "installed" => Self::Installed,
             "uninstall" => Self::Uninstall,
             _ => return None,
         })
@@ -121,6 +124,10 @@ pub(crate) fn run(
                 return Err(format!("there is no program at {}", host.display()).into());
             }
             options.install(browser, &text)
+        }
+        Command::Installed => {
+            let id = options.installed(browser)?;
+            Ok(id.map(|id| id + "\n").unwrap_or_default())
         }
         Command::Uninstall => options.uninstall(browser),
     }
@@ -193,6 +200,12 @@ impl Options {
         }
     }
 
+    fn installed(&self, browser: Browser) -> Result<Option<String>, Problem> {
+        let place = self.place(browser)?;
+        let id = manifest::installed(&place, browser);
+        Ok(id.map_err(|e| format!("couldn't read {}: {e}", place.display()))?)
+    }
+
     fn uninstall(&self, browser: Browser) -> Result<String, Problem> {
         let place = self.place(browser)?;
         let shown = place.display();
@@ -227,6 +240,11 @@ impl Options {
     fn install(&self, browser: Browser, text: &str) -> Result<String, Problem> {
         let (registry, place) = self.places(browser)?;
         windows::install(&*registry, &browser.registry_key(), &place, text)
+    }
+
+    fn installed(&self, browser: Browser) -> Result<Option<String>, Problem> {
+        let (registry, place) = self.places(browser)?;
+        windows::installed(&*registry, &place, browser)
     }
 
     fn uninstall(&self, browser: Browser) -> Result<String, Problem> {

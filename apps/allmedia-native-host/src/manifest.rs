@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// What the extension calls this program.
 pub(crate) const NAME: &str = "app.allmedia.host";
+/// What stands before the id of an extension in all browsers but Firefox.
+const ORIGIN: &str = "chrome-extension://";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Browser {
@@ -104,7 +106,7 @@ pub(crate) fn text(browser: Browser, id: &str, host: &Path) -> io::Result<String
         description: "Hands links from the browser to All Media Downloader",
         path,
         kind: "stdio",
-        allowed_origins: (!firefox).then(|| [format!("chrome-extension://{id}/")]),
+        allowed_origins: (!firefox).then(|| [format!("{ORIGIN}{id}/")]),
         allowed_extensions: firefox.then_some([id]),
     };
     Ok(serde_json::to_string_pretty(&manifest)? + "\n")
@@ -134,6 +136,22 @@ fn owner(place: &Path) -> io::Result<Owner> {
         true => Owner::Us,
         false => Owner::Other,
     })
+}
+
+/// The id of the extension that the manifest at `place` lets in. `None` if it
+/// is not of this program, or lets in nobody that [`Browser::takes`].
+pub(crate) fn installed(place: &Path, browser: Browser) -> io::Result<Option<String>> {
+    if owner(place)? != Owner::Us {
+        return Ok(None);
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(place)?)?;
+    let id = if browser == Browser::Firefox {
+        manifest["allowed_extensions"][0].as_str()
+    } else {
+        let origin = manifest["allowed_origins"][0].as_str();
+        origin.and_then(|it| it.strip_prefix(ORIGIN)?.strip_suffix('/'))
+    };
+    Ok(id.filter(|id| browser.takes(id)).map(str::to_owned))
 }
 
 /// Puts `text` at `place`, whole or not at all. `false` if a file that is not

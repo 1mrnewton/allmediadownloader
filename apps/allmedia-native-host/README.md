@@ -122,6 +122,7 @@ start it. The name in it is `app.allmedia.host`.
 ```text
 allmedia-native-host manifest  --browser chrome --id <extension id>
 allmedia-native-host install   --browser firefox --id <add-on id>
+allmedia-native-host installed --browser firefox
 allmedia-native-host uninstall --browser firefox
 ```
 
@@ -131,6 +132,9 @@ it. A file in its place that does not name this host is somebody else's: both
 leave it as it is and fail. `--host-path` is the program to start, if not this
 one. `--root` replaces the home folder, and on Windows the registry too; tests
 always use it. `uninstall` takes `--id` as well and does not look at it.
+`installed` prints the id of the extension that the file lets in, and nothing
+if there is none of this program. With it a setup that was given up is undone:
+the id that was there before is installed again.
 
 The exit code is 0 when that is done. It is 3 when an entry of another program
 is in the way, whose path is then on stdout, and 1 for anything else. Both come

@@ -137,6 +137,23 @@ pub(crate) fn install(
     Ok(format!("Wrote {shown}\nWrote {key}\n"))
 }
 
+/// The id of the extension that `key` lets in by way of our manifest.
+pub(crate) fn installed(
+    registry: &dyn Registry,
+    place: &Path,
+    browser: Browser,
+) -> Result<Option<String>, Problem> {
+    let value = get(registry, &browser.registry_key())?;
+    let leads_here = value
+        .zip(place.to_str())
+        .is_some_and(|(value, own)| is_same(&value, own));
+    if !leads_here {
+        return Ok(None);
+    }
+    let id = manifest::installed(place, browser);
+    Ok(id.map_err(|e| format!("couldn't read {}: {e}", place.display()))?)
+}
+
 /// Takes back what [`install`] has done, and nothing else.
 pub(crate) fn uninstall(
     registry: &dyn Registry,
@@ -274,6 +291,10 @@ mod tests {
             uninstall(&self.registry, &key, &place)
         }
 
+        fn installed(&self, browser: Browser) -> Option<String> {
+            installed(&self.registry, &self.place(browser), browser).unwrap()
+        }
+
         fn value(&self, browser: Browser) -> Option<String> {
             self.registry.get(&browser.registry_key()).unwrap()
         }
@@ -294,6 +315,7 @@ mod tests {
     fn each_browser_finds_its_manifest_until_it_is_removed() {
         let home = Home::new();
         for browser in ALL {
+            assert_eq!(home.installed(browser), None);
             // Twice: an update writes it again.
             for _ in 0..2 {
                 let said = home.install(browser).unwrap();
@@ -308,6 +330,7 @@ mod tests {
             assert_eq!(text["name"], NAME);
             let firefox = browser == Browser::Firefox;
             assert_eq!(text.get("allowed_extensions").is_some(), firefox);
+            assert_eq!(home.installed(browser).as_deref(), Some("abc"));
 
             let said = home.uninstall(browser).unwrap();
             assert!(said.starts_with("Removed "), "{said}");
@@ -341,6 +364,7 @@ mod tests {
         home.install(Browser::Edge).unwrap();
         let key = Browser::Edge.registry_key();
         home.registry.set(&key, other).unwrap();
+        assert_eq!(home.installed(Browser::Edge), None);
         home.uninstall(Browser::Edge).unwrap_err();
         assert_eq!(home.value(Browser::Edge).as_deref(), Some(other));
         assert_eq!(home.left(), 0);
