@@ -88,13 +88,18 @@ async fn a_finished_media_job_keeps_what_the_page_told() {
     core.shutdown().await.unwrap();
 }
 
+/// A playlist under DRM.
+fn protected_stream() -> String {
+    const KEY: &str =
+        r#"METHOD=SAMPLE-AES,URI="skd://k/1",KEYFORMAT="com.apple.streamingkeydelivery""#;
+    format!("#EXTM3U\n#EXT-X-KEY:{KEY}\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n")
+}
+
 /// The page of a protected film whose trailer is free: the job is the trailer,
 /// and says so for as long as it is in the list.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_only_video_that_can_be_had_says_what_became_of_the_others() {
-    const KEY: &str =
-        r#"METHOD=SAMPLE-AES,URI="skd://k/1",KEYFORMAT="com.apple.streamingkeydelivery""#;
-    let film = format!("#EXTM3U\n#EXT-X-KEY:{KEY}\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n");
+    let film = protected_stream();
     let html = r#"<title>Film</title><video title="The film" src="/film.m3u8"></video>
                   <video title="Trailer" src="/trailer.mp4"></video>"#;
     let base = serve_pages(vec![
@@ -135,6 +140,46 @@ async fn the_only_video_that_can_be_had_says_what_became_of_the_others() {
 
     let core = Core::spawn(cfg).await.unwrap();
     assert_eq!(job(&core, id).await, done);
+    core.shutdown().await.unwrap();
+}
+
+/// The trailer is in a player on another page, which has a protected video of
+/// its own. There is one job, and it names both that are missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_in_a_player_elsewhere_says_what_both_pages_left_out() {
+    let hls = "application/vnd.apple.mpegurl";
+    let player = r#"<video title="Trailer" src="/trailer.mp4"></video>
+                    <video title="Bonus" src="/bonus.m3u8"></video>"#;
+    let other = serve_pages(vec![
+        Page::new("/player", "text/html", player),
+        Page::new("/bonus.m3u8", hls, protected_stream()),
+        Page::new("/trailer.mp4", "video/mp4", "the trailer"),
+    ])
+    .await;
+    let html = format!(
+        r#"<title>Film</title><script type="application/ld+json">[
+            {{"@type":"VideoObject","name":"The film","contentUrl":"/film.m3u8"}},
+            {{"@type":"VideoObject","name":"Trailer","embedUrl":"{other}/player"}}]</script>"#
+    );
+    let base = serve_pages(vec![
+        Page::new("/watch", "text/html", html),
+        Page::new("/film.m3u8", hls, protected_stream()),
+    ])
+    .await;
+    let dir = temp_dir("details-left-out-twice");
+    let core = Core::spawn(config(&dir)).await.unwrap();
+
+    let id = core.add(AddRequest::new(format!("{base}/watch"))).await;
+    let id = id.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(done.name, "Trailer.mp4");
+    let file = std::fs::read(done.dest.as_ref().unwrap()).unwrap();
+    assert_eq!(file, b"the trailer");
+    let missing = done.details.left_out.iter();
+    let missing: Vec<_> = missing.map(|m| (&*m.id, m.index, m.reason)).collect();
+    let why = LeftOutReason::Protected;
+    assert_eq!(missing, [("/film.m3u8", 0, why), ("/bonus.m3u8", 2, why)]);
+    assert_eq!(core.list().await.unwrap().len(), 1);
     core.shutdown().await.unwrap();
 }
 

@@ -4,10 +4,11 @@
 //!
 //! `players` finds the media elements of a page, `stated` reads what they say
 //! of their files, `videos` decides which links are of the same video, `ids`
-//! what each is known by, and `page` puts names and formats to them. The
-//! requests are made here, and in `looks` those that ask whether a file is
-//! there.
+//! what each is known by, and `page` puts names and formats to them. `embed`
+//! keeps what it leaves out for the page that its player is on. The requests
+//! are made here, and in `looks` those that ask whether a file is there.
 
+mod embed;
 mod ids;
 mod looks;
 mod page;
@@ -24,11 +25,12 @@ use crate::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, drm,
     manifest::{self, Offer, Seen, Servers},
     util::{
-        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, name_from_url,
-        new_format, new_media, protocol_from_ext,
+        ext_from_mime, ext_from_url, is_media_ext, is_media_mime, kind_from_mime, last_segment,
+        name_from_url, new_format, new_media, protocol_from_ext,
     },
 };
 
+pub use embed::Embed;
 use looks::Looks;
 use page::Video;
 pub use page::from_page;
@@ -149,6 +151,11 @@ async fn read_file(
         } else {
             info.formats[0].url = asked.clone();
             info.webpage_url = asked.clone();
+            if last_segment(&final_url).is_none() {
+                // The address has no name, only a host. Take that of the link
+                // the file is known by: compared with it, it is no title.
+                info.title = asked.host_str().unwrap_or(&info.title).to_owned();
+            }
             // Dropping the response stops the transfer; the accelerator
             // fetches the file itself.
         }

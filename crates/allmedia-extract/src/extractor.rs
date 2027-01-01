@@ -3,7 +3,7 @@ use std::{future::Future, pin::Pin};
 use allmedia_types::{FileInfo, MediaInfo, Playlist};
 use url::Url;
 
-use crate::{ExtractCx, ExtractError};
+use crate::{Embed, ExtractCx, ExtractError};
 
 /// A boxed, sendable future. Written out instead of pulling in `futures` or
 /// `async-trait` just for this alias.
@@ -22,6 +22,11 @@ pub enum Extraction {
     /// The link belongs to another site (an embedded player, a short link);
     /// the registry passes it to whichever extractor matches.
     Redirect(Url),
+    /// The same for a page that has more videos than the one that a player on
+    /// another page shows, and had to leave them out. The registry adds them to
+    /// [`MediaInfo::left_out`] or [`Playlist::left_out`] of what it finds
+    /// there.
+    Embed(Box<Embed>),
 }
 
 /// One site, or one family of links.

@@ -7,7 +7,7 @@
 
 mod entities;
 
-pub use entities::unescape;
+pub use entities::{unescape, unescape_text};
 
 /// One start tag: lowercase attribute names, decoded values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +139,7 @@ pub fn title(html: &str) -> Option<String> {
     let open = lower.find("<title")?;
     let start = open + lower[open..].find('>')? + 1;
     let end = start + lower[start..].find("</title")?;
-    let text = unescape(html[start..end].trim()).trim().to_owned();
+    let text = unescape_text(html[start..end].trim()).trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
 
@@ -331,6 +331,25 @@ mod tests {
         assert_eq!(tag.attr("loop"), Some(""));
         assert_eq!(&html[end..], "<source>");
         assert_eq!(start_tag("<video", 6), (Tag { attrs: vec![] }, 6));
+    }
+
+    /// A title has no links whose parameters could be taken for names.
+    #[test]
+    fn names_in_titles() {
+        for (written, want) in [
+            ("News &copy2024 S&atildeo Paulo", "News ©2024 São Paulo"),
+            ("&nbsp Cats &amp dogs&nbsp", "Cats & dogs"),
+            ("AT&T &hellip &unknown;", "AT&T &hellip &unknown;"),
+        ] {
+            let page = format!("<title>{written}</title>");
+            assert_eq!(title(&page).as_deref(), Some(want));
+        }
+        // A megabyte of them.
+        for (part, want) in [("&", "&"), ("&amp", "&"), ("&copyx", "©x")] {
+            let times = 1024 * 1024 / part.len();
+            let page = format!("<title>{}</title>", part.repeat(times));
+            assert!(title(&page) == Some(want.repeat(times)), "{part}");
+        }
     }
 
     /// A link in an attribute keeps its parameters, whatever they are called.

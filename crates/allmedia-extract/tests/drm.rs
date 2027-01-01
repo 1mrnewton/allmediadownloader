@@ -1,8 +1,9 @@
 //! Protected streams through the generic extractor, against a local server.
 
 use allmedia_extract::{
-    ExtractCx, ExtractError, Extraction, Extractor, Generic, Url,
-    types::{LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Generic, Registry, Url,
+    types::{FileInfo, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    util::new_media,
 };
 use allmedia_net::{Net, NetConfig, RetryPolicy};
 use allmedia_testkit::{Page, PageServer, serve_pages_logged};
@@ -368,5 +369,200 @@ async fn protected_videos_among_others() {
         let server = site(&markup, pages()).await;
         let got = extract(&cx(), &server, "/watch").await;
         assert!(matches!(got, Err(ExtractError::Drm)), "{markup}: {got:?}");
+    }
+}
+
+/// A player on another page.
+fn embed(link: &str) -> String {
+    let object = format!(r#"{{"@type":"VideoObject","name":"Player","embedUrl":"{link}"}}"#);
+    format!(r#"<script type="application/ld+json">{object}</script>"#)
+}
+
+/// A video without a player, which stands where it is on the page.
+fn video(link: &str) -> String {
+    let object = format!(r#"{{"@type":"VideoObject","name":"{link}","contentUrl":"{link}"}}"#);
+    format!(r#"<script type="application/ld+json">{object}</script>"#)
+}
+
+/// What the registry makes of `/watch`, with the site of [`OfSite`].
+async fn through_registry(server: &PageServer) -> Result<Extraction, ExtractError> {
+    let mut registry = Registry::new();
+    registry.add(OfSite);
+    registry.set_fallback(Generic);
+    let url = Url::parse(&format!("{}/watch", server.base)).expect("url");
+    registry.extract(&cx(), &url).await
+}
+
+fn places(left_out: &[LeftOut]) -> Vec<(&str, usize)> {
+    let places = left_out.iter().map(|item| (item.id.as_str(), item.index));
+    places.collect()
+}
+
+/// A site with an extractor of its own, on the host name `localhost`.
+struct OfSite;
+
+impl Extractor for OfSite {
+    fn id(&self) -> &'static str {
+        "site"
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        url.host_str() == Some("localhost")
+    }
+
+    fn extract<'a>(
+        &'a self,
+        _: &'a ExtractCx,
+        url: &'a Url,
+    ) -> BoxFuture<'a, Result<Extraction, ExtractError>> {
+        Box::pin(async move {
+            let url = url.clone();
+            Ok(if url.path() == "/file" {
+                Extraction::File(Box::new(FileInfo::new("site", "x", url.clone(), url)))
+            } else {
+                // An id of a site is no address, whatever it looks like.
+                let mut info = new_media("site", "/one.m3u8", "Post", url, vec![]);
+                info.left_out = vec![LeftOut::new("7-b", 1, LeftOutReason::Gone, "gone")];
+                Extraction::Media(Box::new(info))
+            })
+        })
+    }
+}
+
+/// The player that is left is on another page, and that page leaves something
+/// out as well.
+#[tokio::test]
+async fn what_is_left_out_on_the_way_to_a_player() {
+    let film = || playlist(FAIRPLAY);
+    let other = serve_pages_logged(vec![
+        Page::new("/bonus.m3u8", HLS, film()),
+        Page::new("/end.m3u8", HLS, film()),
+        Page::new("/shared.m3u8", HLS, film()),
+        Page::new(
+            "/one",
+            "text/html",
+            video("/clip.mp4") + &video("/bonus.m3u8"),
+        ),
+        Page::new("/alone", "text/html", video("/clip.mp4")),
+        Page::new(
+            "/list",
+            "text/html",
+            video("/bonus.m3u8") + &video("/a.mp4") + &video("/shared.m3u8") + &video("/b.mp4"),
+        ),
+        Page::new(
+            "/on",
+            "text/html",
+            video("/end.m3u8") + &embed("/one") + &video("/shared.m3u8"),
+        ),
+        Page::new("/closed", "text/html", video("/bonus.m3u8")),
+        Page::new("/nothing", "text/html", "<p>gone</p>"),
+    ])
+    .await;
+    let there = |path: &str| format!("{}{path}", other.base);
+    let pages = || {
+        vec![
+            Page::new("/one.m3u8", HLS, film()),
+            Page::new("/two.m3u8", HLS, film()),
+        ]
+    };
+    let (one, two) = (video("/one.m3u8"), video("/two.m3u8"));
+    let shared = video(&there("/shared.m3u8"));
+    let get = async |markup: String| {
+        let server = site(&markup, pages()).await;
+        through_registry(&server).await
+    };
+
+    // The places are those on the page, with all that the other page has in
+    // the place of the player.
+    for (markup, want) in [
+        (
+            one.clone() + &embed(&there("/one")),
+            vec![("/one.m3u8", 0), ("/bonus.m3u8", 2)],
+        ),
+        (
+            embed(&there("/one")) + &one,
+            vec![("/bonus.m3u8", 1), ("/one.m3u8", 2)],
+        ),
+        (
+            one.clone() + &embed(&there("/alone")) + &two,
+            vec![("/one.m3u8", 0), ("/two.m3u8", 2)],
+        ),
+        (embed(&there("/one")), vec![("/bonus.m3u8", 1)]),
+        // By a page between the two, and with a video that it has as well.
+        (
+            [&*shared, &one, &embed(&there("/on")), &two].concat(),
+            vec![
+                ("/one.m3u8", 0),
+                ("/end.m3u8", 1),
+                ("/bonus.m3u8", 3),
+                ("/shared.m3u8", 4),
+                ("/two.m3u8", 5),
+            ],
+        ),
+    ] {
+        match get(markup.clone()).await {
+            Ok(Extraction::Media(info)) => {
+                assert_eq!(places(&info.left_out), want, "{markup}");
+                assert_eq!(info.id, "/clip.mp4");
+                let mut reasons = info.left_out.iter().map(|item| item.reason);
+                assert!(reasons.all(|reason| reason == LeftOutReason::Protected));
+            }
+            got => panic!("{markup}: {got:?}"),
+        }
+    }
+
+    // The other page is a list.
+    let markup = [&*one, &shared, &embed(&there("/list")), &two].concat();
+    let Ok(Extraction::Playlist(list)) = get(markup).await else {
+        panic!("expected a list");
+    };
+    assert_eq!(list.entries.len(), 2);
+    let want = [
+        ("/one.m3u8", 0),
+        ("/bonus.m3u8", 1),
+        ("/shared.m3u8", 3),
+        ("/two.m3u8", 5),
+    ];
+    assert_eq!(places(&list.left_out), want);
+
+    // Of a site with an extractor.
+    let of_site = |path: &str| there(path).replace("127.0.0.1", "localhost");
+    match get(one.clone() + &embed(&of_site("/post"))).await {
+        Ok(Extraction::Media(info)) => {
+            assert_eq!(places(&info.left_out), [("/one.m3u8", 0), ("7-b", 2)]);
+        }
+        got => panic!("{got:?}"),
+    }
+    let file = get(one.clone() + &embed(&of_site("/file"))).await;
+    assert!(matches!(file, Ok(Extraction::File(_))), "{file:?}");
+
+    // Nothing is left at all: that the film is protected says more.
+    for (markup, is_drm) in [
+        (one.clone() + &embed(&there("/closed")), true),
+        (one + &embed(&there("/nothing")), true),
+        (embed(&there("/nothing")), false),
+    ] {
+        let got = get(markup).await.expect_err("nothing");
+        assert_eq!(matches!(got, ExtractError::Drm), is_drm, "{got:?}");
+    }
+}
+
+/// A video that both pages have, under DRM only by the link of the first one.
+#[tokio::test]
+async fn what_the_page_with_the_player_has_is_not_left_out() {
+    let other = serve_pages_logged(vec![
+        Page::new("/clip.m3u8?token=1", HLS, playlist(FAIRPLAY)),
+        Page::new("/clip.m3u8?token=2", HLS, playlist(AES)),
+        Page::new("/player", "text/html", video("/clip.m3u8?token=2")),
+    ])
+    .await;
+    let clip = video(&format!("{}/clip.m3u8?token=1", other.base));
+    let player = embed(&format!("{}/player", other.base));
+    let server = site(&(clip + &player), vec![]).await;
+    match through_registry(&server).await {
+        Ok(Extraction::Media(info)) => {
+            assert_eq!((&*info.id, &*info.left_out), ("/clip.m3u8", &[][..]));
+        }
+        got => panic!("{got:?}"),
     }
 }

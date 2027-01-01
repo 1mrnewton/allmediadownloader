@@ -418,6 +418,9 @@ impl Media {
             Ok(Extraction::Redirect(url)) => {
                 return Failure::from(ExtractError::RedirectLoop(url)).into();
             }
+            Ok(Extraction::Embed(embed)) => {
+                return Failure::from(ExtractError::RedirectLoop(embed.url().clone())).into();
+            }
             Err(ExtractError::PlainFile(_)) => Looked {
                 facts: None,
                 media: None,
@@ -620,6 +623,9 @@ impl Media {
             Ok(Extraction::File(file)) => Ok(Inspection::File(file)),
             Ok(Extraction::Playlist(list)) => Ok(Inspection::Playlist(list)),
             Ok(Extraction::Redirect(url)) => Err(ExtractError::RedirectLoop(url).into()),
+            Ok(Extraction::Embed(embed)) => {
+                Err(ExtractError::RedirectLoop(embed.url().clone()).into())
+            }
             Err(ExtractError::PlainFile(_)) => {
                 let probe = engine.probe(&UrlSource(watched)).await;
                 let probe = probe.map_err(|e| {

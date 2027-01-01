@@ -108,10 +108,13 @@ impl PageTitle {
     }
 
     /// Calls `info`, which is what the caught link leads to, by this title if
-    /// its own says nothing.
+    /// it has none of its own, or only a part of its address that says
+    /// nothing. What its page or its site calls it stays, also a film called
+    /// `1984`.
     pub(super) fn put_on(&self, info: &mut MediaInfo) {
         let own = info.title.trim();
-        if own.is_empty() || says_nothing(own) || is_host(own, &info.webpage_url) {
+        let is_host = info.webpage_url.host_str() == Some(own);
+        if own.is_empty() || is_host || (is_of_address(own, info) && says_nothing(own)) {
             info.title = (*self.0).to_owned();
         }
     }
@@ -163,10 +166,11 @@ pub(super) fn says_nothing_of(link: &Url) -> bool {
     name_from_path(link).is_none_or(|name| says_nothing(&name))
 }
 
-/// Whether `title` is only the host, which is what a link without a path is
-/// called by.
-fn is_host(title: &str, link: &Url) -> bool {
-    link.host_str() == Some(title) && name_from_url(link) == title
+/// Whether the title of `info` is the end of its address, which is what it is
+/// called by if nothing names it. A file that its link only led to is known by
+/// the end of its own address.
+fn is_of_address(title: &str, info: &MediaInfo) -> bool {
+    title == info.id || title == name_from_url(&info.webpage_url)
 }
 
 /// Whether nobody would know a file by this name: it is made of words that
@@ -233,6 +237,8 @@ fn is_key(word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_extract::util::new_media;
+
     use super::*;
 
     #[test]
@@ -294,6 +300,43 @@ mod tests {
         // One that has the ending already.
         let title = PageTitle::new("talk.MP4");
         assert_eq!(title.instead_of("video.mp4"), is("talk.mp4"));
+    }
+
+    #[test]
+    fn a_title_takes_the_place_of_one_that_is_none() {
+        for (link, id, own, gives_way) in [
+            // Files, known by the end of their address.
+            ("https://cdn.example/v/7.mp4", "7", "7", true),
+            (
+                "https://cdn.example/v/harbour.mp4",
+                "harbour",
+                "harbour",
+                false,
+            ),
+            // What a link of another host led to.
+            ("https://sho.rt/abc", "videoplayback", "videoplayback", true),
+            ("https://sho.rt/abc", "harbour", "harbour", false),
+            ("https://sho.rt/abc", "cdn.example", "sho.rt", true),
+            // Pages without a title.
+            ("https://site.example/", "/a.mp4", "site.example", true),
+            ("https://site.example/watch/7", "/a.mp4", "7", true),
+            ("https://site.example/watch/7", "/a.mp4", " ", true),
+            // And with one that an address could have as well.
+            ("https://site.example/watch/7", "/a.mp4", "1984", false),
+            ("https://site.example/watch/7", "/a.mp4", "Live", false),
+            (
+                "https://site.example/watch/7",
+                "/a.mp4",
+                "other.example",
+                false,
+            ),
+        ] {
+            let url = Url::parse(link).expect("url");
+            let mut info = new_media("generic", id, own, url, vec![]);
+            PageTitle::new("A talk").put_on(&mut info);
+            let want = if gives_way { "A talk" } else { own };
+            assert_eq!(info.title, want, "{link} {own}");
+        }
     }
 
     #[test]

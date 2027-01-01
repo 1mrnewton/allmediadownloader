@@ -606,6 +606,36 @@ async fn the_title_of_the_page_names_what_has_no_name() {
     s.core.shutdown().await.unwrap();
 }
 
+/// A caught link that only leads to the file, on a host that has no name for
+/// it, or none that says anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_title_of_the_page_names_what_a_link_led_to() {
+    let s = Setup::new("caught-led").await;
+    // The server under another name, which counts as another host.
+    let elsewhere = |path: &str| {
+        let mut url = s.server.url_for(path);
+        url.set_host(Some("localhost")).unwrap();
+        url
+    };
+    for (to, title, name) in [
+        ("/", TITLE, format!("{NAMED}.mp4")),
+        ("/v/videoplayback", TITLE, format!("{NAMED}.mp4")),
+        ("/v/7.mp4", TITLE, format!("{NAMED}.mp4")),
+        ("/v/harbour.mp4", "harbour", "harbour.mp4".into()),
+    ] {
+        s.server.add_body(to, s.body(5), "\"5\"");
+        s.server.set_header(to, "Content-Type", "video/mp4");
+        let asked = s.server.redirect("/get/abc", elsewhere(to).as_str());
+        let id = s.add(caught(asked, s.server.url_for("/blog/7"))).await;
+        let done = s.completes(id).await;
+        assert_eq!(done.details.title.as_deref(), Some(title), "{to}");
+        assert_eq!(done.name, name, "{to}");
+        assert!(read(&done) == s.body(5), "{to}");
+        s.core.remove(id, true).await.unwrap();
+    }
+    s.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_was_wanted_itself_is_taken_as_it_is() {
     let s = Setup::new("caught-wanted").await;
