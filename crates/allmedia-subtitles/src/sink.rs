@@ -90,6 +90,9 @@ pub(crate) struct Sink {
     /// happened. The tests hold the readers to linear work with it.
     #[cfg(test)]
     pub(crate) steps: usize,
+    /// The cues that were added though words of them may be missing.
+    #[cfg(test)]
+    pub(crate) lost_words: Vec<At>,
 }
 
 impl Sink {
@@ -101,6 +104,8 @@ impl Sink {
             tally: Tally::default(),
             #[cfg(test)]
             steps: 0,
+            #[cfg(test)]
+            lost_words: Vec::new(),
         }
     }
 

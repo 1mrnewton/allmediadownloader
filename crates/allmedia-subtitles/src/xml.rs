@@ -8,12 +8,31 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Token<'a> {
     Start(Tag<'a>),
-    /// The name of an end tag as it is written.
-    End(&'a str),
+    End {
+        /// The name as it is written.
+        name: &'a str,
+        /// Whether nothing but the name is in it.
+        is_clean: bool,
+    },
     /// Text with its entities.
     Text(&'a str),
     /// Text that has none.
     Data(&'a str),
+    /// A comment, a CDATA section or an instruction whose end is missing, or a
+    /// declaration where none may be. Words may have been lost in it.
+    Broken,
+}
+
+/// The cue that the next token is in. Its end is as far as a comment or a
+/// CDATA section in it can go: what closes one further on is the mark of
+/// another, or words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Around {
+    #[default]
+    NoCue,
+    Paragraph,
+    /// A span with times of its own, which ends before its paragraph does.
+    Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +122,17 @@ fn name(text: &str) -> &str {
     &text[..text.find(ends).unwrap_or(text.len())]
 }
 
+const COMMENT: &str = "<!--";
+const DATA: &str = "<![CDATA[";
+
 #[derive(Debug)]
 pub(crate) struct Tokens<'a> {
     text: &'a str,
     position: usize,
+    /// To be kept up to date by whoever takes the tokens.
+    pub(crate) around: Around,
+    /// Whether there has been a start tag. Behind it is no DOCTYPE.
+    has_begun: bool,
     /// Where the last token begins.
     token: usize,
     /// The line `counted_to` is on.
@@ -121,6 +147,8 @@ impl<'a> Tokens<'a> {
         Self {
             text,
             position: if text.starts_with('\u{feff}') { 3 } else { 0 },
+            around: Around::NoCue,
+            has_begun: false,
             token: 0,
             line: 1,
             counted_to: 0,
@@ -141,14 +169,96 @@ impl<'a> Tokens<'a> {
         self.position = (self.position + length).min(self.text.len());
     }
 
-    /// What is between `open`, which is next, and `close`. Without a `close`
-    /// it is the rest of the text.
-    fn enclosed(&mut self, open: usize, close: &str) -> &'a str {
+    /// Takes what is between `open`, which is next, and `close`. Takes nothing
+    /// when the `close` is missing. It also is when there is one, but behind
+    /// another `open` or the end of the cue: then it belongs to something else.
+    ///
+    /// The search ends at the next `open`, so none is searched for its end
+    /// twice, however many there are.
+    fn enclosed(&mut self, open: &str, close: &str) -> Option<&'a str> {
+        let inside = self.position + open.len();
+        let rest = &self.text[inside..];
+        for (at, byte) in rest.bytes().enumerate() {
+            let here = &rest.as_bytes()[at..];
+            if here.starts_with(close.as_bytes()) {
+                self.looked_at += at;
+                self.position = inside + at + close.len();
+                return Some(&rest[..at]);
+            }
+            if byte == b'<' && (here.starts_with(open.as_bytes()) || self.ends_cue(&rest[at..])) {
+                self.looked_at += at;
+                return None;
+            }
+        }
+        self.looked_at += rest.len();
+        None
+    }
+
+    /// Whether the cue is over at this tag, be it its own end or the beginning
+    /// of the next.
+    fn ends_cue(&self, tag: &str) -> bool {
+        let wanted: &[&str] = match self.around {
+            Around::NoCue => return false,
+            Around::Paragraph => &["p"],
+            Around::Span => &["p", "span"],
+        };
+        let inside = &tag[1..];
+        wanted.contains(&local(name(inside.strip_prefix('/').unwrap_or(inside))))
+    }
+
+    /// What is from `open` bytes further on up to the next tag.
+    fn up_to_tag(&mut self, open: usize) -> &'a str {
         let rest = &self.text[self.position + open..];
-        let length = rest.find(close).unwrap_or(rest.len());
+        let length = rest.find('<').unwrap_or(rest.len());
         self.looked_at += length;
-        self.advance(open + length + close.len());
         &rest[..length]
+    }
+
+    /// Passes over `<?...?>`, and says whether it has its end. There is no `<`
+    /// in the ones that are found in subtitles, so one is the next tag.
+    fn instruction(&mut self) -> bool {
+        let inside = self.up_to_tag(2);
+        if let Some(length) = inside.find("?>") {
+            self.advance(2 + length + 2);
+            return true;
+        }
+        // Perhaps it was a start tag. Then words are behind it.
+        self.advance(2 + inside.find('>').map_or(inside.len(), |at| at + 1));
+        false
+    }
+
+    /// Passes over `<!...>`, or over what there is of it.
+    fn declaration(&mut self) {
+        let inside = self.up_to_tag(2);
+        self.advance(2 + inside.find('>').map_or(inside.len(), |at| at + 1));
+    }
+
+    /// Passes over a DOCTYPE, perhaps with declarations in brackets. At the
+    /// latest it ends where the document begins.
+    fn doctype(&mut self) {
+        let rest = &self.text[self.position + 2..];
+        let mut at = rest.find(['[', '<', '>']).unwrap_or(rest.len());
+        if rest[at..].starts_with('[') {
+            at += 1;
+            while let Some(next) = rest[at..].find([']', '<']) {
+                at += next;
+                if let Some(behind) = rest[at..].strip_prefix(']') {
+                    let end = behind.trim_ascii_start();
+                    if end.starts_with('>') {
+                        at = rest.len() - end.len();
+                        break;
+                    }
+                } else if local(name(&rest[at + 1..])) == "tt" {
+                    break;
+                }
+                at += 1;
+            }
+            if !rest[at..].starts_with(['<', '>']) {
+                at = rest.len();
+            }
+        }
+        self.looked_at += at;
+        self.advance(2 + at + usize::from(rest[at..].starts_with('>')));
     }
 
     /// An end tag has nothing in it but its name. So the next tag ends it too,
@@ -159,10 +269,16 @@ impl<'a> Tokens<'a> {
         self.looked_at += length;
         let is_closed = rest[length..].starts_with('>');
         self.advance(2 + length + usize::from(is_closed));
-        Token::End(name(rest[..length].trim_ascii_start()))
+        let inside = rest[..length].trim_ascii();
+        let name = name(inside);
+        Token::End {
+            name,
+            is_clean: name.len() == inside.len(),
+        }
     }
 
     fn start_tag(&mut self) -> Token<'a> {
+        self.has_begun = true;
         let rest = &self.text[self.position + 1..];
         let name = name(rest);
         let inside = &rest[name.len()..];
@@ -223,19 +339,31 @@ impl<'a> Iterator for Tokens<'a> {
                 self.advance(length);
                 return Some(Token::Text(&rest[..length]));
             };
-            if rest.starts_with("<!--") {
-                self.enclosed(4, "-->");
-            } else if rest.starts_with("<![CDATA[") {
-                return Some(Token::Data(self.enclosed(9, "]]>")));
-            } else if tag.starts_with('?') {
-                self.enclosed(2, "?>");
-            } else if tag.starts_with('!') {
-                // A DOCTYPE, perhaps with declarations in brackets.
-                let head = self.enclosed(2, ">");
-                if head.contains('[') && !head.contains(']') {
-                    self.enclosed(0, "]");
-                    self.enclosed(0, ">");
+            if rest.starts_with(COMMENT) {
+                if self.enclosed(COMMENT, "-->").is_none() {
+                    // What it says was not for the screen.
+                    let length = self.up_to_tag(COMMENT.len()).len();
+                    self.advance(COMMENT.len() + length);
+                    return Some(Token::Broken);
                 }
+            } else if rest.starts_with(DATA) {
+                if let Some(words) = self.enclosed(DATA, "]]>") {
+                    return Some(Token::Data(words));
+                }
+                // What it says was.
+                self.advance(DATA.len());
+                return Some(Token::Broken);
+            } else if tag.starts_with('?') {
+                if !self.instruction() {
+                    return Some(Token::Broken);
+                }
+            } else if tag.starts_with('!') {
+                let name = tag.get(1..8).unwrap_or_default();
+                if self.has_begun || !name.eq_ignore_ascii_case("DOCTYPE") {
+                    self.declaration();
+                    return Some(Token::Broken);
+                }
+                self.doctype();
             } else if tag.starts_with('/') {
                 return Some(self.end_tag());
             } else if tag.starts_with(|c: char| c.is_alphabetic() || c == '_') {
@@ -254,7 +382,13 @@ mod tests {
     use super::*;
 
     fn read(text: &str) -> Vec<String> {
-        Tokens::new(text)
+        read_around(text, Around::NoCue)
+    }
+
+    fn read_around(text: &str, around: Around) -> Vec<String> {
+        let mut tokens = Tokens::new(text);
+        tokens.around = around;
+        tokens
             .map(|token| match token {
                 Token::Start(tag) if tag.is_broken => format!("<{} BROKEN>", tag.name),
                 Token::Start(tag) => {
@@ -264,7 +398,10 @@ mod tests {
                     }
                     out + if tag.is_empty { "/>" } else { ">" }
                 }
-                Token::End(name) => format!("</{name}>"),
+                Token::End { name, is_clean } => {
+                    format!("</{name}{}>", if is_clean { "" } else { " .." })
+                }
+                Token::Broken => "BROKEN".to_owned(),
                 Token::Text(text) => format!("text {text}"),
                 Token::Data(text) => format!("data {text}"),
             })
@@ -304,10 +441,58 @@ mod tests {
             ("1 < 2 <", vec!["text 1 ", "text <", "text  2 ", "text <"]),
             ("</p", vec!["</p>"]),
             ("</p<p>x", vec!["</p>", "<p>", "text x"]),
-            ("</ p\n </b x>", vec!["</p>", "</b>"]),
-            ("<!-- x", vec![]),
+            ("</ p\n </b x>", vec!["</p>", "</b ..>"]),
+            ("<!-- x", vec!["BROKEN"]),
         ] {
             assert_eq!(read(text), wanted, "{text}");
+        }
+    }
+
+    /// Only the mark itself is lost, or what is up to the next tag.
+    #[test]
+    fn what_has_no_end_does_not_take_the_rest() {
+        for (text, wanted) in [
+            ("a<!-- x -><b>", vec!["text a", "BROKEN", "<b>"]),
+            ("<!-- x <!-- y --><b>", vec!["BROKEN", "<b>"]),
+            ("<!-- <p>x</p> --><b>", vec!["<b>"]),
+            ("<![CDATA[x]>y<b>", vec!["BROKEN", "text x]>y", "<b>"]),
+            (
+                "<![CDATA[x<![CDATA[<y>]]>",
+                vec!["BROKEN", "text x", "data <y>"],
+            ),
+            ("<?x y>z<b>", vec!["BROKEN", "text z", "<b>"]),
+            ("<?x y<b>?>", vec!["BROKEN", "<b>", "text ?>"]),
+            ("<!x y<b>", vec!["BROKEN", "<b>"]),
+            ("<![CDAT[x]]>y", vec!["BROKEN", "text y"]),
+            ("<!", vec!["BROKEN"]),
+            ("<?", vec!["BROKEN"]),
+            ("<!DOCTYPE tt<tt>", vec!["<tt>"]),
+            (
+                "<!DOCTYPE tt [<!ENTITY a ']'>]<x:tt>]>",
+                vec!["<x:tt>", "text ]>"],
+            ),
+            ("<!DOCTYPE tt [<!ENTITY a ']'>] ><tt>", vec!["<tt>"]),
+            ("<!DOCTYPE tt [ <x> ] ", vec![]),
+            ("<tt><!DOCTYPE x [<b>", vec!["<tt>", "BROKEN", "<b>"]),
+        ] {
+            assert_eq!(read(text), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_reaches_out_of_a_cue() {
+        let whole = "a<!-- <span></span> -->b";
+        assert_eq!(read_around(whole, Around::Paragraph), ["text a", "text b"]);
+        for (text, around) in [
+            ("<!-- x</p><q>a --> b", Around::Paragraph),
+            ("<!-- x</tt:p><q>a --> b", Around::Paragraph),
+            ("<!-- x<p a='1'><q>a --> b", Around::Span),
+            ("<!-- x</span><q>a --> b", Around::Span),
+            ("<!-- x<span><q>a --> b", Around::Span),
+        ] {
+            let tokens = read_around(text, around);
+            assert_eq!(tokens[0], "BROKEN", "{text}");
+            assert_eq!(tokens[2..], ["<q>", "text a --> b"], "{text}");
         }
     }
 

@@ -7,7 +7,7 @@ use crate::error::{At, Error, ErrorKind};
 use crate::model::{Look, Style, TextBuilder};
 use crate::scan::{References, decode, digits, take};
 use crate::sink::{Found, LATEST, Sink};
-use crate::xml::{Tag, Token, Tokens, local};
+use crate::xml::{Around, Tag, Token, Tokens, local};
 
 /// What a document is part of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +35,16 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
         prefix: "",
         in_stray_words: false,
         has_aside_words: false,
+        has_root_ended: false,
         line: 1,
         sink,
     };
     let mut seen_root = false;
-    while let Some(token) = tokens.next() {
+    loop {
+        tokens.around = reader.around();
+        let Some(token) = tokens.next() else {
+            break;
+        };
         reader.line = tokens.line();
         match token {
             Token::Start(tag) if !seen_root => {
@@ -52,13 +57,17 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
                 reader.start(&tag)?;
             }
             Token::Start(tag) => reader.start(&tag)?,
-            Token::End(name) => reader.end(name)?,
+            Token::End { name, is_clean } => reader.end(name, is_clean)?,
             Token::Text(words) => reader.words(words, true)?,
             Token::Data(words) => reader.words(words, false)?,
+            Token::Broken => reader.lose_words_of_cue(),
         }
         if seen_root && reader.open.is_empty() {
             break;
         }
+    }
+    if reader.has_root_ended {
+        reader.close_to(0)?;
     }
     // What is still open was cut off, so it is not known what it said.
     while let Some(cue) = reader.cues.pop() {
@@ -136,6 +145,7 @@ struct Open<'a> {
 #[derive(Debug)]
 struct Cue {
     at: At,
+    is_paragraph: bool,
     begin: Option<Micros>,
     end: Option<Micros>,
     is_damaged: bool,
@@ -201,6 +211,8 @@ struct Reader<'a, 's> {
     in_stray_words: bool,
     /// Whether the last element that is not for the screen had words.
     has_aside_words: bool,
+    /// Whether the last tag was the end of the root, though others were open.
+    has_root_ended: bool,
     line: usize,
     sink: &'s mut Sink,
 }
@@ -210,6 +222,14 @@ impl<'a> Reader<'a, '_> {
         match self.within {
             Within::File => At::Line(self.line),
             Within::Sample(byte) => At::Byte(byte),
+        }
+    }
+
+    fn around(&self) -> Around {
+        match self.cues.last() {
+            None => Around::NoCue,
+            Some(cue) if cue.is_paragraph => Around::Paragraph,
+            Some(_) => Around::Span,
         }
     }
 
@@ -248,6 +268,7 @@ impl<'a> Reader<'a, '_> {
     }
 
     fn start(&mut self, tag: &Tag<'a>) -> Result<(), Error> {
+        self.has_root_ended = false;
         let at = self.at();
         let name = local(tag.name);
         let parent_kind = self.open.last().map_or(Kind::Known, |parent| parent.kind);
@@ -255,13 +276,13 @@ impl<'a> Reader<'a, '_> {
             (Kind::Aside, _) => Kind::Aside,
             // The tag around it may be all that is left of the cue before.
             (_, Kind::Paragraph) => Kind::Paragraph,
+            // There is one root. This is what is left of `tt:p`.
+            (_, Kind::Known) if name == "tt" && !self.open.is_empty() => Kind::Unknown,
             (Kind::Foreign, Kind::Known | Kind::Unknown) if !self.cues.is_empty() => Kind::Foreign,
             (_, kind) => kind,
         };
-        if tag.is_broken
-            && let Some(cue) = self.cues.last_mut()
-        {
-            cue.has_lost_words = true;
+        if tag.is_broken {
+            self.lose_words_of_cue();
         }
         if name == "br" {
             if let Some(cue) = self.cues.last_mut().filter(|_| parent_kind.is_shown()) {
@@ -308,12 +329,27 @@ impl<'a> Reader<'a, '_> {
             self.close_to(last)?;
             element = self.timed(tag, kind, &wanted);
         }
+        // The same is true of a part of the document inside another.
+        if is_timed_inside
+            && name == "div"
+            && let Some(last) = self.open.iter().rposition(|open| local(open.name) == name)
+            && self.open[last]
+                .end
+                .is_some_and(|end| element.begin >= Some(end))
+        {
+            self.close_to(last)?;
+            element = self.timed(tag, kind, &wanted);
+        }
         element.has_cue = kind == Kind::Paragraph
             || ((name == "span" || kind == Kind::Unknown)
                 && kind.is_shown()
                 && is_timed_inside
                 && self.cues.last().is_some_and(|cue| !cue.is_timed));
 
+        // The name may have taken words with it.
+        if kind == Kind::Unknown && !element.has_cue {
+            self.lose_words_of_cue();
+        }
         if tag.is_empty {
             self.pass(&element);
             return Ok(());
@@ -325,6 +361,7 @@ impl<'a> Reader<'a, '_> {
         if element.has_cue {
             self.cues.push(Cue {
                 at,
+                is_paragraph: kind == Kind::Paragraph,
                 begin: element.begin,
                 end: element.end,
                 // The stray byte may have been in the name of a time.
@@ -399,10 +436,18 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
-    fn end(&mut self, name: &str) -> Result<(), Error> {
-        // One whose children have not ended ends them too.
+    fn end(&mut self, name: &str, is_clean: bool) -> Result<(), Error> {
+        // One whose children have not ended ends them too. But the root has all
+        // cues in it, and `</tt>` may be what is left of `</ttm:title>`. So it
+        // goes on, unless this was the last tag.
         let mut index = self.open.iter().rposition(|open| open.name == name);
+        let is_early = index == Some(0) && self.open.len() > 1;
+        if is_early {
+            index = None;
+        }
+        self.has_root_ended = is_early && is_clean;
         if index.is_none() && local(name) != "br" {
+            self.lose_words_of_cue();
             // One of the two tags is damaged when they do not fit each other.
             // An element that nobody knows, or a span that is a cue, would go
             // on to the end of what it is in, and take all cues until there
@@ -467,6 +512,10 @@ impl<'a> Reader<'a, '_> {
             self.leave_out(cue.at);
             return Ok(());
         }
+        #[cfg(test)]
+        if cue.has_lost_words {
+            self.sink.lost_words.push(cue.at);
+        }
         self.sink.add(Found { start, end, text }, cue.at)
     }
 
@@ -476,6 +525,13 @@ impl<'a> Reader<'a, '_> {
         self.sink.leave_out(at);
         if let Some(around) = self.cues.last_mut() {
             around.has_lost_words = false;
+        }
+    }
+
+    /// The cue that is being read may have had words where something is damaged.
+    fn lose_words_of_cue(&mut self) {
+        if let Some(cue) = self.cues.last_mut() {
+            cue.has_lost_words = true;
         }
     }
 
