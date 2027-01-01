@@ -250,6 +250,9 @@ impl RetryAfter {
     }
 }
 
+/// What to do about a server that limits downloads and doesn't say how long.
+const SOME_TIME: &str = "Give the server some time";
+
 /// Explains why `job` failed. `reason` is what the core says, `had_data`
 /// whether there were any bytes at some time, now or from an earlier run,
 /// `folder` where the file was to go, and `unsaved` why the progress couldn't
@@ -306,7 +309,14 @@ pub(crate) fn explain(
         Left::There => {}
         Left::Away => return failed(why, Some(away(job, folder, unsaved)), true),
         Left::Nothing => {
+            let is_limited = kind == Some(FailureKind::RateLimited);
             let next = match (had_data, after) {
+                (false, None) if is_limited => {
+                    Some(format!("{SOME_TIME}, then run the same command again."))
+                }
+                (true, None) if is_limited => Some(format!(
+                    "Nothing could be kept. {SOME_TIME}, then run the same command to start over."
+                )),
                 (false, None) => None,
                 (true, None) => {
                     Some("Nothing could be kept, so the same command starts over.".to_owned())
@@ -334,10 +344,9 @@ pub(crate) fn explain(
         _ if let Some(after) = after => {
             format!("{after}. The same command goes on from what is saved ({kept}).")
         }
-        (_, Some(FailureKind::RateLimited)) => format!(
-            "Progress kept ({kept}). Give the server some time, then run the same command to \
-             go on."
-        ),
+        (_, Some(FailureKind::RateLimited)) => {
+            format!("Progress kept ({kept}). {SOME_TIME}, then run the same command to go on.")
+        }
         _ => format!("Progress kept ({kept}). Run the same command to retry."),
     };
     if kind == Some(FailureKind::FormatGone) {
@@ -594,6 +603,23 @@ mod tests {
             "Try again in more than 24 hours, as the server asks. Nothing could be kept, so the \
              same command starts over."
         );
+    }
+
+    #[test]
+    fn a_limit_without_a_time_has_a_next_step_too() {
+        // Also when the time it named is over.
+        for retry_at in [None, Some(0)] {
+            let told = |had_data| after_a_limit(retry_at, had_data).unwrap();
+            assert_eq!(
+                told(false),
+                "Give the server some time, then run the same command again."
+            );
+            assert_eq!(
+                told(true),
+                "Nothing could be kept. Give the server some time, then run the same command to \
+                 start over."
+            );
+        }
     }
 
     #[test]
