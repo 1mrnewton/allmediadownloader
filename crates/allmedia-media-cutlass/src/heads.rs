@@ -70,6 +70,22 @@ fn told(trouble: Trouble, pieces: &mut Pieces<'_>, control: &Control, file: usiz
     }
 }
 
+/// The kind of the box at `at` of an input that is one file, and where its
+/// contents lie.
+pub(crate) fn top(
+    pieces: &mut Pieces<'_>,
+    control: &Control,
+    at: u64,
+) -> Result<([u8; 4], Range<u64>), MediaError> {
+    let end = pieces.len();
+    header(pieces, at, end).map_err(|trouble| told(trouble, pieces, control, 0))
+}
+
+/// Whether a file that is an MP4 may start with a box of this kind.
+pub(crate) fn is_known(kind: &[u8; 4]) -> bool {
+    BOXES.contains(&kind) || matches!(kind, b"free" | b"skip" | b"wide" | b"pnot")
+}
+
 /// Reads the contents of the first `moov`, the description the demuxer goes
 /// by. An input it has opened has one.
 pub(crate) fn movie(pieces: &mut Pieces<'_>, control: &Control) -> Result<Vec<u8>, MediaError> {

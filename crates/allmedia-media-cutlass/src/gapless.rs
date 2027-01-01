@@ -23,7 +23,10 @@
 
 use cutlass_isobmff::Gapless;
 
-use crate::timing::{Cut, NORMAL_RATE};
+use crate::{
+    boxes::boxed,
+    timing::{Cut, NORMAL_RATE},
+};
 
 /// The part of a track that is played, as an edit that is counted in the
 /// track's own ticks. `None` for a note by which nothing is.
@@ -70,12 +73,6 @@ pub(crate) fn roll(samples: u32) -> Vec<u8> {
         &[0, 0, 0, 1],
     ];
     [group, boxed(b"sbgp", &run.concat())].concat()
-}
-
-/// All of these are small.
-fn boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
-    let size = u32::try_from(contents.len() + 8).unwrap_or(u32::MAX);
-    [&size.to_be_bytes(), &kind[..], contents].concat()
 }
 
 #[cfg(test)]

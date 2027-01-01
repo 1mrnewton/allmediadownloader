@@ -26,7 +26,7 @@ pub(crate) fn supports(spec: &OpSpec) -> Support {
 /// goes in (subtitles, a container that cannot be read, a codec).
 fn refusal(spec: &OpSpec) -> Option<String> {
     if spec.kind == OpKind::Tag {
-        return Some("Can't write tags yet".into());
+        return untaggable(spec);
     }
     if audio::is_one(spec) {
         return audio::refusal(spec);
@@ -85,6 +85,27 @@ fn refusal(spec: &OpSpec) -> Option<String> {
         return Some("A merge takes one video and one audio stream".into());
     }
     if spec.out == Container::M4a && videos().count() > 0 {
+        return Some("M4A holds audio only".into());
+    }
+    None
+}
+
+/// Why a file cannot be given tags or a cover, if it cannot. What its streams
+/// are is no matter: they are not looked at.
+fn untaggable(spec: &OpSpec) -> Option<String> {
+    let is_mp4 = |container| matches!(container, Container::Mp4 | Container::M4a);
+    if !is_mp4(spec.out) {
+        return Some(format!("Can't write tags into {} yet", spec.out));
+    }
+    if spec.inputs.is_empty() {
+        return Some("The streams of the input are not known".into());
+    }
+    let mut containers = spec.inputs.iter().map(|stream| stream.container);
+    if containers.any(|container| container.is_some_and(|from| !is_mp4(from))) {
+        return Some("Can't change the container and the tags at once".into());
+    }
+    let is_video = |stream: &StreamDesc| stream.kind() == StreamKind::Video;
+    if spec.out == Container::M4a && spec.inputs.iter().any(is_video) {
         return Some("M4A holds audio only".into());
     }
     None
@@ -428,10 +449,38 @@ mod tests {
     }
 
     #[test]
-    fn tags_and_subtitles_are_refused_in_words() {
-        let tag = spec(OpKind::Tag, vec![aac()], Container::M4a);
-        assert_eq!(reason(&tag), "Can't write tags yet");
-        assert_eq!(reason(&tag.with_cover()), "Can't write tags yet");
+    fn tags_and_covers_go_into_mp4_files() {
+        let strange = video(VideoCodec::Vp9, Container::Mp4);
+        for tag in [
+            spec(OpKind::Tag, vec![aac()], Container::M4a),
+            spec(OpKind::Tag, vec![h264(), aac()], Container::Mp4),
+            spec(OpKind::Tag, vec![strange], Container::Mp4),
+        ] {
+            assert_eq!(supports(&tag), Support::Yes, "{tag}");
+            assert_eq!(supports(&tag.with_cover()), Support::Yes);
+        }
+        let refused = |streams, out| reason(&spec(OpKind::Tag, streams, out));
+        let webm = vec![video(VideoCodec::Vp9, Container::WebM)];
+        assert_eq!(
+            refused(webm.clone(), Container::WebM),
+            "Can't write tags into WebM yet"
+        );
+        assert_eq!(
+            refused(webm, Container::Mp4),
+            "Can't change the container and the tags at once"
+        );
+        assert_eq!(
+            refused(vec![h264(), aac()], Container::M4a),
+            "M4A holds audio only"
+        );
+        assert_eq!(
+            refused(vec![], Container::Mp4),
+            "The streams of the input are not known"
+        );
+    }
+
+    #[test]
+    fn subtitles_are_refused_in_words() {
         let subtitled = spec(
             OpKind::Merge,
             vec![h264(), aac(), StreamDesc::subtitle(SubtitleFormat::WebVtt)],
@@ -470,7 +519,7 @@ mod tests {
     #[test]
     fn reasons_are_short_and_have_no_full_stop() {
         let refused = [
-            spec(OpKind::Tag, vec![aac()], Container::M4a),
+            spec(OpKind::Tag, vec![aac()], Container::Mkv),
             spec(OpKind::Remux, vec![h264()], Container::WebM),
             spec(
                 OpKind::ExtractAudio,

@@ -90,6 +90,7 @@
 //! decrypts.
 
 mod audio;
+mod boxes;
 mod clock;
 mod copy;
 mod entry;
@@ -104,6 +105,7 @@ mod language;
 mod matroska;
 mod mp4;
 mod support;
+mod tags;
 mod timing;
 mod ts;
 
@@ -162,6 +164,23 @@ impl MediaBackend for CutlassBackend {
             if audio::is_one(&spec) {
                 let job = audio::job(op).ok_or_else(unknown)?;
                 return job::start(move |control| audio::run(&job, control), progress, cancel)?
+                    .await;
+            }
+            if let MediaOp::Tag {
+                input,
+                out,
+                tags: text,
+                cover,
+            } = op
+            {
+                let job = tags::Job {
+                    input: input.path,
+                    streams: input.streams,
+                    out,
+                    text,
+                    cover,
+                };
+                return job::start(move |control| tags::run(&job, control), progress, cancel)?
                     .await;
             }
             let job = job(op).ok_or_else(unknown)?;
