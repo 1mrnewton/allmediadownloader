@@ -1,0 +1,23 @@
+[package]
+name = "allmedia-files"
+description = "Small rules for an app's own files: private folders, files replaced whole, patience with Windows, file identity, and where the app keeps its data."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["file", "private", "atomic", "rename", "windows"]
+categories = ["filesystem"]
+
+# What Windows tells only to those who call it, which takes `unsafe`. Both are
+# in the lock file already, by way of gpui.
+[target.'cfg(windows)'.dependencies]
+# Where the user has moved the Downloads folder.
+dirs = "4"
+# The number that the disk gives to an open file.
+same-file = "1"
+
+[lints]
+workspace = true

@@ -45,6 +45,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-media-ffmpeg` | Media backend that runs the ffmpeg you have installed, for what the other can't do yet |
 | `crates/allmedia-media-parity` | Test suite: the same jobs through both media backends, outputs compared |
 | `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol, pieces on disk |
+| `crates/allmedia-files` | Private folders, files replaced whole, file identity, and where the app keeps its data |
 | `crates/allmedia-store` | SQLite storage for jobs and settings |
 | `crates/allmedia-thumbs` | Fetches thumbnails safely and keeps them in a folder with a cap |
 | `crates/allmedia-core` | The download queue: one actor, events, persistence, crash recovery |

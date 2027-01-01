@@ -227,6 +227,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "allmedia-files"
+version = "0.1.0"
+dependencies = [
+ "dirs 4.0.0",
+ "same-file",
+]
+
+[[package]]
 name = "allmedia-hls"
 version = "0.1.0"
 dependencies = [
