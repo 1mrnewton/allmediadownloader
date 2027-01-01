@@ -675,10 +675,13 @@ impl Desk<'_> {
                 let two = wait(self.screen.core().add(AddRequest::new(link))).unwrap();
                 self.screen.until("the queue", |view| {
                     let row = view.list.get(two);
-                    row.is_some_and(|row| row.job.state == JobState::Queued)
+                    let is_read = |row: &model::Row| row.job.total == Some(2000);
+                    row.is_some_and(|row| row.job.state == JobState::Queued && is_read(row))
                 });
                 self.screen.a_while();
-                assert!(self.screen.server.state.requests_to("/two.bin").is_empty());
+                // It was looked at, and that is all before its turn.
+                let job = self.screen.job(two);
+                assert_eq!((job.state, job.dest), (JobState::Queued, None));
                 self.remove_all();
             }
             Row::Connections => {
@@ -1239,7 +1242,7 @@ fn a_retry_goes_where_files_like_it_are_saved_now(cx: &mut TestAppContext) {
     desk.screen.until("the folder", |view| {
         view.folder == *good && view.blocked_folder().is_none()
     });
-    desk.screen.click("retry song");
+    desk.screen.click("retry song.mp3");
     assert!(desk.screen.file(id) == *song);
     let dest = |view: &MainView| view.list.get(id).unwrap().job.dest.clone();
     let audio = good.join("Audio").join("song.mp3");

@@ -3123,7 +3123,8 @@ mod interrupted {
         assert!(ran.err.ends_with(" to go on from here.\n"), "{}", ran.err);
         let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
         let before = [asked(2), asked(4)];
-        assert_eq!(asked(5), 0);
+        // Its server may have been asked about it, and for no more.
+        assert!(media.state.bytes_served_on("/clip-5.mp4") <= 1);
         assert!(!ran.err.contains("earlier run"), "{}", ran.err);
 
         // With other items it is another download, and this one stays.

@@ -39,6 +39,17 @@
 //! page that an extractor doesn't understand any more is tried once more when
 //! there is something new.
 //!
+//! ## Looking at a link
+//!
+//! What is behind a link is looked at soon after it was added, also while as
+//! many downloads run as are allowed: three links at a time, in the order of
+//! the list, and in a stopped queue too. The job is [`JobState::Probing`]
+//! meanwhile. Then it waits for its user's choice if there is one to make, or
+//! in its queue, with the title, the picture and the size. For ten minutes the
+//! download can begin with what was found. After that the page is read again.
+//!
+//! A magnet link is not looked at before it is the torrent's turn.
+//!
 //! ## Links caught in a browser
 //!
 //! A link can come with the page it was caught on ([`AddRequest::page`]). If
@@ -144,14 +155,15 @@
 //! Every job is in one queue ([`JobDetails::queue`]). The main one always
 //! exists, and takes what is added without another ([`AddRequest::queue`]). The
 //! user can make more ([`CoreHandle::add_queue`]). Each fills its own number of
-//! places in the order of the list, whatever runs in the others. The speed
-//! limit and the schedule count for all of them together.
+//! places in the order of the list, whatever runs in the others. Looking at a
+//! link takes no place. The speed limit and the schedule count for all of them
+//! together.
 //!
 //! - **The number of the main queue** is a setting
 //!   ([`settings::Values::downloads_at_once`]). It can be stopped, but has no
 //!   name and can't be deleted.
-//! - **A stopped queue** ([`CoreHandle::stop_queue`]) starts nothing. What runs
-//!   in it is not paused: it goes on to its end. The others stay
+//! - **A stopped queue** ([`CoreHandle::stop_queue`]) starts no download. What
+//!   runs in it is not paused: it goes on to its end. The others stay
 //!   [`JobState::Queued`], and don't keep [`CoreEvent::AllFinished`] from being
 //!   sent. [`CoreHandle::pause_all`] and [`CoreHandle::resume_all`] are about
 //!   the jobs of every queue and neither stop nor start one.
@@ -959,7 +971,8 @@ pub enum CoreEvent {
     },
     /// A download has completed or failed, and now there is nothing left to
     /// do: none runs, waits in the queue or for its time, for the network
-    /// ([`JobDetails::waits_for_network`]), or for a choice. Those that the
+    /// ([`JobDetails::waits_for_network`]), or for a choice, and no link is
+    /// being looked at. Those that the
     /// user paused don't count, nor those that wait in a stopped queue. But
     /// pausing or removing the last one, or stopping its queue, is no such
     /// moment.
@@ -1154,7 +1167,8 @@ impl CoreHandle {
             .await;
     }
 
-    /// Adds a download. It starts when a queue slot is free.
+    /// Adds a download. Its link is looked at soon, and it starts when a queue
+    /// slot is free.
     ///
     /// Fails with [`CoreError::UnsupportedLink`] for an FTP link, with
     /// [`CoreError::InvalidUrl`] for anything else that isn't an `http`,

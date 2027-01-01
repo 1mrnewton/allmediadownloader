@@ -965,19 +965,12 @@ fn a_video_does_not_wait_in_secret_for_a_slow_file(cx: &mut TestAppContext) {
     screen.server.set_chunk_delay("/slow.bin", hour);
 
     screen.add_together(&site, &["first", "slow.bin", "last"], &[]);
-    let first = screen.until_waits("first");
-    let [_, slow, last] = [0, 1, 2].map(|at| screen.read(|view| view.list.rows()[at].job.id));
-    screen.until_state(slow, "Downloading");
-    screen.a_while();
-    assert_eq!(screen.state(last), Some("Queued"));
-    assert_eq!(screen.counted(), Some(1));
-    // Not all of them have been read.
-    assert!(!screen.read(|view| view.choosing.is_open()));
-
-    let core = screen.read_core();
-    wait_for(core.pause(slow), PATIENCE).unwrap().unwrap();
+    // It takes the only place, and the page after it is read all the same.
     let (_, names) = screen.until_shared(2);
     assert_eq!(names, ["first", "last"]);
+    let [first, last] = ["first", "last"].map(|name| screen.until_waits(name));
+    let slow = screen.read(|view| view.list.rows()[1].job.id);
+    screen.until_state(slow, "Downloading");
     screen.keys("enter");
     screen.until("them to go on", |view| {
         !view.list.waits(first) && !view.list.waits(last)

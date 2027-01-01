@@ -17,16 +17,17 @@
 //!
 //! There is one list of jobs, and each queue goes through it for its own: the
 //! first of them that can start gets the next free place of the queue. A job
-//! holds a place of the queue it is in now, exactly while it has a run. So one
-//! that is moved while it runs holds one there from then on, and none where it
-//! was, also if that makes more than are to run at once.
+//! holds a place of the queue it is in now, exactly while it has a run that is
+//! more than a look at its link (`Entry::is_reading`). So one that is moved
+//! while it runs holds one there from then on, and none where it was, also if
+//! that makes more than are to run at once.
 //!
 //! ## Stopped queues
 //!
-//! A stopped queue starts nothing. What runs in it at that moment is to come to
-//! its end (`Entry::is_to_end`), also if it has to go through the queue again on
-//! its way: after the network was gone, outside of the times for downloads, or
-//! because its link has turned out to be a torrent.
+//! A stopped queue starts nothing, but links are looked at. What runs in it at
+//! that moment is to come to its end (`Entry::is_to_end`), also if it has to go
+//! through the queue again on its way: after the network was gone, outside of
+//! the times for downloads, or because its link has turned out to be a torrent.
 //!
 //! That is over when the job is complete, when it has failed for another reason
 //! than the network, when it asks its user something, and when the user pauses
