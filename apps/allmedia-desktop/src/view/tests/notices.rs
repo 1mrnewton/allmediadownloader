@@ -413,6 +413,29 @@ fn a_click_shows_the_window(cx: &mut TestAppContext) {
     assert!(!is_in_front(&mut screen));
 }
 
+/// The user has closed the window, and the app stays the active one until they
+/// go to another.
+#[gpui::test]
+fn a_click_shows_the_window_also_after_the_app_was_the_active_one(cx: &mut TestAppContext) {
+    let (mut screen, system) = app("notices-click-late", cx);
+    system.is_active.set(Some(true));
+    screen.show("a.zip", JobState::Downloading);
+    // In a test, gpui goes on to name a window as the active one that is gone.
+    screen.leave();
+    screen.close();
+    assert!(screen.is_hidden());
+    assert_eq!(system.titles(), ["All Media Downloader is still running"]);
+    // That it is active is no click for as long as it has been so all along.
+    screen.passes(Duration::from_secs(5));
+    assert!(screen.is_hidden());
+    system.is_active.set(Some(false));
+    screen.passes(Duration::from_secs(5));
+    assert!(screen.is_hidden());
+    system.is_active.set(Some(true));
+    screen.passes(Duration::from_secs(5));
+    assert!(!screen.is_hidden());
+}
+
 #[gpui::test]
 fn the_setting_says_why_nothing_is_shown(cx: &mut TestAppContext) {
     let (mut screen, system) = behind("notices-none", cx);

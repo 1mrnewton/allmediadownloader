@@ -419,7 +419,10 @@ fn wait_for_click(cx: &mut App) {
             cx.background_executor().timer(LOOK).await;
             let goes_on = cx.update(|cx| {
                 let is = is_active(cx).unwrap_or_default();
-                let is_opened = is && !std::mem::replace(&mut was, is);
+                // Each look counts, also one that finds the app in the
+                // background: it may have been active when this began.
+                let was_before = std::mem::replace(&mut was, is);
+                let is_opened = is && !was_before;
                 // With a window of the app in front, it was that window that
                 // was clicked, and all of them have come along.
                 if is_opened && cx.active_window().is_none() {
