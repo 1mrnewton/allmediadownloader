@@ -214,6 +214,15 @@ let _ = std::fs::remove_file(part_path);
   403 the engine does that. For 429 and 503 `allmedia-net` does, as
   `NetConfig::retry` says; the figures are those of its default. If the server
   sends a `Retry-After`, that wait counts instead, up to 30 seconds each time.
+- **A wait of more than that.** The server is not asked again before it is over,
+  by no connection that gets nothing. Those that do get data go on to the end
+  and take over the ranges of the others. When none is left, the download ends
+  with `EngineError::RateLimited`, which says how long the rest of the wait is,
+  and what it has is kept. So a server that asks for an hour gets one request
+  per connection.
+- **429 or 503 to everybody, without a wait.** One connection asks for all of
+  them. After three rounds of four requests without a single new byte the
+  download ends: 40 requests at the most with eight connections.
 - **A link that expires while old connections go on** looks like a cap at
   first, and refused connections step aside. With the fresh link the cap is
   forgotten and the full number of connections starts again. A server that

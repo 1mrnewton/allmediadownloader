@@ -401,7 +401,12 @@ async fn a_refused_probe_is_repeated_three_times_and_no_more() {
 
         let error = engine.probe(&source).await.unwrap_err();
 
-        assert!(matches!(error, EngineError::Net(_)), "{error:?}");
+        let is_limit = matches!(error, EngineError::RateLimited { wait: None, .. });
+        assert_eq!(is_limit, status == 429, "{error:?}");
+        assert!(
+            is_limit || matches!(error, EngineError::Net(_)),
+            "{error:?}"
+        );
         assert_eq!(server.log().len(), requests, "{status}");
         let took = started.elapsed().as_secs_f64();
         println!("{status}: {requests} requests, {took:.2} s");

@@ -22,6 +22,11 @@
 //! - **Connection caps**: when the server refuses a connection (429, 503, or
 //!   403 while others get data from the same link), the download goes on
 //!   with fewer, until there is a fresh link.
+//! - **Left alone when it asks for it**: a server that names a wait in
+//!   `Retry-After` is not asked before that. If it is too long to sit out
+//!   ([`Net::sits_out`](allmedia_net::Net::sits_out)), the connections that get
+//!   data finish, and without one the download ends with
+//!   [`EngineError::RateLimited`] and what it has.
 //! - **One file, start to end**: every range response is checked against
 //!   the size, ETag and date of the first one (and asked for with
 //!   `If-Range` when the probe returned a strong ETag). A file replaced in
@@ -80,6 +85,7 @@
 mod download;
 mod error;
 mod file;
+mod limits;
 mod marks;
 mod packed;
 mod probe;

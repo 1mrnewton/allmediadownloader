@@ -2,11 +2,12 @@ use std::{
     error::Error,
     fmt, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use allmedia_net::{NetError, ProxyFailure, StatusCode};
+use allmedia_net::{Net, NetError, ProxyFailure, StatusCode, Url};
 
-use crate::probe::without_login;
+use crate::{limits::long_wait, probe::without_login};
 
 /// Why a download stopped. Pausing is not an error; see `Outcome::Paused`.
 #[derive(Debug)]
@@ -15,6 +16,18 @@ pub enum EngineError {
     /// The HTTP layer failed. An error the engine reports names the address
     /// without a user name and password, also when a redirect named them.
     Net(NetError),
+    /// The server wants fewer requests, or none for now: it said so with 429
+    /// Too Many Requests, or asked with any temporary refusal for a longer wait
+    /// than [`Net::sits_out`](allmedia_net::Net::sits_out) allows. What was
+    /// downloaded is kept.
+    RateLimited {
+        /// How long the server wants to be left alone, from the moment of this
+        /// error. Its own figure, or a year if that is longer still. `None` if
+        /// it named no time, or only short ones that led to nothing.
+        wait: Option<Duration>,
+        /// What it answered, without a user name and password in the address.
+        answer: NetError,
+    },
     /// The disk failed: a file can't be opened, a disk was unplugged, and so
     /// on. See also [`EngineError::is_partial_file_gone`].
     Io(io::Error),
@@ -113,6 +126,21 @@ impl EngineError {
         matches!(self, Self::Io(e) if PartFileGone::is_in(e))
     }
 
+    /// The error as the download ends with it: a server that wants fewer
+    /// requests is not just one that answers with a status.
+    pub(crate) fn into_ending(self, net: &Net) -> Self {
+        match self {
+            Self::Net(answer) => match long_wait(net, &answer) {
+                wait @ Some(_) => Self::RateLimited { wait, answer },
+                None if answer.status() == Some(StatusCode::TOO_MANY_REQUESTS) => {
+                    Self::RateLimited { wait: None, answer }
+                }
+                None => Self::Net(answer),
+            },
+            other => other,
+        }
+    }
+
     /// The server is refusing more work from us right now (429 Too Many
     /// Requests, 503 Service Unavailable).
     pub(crate) fn is_overloaded(&self) -> bool {
@@ -136,7 +164,8 @@ impl EngineError {
                 .is_some_and(allmedia_net::RetryPolicy::is_retryable_status),
             Self::Protocol(_) => true, // usually a dropped connection mid-body
             // Asking again can't bring the old file back.
-            Self::Io(_)
+            Self::RateLimited { .. }
+            | Self::Io(_)
             | Self::DiskFull { .. }
             | Self::NoContent(_)
             | Self::LinkExpired
@@ -179,6 +208,16 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Net(e) => e.fmt(f),
+            Self::RateLimited { answer, .. } => {
+                let host = answer.url().and_then(Url::host_str);
+                let host = host.unwrap_or("the server");
+                match answer.status() {
+                    Some(StatusCode::TOO_MANY_REQUESTS) | None => {
+                        write!(f, "{host} is limiting downloads")
+                    }
+                    Some(status) => write!(f, "{host} is too busy for now (it answered {status})"),
+                }
+            }
             Self::Io(e) => write!(f, "disk error: {e}"),
             Self::DiskFull { needed, free } if free >= needed => {
                 write!(f, "the disk says it is full, but has {} free", size(*free))
@@ -234,7 +273,7 @@ fn size(bytes: u64) -> String {
 impl Error for EngineError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Net(e) => Some(e),
+            Self::Net(e) | Self::RateLimited { answer: e, .. } => Some(e),
             Self::Io(e) => Some(e),
             _ => None,
         }
@@ -256,7 +295,7 @@ impl From<NetError> for EngineError {
 /// `https://user:password@host/file` is followed by the HTTP client, and
 /// the error for that request names the address as the server wrote it. An
 /// error ends up on screen and in logs, where a password has no business.
-fn nameless(e: NetError) -> NetError {
+pub(crate) fn nameless(e: NetError) -> NetError {
     match e {
         NetError::Status {
             status,
