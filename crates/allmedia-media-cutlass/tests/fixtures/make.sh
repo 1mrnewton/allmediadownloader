@@ -153,8 +153,26 @@ ff -i av.mp4 -c copy $PLAIN -encryption_scheme cenc-aes-ctr \
     -encryption_key 00112233445566778899aabbccddeeff \
     -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
 
+# A tone with a click, and a picture with a flash, both at 0.4 s: the click is
+# sample 17640. The sound in the ways a file says where it starts: in an edit,
+# not at all, in Apple's note, and by the times of a transport stream.
+mkdir -p click
+WAVE="0.05*sin(2*PI*440*t)+0.8*between(n,17625,17655)*(0.5+0.5*cos(PI*(n-17640)/16))"
+CLICK="-c:a aac -b:a 64k"
+ff -f lavfi -i "aevalsrc=exprs='$WAVE':s=44100:d=1" $PLAIN click/click.wav
+ff -f lavfi -i "color=black:size=64x48:rate=25" -t 1 \
+    -vf "drawbox=color=white:t=fill:enable='eq(n,10)'" $H264 $PLAIN click/flash.mp4
+ff -i click/click.wav $CLICK $PLAIN click/edited.m4a
+ff -i click/edited.m4a -c copy $PLAIN -movflags +empty_moov+default_base_moof \
+    -frag_duration 250000 -f mp4 click/fragments.mp4
+ff -i click/flash.mp4 -i click/edited.m4a -c copy $PLAIN click/both.ts
+if command -v afconvert >/dev/null; then
+    afconvert -f m4af -d aac -b 64000 click/click.wav click/noted.m4a
+fi
+rm click/click.wav
+
 # Two small pictures for covers.
 ff -f lavfi -i testsrc=size=32x32 -frames:v 1 -q:v 20 $PLAIN -f image2 cover.jpg
 ff -f lavfi -i color=red:size=16x16 -frames:v 1 $PLAIN -f image2 cover.png
 
-ls -l . segments ts webm ogg
+ls -l . segments ts webm ogg click
