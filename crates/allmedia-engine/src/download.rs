@@ -9,8 +9,8 @@ use std::{
 };
 
 use allmedia_net::{
-    HopCookies, HostLimiter, HostPermit, LimitNotes, Limiting, Net, NetError, NetResponse,
-    RequestBuilder, SendOptions, StatusCode, Url, header, shown,
+    HopCookies, HostLimiter, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions,
+    StatusCode, Url, header, shown,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -336,7 +336,7 @@ impl Engine {
     /// [`RetryPolicy`]: allmedia_net::RetryPolicy
     pub async fn probe(&self, source: &dyn Source) -> Result<ProbeInfo, EngineError> {
         let req = source.request().await?;
-        let probed = probe::probe(&self.net, &req, &LimitNotes::new()).await;
+        let probed = probe::probe(&self.net, &req).await;
         probed.map_err(|e| e.into_ending(&self.net))
     }
 
@@ -426,14 +426,6 @@ impl DownloadControl {
             total: (total != UNKNOWN).then_some(total),
             connections: self.shared.traffic.receiving(),
         }
-    }
-
-    /// The server that has turned the download away and is asked again in a
-    /// moment, if that is all it waits for: no connection receives anything.
-    pub fn limited(&self) -> Option<Limiting> {
-        let limits = &self.shared.limits;
-        let is_receiving = self.shared.traffic.receiving() > 0;
-        limits.notes.now().filter(|_| !is_receiving)
     }
 
     /// The current resume state, for saving periodically while the download
@@ -935,7 +927,7 @@ async fn run(
         let req = request.source.request().await?;
         let info = match request.probe.clone() {
             Some(info) => info,
-            None => probe::probe(&engine.net, &req, &shared.limits.notes).await?,
+            None => probe::probe(&engine.net, &req).await?,
         };
         Ok::<_, EngineError>((req, info))
     };
@@ -2109,7 +2101,6 @@ async fn fetch_segment(
     if !patient {
         options = options.no_reconnect();
     }
-    options = options.note_limits(&ctx.shared.limits.notes);
     if let Some(tag) = &if_range {
         builder = builder.header(header::IF_RANGE, tag);
     }
@@ -2619,7 +2610,6 @@ async fn single_attempt(attempt: Attempt<'_>) -> Result<Outcome, EngineError> {
         cookies: &info.cookies,
     };
     let (builder, options) = probe::build(net, req, to, None);
-    let options = options.note_limits(&shared.limits.notes);
     let mut connection = (shared.traffic.ask(0, 0)).expect("it has nobody to wait for");
     let sent = tokio::select! {
         biased;

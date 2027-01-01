@@ -21,6 +21,7 @@ use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, SendOptions, address,
     charset::decode_text,
     error::{is_about_the_version, may_be_the_version},
+    limits::{LimitNotes, Limiting},
     link::{ShortUrl, remove_login},
     options::Kind,
     proxy::Proxies,
@@ -43,6 +44,8 @@ pub struct Net {
     retry: RetryPolicy,
     /// See [`Net::answers`].
     answers: Arc<AtomicU64>,
+    /// See [`Net::limited`].
+    limits: LimitNotes,
 }
 
 impl Net {
@@ -62,6 +65,7 @@ impl Net {
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
             answers: Arc::default(),
+            limits: LimitNotes::default(),
         })
     }
 
@@ -88,6 +92,14 @@ impl Net {
     /// more is left alone: its first refusal is the answer.
     pub fn sits_out(&self, wait: Duration) -> bool {
         wait <= self.retry.max_delay
+    }
+
+    /// The server that turned the latest request away with 429 or 503, and when
+    /// it is asked again. Any other answer and every failure of a connection
+    /// takes that back. So with one piece of work at a time it says what that
+    /// waits for, once nothing arrives any more. All clones are one.
+    pub fn limited(&self) -> Option<Limiting> {
+        self.limits.now()
     }
 
     /// How many replies have come in by now, whatever they said, redirects and
@@ -203,13 +215,11 @@ impl Net {
                     let next = next
                         .filter(|_| RetryPolicy::repeats_after_status(&method, status))
                         .zip(self.retry.delay(attempt, Some(headers)));
-                    if let Some(notes) = &options.limits {
-                        let wait = match &next {
-                            Some((_, wait)) => *wait,
-                            None => retry_after(headers).unwrap_or_default(),
-                        };
-                        notes.answered(&reply.link, status, wait);
-                    }
+                    let wait = match &next {
+                        Some((_, wait)) => *wait,
+                        None => retry_after(headers).unwrap_or_default(),
+                    };
+                    self.limits.answered(&reply.link, status, wait);
                     let Some(next) = next else {
                         return Ok(NetResponse {
                             response: reply.response,
@@ -222,9 +232,7 @@ impl Net {
                     next
                 }
                 Err(err) => {
-                    if let Some(notes) = &options.limits {
-                        notes.clear();
-                    }
+                    self.limits.clear();
                     let next = next
                         .filter(|_| {
                             !options.no_reconnect && RetryPolicy::repeats_after_error(&method, &err)

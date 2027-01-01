@@ -55,7 +55,7 @@ pub use disposition::{disposition_names, is_attachment, text_of_name};
 pub use error::NetError;
 pub use hop::HopHeaders;
 pub use limiter::{HostLimiter, HostPermit};
-pub use limits::{LimitNotes, Limiting};
+pub use limits::Limiting;
 pub use link::shown;
 pub use options::{SendOptions, is_credential};
 pub use proxy::ProxyFailure;

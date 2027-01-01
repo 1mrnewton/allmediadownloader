@@ -22,16 +22,10 @@ pub struct Limiting {
     pub wait: Duration,
 }
 
-/// Where the requests of one piece of work note that a server turns them away
-/// ([`SendOptions::note_limits`]). Clones share the note.
-///
-/// There is one at a time, the latest. Any other answer and every failure of a
-/// connection takes it back, so with several requests side by side it says
-/// something only while nothing arrives.
-///
-/// [`SendOptions::note_limits`]: crate::SendOptions::note_limits
+/// Where a client notes that a server turns requests away. Clones share the
+/// note. There is one at a time, the latest.
 #[derive(Debug, Clone, Default)]
-pub struct LimitNotes(Arc<Mutex<Option<Note>>>);
+pub(crate) struct LimitNotes(Arc<Mutex<Option<Note>>>);
 
 #[derive(Debug)]
 struct Note {
@@ -41,12 +35,8 @@ struct Note {
 }
 
 impl LimitNotes {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The server that has turned away the latest request, if one has.
-    pub fn now(&self) -> Option<Limiting> {
+    /// See [`Net::limited`](crate::Net::limited).
+    pub(crate) fn now(&self) -> Option<Limiting> {
         let note = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         note.as_ref().map(|note| Limiting {
             host: note.host.clone(),
@@ -97,7 +87,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_note_counts_down_until_another_answer_comes() {
-        let notes = LimitNotes::new();
+        let notes = LimitNotes::default();
         let url = Url::parse("http://files.example:8080/a?key=1").unwrap();
         assert_eq!(notes.now(), None);
 

@@ -14,9 +14,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{
-    LimitNotes, Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url,
-};
+use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -442,15 +440,14 @@ async fn retry_after_date_is_sat_out() {
         ..NetConfig::default()
     })
     .unwrap();
-    let notes = LimitNotes::new();
-    let options = SendOptions::new().note_limits(&notes);
+    let client = net.clone();
     let sending = tokio::spawn(async move {
-        let request = net.get(url).build().unwrap();
-        net.send_with(request, &options).await.unwrap().text().await
+        let request = client.get(url).build().unwrap();
+        client.send(request).await.unwrap().text().await
     });
 
     let mut refused = next_request(&listener).await;
-    assert_eq!(notes.now(), None);
+    assert_eq!(net.limited(), None);
     // To the second the longest wait there is.
     let busy = b"HTTP/1.1 503 Service Unavailable\r\n\
         Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
@@ -468,7 +465,7 @@ async fn retry_after_date_is_sat_out() {
     tokio::time::sleep(cap - minute).await;
     tokio::time::resume();
     assert!(nobody_waits_at(&listener).await, "it came back too soon");
-    let noted = notes.now().unwrap();
+    let noted = net.limited().unwrap();
     assert_eq!(noted.host, "127.0.0.1");
     assert_eq!(noted.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(noted.wait <= minute, "{:?}", noted.wait);
@@ -477,7 +474,7 @@ async fn retry_after_date_is_sat_out() {
     tokio::time::resume();
     answer(next_request(&listener).await, "back").await;
     assert_eq!(sending.await.unwrap().unwrap(), "back");
-    assert_eq!(notes.now(), None);
+    assert_eq!(net.limited(), None);
 }
 
 /// One that asks for more than the client sits out is left alone, and the
@@ -500,16 +497,13 @@ async fn a_long_retry_after_is_not_followed_by_another_request() {
         .await;
         // With the waits that the app has.
         let net = Net::new(&NetConfig::default()).unwrap();
-        let notes = LimitNotes::new();
-        let options = SendOptions::new().note_limits(&notes);
-
         let request = net.get(url.clone()).build().unwrap();
-        let refused = net.send_with(request, &options).await.unwrap_err();
+        let refused = net.send(request).await.unwrap_err();
         let wait = Duration::from_secs(wait);
         assert!(!net.sits_out(wait));
         assert_eq!(refused.status(), Some(StatusCode::TOO_MANY_REQUESTS));
         assert_eq!(refused.retry_after(), Some(wait));
-        assert!(notes.now().unwrap().wait > Duration::from_secs(20));
+        assert!(net.limited().unwrap().wait > Duration::from_secs(20));
         assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
     }
 }

@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{LimitNotes, Net, NetError, Url};
+use allmedia_net::{Net, NetError, Url};
 use tokio::{sync::watch, time::Instant};
 
 use crate::EngineError;
@@ -32,8 +32,6 @@ const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 pub(crate) struct Limits {
     state: watch::Sender<State>,
     fruitless: Mutex<Fruitless>,
-    /// What [`Net`] is waiting for at the moment.
-    pub(crate) notes: LimitNotes,
 }
 
 #[derive(Debug, Default)]

@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use allmedia_net::{
-    HopCookies, LimitNotes, Net, NetError, NetResponse, SendOptions, StatusCode, Url,
-    disposition_names, header, text_of_name,
+    HopCookies, Net, NetError, NetResponse, SendOptions, StatusCode, Url, disposition_names,
+    header, text_of_name,
 };
 use percent_encoding::percent_decode_str;
 use tracing::{debug, warn};
@@ -184,15 +184,9 @@ const PROBE_WAITS: [Duration; 3] = [
 /// Others say `429` or `503` to that. Those have been repeated already when
 /// they get here, by `allmedia-net` and with the same waits by default
 /// ([`allmedia_net::RetryPolicy`]). Repeats on top would multiply.
-///
-/// `notes` say meanwhile that the server is waited for.
-pub(crate) async fn probe(
-    net: &Net,
-    req: &SourceRequest,
-    notes: &LimitNotes,
-) -> Result<ProbeInfo, EngineError> {
+pub(crate) async fn probe(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     for wait in PROBE_WAITS {
-        match ask(net, req, notes).await {
+        match ask(net, req).await {
             Err(EngineError::Net(e)) if e.status() == Some(StatusCode::FORBIDDEN) => {
                 debug!(error = %e, ?wait, "refused at first sight; asking again");
                 tokio::time::sleep(wait).await;
@@ -200,7 +194,7 @@ pub(crate) async fn probe(
             result => return result,
         }
     }
-    ask(net, req, notes).await
+    ask(net, req).await
 }
 
 /// Asks for the first byte only (`Range: bytes=0-0`). A `206` reveals range
@@ -211,7 +205,7 @@ pub(crate) async fn probe(
 /// takes another question. An answer that names no packing has to bring as many
 /// bytes as it says. They may be more than one: some servers send the rest of
 /// the file as well.
-async fn ask(net: &Net, req: &SourceRequest, notes: &LimitNotes) -> Result<ProbeInfo, EngineError> {
+async fn ask(net: &Net, req: &SourceRequest) -> Result<ProbeInfo, EngineError> {
     let cookies = HopCookies::default();
     let to = Target {
         url: &req.url,
@@ -220,7 +214,6 @@ async fn ask(net: &Net, req: &SourceRequest, notes: &LimitNotes) -> Result<Probe
     };
     let send = async |range| {
         let (request, options) = build(net, req, to, range);
-        let options = options.note_limits(notes);
         net.send_with(request.build()?, &options).await
     };
     let res = match send(Some("bytes=0-0")).await {

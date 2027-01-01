@@ -1,6 +1,6 @@
 use reqwest::header::{HeaderName, REFERER};
 
-use crate::{HopCookies, HopHeaders, LimitNotes};
+use crate::{HopCookies, HopHeaders};
 
 /// What a request asks of [`Net`](crate::Net) beyond its method, link, headers
 /// and body. The default asks for nothing.
@@ -21,7 +21,6 @@ pub struct SendOptions {
     pub(crate) once: bool,
     pub(crate) no_reconnect: bool,
     pub(crate) cookies: Option<HopCookies>,
-    pub(crate) limits: Option<LimitNotes>,
 }
 
 /// What the reply is, which decides about the connection it comes over.
@@ -96,13 +95,6 @@ impl SendOptions {
     /// is worth another try is repeated as always.
     pub fn no_reconnect(mut self) -> Self {
         self.no_reconnect = true;
-        self
-    }
-
-    /// Notes in `notes` when a server turns the request away for now, and how
-    /// long it is until it is asked again. For who shows a download that waits.
-    pub fn note_limits(mut self, notes: &LimitNotes) -> Self {
-        self.limits = Some(notes.clone());
         self
     }
 

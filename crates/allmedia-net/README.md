@@ -179,8 +179,8 @@ the end of a link.
   for more than `RetryPolicy::max_delay` (30 s by default) is not asked again:
   the refusal is the answer, and `NetError::retry_after` says how long it wants to
   be left alone.
-- `SendOptions::note_limits` tells whoever shows a download that a server has
-  turned it away, and when it is asked again.
+- `Net::limited` tells whoever shows a download that a server has turned it away,
+  and when it is asked again.
 - A request with a streaming body is sent once, because it can't be copied.
 
 ## What it promises
