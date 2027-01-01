@@ -21,7 +21,7 @@ use cutlass_matroska::{
 
 use support::{
     aac, fixture, h264, read,
-    sound::{Mp3, mp3},
+    sound::{Dice, Mp3, mp3},
     tags::{boxed, front, id3, item, items, listed, text, with},
     webm::{self, Segment},
 };
@@ -550,6 +550,67 @@ fn a_title_goes_from_an_mp4_into_an_mkv() {
     let words = words_of(&output.expect("copied").path);
     let expected = [("TITLE", "Zoë 東京"), ("ARTIST", "someone")];
     assert_eq!(words, expected.map(|(a, b)| (a.into(), b.into())));
+}
+
+/// Files whose words were changed at random places. Each is refused in words, or
+/// gives a file with the new title; and a copy of it gives one as well.
+#[test]
+fn words_with_damage_in_them_never_cost_more_than_the_file() {
+    let dir = support::scratch("tags-random");
+    let mut dice = Dice(0x7A65);
+    let words = with(&bytes("aac.m4a"), &listed(&words().concat()));
+    let path = dir.join("in.mp3");
+    as_mp3(&fixture("aac.m4a"), &path);
+    tag_mp3(&path, all(), Some(fixture("cover.png"))).expect("tagged");
+    let sound = fs::read(&path).expect("read");
+    let mp4 = Container::M4a;
+    for (name, whole, from, container) in [
+        ("in.m4a", &words, words.len() - 900, mp4),
+        ("front.m4a", &front(&words, Some(50), false), 0, mp4),
+        ("in.mp3", &sound, 0, Container::Mp3),
+    ] {
+        for round in 0..400 {
+            let mut bytes = whole.clone();
+            let near = (bytes.len() - from).min(1500);
+            for _ in 0..=dice.below(3) {
+                bytes[from + dice.below(near)] = u8::try_from(dice.below(256)).expect("a byte");
+            }
+            let path = dir.join(name);
+            fs::write(&path, &bytes).expect("write");
+            let input = match container {
+                Container::Mp3 => Input::new(&path, vec![mp3()]),
+                _ => Input::new(&path, vec![aac(container)]),
+            };
+            let out = Output::new(dir.join("out"), container);
+            for op in [
+                MediaOp::Tag {
+                    input: input.clone(),
+                    out: out.clone(),
+                    tags: titled("t"),
+                    cover: None,
+                },
+                MediaOp::ExtractAudio {
+                    input,
+                    out,
+                    convert: None,
+                },
+            ] {
+                let is_tag = matches!(op, MediaOp::Tag { .. });
+                match support::run(op) {
+                    Ok(output) if is_tag && container == mp4 => {
+                        // Another item may still be broken in itself.
+                        assert!(
+                            support::mentions(&output.path, &item(b"\xA9nam", "t")),
+                            "{name}, round {round}"
+                        );
+                    }
+                    Ok(_)
+                    | Err(MediaError::InputUnreadable { .. } | MediaError::InputUnfit { .. }) => {}
+                    Err(other) => panic!("{name}, round {round}: {other:?}"),
+                }
+            }
+        }
+    }
 }
 
 /// The sound of a fixture as an MP3, with its own words if it has some.
