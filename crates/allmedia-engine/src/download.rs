@@ -1,6 +1,7 @@
 mod answer;
 mod control;
 mod disk;
+mod finish;
 mod options;
 mod partial;
 mod resume;
@@ -9,7 +10,7 @@ mod waits;
 
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -28,13 +29,14 @@ use tracing::{debug, info, warn};
 use self::answer::Compared;
 use self::answer::{Answer, EtagTrust, FileMeta, strong_etag};
 use self::disk::{keep_synced, patience, sync};
+use self::finish::finish;
 use self::partial::{Partial, discard, is_there, open_part_file};
 use self::shared::{Shared, Signal, UNKNOWN};
 use self::waits::{
     asked_wait, asking_for_a_link, changed, nothing_to_claim, retry_wait, stopped, wait_or_stop,
 };
 use crate::{
-    EngineError, Packing, ProbeInfo, RateLimiter, RateShare, SegmentTable, Source, SourceRequest,
+    EngineError, ProbeInfo, RateLimiter, RateShare, SegmentTable, Source, SourceRequest,
     error::{PartFileGone, nameless},
     file::PartFile,
     limits::{Limits, long_wait},
@@ -548,41 +550,6 @@ async fn run_segmented(
     let path = finish(request, file, held, info.packed).await?;
     info!(path = %path.display(), bytes = total, "download complete");
     Ok(Outcome::Completed { path, bytes: total })
-}
-
-/// Gives the complete `file`, which is synced, its name, and returns that.
-/// `held` has the file for as long as it has a use for it.
-async fn finish(
-    request: &DownloadRequest,
-    file: PartFile,
-    held: &mut Option<PartFile>,
-    packed: Option<Packing>,
-) -> Result<PathBuf, EngineError> {
-    let part_path = file.path().to_owned();
-    let (dest, replace) = saved_as(request, packed);
-    if let Some(check) = request.options.check.clone() {
-        file.check(check).await?;
-    }
-    // Not every system moves an open file.
-    *held = None;
-    let named = file.finish(dest, replace).await;
-    named.map_err(|e| match e {
-        // Also a new name takes a little space.
-        EngineError::Io(e) => room::write_error(e, &part_path, 0),
-        e => e,
-    })
-}
-
-/// Where the file goes, and whether it may replace one there. If the server
-/// packed it, that is a name that says so. What [`DownloadOptions::replace`]
-/// allows is about the name that was asked for, and not about this one.
-fn saved_as(request: &DownloadRequest, packed: Option<Packing>) -> (PathBuf, bool) {
-    let dest = match packed {
-        Some(packed) => packed.dest(&request.dest),
-        None => request.dest.clone(),
-    };
-    let replace = request.options.replace && dest == request.dest;
-    (dest, replace)
 }
 
 /// The connections of a download.
