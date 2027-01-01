@@ -57,7 +57,7 @@ pub(super) fn copy(job: &Job, watch: &Watch<'_>) -> Result<StreamDesc, MediaErro
 }
 
 /// Goes through every frame of the file.
-fn check<'a>(pieces: Pieces<'a>, control: &Control) -> Result<Pieces<'a>, MediaError> {
+pub(crate) fn check<'a>(pieces: Pieces<'a>, control: &Control) -> Result<Pieces<'a>, MediaError> {
     let path = pieces.first_path().map(ToOwned::to_owned);
     let path = path.unwrap_or_default();
     let pieces = RefCell::new(pieces);

@@ -9,8 +9,8 @@ use std::{
 };
 
 use allmedia_media::{
-    AudioCodec, CancelToken, Container, Input, MediaBackend as _, MediaError, MediaOp, MediaOutput,
-    Output, Progress, StreamDesc, Tags, VideoCodec,
+    AudioCodec, AudioTarget, CancelToken, Container, Input, MediaBackend as _, MediaError, MediaOp,
+    MediaOutput, Output, Progress, StreamDesc, Tags, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
 
@@ -21,7 +21,8 @@ use cutlass_matroska::{
 
 use support::{
     aac, fixture, h264, read,
-    tags::{boxed, front, item, items, listed, text, with},
+    sound::{Mp3, mp3},
+    tags::{boxed, front, id3, item, items, listed, text, with},
     webm::{self, Segment},
 };
 
@@ -551,6 +552,152 @@ fn a_title_goes_from_an_mp4_into_an_mkv() {
     assert_eq!(words, expected.map(|(a, b)| (a.into(), b.into())));
 }
 
+/// The sound of a fixture as an MP3, with its own words if it has some.
+fn as_mp3(input: &Path, out: &Path) {
+    let op = MediaOp::ExtractAudio {
+        input: Input::new(input, vec![aac(Container::M4a)]),
+        out: Output::new(out, Container::Mp3),
+        convert: Some(AudioTarget::new(AudioCodec::Mp3)),
+    };
+    support::run(op).expect("converted");
+}
+
+fn tag_mp3(path: &Path, tags: Tags, cover: Option<PathBuf>) -> Result<PathBuf, MediaError> {
+    let op = MediaOp::Tag {
+        input: Input::new(path, vec![mp3()]),
+        out: Output::new(path, Container::Mp3),
+        tags,
+        cover,
+    };
+    support::run(op).map(|output| output.path)
+}
+
+/// Text in UTF-16 as it is in a tag.
+fn wide(text: &str) -> Vec<u8> {
+    let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+    [b"\xFF\xFE".to_vec(), units.collect()].concat()
+}
+
+#[test]
+fn a_title_in_an_m4a_goes_into_the_mp3_made_from_it() {
+    let dir = support::scratch("tags-into-mp3");
+    let input = worded(&dir, "aac.m4a", &words());
+    let (with, without) = (dir.join("with.mp3"), dir.join("without.mp3"));
+    as_mp3(&input, &with);
+    as_mp3(&fixture("aac.m4a"), &without);
+    let (got, bare) = (id3(&with), id3(&without));
+    let value = |name: &str| got.iter().find(|(other, _)| other == name);
+    let title = text(&input, "©nam").expect("a title");
+    let (_, said) = value("TIT2").expect("a title");
+    assert!(
+        *said == [b"\x01", &wide(&title)[..]].concat()
+            || *said == [b"\0", title.as_bytes()].concat()
+    );
+    // The note for gapless playing is there as well, and the sound is the same.
+    assert_eq!(bare.len(), 1);
+    assert!(got.contains(&bare[0]), "{got:?}");
+    assert_eq!(Mp3::frames(&with), Mp3::frames(&without));
+    assert_eq!(Mp3::length(&with), Mp3::length(&without));
+}
+
+#[test]
+fn a_finished_mp3_gets_words_and_a_cover_and_keeps_the_rest() {
+    let dir = support::scratch("tags-mp3");
+    let path = dir.join("in.mp3");
+    as_mp3(&fixture("aac.m4a"), &path);
+    let (frames, note) = (Mp3::frames(&path), id3(&path).remove(0));
+    for (cover, kind) in [("cover.jpg", "image/jpeg"), ("cover.png", "image/png")] {
+        tag_mp3(&path, all(), Some(fixture(cover))).expect("tagged");
+        let got = id3(&path);
+        let names: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
+        let want = [
+            "COMM", "TIT2", "TPE1", "TALB", "TYER", "TDAT", "COMM", "APIC",
+        ];
+        // A second time replaces and does not double.
+        assert_eq!(names, want);
+        assert_eq!(got[0], note);
+        let title = all().title.expect("a title");
+        assert_eq!(got[1].1, [b"\x01", &wide(&title)[..]].concat());
+        assert_eq!(
+            (&got[4].1[..], &got[5].1[..]),
+            (&b"\x002024"[..], &b"\x001705"[..])
+        );
+        let head = format!("\0{kind}\0\x03\0");
+        assert_eq!(got[7].1, [head.as_bytes(), &bytes(cover)].concat());
+        assert_eq!(Mp3::frames(&path), frames);
+    }
+    // One word is taken away, and the cover stays.
+    let mut less = titled("plain");
+    less.comment = Some(String::new());
+    tag_mp3(&path, less, None).expect("tagged");
+    let got = id3(&path);
+    let names: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["COMM", "TPE1", "TALB", "TYER", "TDAT", "APIC", "TIT2"]
+    );
+    assert_eq!(got[6].1, b"\0plain");
+    assert_eq!(support::listing(&dir), ["in.mp3"]);
+}
+
+#[test]
+fn the_tags_of_other_programs_are_changed_or_left_alone() {
+    let dir = support::scratch("tags-mp3-others");
+    let path = dir.join("in.mp3");
+    as_mp3(&fixture("aac.m4a"), &path);
+    let whole = fs::read(&path).expect("read");
+    let size = usize::from(whole[9]) + usize::from(whole[8]) * 128 + 10;
+    let sound = &whole[size..];
+    let run = |front: &[u8], behind: &[u8]| {
+        fs::write(&path, [front, sound, behind].concat()).expect("write");
+        tag_mp3(&path, titled("Zoë"), None).map(|_| id3(&path))
+    };
+    let title = || ("TIT2".to_owned(), [b"\x01", &wide("Zoë")[..]].concat());
+
+    // None at all, and the old kind at the end.
+    assert_eq!(run(b"", b"").expect("tagged"), [title()]);
+    let mut end = [b"TAG".to_vec(), vec![0; 125]].concat();
+    end[3..6].copy_from_slice(b"old");
+    end[33..36].copy_from_slice(b"she");
+    end[127] = 17;
+    let got = run(b"", &end).expect("tagged");
+    let old = |name: &str, value: &[u8]| (name.to_owned(), value.to_vec());
+    assert_eq!(
+        got,
+        [old("TPE1", b"\0she"), old("TCON", b"\0(17)"), title()]
+    );
+    assert!(
+        fs::read(&path)
+            .expect("read")
+            .ends_with(&sound[sound.len() - 99..])
+    );
+
+    // The newer version keeps its own way to write.
+    let newer = b"ID3\x04\0\0\0\0\0\x18TPE1\0\0\0\x04\0\0\x03she\0\0\0\0\0\0\0\0\0\0";
+    let got = run(newer, b"").expect("tagged");
+    assert_eq!(
+        got,
+        [old("TPE1", b"\x03she"), old("TIT2", "\u{3}Zoë".as_bytes())]
+    );
+
+    // Those that are written in ways not known here.
+    let older = b"ID3\x02\0\0\0\0\0\x0ATT2\0\0\x04\0old";
+    let packed = b"ID3\x03\0\x80\0\0\0\x0ATIT2\0\0\0\0\0\0";
+    for front in [&older[..], packed, &[&newer[..], newer].concat()] {
+        let error = run(front, b"").expect_err("refused");
+        assert!(matches!(error, MediaError::InputUnfit { .. }), "{error}");
+        assert!(fs::read(&path).expect("read").starts_with(front));
+    }
+
+    // And what is no MP3.
+    fs::write(&path, b"<html>Not found</html>").expect("write");
+    let error = tag_mp3(&path, titled("t"), None).expect_err("refused");
+    assert!(
+        matches!(error, MediaError::InputUnreadable { .. }),
+        "{error}"
+    );
+}
+
 mod ffmpeg {
     use std::process::Command;
 
@@ -621,5 +768,37 @@ mod ffmpeg {
                 );
             }
         }
+    }
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn ffprobe_reads_the_words_and_the_cover_of_an_mp3() {
+        let dir = support::scratch("tags-ffprobe-mp3");
+        let path = dir.join("in.mp3");
+        as_mp3(&fixture("aac.m4a"), &path);
+        let sound = ["-map", "0:a", "-f", "streamhash", "-"];
+        let before = said("ffmpeg", &sound, &path);
+        tag_mp3(&path, all(), Some(fixture("cover.png"))).expect("tagged");
+        let args = [
+            "-show_entries",
+            "format_tags:stream=codec_name",
+            "-of",
+            "default=nw=1",
+        ];
+        let words = said("ffprobe", &args, &path);
+        for line in [
+            "codec_name=mp3",
+            "codec_name=png",
+            "TAG:title=Éléonore & 東京 \"live\" 🎬",
+            "TAG:artist=Björk Guðmundsdóttir",
+            "TAG:album=Αθήνα / Київ",
+            "TAG:date=2024-05-17",
+            "TAG:comment=two\nlines: عربي",
+        ] {
+            assert!(
+                words.contains(&format!("{line}\n")),
+                "no {line:?} in {words}"
+            );
+        }
+        assert_eq!(said("ffmpeg", &sound, &path), before);
     }
 }

@@ -95,14 +95,16 @@ fn refusal(spec: &OpSpec) -> Option<String> {
 /// are is no matter: they are not looked at.
 fn untaggable(spec: &OpSpec) -> Option<String> {
     let is_mp4 = |container| matches!(container, Container::Mp4 | Container::M4a);
-    if !is_mp4(spec.out) {
+    let is_mp3 = spec.out == Container::Mp3;
+    if !is_mp4(spec.out) && !is_mp3 {
         return Some(format!("Can't write tags into {} yet", spec.out));
     }
     if spec.inputs.is_empty() {
         return Some("The streams of the input are not known".into());
     }
+    let is_such = |from| is_mp4(from) && !is_mp3 || from == spec.out;
     let mut containers = spec.inputs.iter().map(|stream| stream.container);
-    if containers.any(|container| container.is_some_and(|from| !is_mp4(from))) {
+    if containers.any(|container| container.is_some_and(|from| !is_such(from))) {
         return Some("Can't change the container and the tags at once".into());
     }
     let is_video = |stream: &StreamDesc| stream.kind() == StreamKind::Video;
@@ -482,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn tags_and_covers_go_into_mp4_files() {
+    fn tags_and_covers_go_into_mp4_and_mp3_files() {
         let strange = video(VideoCodec::Vp9, Container::Mp4);
         for tag in [
             spec(OpKind::Tag, vec![aac()], Container::M4a),
@@ -492,7 +494,16 @@ mod tests {
             assert_eq!(supports(&tag), Support::Yes, "{tag}");
             assert_eq!(supports(&tag.with_cover()), Support::Yes);
         }
+        let mp3 = audio(AudioCodec::Mp3, Container::Mp3);
+        let tag = spec(OpKind::Tag, vec![mp3.clone()], Container::Mp3);
+        assert_eq!(supports(&tag.with_cover()), Support::Yes);
         let refused = |streams, out| reason(&spec(OpKind::Tag, streams, out));
+        for (stream, out) in [(mp3, Container::M4a), (aac(), Container::Mp3)] {
+            assert_eq!(
+                refused(vec![stream], out),
+                "Can't change the container and the tags at once"
+            );
+        }
         let webm = vec![video(VideoCodec::Vp9, Container::WebM)];
         assert_eq!(
             refused(webm.clone(), Container::WebM),

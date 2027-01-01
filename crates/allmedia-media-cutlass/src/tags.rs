@@ -8,6 +8,8 @@
 //! - MP4 and M4A, and QuickTime's MOV: a list of items in the description of
 //!   the movie ([`list`]), which is changed in a file that is finished
 //!   ([`edit`]).
+//! - MP3: a tag in front of the sound ([`id3`]), in a finished file and in one
+//!   that is made from AAC.
 //! - WebM and Matroska: a list of elements before the media ([`elements`]),
 //!   which a copy gets and a finished file does not.
 //!
@@ -17,6 +19,7 @@
 
 pub(crate) mod edit;
 pub(crate) mod elements;
+pub(crate) mod id3;
 pub(crate) mod list;
 
 use std::{
@@ -25,9 +28,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allmedia_media::{MediaError, MediaOutput, Output, Progress, StreamDesc, Tags};
+use allmedia_media::{Container, MediaError, MediaOutput, Output, Progress, StreamDesc, Tags};
 
 use crate::{
+    audio,
     files::{Pieces, Scratch, Watch},
     job::Control,
 };
@@ -62,8 +66,17 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     .tidied();
     let watch = Watch::new(control);
     let mut pieces = Pieces::open(std::slice::from_ref(&job.input), &watch)?;
-    let layout = edit::plan(&mut pieces, control, &said)?;
-    watch.expect(pieces.len());
+    let layout = if job.out.container == Container::Mp3 {
+        // It is read twice: what is no MP3 gets no tag.
+        watch.expect(pieces.len().saturating_mul(2));
+        pieces = audio::mp3::check(pieces, control)?;
+        let change = id3::plan(&mut pieces, &said)?;
+        pieces.end_at(change.media.end);
+        edit::Layout::of_mp3(change)
+    } else {
+        watch.expect(pieces.len());
+        edit::plan(&mut pieces, control, &said)?
+    };
 
     let (scratch, file) = Scratch::beside(&job.out.path)?;
     let mut copy = edit::Copy {

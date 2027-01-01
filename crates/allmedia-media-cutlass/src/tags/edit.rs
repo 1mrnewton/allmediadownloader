@@ -35,7 +35,7 @@ use crate::{
     heads::{self, number},
     job::Control,
     tags::{
-        Said,
+        Said, id3,
         list::{self, Trouble},
     },
 };
@@ -67,6 +67,20 @@ pub(crate) struct Layout {
     shift: i64,
     /// Whether the media is in fragments.
     fragments: bool,
+}
+
+impl Layout {
+    /// That of an MP3: a tag and the media behind it, which does not say where
+    /// it is.
+    pub(crate) fn of_mp3(change: id3::Change) -> Self {
+        Self {
+            old: 0..0,
+            new: change.new,
+            rest: change.media.start,
+            shift: 0,
+            fragments: false,
+        }
+    }
 }
 
 /// The description of the movie, and what is around it.

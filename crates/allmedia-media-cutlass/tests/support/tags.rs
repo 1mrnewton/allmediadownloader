@@ -79,6 +79,31 @@ pub(crate) fn text(path: &Path, name: &str) -> Option<String> {
     Some(String::from_utf8(value).expect("text"))
 }
 
+/// The frames of the only tag in front of an MP3: the name of each, and what is
+/// in it. Free space at the end is passed over.
+pub(crate) fn id3(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let bytes = fs::read(path).expect("read the file");
+    if !bytes.starts_with(b"ID3") {
+        return Vec::new();
+    }
+    let size = |bytes: &[u8], bits: u32| {
+        let add = |sum: usize, byte: &u8| (sum << bits) + usize::from(*byte);
+        bytes.iter().fold(0, add)
+    };
+    let (version, end) = (bytes[3], 10 + size(&bytes[6..10], 7));
+    assert_eq!(bytes[5], 0, "no flags");
+    assert_eq!(bytes[end], 0xFF, "the sound comes right after it");
+    let (mut at, mut found) = (10, Vec::new());
+    while at < end && bytes[at] != 0 {
+        let name = String::from_utf8_lossy(&bytes[at..at + 4]).into_owned();
+        let long = size(&bytes[at + 4..at + 8], if version == 4 { 7 } else { 8 });
+        found.push((name, bytes[at + 10..at + 10 + long].to_vec()));
+        at += 10 + long;
+    }
+    assert!(bytes[at.min(end)..end].iter().all(|byte| *byte == 0));
+    found
+}
+
 /// An item of text.
 pub(crate) fn item(name: &[u8; 4], text: &str) -> Vec<u8> {
     let value = [b"\0\0\0\x01\0\0\0\0", text.as_bytes()].concat();

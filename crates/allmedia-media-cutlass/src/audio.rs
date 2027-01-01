@@ -26,7 +26,7 @@
 mod adts;
 mod convert;
 mod foreign;
-mod mp3;
+pub(crate) mod mp3;
 pub(crate) mod raw;
 mod sound;
 
@@ -43,6 +43,7 @@ use crate::{
     files::{Scratch, Sink, Watch, WriteFault},
     input::{Input, Known, Stop, Take},
     job::Control,
+    tags::id3,
     ts::Place,
 };
 
@@ -237,9 +238,11 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<StreamDesc, Sto
         Failed::Output(words) => unwritten(&fault, &job.out.path, control, words),
     };
     let sink = Sink::new(file, Rc::clone(&fault));
+    // What the input says about itself. Raw AAC has no place for it.
+    let tag = id3::new(&sound.said);
     let mut writer: Box<dyn Writer> = match job.work {
         Work::Mp3(kbps) => Box::new(
-            convert::Converter::new(&sound, &settings, first.first(), kbps, sink)
+            convert::Converter::new(&sound, &settings, first.first(), kbps, tag, sink)
                 .map_err(|error| failed(&sound, error))?,
         ),
         _ => Box::new(adts::Frames::new(settings, sink)),

@@ -11,6 +11,7 @@ use crate::{
     files::Watch,
     input::{self, Found, Input, Known, Samples, Step, Stop},
     job::Control,
+    tags::Said,
     timing::Cut,
 };
 
@@ -30,6 +31,8 @@ pub(super) struct Sound<'a> {
     found: Found,
     movie_timescale: u32,
     holds: Vec<StreamDesc>,
+    /// What the file says about itself.
+    pub(super) said: Said,
 }
 
 impl<'a> Sound<'a> {
@@ -51,6 +54,7 @@ impl<'a> Sound<'a> {
             samples: opened.samples,
             movie_timescale: opened.movie_timescale,
             holds: opened.holds,
+            said: opened.said.tidied(),
         })
     }
 
