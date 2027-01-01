@@ -178,6 +178,7 @@ async fn short_links_go_back_to_the_registry() {
             r#"<title>Watch</title><video src="/clip.mp4"></video>"#,
         ),
         Page::new("/clip.mp4", "video/mp4", vec![0u8; 16]),
+        Page::new("/", "video/mp4", vec![0u8; 16]),
     ])
     .await;
     let page = Url::parse(&format!("{base}/watch")).expect("url");
@@ -220,6 +221,12 @@ async fn short_links_go_back_to_the_registry() {
                 (&to_file, &to_file)
             );
         }
+        other => panic!("expected media, got {other:?}"),
+    }
+    // One without a name is called by the host of the link that was asked for.
+    let to_file = serve_redirect(format!("{base}/")).await;
+    match Generic.extract(&cx, &to_file).await.expect("file") {
+        Extraction::Media(info) => assert_eq!(info.title, "localhost"),
         other => panic!("expected media, got {other:?}"),
     }
 }
