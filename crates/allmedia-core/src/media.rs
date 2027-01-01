@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Selector,
-    types::{FileInfo, Format, LeftOut, MediaInfo, Playlist, Protocol},
+    types::{FileInfo, Format, LeftOut, MediaInfo, Playlist, PlaylistEntry, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -23,8 +23,11 @@ use crate::{
     list::{Item, item_gone, not_expanded},
     live::Sites,
     naming::name_of_media,
-    pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
-    tools::{Kit, PartShape, Tools},
+    pick::{
+        ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, hoped_for, is_whole_manifest,
+        unlisted_stream,
+    },
+    tools::{Kit, PartShape, Tools, ext_of},
     torrents::TorrentInfo,
 };
 
@@ -304,6 +307,9 @@ impl Media {
         let mut found = self.sites.extract(link).await;
         if let (Some(caught), Ok(found)) = (&self.caught, &mut found) {
             caught.name(found);
+        }
+        if let Ok(found) = &mut found {
+            name_containers(found);
         }
         found
     }
@@ -629,6 +635,29 @@ impl Media {
             Err(e) => Err(sent.failed(e)),
         };
         found.map(Look::Other)
+    }
+}
+
+/// Puts right what the streams of a page say they become. An extractor knows
+/// what the pieces are in at best, and what is shown of a format is the file
+/// that one gets.
+fn name_containers(found: &mut Extraction) {
+    let put_right = |info: &mut MediaInfo| {
+        let streams = info.formats.iter_mut();
+        for format in streams.filter(|f| f.protocol != Protocol::Http && !is_whole_manifest(f)) {
+            format.ext = ext_of(format, hoped_for(format)).to_owned();
+        }
+    };
+    match found {
+        Extraction::Media(info) => put_right(info),
+        Extraction::Playlist(list) => {
+            for entry in &mut list.entries {
+                if let PlaylistEntry::Media(info) = entry {
+                    put_right(info);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

@@ -608,13 +608,13 @@ fn is_one_download(formats: &[&Format]) -> bool {
 
 /// A DASH manifest as a format, with no word about which of its tracks is
 /// meant: the site's extractor did not take it apart, or could not read it.
-fn is_whole_manifest(format: &Format) -> bool {
+pub(crate) fn is_whole_manifest(format: &Format) -> bool {
     format.protocol == Protocol::Dash && format.track.is_none()
 }
 
 /// The container a stream is taken to come in until its playlist has been
 /// read. That of a DASH track is in its extension.
-fn hoped_for(format: &Format) -> Container {
+pub(crate) fn hoped_for(format: &Format) -> Container {
     if format.protocol == Protocol::Dash && format.ext.trim().eq_ignore_ascii_case("webm") {
         Container::WebM
     } else {

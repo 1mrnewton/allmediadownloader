@@ -361,41 +361,81 @@ fn container_by(assembler: &Assembler, parts: &[PartShape]) -> Result<Container,
     }
 }
 
-/// The containers to try for these parts, the one to have first: MP4, which
-/// plays everywhere, unless WebM is where the codecs are at home.
+/// Where Opus and Vorbis without a picture go. WebM comes first as long as the
+/// Rust backend writes no Ogg: with Ogg in front, the same download would be
+/// another kind of file wherever there is an ffmpeg. Once every backend writes
+/// it, the first two can change places, and nothing else has to.
+const OPUS_ALONE: &[Container] = &[Container::WebM, Container::Ogg, Container::Mkv];
+
+/// The containers to try for these parts, the one to have first.
+///
+/// What they hold decides, and never which backend is there: what is said of a
+/// format before it is chosen ([`ext_of`]), what the offer says and what comes
+/// out are all from here, and the same on a computer with ffmpeg and on one
+/// without. The codecs that were made for WebM stay in it, and everything else
+/// is MP4, which plays everywhere. The ones behind the first are for what no
+/// backend here can write there.
 fn wanted(parts: &[PartShape]) -> &'static [Container] {
     use Container as C;
     let all = || parts.iter().flat_map(|part| &part.streams);
-    let webm_only = all().all(|stream| match stream.codec {
-        Codec::Video(Some(codec)) => matches!(codec, VideoCodec::Vp9 | VideoCodec::Av1),
-        Codec::Audio(Some(codec)) => matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis),
-        _ => stream.container == Some(C::WebM),
-    });
     if all().any(|stream| stream.kind() == StreamKind::Video) {
-        return if webm_only && parts.len() > 1 {
-            &[C::WebM, C::Mkv, C::Mp4]
-        } else {
-            &[C::Mp4, C::Mkv, C::WebM]
+        // A codec without a name here, such as VP8, is one of WebM's if it
+        // comes in a WebM.
+        let is_webm = all().all(|stream| match stream.codec {
+            Codec::Video(Some(codec)) => matches!(codec, VideoCodec::Vp9 | VideoCodec::Av1),
+            Codec::Audio(Some(codec)) => matches!(codec, AudioCodec::Opus | AudioCodec::Vorbis),
+            _ => stream.container == Some(C::WebM),
+        });
+        let mut streams = all();
+        return match (streams.next(), streams.next()) {
+            // AV1 is at home in both. Alone it stays in the one it comes in:
+            // the pieces of an MP4 are made a WebM by ffmpeg only.
+            (Some(only), None)
+                if only.video_codec() == Some(VideoCodec::Av1)
+                    && only.container != Some(C::WebM) =>
+            {
+                &[C::Mp4, C::WebM, C::Mkv]
+            }
+            _ if is_webm => &[C::WebM, C::Mkv],
+            _ => &[C::Mp4, C::Mkv],
         };
     }
     match all().find_map(StreamDesc::audio_codec) {
         Some(AudioCodec::Mp3) => &[C::Mp3, C::M4a, C::Mkv],
-        Some(AudioCodec::Opus | AudioCodec::Vorbis) => &[C::Ogg, C::WebM, C::Mkv],
+        Some(AudioCodec::Opus | AudioCodec::Vorbis) => OPUS_ALONE,
+        // No backend puts it into an M4A.
+        Some(AudioCodec::Flac) => &[C::Mkv, C::Ogg],
         _ => &[C::M4a, C::Mkv],
     }
 }
 
+/// The extension of the file that comes of `format`, a stream, by itself. A
+/// site or a manifest names the container of the pieces at best. `pieces` is
+/// what they are taken to be in.
+pub(crate) fn ext_of(format: &Format, pieces: Container) -> &'static str {
+    let shape = PartShape::of(format, Some(pieces));
+    let first = wanted(&[shape]).first();
+    first.map_or("", |container| container.extension())
+}
+
 /// The containers for a result that turns out to hold something else than
 /// these parts were to bring, the best first. With a picture they are the
-/// ones that were asked about; sound has more homes.
+/// ones that were asked about, and then those that were not; sound has more
+/// homes.
 pub(crate) fn containers_instead(parts: &[PartShape]) -> Vec<Container> {
     use Container as C;
     let mut streams = parts.iter().flat_map(|part| &part.streams);
-    if streams.any(|stream| stream.kind() == StreamKind::Video) {
-        wanted(parts).to_vec()
+    let (mut first, others) = if streams.any(|stream| stream.kind() == StreamKind::Video) {
+        (wanted(parts).to_vec(), &[C::Mp4, C::Mkv, C::WebM][..])
     } else {
-        vec![C::M4a, C::Mp3, C::Ogg, C::Mkv]
+        (vec![C::M4a, C::Mp3], OPUS_ALONE)
+    };
+    for other in others {
+        if !first.contains(other) {
+            first.push(*other);
+        }
     }
+    first
 }
 
 /// These backends and an ffmpeg, to ask what they could do with one.
@@ -567,7 +607,7 @@ mod tests {
             (vec![part(&[h264.clone(), aac.clone()])], Container::Mp4),
             (vec![part(std::slice::from_ref(&aac))], Container::M4a),
             (vec![part(&[mp3])], Container::Mp3),
-            (vec![part(std::slice::from_ref(&opus))], Container::Ogg),
+            (vec![part(std::slice::from_ref(&opus))], Container::WebM),
         ] {
             assert_eq!(
                 with.container_for(&parts).ok(),
@@ -589,6 +629,70 @@ mod tests {
         let parts = [&h264, &flac].map(|stream| part(std::slice::from_ref(stream)));
         assert_eq!(without.why_not(&parts).kind, FailureKind::NeedsFfmpeg);
         assert_eq!(with.why_not(&parts).kind, FailureKind::Unsupported);
+    }
+
+    /// Whoever installs ffmpeg, or has none, gets the same kind of file, and
+    /// the one that was said of the format before.
+    #[test]
+    fn the_codecs_decide_the_container_and_not_the_backend() {
+        use Container as C;
+        let (av1, vp9) = (VideoCodec::Av1, VideoCodec::Vp9);
+        let (h264, hevc) = (VideoCodec::H264, VideoCodec::Hevc);
+        let (aac, opus, vorbis) = (AudioCodec::Aac, AudioCodec::Opus, AudioCodec::Vorbis);
+        let picture = |codec: VideoCodec, of| StreamDesc::video(codec).in_container(of);
+        let sound = |codec: AudioCodec, of| StreamDesc::audio(codec).in_container(of);
+        let (with, without) = (Kit::of_test(true), Kit::of_test(false));
+        let vp8 = || StreamDesc::video(None).in_container(C::WebM);
+        for (parts, container) in [
+            (vec![vec![picture(vp9, C::WebM)]], C::WebM),
+            (vec![vec![picture(av1, C::WebM)]], C::WebM),
+            (vec![vec![vp8()]], C::WebM),
+            (
+                vec![vec![picture(av1, C::WebM), sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            (vec![vec![vp8(), sound(vorbis, C::WebM)]], C::WebM),
+            (
+                vec![vec![picture(vp9, C::WebM)], vec![sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            (
+                vec![vec![picture(av1, C::WebM)], vec![sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            (
+                vec![vec![picture(av1, C::Mp4)], vec![sound(opus, C::WebM)]],
+                C::WebM,
+            ),
+            // Alone it stays where it is.
+            (vec![vec![picture(av1, C::Mp4)]], C::Mp4),
+            (
+                vec![vec![picture(av1, C::Mp4)], vec![sound(aac, C::M4a)]],
+                C::Mp4,
+            ),
+            (vec![vec![picture(h264, C::Mp4)]], C::Mp4),
+            (vec![vec![picture(hevc, C::Ts), sound(aac, C::Ts)]], C::Mp4),
+            (
+                vec![vec![picture(h264, C::Mp4)], vec![sound(aac, C::M4a)]],
+                C::Mp4,
+            ),
+            (vec![vec![sound(opus, C::WebM)]], C::WebM),
+            (vec![vec![sound(vorbis, C::WebM)]], C::WebM),
+            (vec![vec![sound(aac, C::Mp4)]], C::M4a),
+            (vec![vec![sound(aac, C::Ts)]], C::M4a),
+        ] {
+            let parts: Vec<PartShape> = (parts.into_iter())
+                .map(|streams| PartShape {
+                    is_stream: true,
+                    streams,
+                    is_guess: false,
+                })
+                .collect();
+            for kit in [&with, &without] {
+                let got = kit.container_for(&parts).ok();
+                assert_eq!(got, Some(container), "{parts:?}");
+            }
+        }
     }
 
     /// Where the site doesn't say what is in a stream, its pieces do. Then
