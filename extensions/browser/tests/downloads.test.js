@@ -72,6 +72,8 @@ describe("left to the browser", () => {
     "a finished one from the list": { state: "complete" },
     "an old one from the list": { startTime: "2026-01-01T00:00:00Z" },
     "a protected service": { referrer: "https://www.netflix.com/watch/1" },
+    "a protected service with the dot of a full name": { referrer: "https://www.netflix.com./watch/1" },
+    "a file of one": { url: "https://www.netflix.com./x", finalUrl: "https://www.netflix.com./x" },
   };
   for (const [name, item] of Object.entries(left)) {
     test(name, async () => {

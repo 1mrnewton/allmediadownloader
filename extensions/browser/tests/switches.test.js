@@ -120,15 +120,16 @@ describe("protected", () => {
     expect(browser.messages("add")).toHaveLength(2);
   });
 
-  test("by the host, before any key is asked for", async () => {
-    const browser = await on("https://www.netflix.com/watch/1");
+  // The second is the same host, written as a full name.
+  test.each(["https://www.netflix.com", "https://www.netflix.com."])("by the host, before any key is asked for: %s", async (host) => {
+    const browser = await on(`${host}/watch/1`);
     await browser.request(1, "https://cdn.test/trailer.mp4", file);
     await browser.page(1, { type: "media", items: [{ stream: true, media: "video" }] });
     expect((await browser.rows(1)).map((row) => row.protected)).toEqual([true, true]);
     expect(await browser.page(1, { type: "player", src: "https://cdn.test/trailer.mp4" })).toEqual({ state: "protected" });
     for (const id of [1, 2]) expect(await browser.popup(1, { type: "download", id })).toEqual({ state: "protected" });
     await browser.choose(1, { mediaType: "video", srcUrl: "https://cdn.test/trailer.mp4" });
-    await browser.choose(1, { linkUrl: "https://www.netflix.com/watch/2" });
+    await browser.choose(1, { linkUrl: `${host}/watch/2` });
     expect(browser.sent).toEqual([]);
   });
 

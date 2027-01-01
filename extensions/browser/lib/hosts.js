@@ -53,7 +53,8 @@ export function web(url) {
 }
 
 function listed(url, hosts) {
-  const name = web(url)?.hostname;
+  // A full name may end in a dot, and is the same host.
+  const name = web(url)?.hostname.replace(/\.$/, "");
   return !!name && hosts.some((host) => name === host || name.endsWith(`.${host}`));
 }
 

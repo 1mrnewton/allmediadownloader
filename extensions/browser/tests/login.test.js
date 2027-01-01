@@ -182,14 +182,15 @@ test("a protected service is not offered the button, and a message for it is ref
   const browser = await site();
   browser.granted.add("cookies");
   for (const host of PROTECTED_HOSTS) {
-    for (const name of [host, `www.${host}`]) {
+    for (const name of [host, `www.${host}`, `www.${host}.`]) {
       browser.cookies = [cookie(name, "own"), cookie(`.${host}`, "parent")];
       await browser.visit(1, `https://${name}/watch/1`);
       const page = await popup(browser);
       expect([name, page.part("login").hidden, page.part("about").textContent]).toEqual([name, true, ""]);
       // The switch for the site is still there.
-      expect(page.switches()[0][0]).toBe(`Catch videos on ${host}`);
-      expect([name, await browser.popup(1, { type: "login", site: host })]).toEqual([name, { state: "protected" }]);
+      const named = name.replace(/^www\./, "");
+      expect(page.switches()[0][0]).toBe(`Catch videos on ${named}`);
+      expect([name, await browser.popup(1, { type: "login", site: named })]).toEqual([name, { state: "protected" }]);
     }
   }
   expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
