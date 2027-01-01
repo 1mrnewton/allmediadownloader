@@ -25,7 +25,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::{
     dest::{Dest, options_key},
     failure::{self, COMES_BACK, Failed, Left, RetryAfter},
-    ffmpeg,
+    ffmpeg, formats,
     get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
     items::Items,
     log,
@@ -350,6 +350,9 @@ impl<'a, 'f> Several<'a, 'f> {
                     let stop = match why.kind {
                         FailureKind::NeedsFfmpeg => {
                             Stop::failed(ffmpeg::NEEDED).with_next(ffmpeg::HOW)
+                        }
+                        _ if formats::is_no_match(&why.message) => {
+                            Stop::failed(why.message).with_next(formats::LISTED)
                         }
                         _ => Stop::failed(why.message),
                     };
@@ -688,6 +691,13 @@ impl<'a, 'f> Several<'a, 'f> {
         let needs = |row: &Row| row.job.details.failure == Some(FailureKind::NeedsFfmpeg);
         if rows.iter().any(needs) {
             stop = stop.with_first(ffmpeg::HOW);
+        }
+        let has_none = |row: &Row| match &row.job.state {
+            JobState::Failed { reason } => formats::is_no_match(reason),
+            _ => false,
+        };
+        if rows.iter().any(has_none) {
+            stop = stop.with_first(formats::OF_ITEMS);
         }
         End::new(!is_useless, Err(stop))
     }

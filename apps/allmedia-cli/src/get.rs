@@ -27,7 +27,7 @@ use crate::{
     args::GetArgs,
     dest::{Dest, options_key},
     failure::{self, Failed, Left},
-    ffmpeg,
+    ffmpeg, formats,
     link::Source,
     paths,
     record::Record,
@@ -505,6 +505,14 @@ impl Run<'_, '_> {
             stop = tokio::select! {
                 advice = advice => stop.with_first(advice),
                 Some(()) = self.session.front.interrupts.recv() => stop.with_first(ffmpeg::HOW),
+            };
+        } else if let Some(asked) = self.asked.filter(|_| formats::is_no_match(reason)) {
+            let advice = formats::advice(self.link.clone(), asked);
+            stop = tokio::select! {
+                advice = advice => stop.with_first(advice),
+                Some(()) = self.session.front.interrupts.recv() => {
+                    stop.with_first(formats::LISTED)
+                }
             };
         }
         End::new(keep, Err(stop))

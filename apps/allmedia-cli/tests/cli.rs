@@ -322,6 +322,78 @@ async fn a_format_selector_picks_the_other_format() {
         .fails_with("no format matches");
 }
 
+/// What comes behind the error when the page has no such format.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_is_not_there_is_told_with_those_that_are() {
+    const ALL: &str = ". `amd info <link>` lists them all.\n";
+    let sandbox = Sandbox::new("no-such-format");
+    let refused = |link: &str, format: &str, why: &str| {
+        let ran = sandbox.run(&["get", link, "-f", format]).fails_with(why);
+        assert_eq!(sandbox.files(""), [""; 0]);
+        let (_, next) = ran.err.split_once(why).unwrap();
+        next.strip_prefix('\n').unwrap().to_owned()
+    };
+    let no_match = "error: no format matches the chosen quality";
+    let separate = "error: the video and its sound are separate here, and the chosen quality \
+                    asks for one file with both";
+
+    let (server, link) = dash_page().await;
+    let whole = "The best that this link offers: -f dash-0+dash-2 (720p mp4), \
+                 -f dash-1+dash-2 (180p mp4)";
+    let sound = "The best that this link offers: -f dash-2 (audio m4a)";
+    for (format, why, named) in [
+        ("nosuch", no_match, whole),
+        ("bv[height>9000]+ba", no_match, whole),
+        ("b", separate, whole),
+        ("ba[tbr>500]", no_match, sound),
+    ] {
+        let next = refused(&link, format, why);
+        assert_eq!(next, format!("{named}{ALL}"), "{format}");
+    }
+    // Of a list nobody knows which item is meant.
+    let args = ["get", &link, "--items", "1", "-f", "nosuch"];
+    let ran = sandbox.run(&args).fails_with(no_match);
+    let next = "\n`amd info <link>` lists the formats there are.\n";
+    assert!(ran.err.ends_with(next), "{}", ran.err);
+
+    // No more than three, and the sound is in the pictures.
+    let mut list = "#EXTM3U\n".to_owned();
+    for (rate, size) in [
+        (900, "1280x720"),
+        (300, "640x360"),
+        (2000, "1920x1080"),
+        (100, "320x180"),
+    ] {
+        list += &format!(
+            "#EXT-X-STREAM-INF:BANDWIDTH={rate}000,RESOLUTION={size},\
+             CODECS=\"avc1.42c00a,mp4a.40.2\"\n{rate}.m3u8\n"
+        );
+        let one = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n1.ts\n#EXT-X-ENDLIST\n";
+        server.add_body(&format!("/v/{rate}.m3u8"), one.into(), "\"list\"");
+    }
+    server.add_body("/v/all.m3u8", list.into(), "\"all\"");
+    let link = server.url_for("/v/all.m3u8").to_string();
+    let named = "The best that this link offers: -f hls-1080p-2000 (1080p mp4), \
+                 -f hls-720p-900 (720p mp4), -f hls-360p-300 (360p mp4)";
+    let next = refused(&link, "nosuch", no_match);
+    assert_eq!(next, format!("{named}{ALL}"));
+    for format in ["ba", "ba[tbr>50]"] {
+        let next = refused(&link, format, no_match);
+        assert_eq!(next, format!("It has no sound on its own. {named}{ALL}"));
+    }
+
+    let clips = (1..=2).map(|n| {
+        server.add_file(&format!("/clip-{n}.mp4"), KIB, "\"c\"");
+        let clip = server.url_for(&format!("/clip-{n}.mp4"));
+        format!("<video src=\"{clip}\"></video>")
+    });
+    let link = page(format!("<title>Clips</title>{}", clips.collect::<String>())).await;
+    let args = ["get", &link, "--items", "1-2", "-f", "nosuch"];
+    let ran = sandbox.run(&args).fails_with("2 of 2 items failed: 1-2\n");
+    let next = "\nWithout -f, each item is downloaded in the best quality that it has.\n";
+    assert!(ran.err.ends_with(next), "{}", ran.err);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invalid_selector_fails_before_any_request() {
     let server = serve(ServerConfig::new(10)).await;
@@ -687,11 +759,10 @@ async fn a_format_that_needs_ffmpeg_is_refused_with_what_would_do() {
         let mut args = vec!["get", &link];
         args.extend(asked.iter().flat_map(|format| ["-f", format]));
         let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
-        assert!(
-            ran.err.contains(" and run the same command again."),
-            "{}",
-            ran.err
-        );
+        // Whoever can have all of it without is not sent to get any.
+        let is_enough = instead.is_some_and(|(_, words)| words.ends_with(" works."));
+        let is_advised = ran.err.contains("\nInstall it with ");
+        assert_eq!(is_advised, !is_enough, "{}", ran.err);
         assert_eq!(named(&ran.err), instead, "{}", ran.err);
         assert_eq!(ran.err.matches("-f ").count(), instead.iter().count());
         assert!(!ran.err.contains("another format"), "{}", ran.err);
@@ -703,6 +774,7 @@ async fn a_format_that_needs_ffmpeg_is_refused_with_what_would_do() {
             let info = without_ffmpeg(&sandbox, &["info", &link]).ok().out;
             let begin = "\nThis format needs ffmpeg to become one file, ";
             assert!(info.contains(begin), "{info}");
+            assert_eq!(info.contains("\nInstall it with "), !is_enough, "{info}");
             assert_eq!(named(&info), instead, "{info}");
         }
         let Some((format, _)) = instead else {

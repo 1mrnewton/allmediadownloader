@@ -5,16 +5,16 @@
 //! Only then does this look at it again, with a core of its own that leaves
 //! nothing behind.
 
-use std::time::Duration;
-
 use allmedia_core::{
-    AddRequest, Ask, Core, CoreHandle, Ffmpeg, Format, FormatKind, FormatOffer, FormatPick,
-    JobState, MediaInfo, Offers, Protocol,
+    AddRequest, Core, CoreHandle, Ffmpeg, Format, FormatKind, FormatPick, MediaInfo, Offers,
+    Protocol, Quality,
 };
-use allmedia_extract::{Selection, Selector};
-use tokio::{sync::broadcast::error::RecvError, time::timeout};
+use tokio::time::timeout;
 
-use crate::{info, paths};
+use crate::{
+    formats::{Page, WAIT, best, best_at, is_for_sound},
+    info,
+};
 
 /// What is wrong.
 pub(crate) const NEEDED: &str =
@@ -32,8 +32,9 @@ pub(crate) const HOW: &str = if cfg!(target_os = "macos") {
      command again."
 };
 
-/// How long to look for another format. The advice is good without one.
-const WAIT: Duration = Duration::from_secs(15);
+/// How many pairs of a picture and a sound the core is asked about. It answers
+/// from what it has read by then.
+const MOST_PAIRS: usize = 100;
 
 /// What to do now. `asked` is the format that the user asked for, if any, and
 /// `failed` are the ids of the one that was begun with, if it came to that.
@@ -41,9 +42,13 @@ pub(crate) async fn advice(link: AddRequest, asked: Option<&str>, failed: &[Stri
     let mut parts = Vec::new();
     if let Ok(core) = Core::spawn(info::config()).await {
         parts.extend(core.ffmpeg(false).await.ok().and_then(|it| of_no_use(&it)));
-        parts.push(HOW.to_owned());
         let way = timeout(WAIT, way_around(&core, link, asked, failed)).await;
-        parts.extend(way.ok().flatten());
+        let way = way.ok().flatten();
+        // Whoever can have it all without needs no advice to install anything.
+        if !way.as_ref().is_some_and(|way| way.is_enough) {
+            parts.push(HOW.to_owned());
+        }
+        parts.extend(way.map(|way| way.words));
         // An error means it has stopped already.
         let _ = core.shutdown().await;
     } else {
@@ -60,70 +65,79 @@ fn of_no_use(ffmpeg: &Ffmpeg) -> Option<String> {
     Some(format!("{program} can't be used: {}.", passed.reason))
 }
 
+/// A format that can be had as it is.
+struct Way {
+    words: String,
+    /// It is all that was asked for, in another quality at most, and it is
+    /// known what the one that was asked for lacks.
+    is_enough: bool,
+}
+
 /// Looks at the page for a format that can be had.
 async fn way_around(
     core: &CoreHandle,
     link: AddRequest,
     asked: Option<&str>,
     failed: &[String],
-) -> Option<String> {
-    let mut events = core.subscribe();
-    let mut request = AddRequest::new(link.url);
-    request.headers = link.headers;
-    request.ask = Ask::Always;
-    // If the link should lead to something else by now, that is not begun in
-    // a folder of the user's.
-    request.dir = Some(paths::records());
-    (request.expand, request.open_torrent) = (false, false);
-    let id = core.add(request).await.ok()?;
-    loop {
-        let jobs = core.list().await.ok()?;
-        let job = jobs.into_iter().find(|job| job.id == id)?;
-        if job.details.awaiting_choice {
-            break;
-        }
-        if !matches!(job.state, JobState::Queued | JobState::Probing) {
-            let _ = core.remove(id, true).await;
-            return None;
-        }
-        if let Err(RecvError::Closed) = events.recv().await {
-            return None;
+) -> Option<Way> {
+    let page = Page::look(core, link).await?;
+    let mut pairs = Vec::new();
+    if !page
+        .whole()
+        .any(|(_, pick)| is_sure_to_work(&page, pick, failed))
+    {
+        let asked = sure_pairs(&page, failed).map(Quality::Selector).collect();
+        if let Ok(Offers::Media { qualities, .. }) = core.offers(page.id, asked).await {
+            pairs.extend(qualities.into_iter().flatten());
         }
     }
-    match core.offers(id, Vec::new()).await.ok()? {
-        Offers::Media { info, formats, .. } => instead(&info, &formats, asked, failed),
-        _ => None,
-    }
+    instead(&page, &pairs, asked, failed)
 }
 
-/// The best of what can be had of `info`, and the `-f` that picks it.
-/// `offers` says of each format whether it can.
+/// Each picture with each sound that the page tells enough of. The core names
+/// one sound for a picture, and that can be one that nobody knows much about.
+fn sure_pairs(page: &Page, failed: &[String]) -> impl Iterator<Item = String> {
+    let sure = |kind| {
+        let of_kind = page.alone(kind);
+        of_kind.filter(|(_, pick)| is_sure_to_work(page, pick, failed))
+    };
+    let sounds: Vec<_> = sure(FormatKind::AudioOnly).map(|(f, _)| &f.id).collect();
+    let pictures: Vec<_> = sure(FormatKind::VideoOnly).map(|(f, _)| &f.id).collect();
+    let pairs = pictures.into_iter().flat_map(move |picture| {
+        let pair = move |sound| format!("{picture}+{sound}");
+        sounds.clone().into_iter().map(pair)
+    });
+    pairs.take(MOST_PAIRS)
+}
+
+/// The best of what can be had of the page, and the `-f` that picks it.
+/// `pairs` are some that the offers of the page don't name.
 fn instead(
-    info: &MediaInfo,
-    offers: &[FormatOffer],
+    page: &Page,
+    pairs: &[FormatPick],
     asked: Option<&str>,
     failed: &[String],
-) -> Option<String> {
-    let formats = || info.formats.iter().zip(offers);
-    let is_sure = |(_, pick): &(&Format, &FormatPick)| is_sure_to_work(info, offers, pick, failed);
-    // With its sound, if there is one.
-    let whole = formats().filter_map(|(format, offer)| {
-        let pick = offer.with_sound.as_ref().unwrap_or(&offer.alone);
-        Some((format, pick.as_ref().ok()?)).filter(|(format, _)| format.kind.has_video())
-    });
-    let whole = whole.filter(is_sure);
-    let alone = |kind| {
-        let of_kind = formats().filter(move |(format, _)| format.kind == kind);
-        let of_kind =
-            of_kind.filter_map(|(format, offer)| Some((format, offer.alone.as_ref().ok()?)));
-        of_kind.filter(is_sure)
-    };
-    let whole = best(info, "bv*", whole.collect());
-    let sound = best(info, "ba", alone(FormatKind::AudioOnly).collect());
-    let picture = best(info, "bv", alone(FormatKind::VideoOnly).collect());
+) -> Option<Way> {
+    let info = &page.info;
+    let is_sure = |(_, pick): &(&Format, &FormatPick)| is_sure_to_work(page, pick, failed);
+    let whole: Vec<_> = page.whole().filter(is_sure).collect();
+    let alone = |kind| page.alone(kind).filter(is_sure).collect::<Vec<_>>();
+    let whole = best(info, "bv*", &whole).or_else(|| best_pair(info, pairs));
+    let sound = best(info, "ba", &alone(FormatKind::AudioOnly));
+    let picture = best(info, "bv", &alone(FormatKind::VideoOnly));
 
-    let works = |way| format!("Without ffmpeg, {way} works.");
-    let gets = |part| move |way| format!("Without ffmpeg, {way} gets the {part} alone.");
+    let mut failed = info.formats.iter().filter(|f| failed.contains(&f.id));
+    let is_known = failed.all(tells);
+    let works = |way| Way {
+        words: format!("Without ffmpeg, {way} works."),
+        is_enough: is_known,
+    };
+    let gets = |part| {
+        move |way| Way {
+            words: format!("Without ffmpeg, {way} gets the {part} alone."),
+            is_enough: false,
+        }
+    };
     let has_picture = info.formats.iter().any(|f| f.kind.has_video());
     if !has_picture || asked.is_some_and(|asked| is_for_sound(info, asked)) {
         // Nobody misses the picture, and one without its sound is no help.
@@ -133,29 +147,44 @@ fn instead(
     whole.map(works).or_else(part)
 }
 
-/// Whether `pick`, which `offers` says can be had, is worth a promise. An
+/// The best picture of `pairs` with the best of the sounds that go with it.
+fn best_pair(info: &MediaInfo, pairs: &[FormatPick]) -> Option<String> {
+    // Each pair once as its picture, and once as its sound.
+    let parts = |at: usize| {
+        let part = move |pair: &'_ FormatPick| {
+            let id = pair.ids.get(at)?;
+            info.formats.iter().find(|format| format.id == *id)
+        };
+        pairs
+            .iter()
+            .filter_map(move |pair| Some((part(pair)?, pair)))
+    };
+    let pictures: Vec<_> = parts(0).collect();
+    let (picture, _) = pictures[best_at(info, "bv", &pictures)?];
+    let sounds = parts(1).filter(|(_, pair)| pair.ids[0] == picture.id);
+    best(info, "ba", &sounds.collect::<Vec<_>>())
+}
+
+/// Whether `pick`, which the page's offers say can be had, is worth a promise. An
 /// offer goes by what the page says is in a format, and by a guess if it
 /// doesn't say.
-fn is_sure_to_work(
-    info: &MediaInfo,
-    offers: &[FormatOffer],
-    pick: &FormatPick,
-    failed: &[String],
-) -> bool {
-    let formats = || info.formats.iter().zip(offers);
+fn is_sure_to_work(page: &Page, pick: &FormatPick, failed: &[String]) -> bool {
+    let formats = &page.info.formats;
     let has_failed = |format: &Format| failed.contains(&format.id);
     // If nothing on the page explains the failure, the pieces have told of it,
     // and it can be any of the parts.
-    let is_expected = formats().any(|(f, offer)| has_failed(f) && offer.alone.is_err());
+    let is_expected = page
+        .formats()
+        .any(|(f, offer)| has_failed(f) && offer.alone.is_err());
     if !failed.is_empty() && !is_expected {
-        let mut parts = info.formats.iter().filter(|f| has_failed(f));
+        let mut parts = formats.iter().filter(|f| has_failed(f));
         // If the page did say what is in them, that is wrong, and what it says
         // of the others is worth no more.
         if parts.all(tells) || pick.ids.iter().any(|id| failed.contains(id)) {
             return false;
         }
     }
-    let mut parts = info.formats.iter().filter(|f| pick.ids.contains(&f.id));
+    let mut parts = formats.iter().filter(|f| pick.ids.contains(&f.id));
     // One file is saved as it is, whatever is in it.
     let is_file = |format: &Format| pick.ids.len() == 1 && format.protocol == Protocol::Http;
     pick.ids != failed && parts.all(|format| is_file(format) || tells(format))
@@ -166,80 +195,4 @@ fn tells(format: &Format) -> bool {
     let is_said = |codec: &Option<String>| codec.as_deref().is_some_and(|c| !c.trim().is_empty());
     (!format.kind.has_video() || is_said(&format.vcodec))
         && (!format.kind.has_audio() || is_said(&format.acodec))
-}
-
-/// Whether `-f` with this text takes sound alone.
-fn is_for_sound(info: &MediaInfo, asked: &str) -> bool {
-    let Ok(selector) = Selector::parse(asked) else {
-        return false;
-    };
-    let taken = selector.select(&info.formats, info.duration_ms);
-    matches!(taken, Some(Selection::Single(format)) if format.kind == FormatKind::AudioOnly)
-}
-
-/// The best of `formats`, by what the selector `best_of` says of them, as an
-/// option that can be typed.
-fn best(info: &MediaInfo, best_of: &str, formats: Vec<(&Format, &FormatPick)>) -> Option<String> {
-    let all: Vec<Format> = formats
-        .iter()
-        .map(|(format, _)| (*format).clone())
-        .collect();
-    let selector = Selector::parse(best_of).ok()?;
-    let id = match selector.select(&all, info.duration_ms)? {
-        Selection::Single(format) => &format.id,
-        Selection::Merge { video, .. } => &video.id,
-    };
-    let (_, pick) = formats.iter().find(|(format, _)| format.id == *id)?;
-    let text = pick.ids.join("+");
-    if !picks(info, &text, &pick.ids) {
-        return None;
-    }
-    let label = match pick.label.as_str() {
-        "" => String::new(),
-        label => format!(" ({label})"),
-    };
-    Some(format!("-f {}{label}", typed(&text)?))
-}
-
-/// Whether `-f` with this text takes these formats. An id can hold what means
-/// something else there.
-fn picks(info: &MediaInfo, text: &str, ids: &[String]) -> bool {
-    let Ok(selector) = Selector::parse(text) else {
-        return false;
-    };
-    let taken = match selector.select(&info.formats, info.duration_ms) {
-        Some(Selection::Single(format)) => vec![&format.id],
-        Some(Selection::Merge { video, audio }) => vec![&video.id, &audio.id],
-        None => return false,
-    };
-    taken.len() == ids.len() && ids.iter().all(|id| taken.contains(&id))
-}
-
-/// The same as it is typed in a shell. `None` if that is not clear.
-fn typed(text: &str) -> Option<String> {
-    let is_plain = |c: char| c.is_ascii_alphanumeric() || "+-_.,:@%".contains(c);
-    if text.chars().all(is_plain) {
-        return Some(text.to_owned());
-    }
-    let is_clear = |c: char| c != '\'' && !c.is_control();
-    text.chars().all(is_clear).then(|| format!("'{text}'"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_format_is_named_as_it_can_be_typed() {
-        for (text, shown) in [
-            ("dash-1+dash-2", Some("dash-1+dash-2")),
-            ("hls-64p-90", Some("hls-64p-90")),
-            ("a b+c", Some("'a b+c'")),
-            ("$(x)", Some("'$(x)'")),
-            ("it's", None),
-            ("a\nb", None),
-        ] {
-            assert_eq!(typed(text).as_deref(), shown, "{text:?}");
-        }
-    }
 }
