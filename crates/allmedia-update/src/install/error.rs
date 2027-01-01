@@ -1,6 +1,6 @@
 use std::{error, fmt, io, path::PathBuf};
 
-use crate::{Error, System, Version};
+use crate::{Error, OsVersion, System, Version};
 
 /// Why an update was not put in place. The app that is installed is still
 /// there and complete, but after [`InstallError::NotPutBack`] and
@@ -54,6 +54,13 @@ pub enum InstallError {
     BrokenSeal(String),
     /// The new app is not signed by the team that signed the running one.
     OtherTeam,
+    /// The new app does not start on this version of macOS, whatever the
+    /// manifest said.
+    NeedsOs {
+        min: OsVersion,
+        /// The version there is. `None` if it can't be told.
+        this: Option<OsVersion>,
+    },
     /// A program of the system could not do its part.
     Tool { program: PathBuf, said: String },
     /// The old app was moved aside, and then neither the new one could be put
@@ -133,6 +140,14 @@ impl fmt::Display for InstallError {
             }
             Self::BrokenSeal(said) => write!(f, "the signature of the app is not valid: {said}"),
             Self::OtherTeam => f.write_str("the update is not signed by the makers of this app"),
+            Self::NeedsOs {
+                min,
+                this: Some(this),
+            } => write!(f, "the update needs macOS {min}, and this is macOS {this}"),
+            Self::NeedsOs { min, this: None } => write!(
+                f,
+                "the update needs macOS {min}, and which version this is can't be told"
+            ),
             Self::Tool { program, said } => write!(f, "{} failed: {said}", program.display()),
             Self::NotPutBack {
                 app, old, source, ..

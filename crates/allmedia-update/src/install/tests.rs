@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{tools::Said, *};
-use crate::{Package, Sha256, System};
+use crate::{OsVersion, Package, Sha256, System};
 
 pub(super) const ID: &str = "example.app";
 /// No shell may see this name.
@@ -38,6 +38,8 @@ struct StandIn {
     bad_copy: bool,
     /// The first try to detach fails.
     in_use: AtomicBool,
+    /// The version of macOS.
+    os: Option<OsVersion>,
     /// What can't be deleted.
     stuck: Option<PathBuf>,
     /// What happens at a step, besides.
@@ -156,6 +158,10 @@ impl Tools for StandIn {
         }
     }
 
+    fn os_version(&self) -> Option<OsVersion> {
+        self.os
+    }
+
     fn reached(&self, step: Step) {
         if let Some((_, happens)) = self.at.as_ref().filter(|(at, _)| *at == step) {
             happens();
@@ -237,6 +243,14 @@ pub(super) fn make_app(path: &Path, id: &str, version: &str, signature: Option<&
     if let Some(signature) = signature {
         fs::write(contents.join("signature"), signature).unwrap();
     }
+}
+
+/// Has an app ask for a version of macOS.
+pub(super) fn needs_os(app: &Path, version: &str) {
+    let list = app.join("Contents/Info.plist");
+    let text = fs::read_to_string(&list).unwrap();
+    let asks = format!("<key>LSMinimumSystemVersion</key><string>{version}</string>");
+    fs::write(&list, text.replace("</dict>", &format!("{asks}</dict>"))).unwrap();
 }
 
 fn file_as_ready(path: &Path, version: &str) -> Ready {
@@ -480,6 +494,48 @@ fn a_newer_app_at_the_place_stays() {
         let _ = mac.install(mac.tools()).0.unwrap();
         assert!(content(&mac.app()) == content(&mac.theirs()));
     }
+}
+
+/// The manifest of these tests asks for no version.
+#[test]
+fn an_app_that_would_not_start_on_this_mac_is_refused() {
+    let install = |name: &str, needs: &str, this: Option<&str>| {
+        let mac = Mac::new(&format!("os-{name}"));
+        needs_os(&mac.theirs(), needs);
+        // That of the app that is there is nobody's business.
+        needs_os(&mac.app(), "what?");
+        let tools = StandIn {
+            os: this.map(|this| this.parse().unwrap()),
+            ..mac.tools()
+        };
+        let (result, tools) = mac.install(tools);
+        if result.is_err() {
+            mac.is_untouched();
+            assert!(tools.calls(tools::DITTO).is_empty(), "nothing was copied");
+        }
+        result.map(drop)
+    };
+    for (name, needs, this) in [("same", "13.3", "13.3.0"), ("older", "11.0", "27.0.1")] {
+        install(name, needs, Some(this)).unwrap();
+    }
+    for (name, needs, this) in [
+        ("newer", "27.1", Some("27.0.1")),
+        ("much-newer", "99.0", Some("27.0.1")),
+        ("nobody-knows", "11.0", None),
+    ] {
+        let error = install(name, needs, this).unwrap_err();
+        let said = error.to_string();
+        let InstallError::NeedsOs { min, this: found } = error else {
+            panic!("{name}: {error:?}");
+        };
+        assert_eq!(min, needs.parse().unwrap());
+        assert_eq!(found, this.map(|this| this.parse().unwrap()));
+        for version in [Some(needs), this].into_iter().flatten() {
+            assert!(said.contains(&format!("macOS {version}")), "{said}");
+        }
+    }
+    let error = install("no-version", "the next one", Some("27.0.1")).unwrap_err();
+    assert!(matches!(error, InstallError::Unreadable(_)), "{error:?}");
 }
 
 #[test]

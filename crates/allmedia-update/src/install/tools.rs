@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{InstallError, place};
-use crate::Error;
+use crate::{Error, OsVersion};
 
 /// With their full paths, so that `$PATH` has no say. No shell sees any of
 /// this: what is handed over is a list of arguments, whatever is in them.
@@ -57,6 +57,11 @@ pub(crate) trait Tools: fmt::Debug + Send + Sync {
     /// Deletes a file or a folder that an install left over, if it is there.
     fn remove(&self, path: &Path) -> Result<(), Error> {
         place::remove(path)
+    }
+
+    /// The version of the system, if it can be told.
+    fn os_version(&self) -> Option<OsVersion> {
+        OsVersion::current()
     }
 
     /// A step is done. A test can end the process here.

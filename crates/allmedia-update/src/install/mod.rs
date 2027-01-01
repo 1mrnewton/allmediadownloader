@@ -247,6 +247,8 @@ impl Install {
             });
         }
         bundle::check_seal(&*self.tools, path, team)?;
+        // The manifest may say nothing of this, or something wrong.
+        about.starts_on(self.tools.os_version(), path)?;
         Ok(about)
     }
 
