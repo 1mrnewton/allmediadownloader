@@ -1133,6 +1133,53 @@ fn an_app_that_was_moved_while_it_runs_has_a_reason_of_its_own() {
     is_gone(error.unwrap_err(), &app);
 }
 
+/// The link is still there, and leads nowhere.
+#[test]
+fn an_app_that_was_started_through_a_link_and_moved_is_gone_too() {
+    for relative in [false, true] {
+        let mac = Mac::new(&format!("moved-link-{relative}"));
+        let link = mac.0.join("Link.app");
+        let to = match relative {
+            true => Path::new("apps").join(APP),
+            false => mac.app(),
+        };
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        let mut running = mac.running();
+        running.program = link.join("Contents/MacOS/run");
+        let plan = || Install::plan_with(&mac.ready(), &running, Arc::new(mac.tools()));
+        let replaces = plan().unwrap().replaces().unwrap().to_owned();
+        assert_eq!(replaces, mac.app().canonicalize().unwrap());
+
+        // First it is moved, and then it is where an install leaves it.
+        let hidden = mac.0.join("apps").join(format!(".{APP}.update-old"));
+        for (to, copy) in [
+            (mac.0.join("Moved.app"), None),
+            (hidden.clone(), Some(&hidden)),
+        ] {
+            fs::rename(mac.app(), &to).unwrap();
+            let error = plan().unwrap_err();
+            assert!(
+                matches!(&error, InstallError::Gone { app, old }
+                    if *app == mac.app() && old.as_ref() == copy),
+                "{error:?}"
+            );
+            assert!(link.is_symlink());
+            fs::rename(&to, mac.app()).unwrap();
+        }
+    }
+    // A file is there now, and no copy beside it.
+    let mac = Mac::new("moved-file");
+    fs::remove_dir_all(mac.app()).unwrap();
+    fs::write(mac.app(), "text").unwrap();
+    let plan = Install::plan_with(&mac.ready(), &mac.running(), Arc::new(mac.tools()));
+    let error = plan.unwrap_err();
+    assert!(
+        matches!(error, InstallError::Gone { old: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(mac.app()).unwrap(), b"text");
+}
+
 /// As far as it goes without Windows: the command line.
 #[test]
 fn on_windows_the_installer_is_started() {

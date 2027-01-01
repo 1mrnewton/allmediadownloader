@@ -28,7 +28,7 @@ pub enum InstallError {
     NotOurs(PathBuf),
     /// The app was moved, renamed or deleted since it was started.
     Gone {
-        /// Where it was started from.
+        /// Where it was started from. If that was a link, where it led.
         app: PathBuf,
         /// An old version of it under a hidden name beside that, if there is
         /// one: the one that runs, as after [`InstallError::NotPutBack`], or

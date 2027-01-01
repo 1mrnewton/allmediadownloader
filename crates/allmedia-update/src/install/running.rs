@@ -119,22 +119,33 @@ impl Place {
         if !path.is_absolute() {
             return Err(InstallError::NotOurs(path.to_owned()));
         }
-        let about = path.symlink_metadata().map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => InstallError::Gone {
-                app: path.to_owned(),
-                old: place::old_beside(path, running),
-            },
-            _ => InstallError::NotWritable(path.to_owned()),
+        let gone = |app: PathBuf| InstallError::Gone {
+            old: place::old_beside(&app, running),
+            app,
+        };
+        let about = path.symlink_metadata().map_err(|e| match is_nothing(&e) {
+            true => gone(path.to_owned()),
+            false => InstallError::NotWritable(path.to_owned()),
         })?;
-        if matches!(self, Self::Bundle(_))
-            && !place::holds_bundle(path)
-            && let Some(old) = place::old_beside(path, running)
-        {
-            return Err(InstallError::PlaceTaken {
-                app: path.to_owned(),
-                old,
-                is_app: false,
-            });
+        if matches!(self, Self::Bundle(_)) {
+            if !place::holds_bundle(path)
+                && let Some(old) = place::old_beside(path, running)
+            {
+                return Err(InstallError::PlaceTaken {
+                    app: path.to_owned(),
+                    old,
+                    is_app: false,
+                });
+            }
+            // Started through a link, and moved since: a link that leads
+            // somewhere was followed.
+            if path.metadata().is_err_and(|e| is_nothing(&e)) {
+                let to = path.read_link().unwrap_or_default();
+                return Err(gone(path.parent().unwrap_or(path).join(to)));
+            }
+            if about.is_file() {
+                return Err(gone(path.to_owned()));
+            }
         }
         let is_right = match self {
             Self::AppImage(_) => about.is_file(),
@@ -148,6 +159,14 @@ impl Place {
             _ => Err(InstallError::NotWritable(path.to_owned())),
         }
     }
+}
+
+/// Whether an error says that nothing is at a path.
+fn is_nothing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 /// `App.app` for `App.app/Contents/MacOS/program`.
