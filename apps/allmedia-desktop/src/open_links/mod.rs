@@ -121,7 +121,9 @@ pub(crate) fn alone_if_own(mut args: Vec<String>) -> Vec<String> {
 /// path of a torrent file with its folder in front, because the running app
 /// has another working folder than the terminal it was typed in.
 pub(crate) fn from_anywhere(arg: String) -> String {
-    let is_link = arg.contains("://") || is_magnet(&arg) || after_scheme(&arg, OWN).is_some();
+    let is = |scheme| after_scheme(&arg, scheme).is_some();
+    // A file link can do with one slash.
+    let is_link = arg.contains("://") || is_magnet(&arg) || is(OWN) || is("file");
     if is_link || !is_torrent_file(Path::new(&arg)) {
         return arg;
     }

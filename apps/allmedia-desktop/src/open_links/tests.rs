@@ -204,6 +204,8 @@ fn only_the_path_of_a_torrent_gets_its_folder() {
         "https://a.example/b.torrent",
         "Magnet:?dn=b.torrent",
         "file:///home/a/b.torrent",
+        "file:/home/a/b.torrent",
+        "File:/home/a/b.torrent",
         &own,
         "a.zip",
     ] {
