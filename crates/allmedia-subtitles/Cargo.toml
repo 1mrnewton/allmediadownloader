@@ -1,0 +1,15 @@
+[package]
+name = "allmedia-subtitles"
+description = "Subtitle text: reads WebVTT, SRT and TTML, also in fragmented MP4, joins the pieces of a segmented track, writes WebVTT and SRT. No I/O, no dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["subtitles", "webvtt", "srt", "ttml", "captions"]
+categories = ["multimedia", "parser-implementations"]
+
+[lints]
+workspace = true
