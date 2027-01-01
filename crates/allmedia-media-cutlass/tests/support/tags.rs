@@ -14,10 +14,17 @@ pub(crate) fn boxes(mut bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut found = Vec::new();
     while !bytes.is_empty() {
         let size = u32::from_be_bytes(bytes[..4].try_into().expect("four bytes"));
-        let size = usize::try_from(size).expect("small");
-        assert!(size >= 8, "a size of {size}");
+        let (start, size) = match size {
+            1 => {
+                let size = bytes[8..16].try_into().expect("eight bytes");
+                (16, usize::try_from(u64::from_be_bytes(size)))
+            }
+            size => (8, usize::try_from(size)),
+        };
+        let size = size.expect("small");
+        assert!(size >= start, "a size of {size}");
         let kind = bytes[4..8].try_into().expect("four bytes");
-        found.push((kind, &bytes[8..size]));
+        found.push((kind, &bytes[start..size]));
         bytes = &bytes[size..];
     }
     found
