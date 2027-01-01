@@ -233,9 +233,12 @@ impl Install {
         }
     }
 
-    /// Whether the app at `path` is the one to take the place of `ours`.
+    /// Whether the app at `path`, out of the update, is the one to take the place of `ours`.
     fn check(&self, path: &Path, ours: &About, team: Option<&str>) -> Result<About, InstallError> {
-        let about = About::read(path)?;
+        let about = About::read(path).map_err(|_| {
+            // Nobody can look there: the image is detached by then.
+            InstallError::UpdateUnreadable("no Info.plist that can be read".to_owned())
+        })?;
         if about.id != ours.id {
             return Err(InstallError::OtherApp(about.id));
         }
@@ -256,7 +259,7 @@ impl Install {
         }
         bundle::check_seal(&*self.tools, path, team)?;
         // The manifest may say nothing of this, or something wrong.
-        about.starts_on(self.tools.os_version(), path)?;
+        about.starts_on(self.tools.os_version())?;
         Ok(about)
     }
 

@@ -51,8 +51,11 @@ pub enum InstallError {
     SeveralApps,
     /// It is another app. Holds its bundle identifier.
     OtherApp(String),
-    /// An app that does not say what it is, in the way every app does.
+    /// The app at the place does not say what it is, in the way every app does.
     Unreadable(PathBuf),
+    /// The app in the disk image does not say what it is or which macOS it
+    /// needs, in the way every app does. Holds what can't be read.
+    UpdateUnreadable(String),
     /// The system's own signature of the app is missing, or does not fit what
     /// is in it. Holds what `codesign` said.
     BrokenSeal(String),
@@ -167,6 +170,10 @@ impl fmt::Display for InstallError {
                 f,
                 "Couldn’t read which app or version is at {}. {BY_HAND}",
                 path.display()
+            ),
+            Self::UpdateUnreadable(_) => write!(
+                f,
+                "The update can’t be read, so it wasn’t installed. {LATER}"
             ),
             Self::BrokenSeal(_) => write!(
                 f,
@@ -301,6 +308,7 @@ mod tests {
             InstallError::SeveralApps,
             InstallError::OtherApp("example.other".into()),
             InstallError::Unreadable(path()),
+            InstallError::UpdateUnreadable(raw()),
             InstallError::BrokenSeal(raw()),
             InstallError::OtherTeam,
             InstallError::NeedsOs {
@@ -348,7 +356,8 @@ mod tests {
             let all = format!("{error:?}");
             let has_raw = matches!(
                 error,
-                InstallError::BrokenSeal(_)
+                InstallError::UpdateUnreadable(_)
+                    | InstallError::BrokenSeal(_)
                     | InstallError::Tool { .. }
                     | InstallError::NotPutBack { .. }
                     | InstallError::Files(Error::Folder { .. })

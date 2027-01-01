@@ -242,7 +242,8 @@ without being run, and on Windows this is up to the installer.
   allow there). `codesign` checks its seal. Its `LSMinimumSystemVersion`, if it
   has one, must not be above the version of this Mac, whatever the manifest said
   in `min_os`: an app that does not start never takes the place of one that does
-  (`NeedsOs`, with both versions). `ditto` copies it beside the running
+  (`NeedsOs`, with both versions). One whose list can't be read is refused with
+  `UpdateUnreadable`. `ditto` copies it beside the running
   app, the image is detached, and the copy is checked again. Then the two change
   names.
 - **Linux, AppImage**: the file is copied beside the one that `$APPIMAGE` names,

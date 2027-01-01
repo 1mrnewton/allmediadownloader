@@ -434,7 +434,7 @@ fn what_is_not_the_next_version_of_this_app_is_refused() {
         (
             "no-list",
             |mac| fs::write(mac.theirs().join("Contents/Info.plist"), "bplist00").unwrap(),
-            |e| matches!(e, InstallError::Unreadable(_)),
+            |e| matches!(e, InstallError::UpdateUnreadable(_)),
         ),
         (
             "way-out",
@@ -443,7 +443,7 @@ fn what_is_not_the_next_version_of_this_app_is_refused() {
                 let text = fs::read_to_string(&list).unwrap();
                 fs::write(&list, text.replace(">run<", ">../../run<")).unwrap();
             },
-            |e| matches!(e, InstallError::Unreadable(_)),
+            |e| matches!(e, InstallError::UpdateUnreadable(_)),
         ),
     ];
     for (name, change, expected) in cases {
@@ -560,8 +560,24 @@ fn an_app_that_would_not_start_on_this_mac_is_refused() {
             assert!(said.contains(&format!("macOS {version}")), "{said}");
         }
     }
-    let error = install("no-version", "the next one", Some("27.0.1")).unwrap_err();
-    assert!(matches!(error, InstallError::Unreadable(_)), "{error:?}");
+    for (name, needs) in [("none", ""), ("words", "11.x"), ("space", "11.0 ")] {
+        let error = install(name, needs, Some("27.0.1")).unwrap_err();
+        assert!(
+            matches!(&error, InstallError::UpdateUnreadable(said) if said.contains(&format!("{needs:?}"))),
+            "{error:?}"
+        );
+        // Not where the image was.
+        assert!(!error.to_string().contains('/'), "{error}");
+    }
+    // The app that is there is another matter: one can go and look.
+    let mac = Mac::new("no-list-of-ours");
+    fs::write(mac.app().join("Contents/Info.plist"), "bplist00").unwrap();
+    let error = mac.install(mac.tools()).0.unwrap_err();
+    let at = mac.app().canonicalize().unwrap();
+    assert!(
+        matches!(&error, InstallError::Unreadable(path) if *path == at),
+        "{error:?}"
+    );
 }
 
 #[test]

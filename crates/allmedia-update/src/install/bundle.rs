@@ -55,18 +55,16 @@ impl About {
         read().ok_or_else(|| InstallError::Unreadable(app.to_owned()))
     }
 
-    /// Whether the app at `path`, which this is about, starts on a Mac with
+    /// Whether the app of an update, which this is about, starts on a Mac with
     /// the version `this` of macOS.
-    pub(super) fn starts_on(
-        &self,
-        this: Option<OsVersion>,
-        path: &Path,
-    ) -> Result<(), InstallError> {
+    pub(super) fn starts_on(&self, this: Option<OsVersion>) -> Result<(), InstallError> {
         let Some(min) = &self.min_os else {
             return Ok(());
         };
-        let min = min.parse::<OsVersion>();
-        let min = min.map_err(|_| InstallError::Unreadable(path.to_owned()))?;
+        let Ok(min) = min.parse::<OsVersion>() else {
+            let said = format!("LSMinimumSystemVersion is {min:?}");
+            return Err(InstallError::UpdateUnreadable(said));
+        };
         match this.is_some_and(|this| min <= this) {
             true => Ok(()),
             false => Err(InstallError::NeedsOs { min, this }),
