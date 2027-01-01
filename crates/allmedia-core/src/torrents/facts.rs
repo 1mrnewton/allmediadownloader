@@ -6,8 +6,8 @@ use allmedia_torrent::{
     Info, Metainfo,
     peer::Bitfield,
     session::{
-        DetailsSearch, PeerFinder, PeerInfo, PeerSource, TorrentState, TorrentStats, TrackerInfo,
-        TrackerState,
+        self, DetailsSearch, PeerFinder, PeerInfo, PeerSource, TorrentState, TorrentStats,
+        TrackerInfo, TrackerState,
     },
     storage::Layout,
     tracker::TrackerName,
@@ -183,8 +183,9 @@ pub struct TorrentFacts {
     pub up_speed: u64,
     /// Bytes sent, with those before a restart.
     pub uploaded: u64,
-    /// Bytes that are there to be sent. The ratio is counted by them.
-    pub has: u64,
+    /// Bytes of the files that are wanted, whether they are there or not. The
+    /// ratio is counted by them. 0 until it is known what is in it.
+    pub size: u64,
     /// For how long it has been complete and sending, with the time before a
     /// restart. In whole seconds.
     pub seeded: Duration,
@@ -198,29 +199,34 @@ pub struct TorrentFacts {
 }
 
 impl TorrentFacts {
-    /// How many times it has sent what it has. 0 as long as it has nothing.
-    pub fn ratio(&self) -> f64 {
-        match self.has {
-            0 => 0.0,
-            has => self.uploaded as f64 / has as f64,
-        }
+    /// How many times it has sent the files that are wanted. The limit for
+    /// that goes by the same number. `None` if no file is wanted, or only
+    /// empty ones.
+    pub fn ratio(&self) -> Option<f64> {
+        session::ratio(self.uploaded, self.size)
     }
 
     pub fn is_seeding(&self) -> bool {
         self.stage == TorrentStage::Seeding
     }
 
-    /// `is_complete`: the job is.
-    pub(crate) fn of(meta: &TorrentMeta, live: Option<&Self>, is_complete: bool) -> Self {
+    /// `is_complete`: the job is. `size`: that of the files that are wanted,
+    /// if it is known.
+    pub(crate) fn of(
+        meta: &TorrentMeta,
+        live: Option<&Self>,
+        is_complete: bool,
+        size: Option<u64>,
+    ) -> Self {
         let live = live.cloned().unwrap_or_else(|| Self {
             uploaded: meta.uploaded,
-            has: meta.has,
             seeded: Duration::from_secs(meta.seeded),
             ..Self::default()
         });
         let count = meta.files.count();
         Self {
             info_hash: meta.info_hash.clone(),
+            size: size.unwrap_or(0),
             files: (count > 0).then(|| (meta.files.wanted().count(), count)),
             is_seeding_paused: is_complete && meta.seeding == Seeding::Paused,
             seeding_end: match meta.seeding {
@@ -260,7 +266,6 @@ impl TorrentFacts {
             seeds: stats.seeds,
             up_speed: stats.up_speed,
             uploaded: stats.total_uploaded,
-            has: stats.bytes_have,
             seeded: Duration::from_secs(stats.seeding.as_secs()),
             trouble,
             ..Self::default()

@@ -160,7 +160,7 @@ use self::bans::Bans;
 #[cfg(feature = "webseed")]
 pub use self::config::WebSeedSettings;
 pub use self::config::{
-    DhtSettings, Enough, SeedLimit, SessionConfig, Timing, TorrentRequest, TorrentSource,
+    DhtSettings, Enough, SeedLimit, SessionConfig, Timing, TorrentRequest, TorrentSource, ratio,
 };
 use self::crowd::{Crowd, Setup, Shared};
 use self::details::{Seeker, Wanted};

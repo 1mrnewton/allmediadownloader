@@ -94,10 +94,17 @@ fn every_state(screen: &mut Screen) -> Vec<(JobId, &'static str, &'static str, &
     let id = screen.show_torrent(name, JobState::Completed, |job, facts| {
         job.downloaded = 888 * GB;
         facts.stage = TorrentStage::Seeding;
-        (facts.has, facts.uploaded) = (100, 12_345);
+        (facts.size, facts.uploaded) = (100, 12_345);
         (facts.peers, facts.up_speed) = (1234, 888 << 20);
     });
     add(id, name, "Seeding", "ratio 123.45 1,234 peers");
+    // Only empty files are wanted of it.
+    let name = "empty";
+    let id = screen.show_torrent(name, JobState::Completed, |_, facts| {
+        facts.stage = TorrentStage::Seeding;
+        facts.peers = 2;
+    });
+    add(id, name, "Seeding", "2 peers");
     let name = "resting";
     let id = screen.show_torrent(name, JobState::Completed, |job, facts| {
         job.downloaded = 888 * GB;
@@ -109,7 +116,7 @@ fn every_state(screen: &mut Screen) -> Vec<(JobId, &'static str, &'static str, &
         job.downloaded = 888 * GB;
         job.details.completed_at = Some(history::now());
         facts.seeding_end = Some(SeedingEnd::Ratio);
-        (facts.has, facts.uploaded) = (100, 200);
+        (facts.size, facts.uploaded) = (100, 200);
     });
     add(id, name, "Done", "ratio 2.00");
     let running = rows.iter().filter(|(_, _, word, _)| *word == "Downloading");
@@ -138,7 +145,7 @@ fn each_state_of_a_torrent_says_what_it_does(cx: &mut TestAppContext) {
     let counts = screen.read(|view| view.list.counts());
     // One that nobody sends is no failure.
     assert_eq!((counts.failed, counts.attention), (0, 0));
-    assert_eq!((counts.active, counts.paused, counts.done), (8, 1, 1));
+    assert_eq!((counts.active, counts.paused, counts.done), (9, 1, 1));
     let of = |wanted: &str| rows.iter().find(|row| row.1 == wanted).unwrap().0;
     let shown = |screen: &mut Screen, name| {
         let id = of(name);

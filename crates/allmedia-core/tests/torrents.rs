@@ -429,7 +429,7 @@ async fn it_stops_sending_when_it_has_given_enough() {
     assert_eq!(facts(&over).seeding_end, Some(SeedingEnd::Ratio));
     assert_eq!(facts(&over).stage, TorrentStage::Idle);
     assert_eq!(over.state, JobState::Completed);
-    assert!(facts(&over).ratio() >= 1.0);
+    assert!(facts(&over).ratio() >= Some(1.0));
     // Again, without this limit.
     seeder.core.resume(seeder.id).await.unwrap();
     let again = |j: &allmedia_core::JobView| facts(j).is_seeding();

@@ -164,7 +164,6 @@ impl Stage {
     fn numbers() -> Numbers {
         Numbers {
             uploaded: 0,
-            has: 70_000,
             seeded: Duration::ZERO,
             missing: Some(0),
         }

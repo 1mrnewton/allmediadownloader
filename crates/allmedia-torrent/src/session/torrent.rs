@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, warn};
 
-use super::config::{Enough, SeedLimit};
+use super::config::{Enough, SeedLimit, ratio};
 use super::crowd::{Crowd, Work};
 use super::disk::{Disk, Done, Interest};
 use super::handle::{Command, Rest, TorrentState, TorrentStats};
@@ -642,7 +642,8 @@ impl Torrent {
         if matches!(self.phase, Phase::Active) && self.crowd.is_complete() {
             self.seeding = self.seeding.saturating_add(passed);
             let (sent, _) = self.totals();
-            self.enough = self.seed_limit.reached(sent, self.bytes_have, self.seeding);
+            let ratio = ratio(sent, chosen_size(&self.info, &self.files));
+            self.enough = self.seed_limit.reached(ratio, self.seeding);
         }
         self.publish();
     }
@@ -768,6 +769,15 @@ impl Torrent {
             self.settle();
         }
     }
+}
+
+/// The bytes of the files that are wanted, without what only fills their
+/// pieces up.
+fn chosen_size(info: &Info, files: &[Priority]) -> u64 {
+    let files = info.files().iter().zip(files);
+    let chosen =
+        files.filter(|(file, priority)| **priority != Priority::Skip && !file.is_padding());
+    chosen.map(|(file, _)| file.length()).sum()
 }
 
 /// The files that are wanted at all.
