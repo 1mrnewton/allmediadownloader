@@ -293,6 +293,44 @@ fn it_waits_in_a_window_that_is_not_in_front(cx: &mut TestAppContext) {
     screen.until_offered(&Shown::Link("a.example/b.zip".to_owned()));
 }
 
+/// The window looks when it comes to the front, and the clock has it look as
+/// well: before that, at the same moment, and after it.
+#[gpui::test]
+fn one_copy_is_offered_once_when_the_window_comes_to_the_front(cx: &mut TestAppContext) {
+    let (mut screen, _) = open_watching("copied-front", cx);
+    let offers = Rc::<Cell<usize>>::default();
+    let (count, view) = (offers.clone(), screen.view.clone());
+    let _heard = screen.cx.update(|_, cx| {
+        let was_there = Cell::new(false);
+        cx.observe(&view, move |view, cx| {
+            let is_there = view.read(cx).offered.is_some();
+            if !was_there.replace(is_there) && is_there {
+                count.update(|count| count + 1);
+            }
+        })
+    });
+    for (round, looks_before) in [(1, false), (2, true)] {
+        screen.cx.deactivate_window();
+        let name = format!("a.example/{round}.zip");
+        screen.copy(&format!("https://{name}"));
+        if looks_before {
+            // The core has not answered yet when the window comes.
+            screen.cx.executor().advance_clock(A_LOOK);
+        }
+        screen.cx.update(|window, _| window.activate_window());
+        screen.until_offered(&Shown::Link(name));
+        for _ in 0..3 {
+            screen.look();
+            screen.a_while();
+        }
+        assert!(screen.matter().is_some());
+        assert_eq!(offers.get(), round);
+        screen.press_in_banner(true);
+        assert!(screen.copies_in_vain("word"));
+    }
+    assert_eq!(offers.get(), 2);
+}
+
 #[gpui::test]
 fn a_link_counts_as_offered_when_the_window_was_in_front(cx: &mut TestAppContext) {
     let (mut screen, _) = open_watching("copied-unseen", cx);

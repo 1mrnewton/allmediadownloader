@@ -473,6 +473,108 @@ fn an_offer_that_nobody_saw_does_not_count(cx: &mut TestAppContext) {
     }
 }
 
+/// It is offered together with another one, and nobody sees that.
+#[gpui::test]
+fn a_link_that_was_seen_is_not_offered_again_after_one_offer_more(cx: &mut TestAppContext) {
+    let mut desk = Desk::new("clip-seen", true, cx);
+    desk.set(true);
+    let all = |places: &[u32]| {
+        let links = places
+            .iter()
+            .map(|at| format!("https://a.example/{at}.zip"));
+        links.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(desk.copy(&all(&[1])), link("a.example/1.zip"));
+    desk.see();
+    assert_eq!(desk.copy(&all(&[1, 2])).unwrap().count, 2);
+    assert_eq!(desk.copy("word"), None);
+    assert_eq!(desk.copy(&all(&[1])), None);
+    // The other one was not seen.
+    assert_eq!(desk.copy(&all(&[2])), link("a.example/2.zip"));
+
+    // One of two that were.
+    assert_eq!(desk.copy(&all(&[3, 4])).unwrap().count, 2);
+    desk.see();
+    assert_eq!(desk.copy(&all(&[4])), link("a.example/4.zip"));
+    assert_eq!(desk.copy("word"), None);
+    for at in [3, 4] {
+        assert_eq!(desk.copy(&all(&[at])), None, "{at}");
+    }
+
+    // The next copy comes while the core is asked about the one before.
+    assert_eq!(desk.copy(&all(&[5])), link("a.example/5.zip"));
+    desk.see();
+    desk.clipboard.copy(&all(&[5, 6]));
+    let is_asking = desk.watcher.update(desk.cx, |watcher, cx| {
+        watcher.look(cx);
+        watcher.on.as_ref().is_some_and(|on| on.asking.is_some())
+    });
+    assert!(is_asking);
+    assert_eq!(desk.copy("word"), None);
+    assert_eq!(desk.copy(&all(&[5])), None);
+    assert_eq!(desk.copy(&all(&[6])), link("a.example/6.zip"));
+}
+
+/// The list that the core tells of can be from before.
+#[gpui::test]
+fn a_link_that_is_added_while_the_core_is_asked_is_not_offered(cx: &mut TestAppContext) {
+    let mut desk = Desk::new("clip-added-meanwhile", true, cx);
+    desk.set(true);
+    (desk.clipboard).copy("https://a.example/1.zip https://a.example/2.zip");
+    desk.watcher.update(desk.cx, |watcher, cx| {
+        watcher.look(cx);
+        assert!(watcher.on.as_ref().unwrap().asking.is_some());
+        watcher.added("https://a.example/1.zip", cx);
+    });
+    desk.wait(Duration::ZERO);
+    assert_eq!(desk.offered(), link("a.example/2.zip"));
+    // While nothing is asked, a link that is added is nobody's answer yet.
+    desk.update(|watcher, cx| watcher.added("https://a.example/3.zip", cx));
+    assert_eq!(
+        desk.copy("https://a.example/3.zip"),
+        link("a.example/3.zip")
+    );
+}
+
+/// However often somebody looks, and whatever comes in between.
+#[gpui::test]
+fn one_copy_is_one_offer(cx: &mut TestAppContext) {
+    for has_counter in [true, false] {
+        let mut desk = Desk::new("clip-one", has_counter, cx);
+        desk.set(true);
+        let offers = Rc::<Cell<usize>>::default();
+        let (count, was_there) = (offers.clone(), Cell::new(false));
+        let _heard = desk.cx.update(|cx| {
+            cx.observe(&desk.watcher, move |watcher, cx| {
+                let is_there = watcher.read(cx).offered().is_some();
+                if is_there && !was_there.replace(is_there) {
+                    count.update(|count| count + 1);
+                }
+                was_there.set(is_there);
+            })
+        });
+        desk.clipboard.copy("https://a.example/a.zip");
+        // The window comes to the front while the core is asked, and again
+        // with the offer there.
+        desk.watcher.update(desk.cx, |watcher, cx| {
+            watcher.look(cx);
+            watcher.look(cx);
+        });
+        desk.wait(EVERY_HIDDEN);
+        assert_eq!(desk.offered(), link("a.example/a.zip"));
+        desk.see();
+        desk.update(Watcher::look);
+        // A browser can write the same text twice for one copy.
+        assert!(desk.copy("https://a.example/a.zip").is_some());
+        desk.wait(20 * EVERY_HIDDEN);
+        assert_eq!(offers.get(), 1, "{has_counter}");
+        desk.update(Watcher::dismiss);
+        desk.update(Watcher::look);
+        assert_eq!(desk.copy("https://a.example/a.zip"), None);
+        assert_eq!(offers.get(), 1, "{has_counter}");
+    }
+}
+
 #[gpui::test]
 fn a_link_on_offer_stays_so_when_it_is_copied_again(cx: &mut TestAppContext) {
     let mut desk = Desk::new("clip-again", true, cx);

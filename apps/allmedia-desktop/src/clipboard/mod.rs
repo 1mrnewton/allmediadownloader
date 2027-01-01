@@ -104,6 +104,10 @@ pub(crate) struct Watcher {
     on: Option<On>,
     /// Stays when the setting is switched off and on again.
     known: Known,
+    /// Those of the last copy that a banner in front has offered. They are not
+    /// noted as known yet: for as long as they are among what is copied, the
+    /// offer goes on, and is the same one to whoever sees it.
+    shown: HashSet<Key>,
     offer: Option<Offer>,
 }
 
@@ -132,9 +136,6 @@ struct Offer {
     copied: Vec<Key>,
     /// What is offered of it: at least one.
     links: Vec<Copied>,
-    /// The banner has said it in a window in front. Until then it may be
-    /// replaced without anybody knowing that there was one.
-    was_shown: bool,
 }
 
 /// What the banner says.
@@ -151,6 +152,7 @@ impl Watcher {
             categories: Vec::new(),
             on: None,
             known: Known::default(),
+            shown: HashSet::new(),
             offer: None,
         }
     }
@@ -288,18 +290,15 @@ impl Watcher {
         if links.is_empty() {
             return;
         }
-        self.offer = Some(Offer {
-            copied,
-            links,
-            was_shown: false,
-        });
+        self.offer = Some(Offer { copied, links });
         cx.notify();
     }
 
-    /// The banner shows the offer in a window in front.
+    /// The banner shows the offer in a window in front. Until then it may be
+    /// replaced without anybody knowing that there was one.
     pub(crate) fn banner_shown(&mut self) {
-        if let Some(offer) = &mut self.offer {
-            offer.was_shown = true;
+        if let Some(offer) = &self.offer {
+            self.shown.extend(offer.links.iter().map(|link| link.key));
         }
     }
 
@@ -309,17 +308,22 @@ impl Watcher {
         self.replace_offer(&[], cx);
     }
 
-    /// The same for the sake of another offer, which may have some of its
-    /// links.
+    /// The same for the sake of what was copied now, which may have some of its
+    /// links. What was seen of the others is not offered again, also where the
+    /// offer that had them is long gone: one that nobody saw may have taken
+    /// its place, or the core may still be asked about it.
     fn replace_offer(&mut self, by: &[Key], cx: &mut Context<Self>) {
-        let Some(offer) = self.offer.take() else {
-            return;
-        };
-        if offer.was_shown {
-            let gone = offer.links.iter().filter(|link| !by.contains(&link.key));
-            gone.for_each(|link| self.known.note(link.key));
+        let known = &mut self.known;
+        self.shown.retain(|key| {
+            let stays = by.contains(key);
+            if !stays {
+                known.note(*key);
+            }
+            stays
+        });
+        if self.offer.take().is_some() {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// What is in a text of the app's own. Nothing while the setting is off.
