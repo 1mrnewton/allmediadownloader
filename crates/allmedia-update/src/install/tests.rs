@@ -1234,6 +1234,70 @@ fn an_app_that_was_started_through_a_link_and_moved_is_gone_too() {
     assert_eq!(fs::read(mac.app()).unwrap(), b"text");
 }
 
+/// Each link leads to the one before, and the first one to the app.
+#[test]
+fn links_to_links_are_followed_to_their_end() {
+    let mac = Mac::new("links");
+    let at = |number: usize| mac.0.join(format!("links/{number}/Link.app"));
+    let link = |to: &Path, at: &Path| {
+        let _ = fs::remove_file(at);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    let plan = |link: &Path| {
+        let mut running = mac.running();
+        running.program = link.join("Contents/MacOS/run");
+        Install::plan_with(&mac.ready(), &running, Arc::new(mac.tools()))
+    };
+    let is_gone = |link: &Path, place: &Path, copy: Option<&Path>| {
+        let error = plan(link).unwrap_err();
+        assert!(
+            matches!(&error, InstallError::Gone { app, old }
+                if app == place && old.as_deref() == copy),
+            "{error:?}"
+        );
+    };
+    link(&mac.app(), &at(1));
+    for number in 2..=17 {
+        let before = match number % 2 {
+            0 => Path::new("..").join(format!("{}/Link.app", number - 1)),
+            _ => at(number - 1),
+        };
+        link(&before, &at(number));
+    }
+    let place = mac.app().canonicalize().unwrap();
+    assert_eq!(plan(&at(3)).unwrap().replaces(), Some(&*place));
+
+    // First it is moved, and then it is where an install leaves it.
+    let hidden = mac.0.join("apps").join(format!(".{APP}.update-old"));
+    let moved = mac.0.join("Moved.app");
+    for (to, copy) in [(&moved, None), (&hidden, Some(&*hidden))] {
+        fs::rename(mac.app(), to).unwrap();
+        for number in [1, 2, 3, 16] {
+            is_gone(&at(number), &mac.app(), copy);
+        }
+        // More than anybody has.
+        is_gone(&at(17), &at(17), None);
+        fs::rename(to, mac.app()).unwrap();
+    }
+
+    // Somebody put a link at the place, which is not the end then.
+    fs::rename(mac.app(), &hidden).unwrap();
+    link(Path::new("nowhere"), &mac.app());
+    let error = plan(&at(2)).unwrap_err();
+    assert!(
+        matches!(&error, InstallError::PlaceTaken { app, old, is_app: false }
+            if *app == mac.app() && *old == hidden),
+        "{error:?}"
+    );
+
+    // In a circle, of several and of one.
+    link(&at(3), &at(1));
+    is_gone(&at(2), &at(2), None);
+    link(&at(1), &at(1));
+    is_gone(&at(1), &at(1), None);
+}
+
 /// As far as it goes without Windows: the command line.
 #[test]
 fn on_windows_the_installer_is_started() {

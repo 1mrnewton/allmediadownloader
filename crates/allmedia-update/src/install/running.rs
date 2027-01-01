@@ -1,7 +1,7 @@
 //! What is running, and whether it is something that can be replaced.
 
 use std::{
-    env, io,
+    env, io, iter,
     path::{Path, PathBuf},
 };
 
@@ -10,6 +10,9 @@ use crate::{System, Version};
 
 /// Where the packages of a Linux system, Flatpak, Snap and Nix put programs.
 const PACKAGED: [&str; 7] = ["/usr", "/opt", "/app", "/snap", "/nix", "/gnu", "/var/lib"];
+
+/// How many links are followed, one after the other.
+const MOST_LINKS: usize = 16;
 
 /// The app as it runs now: which version, and from where.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,22 +131,28 @@ impl Place {
             false => InstallError::NotWritable(path.to_owned()),
         })?;
         if matches!(self, Self::Bundle(_)) {
-            let is_held = place::holds_bundle(path);
-            if !is_held && let Some(old) = place::old_beside(path, running) {
-                return Err(InstallError::PlaceTaken {
-                    app: path.to_owned(),
-                    old,
-                    is_app: false,
-                });
+            // Started through links, and moved since: links that lead to the
+            // app were followed when its place was looked for.
+            let mut end = path.to_owned();
+            for app in with_links(path) {
+                if app.symlink_metadata().is_err_and(|e| is_nothing(&e)) {
+                    return Err(gone(app));
+                }
+                if !place::holds_bundle(&app)
+                    && let Some(old) = place::old_beside(&app, running)
+                {
+                    let is_app = false;
+                    return Err(InstallError::PlaceTaken { app, old, is_app });
+                }
+                end = app;
             }
-            // Started through a link, and moved since: a link that leads
-            // somewhere was followed.
-            if path.metadata().is_err_and(|e| is_nothing(&e)) {
-                let to = path.read_link().unwrap_or_default();
-                return Err(gone(path.parent().unwrap_or(path).join(to)));
+            // They lead in a circle, or too far.
+            if end.is_symlink() {
+                return Err(gone(path.to_owned()));
             }
             // The leftovers beside it can tell that an app is not ours.
-            let is_foreign = !is_held && place::olds_beside(path).next().is_some();
+            let is_foreign =
+                !place::holds_bundle(path) && place::olds_beside(path).next().is_some();
             if about.is_file() || (about.is_dir() && is_foreign) {
                 return Err(gone(path.to_owned()));
             }
@@ -160,6 +169,16 @@ impl Place {
             _ => Err(InstallError::NotWritable(path.to_owned())),
         }
     }
+}
+
+/// `path`, and if that is a link, where it leads, and so on. The last one is a
+/// link only if there are more than are followed, as in a circle.
+fn with_links(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let next = |link: &PathBuf| {
+        let to = link.read_link().ok()?;
+        Some(link.parent().unwrap_or(link).join(to))
+    };
+    iter::successors(Some(path.to_owned()), next).take(1 + MOST_LINKS)
 }
 
 /// Whether an error says that nothing is at a path.
