@@ -1087,8 +1087,9 @@ async fn one_that_was_cut_off_and_left_alone_goes_on_or_goes() {
     seeder.core.shutdown().await.unwrap();
 }
 
-/// The way to a seeder on which no more than so many bytes come back before it
-/// is opened: until then the download can't end, however slow the test is.
+/// The way to a seeder on which no more than so many bytes come back to those
+/// who are connected before it is opened: their download can't end, however slow
+/// the test is.
 struct HeldBack {
     address: SocketAddr,
     is_open: watch::Sender<bool>,
@@ -1101,7 +1102,7 @@ impl HeldBack {
         let (is_open, opens) = watch::channel(false);
         tokio::spawn(async move {
             while let Ok((peer, _)) = listener.accept().await {
-                let mut opens = opens.clone();
+                let is_held = !*opens.borrow();
                 tokio::spawn(async move {
                     let seeder = TcpStream::connect(seeder).await?;
                     let (mut from_peer, mut to_peer) = peer.into_split();
@@ -1110,8 +1111,9 @@ impl HeldBack {
                     let given = async {
                         let mut first = from_seeder.take(bytes as u64);
                         tokio::io::copy(&mut first, &mut to_peer).await?;
-                        // An error means that the test is over.
-                        let _ = opens.wait_for(|is_open| *is_open).await;
+                        if is_held {
+                            return std::future::pending().await;
+                        }
                         tokio::io::copy(&mut first.into_inner(), &mut to_peer).await
                     };
                     // Whoever goes first ends it for the other one.
@@ -1130,6 +1132,7 @@ impl HeldBack {
 #[tokio::test(flavor = "multi_thread")]
 async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
     const FILES: usize = 256;
+    const BLOCKS: usize = 24;
     let dir = temp_dir("torrent-many-cut-off");
     let names: Vec<String> = (0..FILES).map(|at| format!("{at}")).collect();
     let files: Vec<_> = names.iter().map(|name| (&**name, 4096)).collect();
@@ -1138,20 +1141,24 @@ async fn many_small_files_in_one_piece_that_were_cut_off_go_on_or_go() {
     let mut config = torrent_config(&dir.join("other"));
     let downloads = config.download_dir.clone();
     for goes_on in [true, false] {
-        // Enough for three of eight files, with what else is said.
-        let way = HeldBack::after(FILES * 4096 * 3 / 8, seeder.address).await;
+        // With what else is said the last block does not get through.
+        let way = HeldBack::after(BLOCKS * 16 * 1024, seeder.address).await;
         let first = config.clone();
         let core = tokio::task::spawn_blocking(move || Core::start(first));
         let core = core.await.unwrap().unwrap();
         let magnet = torrent.magnet(way.address);
         let id = core.add(AddRequest::new(magnet)).await.unwrap();
         let there = || files_in(&downloads).len();
-        wait_until("some of the files", || there() >= FILES / 4).await;
+        // All that got through, four files for each block: the threads that
+        // write would go on after the core is gone, which they do not when a
+        // program is killed.
+        let complete = || torrent.found_in_part(&downloads).len();
+        wait_until("some of the files", || complete() == (BLOCKS - 1) * 4).await;
         drop(core);
         way.is_open.send_replace(true);
         config.resume_on_start = false;
         let core = started_again(&config).await;
-        assert!(there() < FILES);
+        assert_eq!(there(), (BLOCKS - 1) * 4);
         // And at the worst moment: a file was just made, and there was no time
         // to note more than that it would be.
         if !downloads.join("Many/200").exists() {
