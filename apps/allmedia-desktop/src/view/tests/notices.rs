@@ -13,6 +13,7 @@ use allmedia_core::{
     settings::{Change, WhenAllDone, WhenDone},
 };
 use allmedia_notify::{Note, Unavailable};
+use allmedia_testkit::Gate;
 use gpui::App;
 
 use super::{
@@ -580,6 +581,26 @@ impl Screen<'_> {
         assert_eq!(self.asks_about_the_end(), None);
     }
 
+    /// A file of the server whose download does not end before the gate opens.
+    fn hold(&mut self, path: &str) -> Gate {
+        self.server.add_file(path, 64 << 10, "\"v1\"");
+        self.server.hold(path, 16 << 10)
+    }
+
+    /// Adds such a download, and waits until it runs.
+    fn begin_download(&mut self, path: &str) -> (JobId, Gate) {
+        let gate = self.hold(path);
+        let link = self.server.url_for(path);
+        let id = wait_for(self.core().add(AddRequest::new(link)), PATIENCE)
+            .unwrap()
+            .unwrap();
+        self.until("the download", |view| {
+            let row = view.list.get(id);
+            row.is_some_and(|row| row.job.state == JobState::Downloading)
+        });
+        (id, gate)
+    }
+
     fn has_stopped(&self) -> bool {
         wait_for(self.core().list(), PATIENCE).unwrap().is_err()
     }
@@ -691,18 +712,16 @@ fn cancel_and_escape_leave_the_computer_as_it_is(cx: &mut TestAppContext) {
     assert!(system.done().is_empty() && !screen.has_stopped());
 }
 
+/// A link of another program. Only the core knows of it, and says so.
 #[gpui::test]
 fn a_new_link_takes_the_question_back(cx: &mut TestAppContext) {
     let (mut screen, system) = ended("end-link", WhenAllDone::Sleep, cx);
     screen.passes(SECOND * 59);
-    let id = screen.download("/more.bin", 4 << 20, JobState::Downloading);
+    // It can't end, or everything would have finished once more.
+    let (id, _gate) = screen.begin_download("/more.bin");
     assert_eq!(screen.asks_about_the_end(), None);
-    let began = Instant::now();
     screen.passes(SECOND * 600);
-    let done = system.done();
-    let job = screen.job(id);
-    eprintln!("PROBE took {:?} done {done:?} state {:?} {} asks {:?}", began.elapsed(), job.state, job.downloaded, screen.asks_about_the_end());
-    assert!(done.is_empty() && !screen.has_stopped());
+    assert!(system.done().is_empty() && !screen.has_stopped());
 
     // Stopping it is no end.
     wait_for(screen.core().pause(id), PATIENCE)
@@ -742,10 +761,10 @@ fn who_quits_wants_nothing_else(cx: &mut TestAppContext) {
 fn the_window_comes_to_ask(cx: &mut TestAppContext) {
     let (mut screen, system) = app("end-hidden", cx);
     screen.when_all_done(WhenAllDone::Sleep);
-    let id = screen.download("/last.bin", 64 << 10, JobState::Downloading);
+    let (id, gate) = screen.begin_download("/last.bin");
     screen.close();
     assert!(screen.is_hidden());
-    screen.server.set_chunk_delay("/last.bin", Duration::ZERO);
+    gate.open();
     screen.until("the end", |view| {
         view.list.get(id).unwrap().job.state == JobState::Completed
     });
