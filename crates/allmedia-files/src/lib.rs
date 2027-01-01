@@ -9,6 +9,7 @@
 //!
 //! Everything here waits for the disk.
 
+pub mod places;
 pub mod private;
 pub mod replace;
 pub mod same;
