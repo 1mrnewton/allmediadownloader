@@ -40,6 +40,8 @@ pub(crate) struct Tag<'a> {
     /// The name as it is written, prefix included.
     pub(crate) name: &'a str,
     attributes: &'a str,
+    /// What stands in a broken tag, which may be attributes or words.
+    lost: &'a str,
     /// Whether it ends in `/>`.
     pub(crate) is_empty: bool,
     /// Whether it cannot be told where the tag ends, or where its values do.
@@ -57,6 +59,13 @@ impl<'a> Tag<'a> {
         Attributes {
             rest: self.attributes,
         }
+    }
+
+    /// Whether it is broken and had something to say about times.
+    pub(crate) fn has_lost_times(&self) -> bool {
+        ["begin", "end", "dur", "timeContainer", "Rate"]
+            .iter()
+            .any(|word| self.lost.contains(word))
     }
 
     /// Whether a byte that was no UTF-8 is in it, outside of the values.
@@ -295,6 +304,7 @@ impl<'a> Tokens<'a> {
                     return Token::Start(Tag {
                         name,
                         attributes: without.unwrap_or(attributes),
+                        lost: "",
                         is_empty: without.is_some(),
                         is_broken: false,
                     });
@@ -318,6 +328,7 @@ impl<'a> Tokens<'a> {
         Token::Start(Tag {
             name,
             attributes: "",
+            lost: &inside[..end],
             is_empty: false,
             is_broken: true,
         })

@@ -399,8 +399,14 @@ impl<'a> Reader<'a, '_> {
         };
         // A name that nobody knows is damage enough. The times of a broken tag
         // like that are in the next one, or were never there.
-        let mut is_damaged = (tag.is_broken && kind != Kind::Unknown)
-            || parent.is_some_and(|parent| parent.is_damaged);
+        // And when a broken tag around cues had no times, those of the cues are
+        // right without it.
+        let has_lost_times = match kind {
+            Kind::Unknown => false,
+            Kind::Paragraph => tag.is_broken,
+            _ => tag.has_lost_times(),
+        };
+        let mut is_damaged = has_lost_times || parent.is_some_and(|parent| parent.is_damaged);
         let mut time = |written: Option<&str>| {
             let time = self.clock.time(written?);
             is_damaged |= time.is_none();

@@ -501,3 +501,27 @@ fn a_timed_part_without_its_end() {
         read_ttml,
     );
 }
+
+/// A tag around the cues that has lost its end has not lost their times with
+/// it, unless it had some itself.
+#[test]
+fn a_broken_tag_around_the_cues() {
+    const CUE: &str = "<p begin='{b}s' end='{e}s'>line {b}</p>\n";
+    let around: fn(&str) -> String =
+        |cues| format!("<tt xmlns='x' xml:lang='en'><body style='s'><div>{cues}</div></body></tt>");
+    let timed: fn(&str) -> String =
+        |cues| format!("<tt><body xml:id='s' begin='0s'>{cues}</body></tt>");
+    let all: Vec<u64> = (0..100).collect();
+    for (from, to) in [
+        ("'en'>", "'en>"),
+        ("'en'>", "'en'"),
+        ("='x'", "=x'"),
+        ("'s'>", "'s>"),
+        ("<div>", "<div"),
+    ] {
+        assert_eq!(hundred(CUE, around, from, to), (all.clone(), 0), "{to}");
+    }
+    for (from, to) in [("'s'", "'s"), ("'0s'>", "'0s>")] {
+        assert_eq!(hundred(CUE, timed, from, to), (vec![], 100), "{to}");
+    }
+}
