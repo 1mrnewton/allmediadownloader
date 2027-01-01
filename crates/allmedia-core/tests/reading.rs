@@ -10,11 +10,12 @@ mod support;
 use std::{path::Path, sync::Arc};
 
 use allmedia_core::{
-    AddRequest, Ask, Choice, Core, CoreConfig, CoreEvent, CoreHandle, JobId, JobState, JobView,
-    QueueId,
+    AddRequest, Ask, Choice, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState,
+    JobView, QueueId,
 };
+use allmedia_extract::ExtractError;
 use allmedia_testkit::{Gate, Server, ServerConfig, serve};
-use support::{clock::Fed, torrents::Torrent, *};
+use support::{av::*, clock::Fed, torrents::Torrent, *};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
@@ -405,6 +406,78 @@ async fn a_page_is_read_again_if_its_link_is_refused_by_then() {
     let done = s.completes(id).await;
     assert!(std::fs::read(done.dest.unwrap()).unwrap() == *other);
     assert_eq!(s.looks("a"), 2);
+    s.core.shutdown().await.unwrap();
+}
+
+/// A site whose pages offer a video at `/v<sign>` and its sound at `/a<sign>`.
+fn offer_pair(server: &Server, site: &Site, sign: &str) {
+    let [video, sound] = ["v", "a"].map(|name| format!("/{name}{sign}"));
+    server.add_body(&video, fixture("h264.mp4"), "\"v\"");
+    server.add_body(&sound, fixture("aac.m4a"), "\"a\"");
+    let pair = [
+        h264("v", 720, server.url_for(&video)),
+        aac("a", server.url_for(&sound)),
+    ];
+    site.set(move |url| page(url, "Pair", pair.to_vec()));
+}
+
+/// A core with a job for a page of `site` that was read and waits.
+async fn with_pair(name: &str, site: &Site) -> (Setup, JobId) {
+    let s = Setup::with(name, |config| config.extractors = site.registry()).await;
+    offer_pair(&s.server, site, "1");
+    let link = s.server.url_for("/watch/1");
+    let id = s.core.add(AddRequest::new(link)).await.unwrap();
+    let was_read = |j: &JobView| j.state == JobState::Queued && j.details.title.is_some();
+    wait_for(&s.core, id, "the page", was_read).await;
+    assert_eq!(site.extractions(), 1);
+    (s, id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_is_read_again_if_a_link_of_a_pair_is_refused_by_then() {
+    // Which of its links have run out.
+    for refused in [&["/v1"][..], &["/a1"], &["/v1", "/a1"]] {
+        let site = Site::new(|_| Err(ExtractError::LoginRequired));
+        let (s, id) = with_pair("reading-refused-pair", &site).await;
+        offer_pair(&s.server, &site, "2");
+        refused.iter().for_each(|path| s.server.expire(path));
+        s.core.pause(s.first).await.unwrap();
+        let done = s.completes(id).await;
+        let file = std::fs::read(done.dest.unwrap()).unwrap();
+        assert_eq!(movie(&file), joined(), "{refused:?}");
+        assert_eq!(site.extractions(), 2, "{refused:?}");
+        s.core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_without_fresh_links_fails_for_the_reason_of_its_page() {
+    let site = Site::new(|_| Err(ExtractError::LoginRequired));
+    let (s, id) = with_pair("reading-no-pair", &site).await;
+    site.set(|_| Err(ExtractError::LoginRequired));
+    ["/v1", "/a1"].iter().for_each(|path| s.server.expire(path));
+    s.core.pause(s.first).await.unwrap();
+    expect_failure(&s.core, id, FailureKind::SignInNeeded).await;
+    assert_eq!(site.extractions(), 2);
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_whose_page_is_read_again_can_be_paused() {
+    let site = Site::new(|_| Err(ExtractError::LoginRequired));
+    let (s, id) = with_pair("reading-pause-pair", &site).await;
+    site.go_silent(true);
+    s.server.expire("/v1");
+    s.core.pause(s.first).await.unwrap();
+    wait_until("the second look", || site.extractions() == 2).await;
+    s.core.pause(id).await.unwrap();
+    wait_for(&s.core, id, "the pause", is(JobState::Paused)).await;
+
+    site.go_silent(false);
+    offer_pair(&s.server, &site, "2");
+    s.core.resume(id).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(movie(&std::fs::read(done.dest.unwrap()).unwrap()), joined());
     s.core.shutdown().await.unwrap();
 }
 

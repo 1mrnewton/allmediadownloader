@@ -21,7 +21,7 @@
 //! - A torrent is not read: what its magnet link leads to is found by the
 //!   torrent's own run.
 
-use allmedia_engine::{ProbeInfo, SourceRequest};
+use allmedia_engine::SourceRequest;
 use allmedia_store::{JobId, JobState};
 use tracing::debug;
 
@@ -32,6 +32,7 @@ use crate::{
     media::{Download, Media, Plan},
     naming::first_good,
     queues::Queues,
+    task::Told,
     timetable::Timetable,
 };
 
@@ -50,9 +51,9 @@ pub(crate) struct Ready {
     pub(crate) media: Media,
     pub(crate) item: Option<Item>,
     pub(crate) goal: Goal,
-    /// What the server has said about the file, for a download that begins at
-    /// once. Later it is asked again.
-    pub(crate) probe: Option<ProbeInfo>,
+    /// What is known of its links, for a download that begins at once. Later
+    /// their servers are asked again.
+    pub(crate) told: Told,
 }
 
 /// What a job has to download.
@@ -211,7 +212,7 @@ impl Actor {
                 // The server may have another file by then, or send elsewhere
                 // for it.
                 kept.is_new = false;
-                kept.ready.probe = None;
+                kept.ready.told = Told::Before;
                 kept.ready.goal.is_seen = false;
             }
             debug!(%id, "read, and waits for its turn");

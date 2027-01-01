@@ -135,7 +135,7 @@ pub(crate) enum Internal {
         reply: oneshot::Sender<Result<Option<Place>, Failure>>,
     },
     /// The download runs. It comes again when a run starts its download
-    /// again, under another name.
+    /// again, under another name or with other links.
     Started {
         id: JobId,
         generation: u64,
@@ -328,13 +328,14 @@ fn in_one_piece(progress: &Progress) -> Option<Vec<RangeProgress>> {
     })
 }
 
-/// What the server of a file has said about it before the run that downloads
-/// it asks.
-enum Told {
+/// What is known of the links of a download before the run that downloads it
+/// asks their servers.
+pub(crate) enum Told {
+    /// They were found a moment ago.
     Nothing,
-    /// That was a while ago. The link may have stopped working since.
+    /// That was a while ago. They may have stopped working since.
     Before,
-    /// This, a moment ago.
+    /// The server of the only one has said this, a moment ago.
     Now(Box<ProbeInfo>),
 }
 
@@ -438,10 +439,7 @@ impl JobTask {
     async fn go_on_with(&mut self, ready: Ready) -> Result<Option<Ended>, RunFailure> {
         (self.link, self.sent, self.media) = (ready.link, ready.sent, ready.media);
         self.plan.item = ready.item;
-        let told = ready
-            .probe
-            .map_or(Told::Before, |probe| Told::Now(Box::new(probe)));
-        self.download(ready.goal, told).await
+        self.download(ready.goal, ready.told).await
     }
 
     /// Looks at the link. `Ok(None)`: the actor was told what becomes of the
@@ -543,18 +541,20 @@ impl JobTask {
             }
             Download::Parts { name, .. } => (None, vec![name.clone()]),
         };
+        let total = probe.as_ref().and_then(|probe| probe.total);
+        let told = probe.map_or(Told::Nothing, |probe| Told::Now(Box::new(probe)));
         let _ = self.itx.send(Internal::Read {
             id: self.id,
             generation: self.generation,
             names,
-            total: probe.as_ref().and_then(|probe| probe.total),
+            total,
             ready: Box::new(Ready {
                 link: self.link.clone(),
                 sent: self.sent.clone(),
                 media: self.media.clone(),
                 item: self.plan.item.clone(),
                 goal,
-                probe,
+                told,
             }),
         });
         Ok(None)
@@ -577,7 +577,7 @@ impl JobTask {
                 parts,
                 container,
                 name,
-            } => self.run_parts(parts, container, name, again).await,
+            } => self.run_parts(parts, container, name, again, told).await,
         }
     }
 
@@ -866,13 +866,15 @@ impl JobTask {
     }
 
     /// Downloads `parts` into the job's work folder and has them made one
-    /// file. `Ok(None)`: the actor has already dealt with the job.
+    /// file. `told`: what is known of their links. `Ok(None)`: the actor has
+    /// already dealt with the job.
     async fn run_parts(
         &self,
         parts: Vec<Part>,
         container: Container,
         name: String,
         again: Option<Plan>,
+        told: Told,
     ) -> Result<Option<Ended>, RunFailure> {
         let kept = self.kept().await;
         let given = self.destination(vec![name], None, true, kept).await;
@@ -882,6 +884,7 @@ impl JobTask {
         let home = Home::of(&dest);
         let kit = self.media.tools().kit().await;
         let (stop, stopped) = watch::channel(false);
+        let is_stopped = stopped.clone();
         let plan = again.unwrap_or_else(|| self.plan.clone());
         let first = parts.iter().map(|part| part.request.clone()).collect();
         let links = self.page_links(plan, first, stopped);
@@ -912,6 +915,7 @@ impl JobTask {
             Some(_) | None => None,
         };
         let mut names_left = MOST_NAMES;
+        let mut may_be_old = matches!(told, Told::Before);
         let error = loop {
             let handle = kit.assembler.start(assembly.clone(), resume.take());
             let control = handle.control();
@@ -933,6 +937,20 @@ impl JobTask {
                     };
                     assembly.dest = dest;
                     assembly.options.overwrite = replace;
+                    resume = Some(record);
+                }
+                // The engine finds another link only for what it has begun.
+                // One look brings fresh ones for all parts.
+                Err(e) if may_be_old && e.is_expired() => {
+                    may_be_old = false;
+                    let index = e.part().map_or(0, |part| part.index);
+                    if links.refresh(index).await.is_err() {
+                        break e;
+                    }
+                    let record = control.resume_record();
+                    if *is_stopped.borrow() {
+                        return Ok(Some(Ended::Paused(Some(Saved::Parts(record)))));
+                    }
                     resume = Some(record);
                 }
                 Err(e) => break e,
