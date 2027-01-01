@@ -603,6 +603,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.user_has_more(cx);
         let is_free = self.input.read(cx).text().trim().is_empty();
         if let Some(first) = links.first().filter(|_| is_free) {
             let first = first.clone();
@@ -633,6 +634,7 @@ impl MainView {
         if links.is_empty() {
             return;
         }
+        self.user_has_more(cx);
         let typed = typed.then(|| text.to_owned());
         if typed.is_some() {
             if self.adding == typed {
@@ -712,6 +714,9 @@ impl MainView {
     }
 
     fn resume_each(&mut self, mut ids: Vec<JobId>, cx: &mut Context<Self>) {
+        if !ids.is_empty() {
+            self.user_has_more(cx);
+        }
         // The core knows nothing of a failure that is only this window's.
         ids.retain(|&id| match self.list.let_wait_again(id) {
             Some(job) => {

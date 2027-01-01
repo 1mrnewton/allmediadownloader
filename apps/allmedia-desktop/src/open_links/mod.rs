@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use crate::{
     format::{is_hidden, is_magnet},
     instance::{self, is_torrent_file},
+    notices,
     sheet::decoded,
     tray,
 };
@@ -56,11 +57,21 @@ pub(crate) fn serve(started_with: Vec<Link>, mut opened: Opened, core: CoreHandl
         }
         while let Some(texts) = opened.recv().await {
             // Whoever opens something wants to see what comes of it.
-            let _ = cx.update(tray::show);
+            let _ = cx.update(|cx| {
+                if texts.iter().any(|text| has_more(text)) {
+                    notices::user_has_more(cx);
+                }
+                tray::show(cx);
+            });
             open(&core, texts.into_iter().map(Link::new).collect(), cx).await;
         }
     })
     .detach();
+}
+
+/// Whether the user wants something downloaded that is not in the list yet.
+fn has_more(text: &str) -> bool {
+    matches!(read(text), Wish::Add(_) | Wish::Offer(_))
 }
 
 async fn open(core: &CoreHandle, links: Vec<Link>, cx: &AsyncApp) {

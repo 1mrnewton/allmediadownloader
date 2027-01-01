@@ -216,6 +216,7 @@ impl MainView {
     }
 
     pub(crate) fn resume_all(&mut self, cx: &mut Context<Self>) {
+        self.user_has_more(cx);
         self.run(cx, async |core| core.resume_all().await);
     }
 

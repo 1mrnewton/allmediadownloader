@@ -88,6 +88,7 @@ impl MainView {
         if files.is_empty() {
             return;
         }
+        self.user_has_more(cx);
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             let refused = add_files(&core, files).await;

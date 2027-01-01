@@ -52,6 +52,9 @@ pub(crate) enum News {
     AllFinished(WhenAllDone),
     /// There is something again: [`CoreEvent::MoreToDo`].
     MoreToDo,
+    /// The user adds a download, or has one go on. The core has not said
+    /// anything to it yet, and may refuse it.
+    UserHasMore,
     /// The settings have changed. Not each change is seen in the window.
     Settings,
 }
@@ -198,7 +201,7 @@ fn hear(news: &News, cx: &mut App) {
         }
         News::Failed(id) => has_failed(*id, cx),
         News::AllFinished(then) => countdown::begin(*then, cx),
-        News::MoreToDo => countdown::stop(cx),
+        News::MoreToDo | News::UserHasMore => countdown::stop(cx),
         News::Settings => follow(cx),
     }
 }
@@ -258,6 +261,12 @@ pub(crate) fn leave_window(cx: &mut App) {
 /// The user leaves the app, and nothing is to happen to the computer any more.
 pub(crate) fn quits(cx: &mut App) {
     countdown::stop(cx);
+}
+
+/// The user opens something that is to be downloaded, outside of the view: see
+/// [`News::UserHasMore`].
+pub(crate) fn user_has_more(cx: &mut App) {
+    hear(&News::UserHasMore, cx);
 }
 
 /// The dialog that the window shows over everything else.
