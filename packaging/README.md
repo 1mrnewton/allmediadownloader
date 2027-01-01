@@ -1,15 +1,16 @@
 # Packaging
 
 What turns a release build into something people can install. macOS is built
-and tried. The packages for Linux are built, and not tried there yet. The
-installer for Windows is written, and not built yet.
+and tried. The packages for Linux are made with stand-ins for the programs, and
+not tried there yet. The installer for Windows is written and checked as text,
+and not built yet.
 
 | File | What it is |
 |---|---|
 | `macos/package.sh` | Makes the app bundle and the disk image |
 | `macos/test.sh` | Tests that `package.sh` stops where it can't work and lets go of its image, with two small programs in the place of the app |
 | `macos/Info.plist` | What macOS reads about the app |
-| `macos/opens/` | Links and files the app may offer to open, each a part of its own, none in use yet |
+| `macos/opens/` | The links and files the app is offered for, each a part of its own |
 | `macos/icon/` | The icon: two drawings, the PNGs and the `.icns` made from them |
 | `linux/package.sh` | Makes the `.deb` and the AppImage from programs that were built on Linux |
 | `linux/test.py` | Tests all of `linux/` with stand-ins for the programs, on any system |
@@ -69,10 +70,58 @@ Contents/Resources/browser-extension/  the extension, see below
   on Intel it is 10.12), and gpui 0.2.2 compiles its shaders for 10.15.7 (its
   `build.rs`). The script builds for 11.0 and checks that both programs say so.
   They were not tried on a system older than 27.0.
-- **It claims no links and no files.** The app can't take them from the system
-  yet. When it can, the name of the part goes into `OPENS` in `package.sh`.
+- **It can open magnet links, `.torrent` files and its own links**, see
+  [below](#links-and-files). `OPENS` in `package.sh` has the names of the parts
+  of `macos/opens/`; `OPENS= packaging/macos/package.sh` makes a bundle without
+  them.
 - **`LSMultipleInstancesProhibited` is not set.** The app finds a running one
-  by itself and hands its links over.
+  by itself and hands over what is on its command line. **The limit:** macOS
+  gives a link or a file to an app as an event and not on the command line. If
+  it starts a second process for one, that process ends before the event
+  reaches it. The link is lost, and the running app only shows its window. This
+  happens with a second copy of the bundle, or with `open -n`. With one copy
+  macOS gives the event to the app that runs. That follows from the code, and
+  was not tried on a Mac.
+
+### Links and files
+
+All three systems get the same: `magnet:` links, `.torrent` files, and links
+that begin with `allmedia:`.
+
+**A package offers the app, and never makes it the one that opens them.** What
+opens a magnet link or a torrent now goes on doing so until the user chooses
+another. On macOS the app is an `Alternate` for `.torrent` files, on Linux it
+is in the `MimeType` of its `.desktop` file, and no script calls `xdg-mime`. On
+Windows it is on the lists that Windows chooses from. If nothing else is
+installed for a kind of link, the system may take the app by itself.
+
+How the user chooses it:
+
+- **macOS, `.torrent`:** select a file in the Finder, *File > Get Info*, *Open
+  with*, and then *Change All*
+  ([Apple](https://support.apple.com/guide/mac-help/choose-an-app-to-open-a-file-on-mac-mh35597/mac)).
+- **macOS, links:** we know of no place in the system settings for magnet
+  links. A program can
+  [ask macOS for it](https://developer.apple.com/documentation/appkit/nsworkspace/setdefaultapplication(at:toopenurlswithscheme:completion:)),
+  and the app does not do that yet.
+- **Linux:** in the settings of the desktop, or in a terminal:
+
+  ```sh
+  xdg-mime default io.github._1mrnewton.allmediadownloader.desktop \
+      x-scheme-handler/magnet application/x-bittorrent
+  xdg-mime query default x-scheme-handler/magnet
+  ```
+
+- **Windows:** *Settings > Apps > Default apps*, see
+  [its README](windows/README.md#links-and-files).
+
+**The app's own links** are for web pages and scripts:
+`allmedia:add?url=https%3A%2F%2Fexample.org%2Fa.zip` shows the window with that
+link in its field, and the user decides about the rest. Any page can have such a
+link, so it never starts, changes or removes a download, and it leaves a field
+alone that has text in it. `allmedia:` shows the window. `url` is there once, is
+percent-encoded, and is an `http`, `https` or `magnet` link. Everything else is
+refused in one sentence. `apps/allmedia-desktop/src/open_links` reads them.
 
 ### The extension
 
@@ -110,6 +159,12 @@ every crate that is in the way, when one
 
 Then somebody reads what the crate brings, and adds the licence to `KNOWN` or
 the crate, with its version, to `READ`. In December 2026 `READ` is empty.
+
+`CONTAINS` in the script has what a crate builds into itself without its
+licence files saying so, SQLite and FreeType. FreeType is only in a program for
+Linux, and there only if the system that built it had none that is new enough;
+its licence is in the file either way. It wants to be named with the year of its
+version, so a new `freetype-sys` is read again.
 
 ### Reading a crash report
 
@@ -200,8 +255,10 @@ What it needs and leaves out is written at its top.
 
 ## Windows
 
-[`windows/README.md`](windows/README.md) has what the installer does, what was
-checked of it on a Mac, and the steps to make and try it on Windows.
+`windows/package.ps1` makes an `.msi` for the user who starts it, with the app,
+the native host, the extension, and the links and files as above. It needs
+Windows. [`windows/README.md`](windows/README.md) has what the installer does,
+what was checked of it on a Mac, and the steps to make and try it on Windows.
 
 ## Linux
 
@@ -257,10 +314,9 @@ packaging/linux/package.sh target/stand-ins x86_64
   [rules for the `.desktop` file](https://specifications.freedesktop.org/desktop-entry/latest/file-naming.html)
   want a `_` before it. Wayland finds the icon of a window by the name of that
   file, and X11 by its `StartupWMClass`: gpui gives both the app's id.
-- **It claims no links and no files**, as on macOS. When the app can take
-  them, the words go into `OPENS`, the same as there: `magnet`, `torrent`,
-  `amd`. With the torrents, `P2P;` belongs in the `Categories` of
-  `app.desktop`.
+- **It can open magnet links, `.torrent` files and its own links**, see
+  [above](#links-and-files). `OPENS` in `package.sh` has the words, the same as
+  on macOS, and with `OPENS=` in front of the command the packages do without.
 - **No script runs when it is installed.** Debian refreshes its lists of apps
   and icons by itself.
 - **The maintainer** is `MAINTAINER` in `package.sh`. Debian wants an address;
@@ -423,13 +479,25 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
 
    ```sh
    sudo apt install ./allmediadownloader_*.deb
+   allmedia --version
    allmedia
    ```
 
-9. The manifest for Firefox: load the extension there, and it finds the app
-   without `install`. Firefox as a Snap or a Flatpak may not be allowed to.
+9. Links and files. Before the package was installed, `xdg-mime query default
+   x-scheme-handler/magnet` named another program or nothing. If it was
+   another, it still does. Then choose the app as [above](#links-and-files): a
+   click on a magnet link in a browser and a double click on a `.torrent` file
+   open it, also when it is closed or its window is hidden. The last line fills
+   its field and starts nothing:
 
-10. Take it off again. `dpkg -L allmediadownloader` must know nothing any more,
+   ```sh
+   xdg-open 'allmedia:add?url=https%3A%2F%2Fexample.org%2Fa.zip'
+   ```
+
+10. The manifest for Firefox: load the extension there, and it finds the app
+    without `install`. Firefox as a Snap or a Flatpak may not be allowed to.
+
+11. Take it off again. `dpkg -L allmediadownloader` must know nothing any more,
     and the downloads and the data folder must still be there:
 
     ```sh
@@ -437,7 +505,7 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
     dpkg -L allmediadownloader
     ```
 
-11. The AppImage, on this system and on one that is no Debian. The second line
+12. The AppImage, on this system and on one that is no Debian. The second line
     starts the native host through a link and must print its help:
 
     ```sh

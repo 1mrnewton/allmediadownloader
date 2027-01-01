@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Magnet links (M6). Off until the app takes them from the system. -->
+<!-- Magnet links. The app is one to choose, and does not ask to be chosen. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleURLTypes</key>

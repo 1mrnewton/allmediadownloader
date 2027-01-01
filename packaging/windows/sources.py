@@ -2,7 +2,7 @@
 """Writes what WiX makes the installer from into a folder, and prints the
 version of the app:
 
-    python packaging/windows/sources.py <folder> [magnet] [torrent] [amd]
+    python packaging/windows/sources.py <folder> [magnet] [torrent] [allmedia]
 
 allmedia.wxs says what the installer does. This fills in what the app says
 about itself elsewhere: its version, address, name and id. The words after the
@@ -126,7 +126,8 @@ def sources(opens):
         names["capabilities.wxs"] = "capabilities.wxs"
         groups = ["Capabilities"]
     for part in sorted(set(opens)):
-        names[part + ".wxs"] = os.path.join("opens", part + ".wxs")
+        # Not by its own name, because allmedia.wxs is the installer itself.
+        names["opens-%s.wxs" % part] = os.path.join("opens", part + ".wxs")
         groups.append("Opens" + part.capitalize())
     known["Opens"] = "\n      ".join(
         '<ComponentGroupRef Id="%s" />' % group for group in groups
