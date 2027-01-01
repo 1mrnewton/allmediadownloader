@@ -16,7 +16,7 @@ use super::{
 #[cfg(doc)]
 use super::{
     answer::{Compared, check_partial},
-    worker,
+    workers::worker,
 };
 use crate::{
     EngineError, SegmentIdx,

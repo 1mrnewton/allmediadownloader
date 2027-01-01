@@ -13,7 +13,7 @@ use super::{
     waits::{changed, stopped},
 };
 #[cfg(doc)]
-use super::{segment::FetchError, worker};
+use super::{segment::FetchError, workers::worker};
 use crate::{EngineError, SourceRequest};
 #[cfg(doc)]
 use crate::{ProbeInfo, traffic::Traffic};
