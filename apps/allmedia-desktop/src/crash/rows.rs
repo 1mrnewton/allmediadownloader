@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, fmt::Write, ops::Range};
 
-use crate::format;
+use crate::{format, theme::CHAR_WIDEST};
 
 /// A row has no more bytes than this, however narrow they are. What is wide
 /// enough to be seen fills a row long before.
@@ -14,9 +14,6 @@ const MAX_ROW: usize = 1024;
 /// here. No text that somebody can read has more different ones; what comes
 /// after that many counts as wide.
 const MAX_MEASURED: usize = 1000;
-
-/// Wider than a character is, in ems.
-const WIDE: f32 = 2.;
 
 /// The text so that all of it can be seen. A character that would show
 /// nothing, or change the order of those around it, stands there by its
@@ -57,7 +54,7 @@ impl Widths {
             return *width;
         }
         if self.0.len() >= MAX_MEASURED {
-            return WIDE * em;
+            return CHAR_WIDEST * em;
         }
         let width = measure(c);
         self.0.insert(c, width);

@@ -319,6 +319,8 @@ pub(crate) const TEXT_XL: TextToken = t(22., 28., FontWeight::SEMIBOLD);
 /// How much wider than its box a text may be before it is cut (§3.5): layout
 /// rounds sizes, and no text is cut for that.
 pub(crate) const TEXT_FIT_SLACK: f32 = 1.001;
+/// Wider than any character is, in ems: for one that is not measured.
+pub(crate) const CHAR_WIDEST: f32 = 2.;
 
 /// The only way text is sized: `.text(TEXT_MD)` sets size, line height and weight.
 pub(crate) trait TextExt: Styled + Sized {
