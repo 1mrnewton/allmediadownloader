@@ -364,7 +364,8 @@ pub struct TorrentTracker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TorrentCondition {
-    /// It has not been asked: that is so for those behind one that works.
+    /// It has not been asked: that is so for those behind one that works, as
+    /// long as that names enough peers.
     Waiting,
     Working {
         /// How many peers it has named.

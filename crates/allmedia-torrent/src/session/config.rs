@@ -152,6 +152,11 @@ pub struct Timing {
     /// to talk to. It doubles each time, up to
     /// [`dht_search`](Self::dht_search). 10 seconds.
     pub dht_retry: Duration,
+    /// The pause before the trackers of another tier are asked as well, if
+    /// those that were asked named fewer peers than are needed. In it the
+    /// peers that were named can be dialled. A private torrent uses one
+    /// tracker at a time, and waits. 10 seconds.
+    pub next_tier: Duration,
     /// How long trackers get, when a torrent stops, to hear of it. 3
     /// seconds.
     pub goodbye: Duration,
@@ -168,6 +173,7 @@ impl Default for Timing {
             useless: Duration::from_secs(20),
             dht_search: Duration::from_secs(15 * 60),
             dht_retry: Duration::from_secs(10),
+            next_tier: Duration::from_secs(10),
             goodbye: Duration::from_secs(3),
         }
     }

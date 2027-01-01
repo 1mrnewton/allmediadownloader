@@ -9,7 +9,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
-use crate::tracker::{Announced, Announcer, Error, Progress, Tiers, TrackerName};
+use super::Timing;
+use crate::tracker::{Announced, Announcer, Error, LAST_RETRY, Progress, Tiers, TrackerName};
 
 /// How long one round through all trackers may take.
 const ROUND: Duration = Duration::from_secs(120);
@@ -23,6 +24,8 @@ pub(super) struct Wish {
     pub(super) hungry: bool,
     /// Peers are needed, and there is nobody at all.
     pub(super) lonely: bool,
+    /// Only one tracker may be used at a time (BEP 27).
+    pub(super) is_private: bool,
     /// When there was last a peer that could help.
     pub(super) met: Option<Instant>,
     /// What was sent and received since the torrent was added, and what is
@@ -37,6 +40,7 @@ impl Wish {
         self.active != new.active
             || self.hungry != new.hungry
             || self.lonely != new.lonely
+            || self.is_private != new.is_private
             || (self.progress.left == 0) != (new.progress.left == 0)
     }
 }
@@ -50,14 +54,15 @@ pub(super) struct Report {
 }
 
 /// Announces as long as there is somebody who wants it. When `wishes` is
-/// gone, or says that the torrent is not active, trackers get `goodbye` to
-/// hear that we have left.
+/// gone, or says that the torrent is not active, trackers get the time for a
+/// goodbye to hear that we have left.
 pub(super) async fn run(
     mut announcer: Announcer,
     mut wishes: watch::Receiver<Wish>,
     reports: mpsc::Sender<Report>,
-    goodbye: Duration,
+    timing: Timing,
 ) {
+    let goodbye = timing.goodbye;
     loop {
         // An error means that nobody is left to make a wish.
         if wishes.wait_for(|wish| wish.active).await.is_err() {
@@ -65,7 +70,7 @@ pub(super) async fn run(
         }
         // Trackers count from `started` on.
         let start = wishes.borrow().progress;
-        let has_answer = announce(&mut announcer, &mut wishes, &reports, start, goodbye).await;
+        let has_answer = announce(&mut announcer, &mut wishes, &reports, start, timing).await;
         let end = Instant::now() + goodbye * 3 / 4;
         let progress = since(wishes.borrow().progress, start);
         if has_answer && progress.left == 0 {
@@ -88,11 +93,13 @@ async fn announce(
     wishes: &mut watch::Receiver<Wish>,
     reports: &mpsc::Sender<Report>,
     start: Progress,
-    goodbye: Duration,
+    timing: Timing,
 ) -> bool {
     let mut has_answer = false;
     let mut knows_complete = false;
-    let mut has_failed = false;
+    // Before this nobody else is asked for more peers than the first tracker
+    // has named.
+    let mut more_from = Instant::now();
     loop {
         let wish = *wishes.borrow_and_update();
         if !wish.active {
@@ -100,13 +107,23 @@ async fn announce(
         }
         let is_complete = wish.progress.left == 0;
         // After a failure the pause has to grow, whoever is hungry.
-        let wait = if wish.hungry && !has_failed {
+        let is_served = announcer.is_served();
+        let wait = if wish.hungry && is_served {
             announcer.due_in().min(announcer.allowed_in())
         } else {
             announcer.due_in()
         };
+        // If it is time for both, the first one goes first.
+        let more = match is_served && !wish.is_private {
+            true => announcer.more_in(wish.hungry),
+            false => None,
+        };
+        let pause = more_from.saturating_duration_since(Instant::now());
+        let more = more.map(|more| more.max(pause));
         let completed = is_complete && !knows_complete;
-        if !wait.is_zero() && !completed {
+        let is_due = wait.is_zero() || completed;
+        let wait = more.map_or(wait, |more| more.min(wait));
+        if !wait.is_zero() && !is_due {
             tokio::select! {
                 () = sleep(wait) => {}
                 changed = wishes.changed() => {
@@ -117,14 +134,19 @@ async fn announce(
             }
             continue;
         }
-        knows_complete = is_complete;
         let result = {
-            let mut asked = pin!(announcer.announce(since(wish.progress, start), ROUND));
+            let progress = since(wish.progress, start);
+            let mut asked = pin!(async {
+                match is_due {
+                    true => announcer.announce(progress, ROUND).await,
+                    false => announcer.announce_more(progress, wish.hungry, ROUND).await,
+                }
+            });
             tokio::select! {
                 result = &mut asked => result,
                 // A tracker that has heard of us but could not say so would
                 // never hear that we have left.
-                () = inactive(wishes) => match timeout(goodbye / 4, asked).await {
+                () = inactive(wishes) => match timeout(timing.goodbye / 4, asked).await {
                     Ok(result) => result,
                     Err(_) => return has_answer,
                 },
@@ -132,11 +154,17 @@ async fn announce(
         };
         if matches!(result, Err(Error::TooSoon(_))) {
             // It was complete from the start, or the tracker knows already.
+            knows_complete = is_complete;
             continue;
         }
-        has_failed = result.is_err();
+        knows_complete |= is_due && is_complete;
         has_answer |= result.is_ok();
-        let next = announcer.due_in();
+        more_from = Instant::now() + timing.next_tier;
+        let next = match (&result, is_due) {
+            (_, true) => announcer.due_in(),
+            (Ok(announced), false) => announced.reply.interval,
+            (Err(_), false) => LAST_RETRY,
+        };
         if reports.send(Report { result, next }).await.is_err() {
             return has_answer;
         }
@@ -192,7 +220,7 @@ pub struct TrackerInfo {
 #[non_exhaustive]
 pub enum TrackerState {
     /// It has not been asked. That is so for all behind the first one that
-    /// answers.
+    /// answers, as long as that names enough peers.
     Waiting,
     /// It answered.
     Working {

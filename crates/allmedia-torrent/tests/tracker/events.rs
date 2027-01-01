@@ -1,11 +1,13 @@
 //! Which tracker is told what, and when.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use allmedia_torrent::tracker::udp::Request;
 use allmedia_torrent::tracker::{Error, Event};
 
-use crate::servers::{HttpTracker, UdpTracker, parameter, proper, response};
+use crate::servers::{HttpTracker, UdpTracker, ok, parameter, proper, response};
 use crate::{FINISHED, LIMIT, UNFINISHED, announcer, dead_link, quick};
 
 const REPLY: &[u8] = b"d8:intervali1800e12:min intervali300e5:peers0:10:tracker id4:a&%be";
@@ -141,6 +143,98 @@ async fn the_first_tier_is_asked_first_every_time() {
     // It never answered, so for it the download has yet to start.
     assert_eq!(broken.events(), ["started", "started"]);
     assert_eq!(backup.events(), ["started", "completed"]);
+}
+
+#[tokio::test]
+async fn the_next_tiers_are_asked_for_more_peers_each_at_its_own_time() {
+    let mut trackers = Vec::new();
+    for _ in 0..3 {
+        trackers.push(HttpTracker::saying(REPLY).await);
+    }
+    let links: Vec<_> = trackers.iter().map(|t| [t.link("/announce")]).collect();
+    let tiers: Vec<&[String]> = links.iter().map(|tier| &tier[..]).collect();
+    let mut announcer = announcer(&tiers);
+    let asked = || trackers.iter().map(HttpTracker::events).collect::<Vec<_>>();
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    // Nobody is asked who has not been asked before, unless it is for peers.
+    assert_eq!(announcer.more_in(false), None);
+    assert_eq!(asked(), [vec!["started"], vec![], vec![]]);
+    for more in [&trackers[1], &trackers[2]] {
+        assert_eq!(announcer.more_in(true), Some(Duration::ZERO));
+        let named = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+        let named = named.unwrap().tracker.to_string();
+        assert_eq!(named, format!("http://{}", more.address));
+    }
+    // All of them have answered, and want to be left alone for a while.
+    let error = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+    assert!(matches!(error, Err(Error::TooSoon(_))), "{error:?}");
+    assert_about(announcer.more_in(true).unwrap(), 300);
+    assert_about(announcer.more_in(false).unwrap(), 1_800);
+    // The regular one is still the first.
+    announcer.announce(FINISHED, LIMIT).await.unwrap();
+    let one = || vec!["started"];
+    assert_eq!(asked(), [vec!["started", "completed"], one(), one()]);
+
+    announcer.stop(FINISHED, LIMIT).await.unwrap();
+    let ends = asked().into_iter().map(|events| events.last().cloned());
+    assert!(
+        ends.into_iter()
+            .all(|end| end.as_deref() == Some("stopped"))
+    );
+    assert_eq!(announcer.more_in(true), Some(Duration::ZERO), "anew");
+}
+
+#[tokio::test]
+async fn one_that_gives_no_more_peers_is_left_alone() {
+    let first = HttpTracker::saying(REPLY).await;
+    let broken = HttpTracker::start(|_| response("500 Oops", b"")).await;
+    let last = HttpTracker::saying(REPLY).await;
+    let links = [&first, &broken, &last].map(|tracker| [tracker.link("/announce")]);
+    let mut announcer = announcer(&[&links[0], &links[1], &links[2]]);
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    let error = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+    assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 1));
+    assert!(announcer.is_served(), "the first one still serves");
+    announcer
+        .announce_more(UNFINISHED, true, LIMIT)
+        .await
+        .unwrap();
+    assert_about(announcer.more_in(true).unwrap(), 300);
+    let asked = [&first, &broken, &last].map(|tracker| tracker.asked().len());
+    assert_eq!(asked, [1, 1, 1]);
+}
+
+/// The first tracker fails when it is asked again, and the second wants to
+/// hear nothing for two hours.
+#[tokio::test]
+async fn one_that_was_asked_for_more_peers_is_not_asked_again_too_soon() {
+    let to_fail = Arc::new(AtomicBool::new(false));
+    let is_broken = to_fail.clone();
+    let first = HttpTracker::start(move |_| match is_broken.load(Ordering::Relaxed) {
+        true => response("500 Oops", b""),
+        false => ok(REPLY),
+    })
+    .await;
+    let second = HttpTracker::saying(b"d8:intervali7200e12:min intervali7200e5:peers0:e").await;
+    let mut announcer = announcer(&[&[first.link("/announce")], &[second.link("/announce")]]);
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    announcer
+        .announce_more(UNFINISHED, true, LIMIT)
+        .await
+        .unwrap();
+
+    to_fail.store(true, Ordering::Relaxed);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1_800)).await;
+    tokio::time::resume();
+    assert_eq!(announcer.due_in(), Duration::ZERO);
+    let error = announcer.announce(UNFINISHED, LIMIT).await;
+    assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 1));
+    assert_eq!((first.asked().len(), second.asked().len()), (2, 1));
+    // The second one serves the torrent now.
+    assert!(announcer.is_served());
+    assert_about(announcer.due_in(), 5_400);
+    assert_about(announcer.allowed_in(), 5_400);
 }
 
 #[tokio::test]

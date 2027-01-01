@@ -66,6 +66,7 @@ fn the_futures_can_move_between_threads() {
     fn check<T: Send>(_: T) {}
     fn all(announcer: &mut Announcer) {
         check(announcer.announce(UNFINISHED, LIMIT));
+        check(announcer.announce_more(UNFINISHED, true, LIMIT));
         check(announcer.stop(UNFINISHED, LIMIT));
         check(announcer.scrape(&[INFO_HASH], LIMIT));
     }

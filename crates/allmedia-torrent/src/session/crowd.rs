@@ -193,8 +193,8 @@ impl Crowd {
         let mut tracker_task = JoinSet::new();
         if let Some(announcer) = setup.announcer {
             trackers = TrackerList::new(announcer.tiers());
-            let goodbye = shared.timing.goodbye;
-            tracker_task.spawn(trackers::run(announcer, wishes, to_reports, goodbye));
+            let asking = trackers::run(announcer, wishes, to_reports, shared.timing);
+            tracker_task.spawn(asking);
         }
         let dht = setup.dht.filter(|_| !setup.is_private);
         let (to_dht_reports, dht_reports) = mpsc::channel(64);
@@ -874,6 +874,7 @@ impl Crowd {
             active: self.is_open || self.is_held,
             hungry: self.is_hungry(),
             lonely: self.is_lonely(),
+            is_private: self.is_private,
             met: self.met,
             progress: Progress {
                 uploaded: self.counters.uploaded,

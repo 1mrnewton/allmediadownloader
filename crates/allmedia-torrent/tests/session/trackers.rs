@@ -5,11 +5,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use allmedia_torrent::PeerId;
 use allmedia_torrent::bencode::Item;
-use allmedia_torrent::session::{Session, TorrentHandle, TrackerInfo, TrackerState};
+use allmedia_torrent::session::{
+    Session, TorrentHandle, TorrentRequest, TrackerInfo, TrackerState,
+};
+use allmedia_torrent::storage::{MemoryStorage, Selection};
 use allmedia_torrent::tracker::udp::{Request, Response};
 use allmedia_torrent::tracker::{Announce, Event};
+use allmedia_torrent::{InfoHash, Metainfo, PeerId};
 use tokio::time::{sleep, timeout};
 
 use crate::servers::{HttpTracker, UdpTracker, ok, parameter, proper};
@@ -186,6 +189,80 @@ async fn over_a_udp_tracker() {
     let ids: Vec<PeerId> = announces.iter().map(|announce| announce.peer_id).collect();
     assert!(ids[0] != ids[1] && ids[1] == ids[3] && ids[0] == ids[4]);
     assert_no_tasks(1).await;
+}
+
+/// One of three bytes, with a tier for each of these trackers.
+fn tiny(trackers: &[&HttpTracker], is_private: bool) -> Metainfo {
+    let info = Item::dict([
+        ("length", Item::from(3)),
+        ("name", Item::from("a")),
+        ("piece length", Item::from(16_384)),
+        ("pieces", Item::from(InfoHash::of(b"abc").as_bytes())),
+        ("private", Item::from(i64::from(is_private))),
+    ]);
+    let tier = |tracker: &&HttpTracker| Item::list([Item::from(tracker.link("/announce"))]);
+    let tiers = Item::list(trackers.iter().map(tier));
+    let bytes = Item::dict([("announce-list", tiers), ("info", info)]).encode();
+    Metainfo::from_bytes(&bytes).unwrap()
+}
+
+/// The next one would be asked after the interval of the first, which is a
+/// quarter of an hour.
+#[tokio::test]
+async fn others_are_asked_if_the_first_tracker_names_too_few() {
+    for is_private in [false, true] {
+        let first = HttpTracker::saying(b"d8:intervali900e5:peers0:e").await;
+        // Somebody at a port where nobody is.
+        let second = HttpTracker::saying(b"d8:intervali900e5:peers6:\x7f\0\0\x01\0\x01e").await;
+        let third = HttpTracker::saying(b"d8:intervali900e5:peers0:e").await;
+        let metainfo = tiny(&[&first, &second, &third], is_private);
+        let storage = MemoryStorage::new(metainfo.info(), Selection::all()).unwrap();
+        let mut config = config();
+        config.timing.next_tier = Duration::from_millis(20);
+        let session = Session::start(config).await.unwrap();
+        let request = TorrentRequest::new(metainfo, Arc::new(storage));
+        let handle = session.add(request).unwrap();
+        let asked = || [&first, &second, &third].map(|tracker| tracker.asked().len());
+        if is_private {
+            // It uses one at a time, and that one works.
+            until_asked(&first).await;
+            sleep(Duration::from_millis(400)).await;
+            assert_eq!(asked(), [1, 0, 0]);
+        } else {
+            until(&handle, "a peer", |stats| stats.addresses == 1).await;
+            until_asked(&third).await;
+            let working = |tracker: &TrackerInfo| {
+                let TrackerState::Working { peers, .. } = tracker.state else {
+                    return None;
+                };
+                Some(peers)
+            };
+            let known = async {
+                loop {
+                    let trackers = handle.trackers().await.unwrap();
+                    let peers = trackers.iter().map(working).collect::<Option<Vec<_>>>();
+                    if let Some(peers) = peers {
+                        return peers;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            assert_eq!(timeout(LIMIT, known).await.unwrap(), [0, 1, 0]);
+            // It still has nobody, and none of them is asked before its time.
+            sleep(Duration::from_millis(400)).await;
+            assert_eq!(asked(), [1, 1, 1]);
+        }
+        session.stop().await;
+    }
+}
+
+async fn until_asked(tracker: &HttpTracker) {
+    let asked = async {
+        while tracker.asked().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LIMIT, asked).await.unwrap();
 }
 
 /// Longer than any test takes: whoever waits for it is noticed.

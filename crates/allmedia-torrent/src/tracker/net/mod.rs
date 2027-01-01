@@ -27,8 +27,9 @@ use crate::{InfoHash, PeerId};
 /// failure.
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 
-/// The longest wait after no tracker answered.
-const LAST_RETRY: Duration = Duration::from_secs(30 * 60);
+/// The longest wait after no tracker answered, and that for one which did not
+/// when it was asked for more peers.
+pub(crate) const LAST_RETRY: Duration = Duration::from_secs(30 * 60);
 
 /// With many trackers to ask, an equal share of the time can be too short
 /// for any of them. So each may take this long, but never more than half of
@@ -106,6 +107,10 @@ pub struct Announced {
 /// when [`due_in`](Self::due_in) has passed, when the download completes, and
 /// when it needs more peers.
 ///
+/// The one that answers may know fewer peers than are needed. Then
+/// [`announce_more`](Self::announce_more) asks the next tier too, without
+/// asking any tracker more often than that wants.
+///
 /// ```no_run
 /// use std::time::Duration;
 ///
@@ -144,8 +149,8 @@ pub struct Announcer {
     current: Option<String>,
     /// When the next regular announce is due.
     due: Option<Instant>,
-    /// Before this the current tracker wants to hear of events only.
-    earliest: Option<Instant>,
+    /// What came of the last announce to each tracker, by link.
+    asked: HashMap<String, Asked>,
     /// Announces in a row that no tracker answered.
     failures: u32,
 }
@@ -156,6 +161,19 @@ struct Known {
     /// It counts this client among those that are still downloading.
     unfinished: bool,
     tracker_id: Option<Vec<u8>>,
+}
+
+/// What came of the last announce to a tracker.
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    Answered {
+        /// Before this it wants to hear of events only.
+        earliest: Instant,
+        /// When it wants to hear the next time.
+        due: Instant,
+    },
+    /// It gave no answer. Until then nobody asks it just for more peers.
+    Failed { until: Instant },
 }
 
 impl Announcer {
@@ -185,7 +203,7 @@ impl Announcer {
             known: HashMap::new(),
             current: None,
             due: None,
-            earliest: None,
+            asked: HashMap::new(),
             failures: 0,
         })
     }
@@ -214,7 +232,58 @@ impl Announcer {
     /// interval the tracker asked for. An HTTP tracker that named none gets
     /// [`MIN_INTERVAL`]; a UDP tracker wants the whole interval respected.
     pub fn allowed_in(&self) -> Duration {
-        until(self.earliest)
+        let current = self.current.as_ref();
+        current.map_or(Duration::ZERO, |link| self.rests_for(link))
+    }
+
+    /// How long until [`announce_more`](Self::announce_more) has somebody to
+    /// ask, or `None` if it never will. Unless the owner `needs_peers`, only
+    /// those count that have answered it before, and want to hear of this
+    /// client at their intervals.
+    pub fn more_in(&self, needs_peers: bool) -> Option<Duration> {
+        self.others()
+            .filter_map(|tier| self.tier_in(tier, needs_peers))
+            .min()
+    }
+
+    /// Whether a tracker has answered that was asked last, or had answered a
+    /// moment before so that it need not be asked.
+    pub fn is_served(&self) -> bool {
+        self.failures == 0 && self.current.is_some()
+    }
+
+    /// How long a tracker that has answered wants to hear of events only.
+    fn rests_for(&self, link: &str) -> Duration {
+        match self.asked.get(link) {
+            Some(Asked::Answered { earliest, .. }) => until(Some(*earliest)),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// The tiers but for that of the tracker that answered last.
+    fn others(&self) -> impl Iterator<Item = &[String]> {
+        let is_current =
+            |tier: &&[String]| tier.iter().any(|link| Some(link) == self.current.as_ref());
+        self.tiers.each().filter(move |tier| !is_current(tier))
+    }
+
+    /// How long until a tier may be asked beside the one that is asked first.
+    /// The trackers of a tier know the same peers, so one of them that has
+    /// answered speaks for all.
+    fn tier_in(&self, tier: &[String], needs_peers: bool) -> Option<Duration> {
+        let asked = || tier.iter().map(|link| self.asked.get(link));
+        let answered = asked().filter_map(|asked| match asked {
+            Some(Asked::Answered { earliest, due }) => Some((*earliest, *due)),
+            _ => None,
+        });
+        if let Some((earliest, due)) = answered.max() {
+            return Some(until(Some(if needs_peers { earliest } else { due })));
+        }
+        let free = asked().map(|asked| match asked {
+            Some(Asked::Failed { until: then }) => until(Some(*then)),
+            _ => Duration::ZERO,
+        });
+        free.min().filter(|_| needs_peers)
     }
 
     /// Announces to the first tracker that answers, with the event that is
@@ -227,7 +296,10 @@ impl Announcer {
     /// not asked, and the error says so ([`Error::NotAsked`]).
     ///
     /// If only a regular announce is due and the tracker does not want one
-    /// yet, nothing is sent and the error is [`Error::TooSoon`].
+    /// yet, nothing is sent and the error is [`Error::TooSoon`]. Nor is
+    /// anything sent to one that has just answered
+    /// [`announce_more`](Self::announce_more): those behind it are not asked,
+    /// as if it had answered now.
     pub async fn announce(
         &mut self,
         progress: Progress,
@@ -241,10 +313,85 @@ impl Announcer {
             return Err(Error::TooSoon(wait));
         }
 
-        let mut turns = Turns::new(&self.tiers, &self.options, limit);
-        let mut errors = Vec::new();
-        let mut answer = None;
-        for link in self.tiers.iter() {
+        let links: Vec<String> = self.tiers.iter().map(str::to_owned).collect();
+        // One that has answered a moment ago stands for all behind it.
+        let rests = |link: &String| {
+            !self.rests_for(link).is_zero() && !self.is_completion_for(link, progress)
+        };
+        let resting = links.iter().position(rests);
+        let links = &links[..resting.map_or(links.len(), |at| at + 1)];
+        let (to_ask, resting) = match resting {
+            Some(at) => (&links[..at], links.get(at)),
+            None => (links, None),
+        };
+        let Round { answer, errors } = self.ask(to_ask, progress, limit).await;
+        if let Some((link, reply)) = answer {
+            self.failures = 0;
+            self.due = Some(Instant::now() + reply.interval);
+            self.current = Some(link.clone());
+            return Ok(self.take(&link, reply, progress));
+        }
+        if let Some(link) = resting
+            && let Some(Asked::Answered { due, .. }) = self.asked.get(link)
+        {
+            self.failures = 0;
+            self.due = Some(*due);
+            self.current = Some(link.clone());
+            return Err(match errors.is_empty() {
+                true => Error::TooSoon(self.allowed_in()),
+                false => Error::AllFailed(errors),
+            });
+        }
+        let pause = FIRST_RETRY.saturating_mul(1 << self.failures.min(10));
+        self.failures = self.failures.saturating_add(1);
+        self.due = Some(Instant::now() + pause.min(LAST_RETRY));
+        Err(Error::AllFailed(errors))
+    }
+
+    /// Announces to another tier as well, for more peers than the tracker
+    /// knows that [`announce`](Self::announce) has asked: to the first tier
+    /// that [may be asked](Self::more_in), and there to the first tracker that
+    /// answers. A tracker that gives no answer is left alone for a while. If
+    /// there is nobody to ask, the error is [`Error::TooSoon`] or
+    /// [`Error::NoTrackers`].
+    ///
+    /// Not for a private torrent: that uses one tracker at a time, and another
+    /// one only when that fails (BEP 27).
+    pub async fn announce_more(
+        &mut self,
+        progress: Progress,
+        needs_peers: bool,
+        limit: Duration,
+    ) -> Result<Announced, Error> {
+        let wait = self.more_in(needs_peers).ok_or(Error::NoTrackers)?;
+        let is_free = |tier: &&[String]| self.tier_in(tier, needs_peers) == Some(Duration::ZERO);
+        let Some(tier) = self.others().find(is_free) else {
+            return Err(Error::TooSoon(wait));
+        };
+        let has_answered =
+            |link: &&String| matches!(self.asked.get(*link), Some(Asked::Answered { .. }));
+        let is_left_alone = |link: &&String| match self.asked.get(*link) {
+            Some(Asked::Failed { until: then }) => !until(Some(*then)).is_zero(),
+            _ => false,
+        };
+        // The one that knows this client, and the others only after it.
+        let first = tier.iter().filter(has_answered);
+        let rest = tier
+            .iter()
+            .filter(|link| !has_answered(link) && !is_left_alone(link));
+        let links: Vec<String> = first.chain(rest).cloned().collect();
+        let Round { answer, errors } = self.ask(&links, progress, limit).await;
+        match answer {
+            Some((link, reply)) => Ok(self.take(&link, reply, progress)),
+            None => Err(Error::AllFailed(errors)),
+        }
+    }
+
+    /// Announces to these, one after the other, until one answers.
+    async fn ask(&mut self, links: &[String], progress: Progress, limit: Duration) -> Round {
+        let mut turns = Turns::new(links.len(), &self.options, limit);
+        let (mut answer, mut errors) = (None, Vec::new());
+        for link in links {
             let Some(turn) = turns.next() else {
                 errors.push(no_answer(link, Error::NotAsked));
                 continue;
@@ -252,40 +399,41 @@ impl Announcer {
             let announce = self.announce_for(link, progress);
             match in_time(turn, self.announce_to(link, &announce)).await {
                 Ok(reply) => {
-                    answer = Some((link.to_owned(), reply));
+                    answer = Some((link.clone(), reply));
                     break;
                 }
-                Err(error) => errors.push(no_answer(link, error)),
+                Err(error) => {
+                    let until = Instant::now() + LAST_RETRY;
+                    self.asked.insert(link.clone(), Asked::Failed { until });
+                    errors.push(no_answer(link, error));
+                }
             }
         }
+        Round { answer, errors }
+    }
 
+    /// Notes what a tracker has answered.
+    fn take(&mut self, link: &str, reply: Reply, progress: Progress) -> Announced {
         let now = Instant::now();
-        let Some((link, reply)) = answer else {
-            let pause = FIRST_RETRY.saturating_mul(1 << self.failures.min(10));
-            self.failures = self.failures.saturating_add(1);
-            self.due = Some(now + pause.min(LAST_RETRY));
-            // Whoever set this does not answer any more.
-            self.earliest = None;
-            return Err(Error::AllFailed(errors));
-        };
-        self.failures = 0;
-        self.due = Some(now + reply.interval);
         let least = match reply.min_interval {
             Some(least) => least,
-            None if Link::parse(&link).is_some_and(|link| link.is_udp()) => reply.interval,
+            None if Link::parse(link).is_some_and(|link| link.is_udp()) => reply.interval,
             None => MIN_INTERVAL,
         };
-        self.earliest = Some(now + least);
-        self.tiers.answered(&link);
-        let known = self.known.entry(link.clone()).or_default();
+        let asked = Asked::Answered {
+            earliest: now + least,
+            due: now + reply.interval,
+        };
+        self.asked.insert(link.to_owned(), asked);
+        self.tiers.answered(link);
+        let known = self.known.entry(link.to_owned()).or_default();
         known.unfinished = progress.left > 0;
         // One that gives no new id still knows the old one.
         if reply.tracker_id.is_some() {
             known.tracker_id.clone_from(&reply.tracker_id);
         }
-        let tracker = TrackerName::of(&link);
-        self.current = Some(link);
-        Ok(Announced { tracker, reply })
+        let tracker = TrackerName::of(link);
+        Announced { tracker, reply }
     }
 
     /// Tells every tracker that has answered that this client leaves, all at
@@ -316,7 +464,7 @@ impl Announcer {
         self.known.clear();
         self.current = None;
         self.due = None;
-        self.earliest = None;
+        self.asked.clear();
         self.failures = 0;
         if errors.is_empty() {
             Ok(())
@@ -339,7 +487,7 @@ impl Announcer {
         if !(1..=MAX_SCRAPE_HASHES).contains(&info_hashes.len()) {
             return Err(Error::HashCount(info_hashes.len()));
         }
-        let mut turns = Turns::new(&self.tiers, &self.options, limit);
+        let mut turns = Turns::new(self.tiers.len(), &self.options, limit);
         let mut errors = Vec::new();
         for link in self.tiers.iter() {
             let Some(turn) = turns.next() else {
@@ -357,8 +505,13 @@ impl Announcer {
     /// Whether the current tracker still takes a finished download for an
     /// unfinished one.
     fn completion_is_news(&self, progress: Progress) -> bool {
-        let known = self.current.as_ref().and_then(|link| self.known.get(link));
-        progress.left == 0 && known.is_some_and(|known| known.unfinished)
+        let current = self.current.as_ref();
+        current.is_some_and(|link| self.is_completion_for(link, progress))
+    }
+
+    /// The same for the tracker behind `link`.
+    fn is_completion_for(&self, link: &str, progress: Progress) -> bool {
+        progress.left == 0 && self.known.get(link).is_some_and(|known| known.unfinished)
     }
 
     /// What the tracker behind `link` is to be told now.
@@ -450,6 +603,13 @@ impl fmt::Debug for Announcer {
     }
 }
 
+/// What came of asking several trackers.
+struct Round {
+    /// The link of the one that answered, and what it said.
+    answer: Option<(String, Reply)>,
+    errors: Vec<(TrackerName, Error)>,
+}
+
 /// How to reach a tracker.
 enum Way<'a> {
     Http,
@@ -481,11 +641,11 @@ struct Turns {
 }
 
 impl Turns {
-    fn new(tiers: &Tiers, options: &AnnouncerOptions, limit: Duration) -> Self {
+    fn new(trackers: usize, options: &AnnouncerOptions, limit: Duration) -> Self {
         Self {
             deadline: Instant::now() + limit.min(MAX_LIMIT),
             longest: options.tracker_limit,
-            left: tiers.len(),
+            left: trackers,
         }
     }
 
@@ -561,9 +721,7 @@ mod tests {
     /// The turns of `count` trackers that all use up theirs, in
     /// milliseconds.
     async fn turns(count: usize, limit: Duration) -> Vec<u128> {
-        let links = (0..count).map(|number| format!("udp://t{number}.example:80"));
-        let tiers = Tiers::new([links], |_| 0);
-        let mut turns = Turns::new(&tiers, &AnnouncerOptions::default(), limit);
+        let mut turns = Turns::new(count, &AnnouncerOptions::default(), limit);
         let mut found = Vec::new();
         for _ in 0..count {
             let Some(turn) = turns.next() else { break };
