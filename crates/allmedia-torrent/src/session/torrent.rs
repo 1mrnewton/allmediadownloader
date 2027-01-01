@@ -2,6 +2,7 @@
 //! everybody else sends it news.
 
 use std::collections::VecDeque;
+use std::future::pending;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -13,7 +14,7 @@ use tracing::{debug, warn};
 use super::config::{Enough, SeedLimit, ratio};
 use super::crowd::{Crowd, Work};
 use super::disk::{Disk, Done, Interest};
-use super::handle::{Command, Rest, TorrentState, TorrentStats};
+use super::handle::{Command, TorrentState, TorrentStats};
 use super::saved::Saved;
 use super::swarm::{Counters, Rules, Swarm};
 use super::{Error, TorrentStorage};
@@ -82,6 +83,8 @@ pub(super) struct Channels {
     pub(super) stats: watch::Sender<TorrentStats>,
     pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
     pub(super) metainfo: Arc<OnceLock<Metainfo>>,
+    /// The files are deleted next: nothing more need be written to them.
+    pub(super) discards: watch::Receiver<bool>,
 }
 
 /// What a torrent is made of.
@@ -249,15 +252,15 @@ impl Torrent {
         let mut ticks = interval(TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let most_waiting = self.crowd.shared().disk_queue.saturating_mul(2);
-        let (rest, answer) = loop {
+        let answer = loop {
             // Peers have to wait as long as the disk is far behind.
             let may_read = self.disk.waiting() < most_waiting;
             tokio::select! {
                 command = self.channels.commands.recv() => match command {
-                    Some(Command::Stop(rest, answer)) => break (rest, Some(answer)),
+                    Some(Command::Stop(answer)) => break Some(answer),
                     Some(command) => self.command(command),
                     // The session has no torrents any more.
-                    None => break (Rest::Written, None),
+                    None => break None,
                 },
                 done = self.disk.next() => self.done(done),
                 news = self.crowd.next(may_read) => self.crowd.take(news),
@@ -265,10 +268,10 @@ impl Torrent {
             }
             self.settle();
             if self.enough.is_some() {
-                break (Rest::Written, None);
+                break None;
             }
         };
-        self.finish(rest, answer).await;
+        self.finish(answer).await;
     }
 
     fn piece_size(&self, piece: u32) -> u64 {
@@ -483,7 +486,7 @@ impl Torrent {
                 let _ = answer.send(Err(Error::AlreadyStarted));
             }
             // The loop has taken it.
-            Command::Stop(..) => {}
+            Command::Stop(_) => {}
         }
     }
 
@@ -716,19 +719,15 @@ impl Torrent {
 
     /// Leaves nothing behind but what is on the disk and the state for the
     /// next run.
-    async fn finish(mut self, rest: Rest, answer: Option<oneshot::Sender<()>>) {
+    async fn finish(mut self, answer: Option<oneshot::Sender<()>>) {
         self.pause();
         self.publish();
         self.crowd.hang_up().await;
-        if rest == Rest::Dropped {
-            self.disk.clear();
-            self.publish();
-        }
         // What has arrived is still written and checked. Nothing new comes.
-        self.drain().await;
+        self.write_rest().await;
         // The last that anybody hears of the pieces.
         self.publish();
-        if rest == Rest::Written {
+        if !*self.channels.discards.borrow() {
             self.disk.apart(|storage| {
                 if let Err(error) = storage.sync() {
                     // The state is still good unless the power fails.
@@ -767,12 +766,38 @@ impl Torrent {
         }
     }
 
+    /// Like [`drain`](Self::drain), until nobody wants the files any more.
+    /// What has not been begun by then is dropped.
+    async fn write_rest(&mut self) {
+        while !self.disk.is_idle() {
+            tokio::select! {
+                biased;
+                () = raised(&mut self.channels.discards) => {
+                    self.disk.clear();
+                    self.publish();
+                    return self.drain().await;
+                }
+                done = self.disk.next() => {
+                    self.done(done);
+                    self.settle();
+                }
+            }
+        }
+    }
+
     async fn drain(&mut self) {
         while !self.disk.is_idle() {
             let done = self.disk.next().await;
             self.done(done);
             self.settle();
         }
+    }
+}
+
+/// Waits for this to be true, for ever if nobody is left to say so.
+async fn raised(flag: &mut watch::Receiver<bool>) {
+    if flag.wait_for(|is_raised| *is_raised).await.is_err() {
+        pending().await
     }
 }
 

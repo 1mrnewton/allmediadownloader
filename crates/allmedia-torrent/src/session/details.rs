@@ -116,7 +116,7 @@ impl Seeker {
         let next = loop {
             tokio::select! {
                 command = self.channels.commands.recv() => match command {
-                    Some(Command::Stop(_, answer)) => break Next::Stop(Some(answer)),
+                    Some(Command::Stop(answer)) => break Next::Stop(Some(answer)),
                     Some(Command::Choose(storage, files, answer)) => {
                         let result = self.choose(&storage, &files);
                         let is_good = result.is_ok();
@@ -330,7 +330,7 @@ impl Seeker {
                 let _ = answer.send(None);
             }
             // The loop has taken them.
-            Command::Choose(..) | Command::Stop(..) => {}
+            Command::Choose(..) | Command::Stop(_) => {}
         }
     }
 
@@ -458,6 +458,7 @@ mod tests {
             stats,
             last_state: Arc::default(),
             metainfo: Arc::default(),
+            discards: watch::Sender::new(false).subscribe(),
         };
         let handle = TorrentHandle {
             info_hash,
@@ -465,6 +466,7 @@ mod tests {
             stats: channels.stats.subscribe(),
             last_state: channels.last_state.clone(),
             metainfo: channels.metainfo.clone(),
+            discards: watch::Sender::new(false),
         };
         let torrents = Arc::new(Torrents::default());
         let place = torrents.enter(info_hash, handle.clone(), to_arrivals);

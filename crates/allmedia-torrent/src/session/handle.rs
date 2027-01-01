@@ -203,15 +203,7 @@ pub(super) enum Command {
         Vec<Priority>,
         oneshot::Sender<Result<(), Error>>,
     ),
-    Stop(Rest, oneshot::Sender<()>),
-}
-
-/// What becomes of the bytes that have arrived and are not written yet, when a
-/// torrent ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rest {
-    Written,
-    Dropped,
+    Stop(oneshot::Sender<()>),
 }
 
 /// A torrent of a [`Session`](super::Session).
@@ -229,6 +221,9 @@ pub struct TorrentHandle {
     pub(super) last_state: Arc<OnceLock<Vec<u8>>>,
     /// Empty until the details are known.
     pub(super) metainfo: Arc<OnceLock<Metainfo>>,
+    /// What has arrived need not be written any more. A torrent that is ending
+    /// takes no commands, but it looks at this.
+    pub(super) discards: watch::Sender<bool>,
 }
 
 impl TorrentHandle {
@@ -401,22 +396,19 @@ impl TorrentHandle {
     /// Gives the state to keep for the next run. If the torrent has ended
     /// already, that is the state at that time.
     pub async fn stop(&self) -> Result<Vec<u8>, Error> {
-        self.end(Rest::Written).await
+        // If it is ending already, nobody answers.
+        let _ = self.ask(Command::Stop).await;
+        self.commands.closed().await;
+        self.last_state.get().cloned().ok_or(Error::Stopped)
     }
 
     /// Like [`stop`](Self::stop), for a torrent whose files are deleted next:
     /// what has arrived and is not written yet is dropped, and nobody waits
-    /// until the disk has the rest. If it is ending already, this makes no
-    /// difference.
+    /// until the disk has the rest. So it is with one that somebody has
+    /// stopped before and that still writes.
     pub async fn discard(&self) -> Result<Vec<u8>, Error> {
-        self.end(Rest::Dropped).await
-    }
-
-    async fn end(&self, rest: Rest) -> Result<Vec<u8>, Error> {
-        // If it is ending already, nobody answers.
-        let _ = self.ask(|answer| Command::Stop(rest, answer)).await;
-        self.commands.closed().await;
-        self.last_state.get().cloned().ok_or(Error::Stopped)
+        self.discards.send_replace(true);
+        self.stop().await
     }
 
     /// Waits until every chosen file is complete. An error says that the

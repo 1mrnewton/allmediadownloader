@@ -579,10 +579,15 @@ async fn a_torrent_whose_files_are_checked_tells_which_bytes_are_there() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_still_to_be_written_is_dropped_if_the_files_go() {
     const FILES: usize = 60;
-    for files_go in [true, false] {
+    // The user removes the torrent when it runs, or has paused it before and
+    // it is stopping.
+    for (files_go, is_stopping) in [(true, false), (true, true), (false, false)] {
         let mut stage = Stage::new("dropped").await;
         let shared = stage.actor.torrents.live[&stage.id].shared.clone();
-        stage.actor.remove(stage.id, files_go).await.unwrap();
+        match is_stopping {
+            true => stage.actor.pause(stage.id).await.unwrap(),
+            false => drop(stage.actor.remove(stage.id, files_go).await.unwrap()),
+        }
         assert!(stage.is_told_to_stop());
 
         let dir = TestDir::new("dropped-files");
@@ -613,6 +618,14 @@ async fn what_is_still_to_be_written_is_dropped_if_the_files_go() {
                 let handle = handle.clone();
                 async move { stopped(&handle, &shared).await }
             });
+            if is_stopping {
+                until_torrent(&handle, |stats| matches!(stats.state, TorrentState::Paused));
+                assert!(handle.stats().buffered > FILES / 2 * PIECE);
+                tokio::task::block_in_place(|| {
+                    let removed = stage.actor.remove(stage.id, files_go);
+                    tokio::runtime::Handle::current().block_on(removed).unwrap();
+                });
+            }
             // A few are on their way.
             let most = if files_go {
                 FILES / 2 * PIECE

@@ -433,22 +433,41 @@ async fn what_waits_for_the_disk_is_not_written_if_the_files_are_to_go() {
     const PIECES: usize = 40;
     let torrent = Torrent::single("a", 32 * KIB, PIECES * 32 * KIB);
     let (giver, _, _folder) = seed(&torrent, |_| {}).await;
-    let storage = Gated::new(&torrent);
-    let _opens = OpensAtTheEnd(storage.clone());
-    let (taker, taken) = storage.filled(&torrent, &giver).await;
-    let ending = tokio::spawn({
-        let taken = taken.clone();
-        async move { taken.discard().await }
-    });
-    until(&taken, "ending", |stats| {
-        // A few are on their way to the disk.
-        matches!(stats.state, TorrentState::Paused) && stats.buffered < PIECES / 2 * 32 * KIB
-    })
-    .await;
-    storage.open();
-    // It still says what is there: whoever deletes the files goes by that.
-    assert!(!ending.await.unwrap().unwrap().is_empty());
-    let written = storage.have().count();
-    assert!(written < PIECES as u32 / 2, "{written} pieces were written");
-    stop([giver, taker]).await;
+    // The second time somebody has stopped it before, and it still writes.
+    for is_stopping in [false, true] {
+        let storage = Gated::new(&torrent);
+        let _opens = OpensAtTheEnd(storage.clone());
+        let (taker, taken) = storage.filled(&torrent, &giver).await;
+        let stopping = is_stopping.then(|| {
+            let taken = taken.clone();
+            tokio::spawn(async move { taken.stop().await })
+        });
+        if is_stopping {
+            until(&taken, "stopping", |stats| {
+                matches!(stats.state, TorrentState::Paused)
+            })
+            .await;
+            assert!(taken.stats().buffered > PIECES / 2 * 32 * KIB);
+        }
+        let ending = tokio::spawn({
+            let taken = taken.clone();
+            async move { taken.discard().await }
+        });
+        until(&taken, "ending", |stats| {
+            // A few are on their way to the disk.
+            matches!(stats.state, TorrentState::Paused) && stats.buffered < PIECES / 2 * 32 * KIB
+        })
+        .await;
+        storage.open();
+        // It still says what is there: whoever deletes the files goes by that.
+        let state = ending.await.unwrap().unwrap();
+        assert!(!state.is_empty());
+        if let Some(stopping) = stopping {
+            assert_eq!(stopping.await.unwrap().unwrap(), state);
+        }
+        let written = storage.have().count();
+        assert!(written < PIECES as u32 / 2, "{written} pieces were written");
+        taker.stop().await;
+    }
+    giver.stop().await;
 }

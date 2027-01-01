@@ -198,7 +198,7 @@ pub(crate) struct Shared {
     /// otherwise.
     cancel: AtomicBool,
     /// Its files are deleted next: nothing more is to be written to them.
-    files_go: AtomicBool,
+    files_go: watch::Sender<bool>,
     trouble: Mutex<Option<TorrentTrouble>>,
 }
 
@@ -215,13 +215,14 @@ impl Shared {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// To be said before the task is told to stop.
+    /// To be said before the task is told to stop, unless it was told so
+    /// before: then it still hears of this.
     pub(crate) fn let_files_go(&self) {
-        self.files_go.store(true, Ordering::Relaxed);
+        self.files_go.send_replace(true);
     }
 
     pub(crate) fn do_files_go(&self) -> bool {
-        self.files_go.load(Ordering::Relaxed)
+        *self.files_go.borrow()
     }
 }
 
@@ -754,11 +755,14 @@ impl TorrentTask {
 
 /// Has the session close the files of the torrent, and gives the state to
 /// keep. What has not been written yet is written first, unless the files are
-/// to go: that could take long on a slow disk, and for nothing.
+/// to go: that could take long on a slow disk, and for nothing. The user can
+/// say so also while it is being written.
 pub(crate) async fn stopped(handle: &TorrentHandle, shared: &Shared) -> Result<Vec<u8>, Error> {
-    match shared.do_files_go() {
-        true => handle.discard().await,
-        false => handle.stop().await,
+    let mut files_go = shared.files_go.subscribe();
+    tokio::select! {
+        biased;
+        () = raised(&mut files_go) => handle.discard().await,
+        state = handle.stop() => state,
     }
 }
 

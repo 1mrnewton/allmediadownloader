@@ -354,12 +354,14 @@ impl Session {
         let stats = watch::Sender::new(TorrentStats::new(TorrentState::Paused, pieces));
         let last_state = Arc::new(OnceLock::new());
         let known = Arc::new(OnceLock::new());
+        let discards = watch::Sender::new(false);
         let handle = TorrentHandle {
             info_hash,
             commands: to_commands,
             stats: stats.subscribe(),
             last_state: last_state.clone(),
             metainfo: known.clone(),
+            discards: discards.clone(),
         };
         let place = self
             .torrents
@@ -370,6 +372,7 @@ impl Session {
             stats,
             last_state,
             metainfo: known,
+            discards: discards.subscribe(),
         };
         let setup = Setup {
             info_hash,
