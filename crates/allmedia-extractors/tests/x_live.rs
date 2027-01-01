@@ -1,6 +1,6 @@
 //! Against the real site. Run with
 //! `cargo test -p allmedia-extractors --test x_live -- --ignored`.
-//! The test makes seven requests; don't run it in a loop, and stop at once
+//! The test makes ten requests; don't run it in a loop, and stop at once
 //! if it reports a rate limit.
 
 use allmedia_extract::{
@@ -67,6 +67,7 @@ async fn public_video_its_file_and_a_picture_post() {
     for file in &files {
         assert!(file.width.is_some() && file.height.is_some(), "{file:?}");
         assert!(file.tbr_kbps.is_some(), "{file:?}");
+        assert!(file.filesize.is_some(), "{file:?}");
     }
 
     let Some(Selection::Single(best)) = Selector::parse("b")
@@ -87,6 +88,10 @@ async fn public_video_its_file_and_a_picture_post() {
         .collect();
     let response = cx.get(&best.url, &headers).await.expect("file");
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    // `bytes 0-99/1404023`: the size it was listed with.
+    let range = response.headers()["content-range"].to_str().expect("text");
+    let total = range.rsplit('/').next().and_then(|n| n.parse().ok());
+    assert_eq!(total, best.filesize, "{range}");
     drop(response);
 
     // Several pictures: a playlist of direct links at original size.
