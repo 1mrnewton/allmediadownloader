@@ -11,6 +11,7 @@
 
 pub mod private;
 pub mod replace;
+pub mod small;
 
 #[cfg(test)]
 mod testing;
