@@ -3,7 +3,8 @@ use std::{error, fmt, io, path::PathBuf};
 use crate::{Error, System, Version};
 
 /// Why an update was not put in place. The app that is installed is still
-/// there and complete, but after [`InstallError::NotPutBack`] not at its place.
+/// there and complete, but after [`InstallError::NotPutBack`] and
+/// [`InstallError::PlaceTaken`] not at its place.
 ///
 /// The first five say that this copy of the app never can or never may
 /// replace itself, or not where it is now. The user has to update it another
@@ -58,6 +59,18 @@ pub enum InstallError {
         new: PathBuf,
         source: io::Error,
     },
+    /// The old app was moved aside, and before the new one could be put in its
+    /// place, somebody else put something there. That was left alone. The old
+    /// app is whole at `old`, under a hidden name. Only on a disk that can't
+    /// exchange two names.
+    PlaceTaken {
+        app: PathBuf,
+        /// As long as no app is at `app`, nothing deletes it. Otherwise the
+        /// next install or [`clean_after`](crate::Updates::clean_after) does.
+        old: PathBuf,
+        /// Whether it is an app that is at `app` now.
+        is_app: bool,
+    },
     /// [`Error::Busy`], or a file that could not be read or written.
     Files(Error),
 }
@@ -104,6 +117,20 @@ impl fmt::Display for InstallError {
             } => write!(
                 f,
                 "the app is no longer at {}. It is whole at {}, and could not be put back: {source}",
+                app.display(),
+                old.display()
+            ),
+            Self::PlaceTaken {
+                app, is_app: true, ..
+            } => write!(
+                f,
+                "another app was put at {} during the update, and is left there",
+                app.display()
+            ),
+            Self::PlaceTaken { app, old, .. } => write!(
+                f,
+                "something else was put at {} during the update, and is left there. \
+                 The app is whole at {}",
                 app.display(),
                 old.display()
             ),

@@ -634,6 +634,72 @@ fn an_app_that_can_not_be_swapped_is_put_back() {
     mac.is_untouched();
 }
 
+/// Somebody puts something at the place while nothing is there.
+#[test]
+fn what_somebody_puts_at_the_place_between_is_left_alone() {
+    type Put = fn(&Path);
+    let cases: [(&str, bool, Put); 4] = [
+        ("app", true, |place| {
+            make_app(place, ID, "0.9.0", Some("whole not set"));
+        }),
+        // A rename would take the place of this one.
+        ("empty", false, |place| fs::create_dir(place).unwrap()),
+        ("folder", false, |place| {
+            fs::create_dir(place).unwrap();
+            fs::write(place.join("letter"), "text").unwrap();
+        }),
+        ("link", false, |place| {
+            std::os::unix::fs::symlink("nowhere", place).unwrap();
+        }),
+    ];
+    for (name, is_an_app, put) in cases {
+        let mac = Mac::new(&format!("between-{name}"));
+        let old = content(&mac.app());
+        // The same once more, to compare with.
+        let same = mac.0.join("same.app");
+        put(&same);
+        let is_as_it_was = || {
+            let [there, same] = [mac.app(), same.clone()].map(|path| match path.read_link() {
+                Ok(to) => (Some(to), Content::new()),
+                Err(_) => (None, content(&path)),
+            });
+            assert!(there == same, "{name}");
+        };
+
+        let tools = between(&mac, move |apps| put(&apps.join(APP)));
+        let error = mac.install(tools).0.unwrap_err();
+        let said = error.to_string();
+        let InstallError::PlaceTaken {
+            app,
+            old: aside,
+            is_app,
+        } = error
+        else {
+            panic!("{name}: {error:?}");
+        };
+        let apps = mac.0.join("apps").canonicalize().unwrap();
+        let hidden = format!(".{APP}.update-old");
+        assert_eq!([&app, &aside], [&apps.join(APP), &apps.join(&hidden)]);
+        assert_eq!(is_app, is_an_app, "{name}");
+        assert!(said.contains(app.to_str().unwrap()), "{said}");
+        let (expected, tells_where) = match is_an_app {
+            true => ("nother app", false),
+            false => ("omething else", true),
+        };
+        assert!(said.contains(expected), "{said}");
+        assert_eq!(said.contains(&hidden), tells_where, "{said}");
+        is_as_it_was();
+        assert_eq!(names(&apps), [&*hidden, APP], "{name}");
+        assert!(content(&aside) == old, "{name}");
+
+        // The old app is deleted once another one is there, and not for
+        // anything else.
+        tidy(&mac.tools(), &mac.updates(), Some(&mac.app())).unwrap();
+        is_as_it_was();
+        assert_eq!(aside.exists(), !is_an_app, "{name}");
+    }
+}
+
 /// An app with folders that may not be changed, and a link out of it.
 #[test]
 fn a_version_before_that_may_not_be_changed_is_deleted() {

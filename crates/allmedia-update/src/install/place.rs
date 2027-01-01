@@ -61,7 +61,7 @@ fn free_beside(path: &Path, end: &str) -> Result<PathBuf, Error> {
 /// that was never finished. What can't be removed keeps nothing else from it,
 /// and is the error.
 pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
-    if !path.exists() {
+    if !holds_app(path) {
         // Cut off in the middle of `swap_in_two`: what is beside it is all
         // there is of the app.
         warn!(path = %path.display(), "the app is not at its place");
@@ -70,6 +70,12 @@ pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
     let all = [NEW, OLD].into_iter().flat_map(|end| beside(path, end));
     let removed: Vec<_> = all.map(|path| tools.remove(&path)).collect();
     removed.into_iter().collect()
+}
+
+/// Whether an app is at `path`, and not nothing or something else. An AppImage
+/// is a file.
+fn holds_app(path: &Path) -> bool {
+    path.is_file() || path.join("Contents/Info.plist").is_file()
 }
 
 /// Deletes a file or a folder with all that is in it, if it is there. A link
@@ -119,8 +125,8 @@ fn allow_changes(_: &Path) {}
 /// Puts the folder `new`, which is beside `path`, at `path`, and what was there
 /// aside.
 ///
-/// If it fails, the old app is at its place, but for one case:
-/// [`InstallError::NotPutBack`].
+/// If it fails, the old app is at its place, but for two cases:
+/// [`InstallError::NotPutBack`] and [`InstallError::PlaceTaken`].
 pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), InstallError> {
     let old = free_beside(path, OLD)?;
     match tools.exchange(new, path) {
@@ -152,21 +158,41 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), Ins
 fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), InstallError> {
     fs::rename(path, old).map_err(failed(path))?;
     tools.reached(Step::Between);
-    let Err(why) = fs::rename(new, path) else {
+    let Err(why) = rename_to_free(new, path) else {
         return Ok(());
     };
-    match fs::rename(old, path) {
-        Ok(()) => Err(failed(path)(why).into()),
-        Err(source) => {
-            warn!(path = %path.display(), error = %why, "the new app could not be put in place");
-            Err(InstallError::NotPutBack {
-                app: path.to_owned(),
-                old: old.to_owned(),
-                new: new.to_owned(),
-                source,
-            })
-        }
+    let Err(source) = rename_to_free(old, path) else {
+        return Err(failed(path)(why).into());
+    };
+    warn!(path = %path.display(), error = %why, "the new app could not be put in place");
+    if is_there(path) {
+        // Somebody was faster, and it is theirs.
+        return Err(InstallError::PlaceTaken {
+            app: path.to_owned(),
+            old: old.to_owned(),
+            is_app: holds_app(path),
+        });
     }
+    Err(InstallError::NotPutBack {
+        app: path.to_owned(),
+        old: old.to_owned(),
+        new: new.to_owned(),
+        source,
+    })
+}
+
+/// Renames a folder to a name that nothing has. A rename alone would also take
+/// the place of an empty folder.
+fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    match is_there(to) {
+        true => Err(io::ErrorKind::AlreadyExists.into()),
+        false => fs::rename(from, to),
+    }
+}
+
+/// Whether anything is at `path`, if only a link that leads nowhere.
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 /// Whether the system or the disk does not know how to exchange two names.
