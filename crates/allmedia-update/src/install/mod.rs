@@ -198,7 +198,15 @@ impl Install {
             // All this took some seconds, in which the user can have moved
             // the app or put another one there.
             self.place.check()?;
-            self.is_no_step_back(&About::read(app)?)?;
+            let there = About::read(app)?;
+            if there.id != ours.id {
+                // It belongs to somebody else, and ours is not there.
+                return Err(InstallError::Gone {
+                    app: app.to_owned(),
+                    old: None,
+                });
+            }
+            self.is_no_step_back(&there)?;
             place::swap(tools, app, &new)?;
             Ok(about.program(app))
         };

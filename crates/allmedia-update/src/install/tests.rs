@@ -491,6 +491,27 @@ fn a_newer_app_at_the_place_stays() {
     };
     is_refused(&mac, tools);
 
+    // An app of somebody else is none of ours, whatever its version.
+    let mac = Mac::new("foreign-comes");
+    let (app, same) = (mac.app(), mac.0.join("same.app"));
+    make_app(&same, "com.other.editor", "0.0.5", None);
+    let foreign = content(&same);
+    let comes = move || {
+        fs::remove_dir_all(&app).unwrap();
+        fs::rename(&same, &app).unwrap();
+    };
+    let tools = StandIn {
+        at: Some((Step::CopyChecked, Box::new(comes))),
+        ..mac.tools()
+    };
+    let error = mac.install(tools).0.unwrap_err();
+    assert!(
+        matches!(error, InstallError::Gone { old: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(names(&mac.0.join("apps")), [APP]);
+    assert!(content(&mac.app()) == foreign);
+
     // One between the two is replaced, and so is the same one: it can be a
     // test version, which has the number of its release.
     for version in ["0.1.5", "0.2.0"] {
