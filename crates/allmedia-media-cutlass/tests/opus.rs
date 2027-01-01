@@ -492,6 +492,33 @@ fn what_is_not_one_stream_of_known_opus_is_left_to_another_backend() {
 }
 
 #[test]
+fn settings_that_do_not_fit_the_track_are_damage() {
+    let dir = support::scratch("opus-channels");
+    let path = dir.join("in.webm");
+    let mut segment = Segment::fixture("webm/opus.webm");
+    segment.change_tracks(|entry| {
+        let head = entry.windows(8).position(|eight| eight == b"OpusHead");
+        // Its version comes before the number of channels.
+        entry[head.expect("settings") + 9] = 2;
+    });
+    fs::write(&path, segment.whole()).expect("write");
+    for out in [Container::Ogg, Container::Mp4] {
+        let result = copy(&path, Container::WebM, &dir.join("out"), out);
+        match result.expect_err("refused") {
+            MediaError::InputUnreadable {
+                path: named,
+                reason,
+            } => {
+                assert_eq!(named, path);
+                assert!(reason.contains("numbers of channels"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(support::listing(&dir), ["in.webm"]);
+}
+
+#[test]
 fn a_title_goes_along_into_every_kind() {
     let dir = support::scratch("opus-titles");
     let titled = fixture("ogg/opus.ogg");

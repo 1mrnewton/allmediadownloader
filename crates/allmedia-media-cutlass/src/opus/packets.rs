@@ -65,6 +65,10 @@ impl<'a> Packets<'a> {
             let reason = "it is damaged: the settings of its sound can't be read";
             return Err(MediaError::unreadable(&path, reason).into());
         };
+        if track.params.channels() != Some(head.channels.into()) {
+            let reason = "it is damaged: it gives its sound two different numbers of channels";
+            return Err(MediaError::unreadable(&path, reason).into());
+        }
         if head.mapping_family > 1 {
             return Err(unfit(
                 "the channels of its sound are laid out in a way that can't be copied yet",

@@ -574,6 +574,7 @@ right is what of it is heard (`src/opus.rs`):
 | An Ogg file ends inside a page or a packet | Refused as cut short |
 | It ends after a whole page that does not say that it is the last | Left to another backend: a live recording can be like that, and so can half a file |
 | Several streams in an Ogg file, side by side or one after the other, or Vorbis in it | Left to another backend |
+| The settings name another number of channels than the track in a WebM | Refused as damaged |
 | One or two channels, and up to eight in the order that Vorbis has for them (mapping families 0 and 1) | Copied |
 | Channels in any other order (families 2, 3 and 255) | Left to another backend |
 
