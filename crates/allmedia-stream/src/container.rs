@@ -17,7 +17,7 @@ pub enum Container {
     /// WebM, or another kind of Matroska: a header, then clusters.
     WebM,
     /// AAC without a container, each frame behind an ADTS header:
-    /// see [`sound_in`](crate::sound_in) for putting them end to end.
+    /// see [`PackedSegment`](crate::PackedSegment) for putting them end to end.
     Aac,
     /// MP3 without a container. The same goes for these.
     Mp3,

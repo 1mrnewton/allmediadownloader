@@ -6,7 +6,24 @@ use std::{
     ops::Range,
 };
 
-use crate::container::HEAD_BYTES;
+use crate::container::{Container, HEAD_BYTES, sniff};
+
+/// More than any frame is long: 13 bits say how long one of AAC is. Wherever a
+/// segment was cut, its next frame begins before this.
+const LONGEST: usize = 8 * 1024;
+
+/// How many frames in a row prove that they are frames, where the first of them
+/// is not at the start.
+const PROOF: usize = 3;
+
+/// The longest beginning of a frame that is looked at.
+const HEADER: usize = 7;
+
+/// Apple's name for the tag that comes with the encrypted samples of sound.
+const ENCRYPTED: &[u8] = b"com.apple.streaming.audioDescription";
+
+/// How much of a tag is looked through for [`ENCRYPTED`].
+const LONGEST_MARK: u64 = 64 * 1024;
 
 /// How many tags are passed over in front of the first frame. One is what a
 /// segment has.
@@ -95,31 +112,144 @@ fn is_index(head: &[u8]) -> bool {
     has(4 + side, b"Xing") || has(4 + side, b"Info") || has(36, b"VBRI")
 }
 
-/// The part of a segment that is sound, when the sound is in no container:
-/// these bytes of all segments, put end to end, are one file. Left out are the
-/// tags, which say when a segment plays, and the frame in which an MP3 says
-/// how long it is, as it would speak for one segment only.
-///
-/// A segment that begins with something else is sound from there on. Blocks.
-///
-/// # Errors
-///
-/// Those of reading.
-pub fn sound_in(segment: &mut (impl Read + Seek)) -> io::Result<Range<u64>> {
-    let mut end = segment.seek(SeekFrom::End(0))?;
-    let (start, mut head) = behind_tags(segment)?;
-    // One that is cut short ends before its tag does.
-    let mut start = start.min(end);
-    if let Some(len) = mp3_frame(&head).filter(|_| is_index(&head)) {
-        start = (start + len as u64).min(end);
-    }
-    if end - start >= OLD_TAG {
-        read_at(segment, end - OLD_TAG, 3, &mut head)?;
-        if head == b"TAG" {
-            end -= OLD_TAG;
+/// A segment of a stream whose sound is in no container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedSegment {
+    /// What is in it behind its tags.
+    pub holds: Holds,
+    /// The bytes that are sound: those of all segments, put end to end, are one
+    /// file. Left out are the tags, which say when a segment plays, and the
+    /// frame in which an MP3 says how long it is, as it would speak for one
+    /// segment only.
+    pub sound: Range<u64>,
+}
+
+/// What a segment turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Holds {
+    /// It is empty, or has nothing but tags.
+    Nothing,
+    /// Frames of AAC or MP3, or media in a container.
+    Media(Container),
+    /// Something that servers send in place of media, in words that go behind
+    /// "it is".
+    Foreign(&'static str),
+    /// Sound whose samples are encrypted, as HLS has it with a DRM system.
+    Protected,
+    Unknown,
+}
+
+impl PackedSegment {
+    /// Looks at the start of a segment, and at its tags. What comes after the
+    /// first frames is not checked. Blocks.
+    ///
+    /// # Errors
+    ///
+    /// Those of reading.
+    pub fn read(segment: &mut (impl Read + Seek)) -> io::Result<Self> {
+        let mut end = segment.seek(SeekFrom::End(0))?;
+        let (start, mut head) = behind_tags(segment)?;
+        // One that is cut short ends before its tag does.
+        let mut start = start.min(end);
+        let holds = if is_encrypted(segment, start)? {
+            Holds::Protected
+        } else {
+            found(segment, start, end, &head)?
+        };
+        if let Some(len) = mp3_frame(&head).filter(|_| is_index(&head)) {
+            start = (start + len as u64).min(end);
         }
+        if end - start >= OLD_TAG {
+            read_at(segment, end - OLD_TAG, 3, &mut head)?;
+            if head == b"TAG" {
+                end -= OLD_TAG;
+            }
+        }
+        Ok(Self {
+            holds,
+            sound: start..end,
+        })
     }
-    Ok(start..end)
+}
+
+/// Whether the tags, which end at `end`, say that the sound is encrypted.
+fn is_encrypted(segment: &mut (impl Read + Seek), end: u64) -> io::Result<bool> {
+    let mut tags = Vec::new();
+    read_at(segment, 0, end.min(LONGEST_MARK), &mut tags)?;
+    Ok(tags.windows(ENCRYPTED.len()).any(|here| here == ENCRYPTED))
+}
+
+/// What is between `start` and `end`, where `head` is the beginning of it.
+fn found(segment: &mut (impl Read + Seek), start: u64, end: u64, head: &[u8]) -> io::Result<Holds> {
+    if head.is_empty() || head.starts_with(b"TAG") && end - start == OLD_TAG {
+        return Ok(Holds::Nothing);
+    }
+    // Before the containers: some are known by a letter here and there.
+    if let Some(what) = text(head) {
+        return Ok(Holds::Foreign(what));
+    }
+    match sniff(head) {
+        Container::Unknown => {}
+        container => return Ok(Holds::Media(container)),
+    }
+    // Some are cut anywhere, and begin with the rest of a frame.
+    let mut near = Vec::new();
+    read_at(segment, start, ((PROOF + 1) * LONGEST) as u64, &mut near)?;
+    let rest = usize::try_from(end - start).unwrap_or(usize::MAX);
+    let kinds: [(Container, Frame); 2] = [(Container::Aac, aac_frame), (Container::Mp3, mp3_frame)];
+    let starts = 1..near.len().min(LONGEST);
+    let first = starts.into_iter().find_map(|at| {
+        let mut kinds = kinds.iter();
+        kinds.find(|(_, frame)| is_proven(&near, at, rest, *frame))
+    });
+    Ok(first.map_or(Holds::Unknown, |(kind, _)| Holds::Media(*kind)))
+}
+
+/// Tells how long the frame is that some bytes begin with.
+type Frame = fn(&[u8]) -> Option<usize>;
+
+/// Whether frames start at `at`: some in a row, or fewer up to the end of the
+/// segment, `rest` bytes from the start of `near`.
+fn is_proven(near: &[u8], mut at: usize, rest: usize, frame: Frame) -> bool {
+    for count in 0..PROOF {
+        if at + HEADER > rest {
+            return count > 1 || count == 1 && at == rest;
+        }
+        let Some(len) = near.get(at..).and_then(frame) else {
+            return false;
+        };
+        at += len;
+    }
+    true
+}
+
+/// What a text is that came in place of media. `None` for anything else.
+fn text(head: &[u8]) -> Option<&'static str> {
+    let whole = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let start = whole.trim_ascii_start();
+    let begins = |with: &str| {
+        let start = start.get(..with.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(with.as_bytes()))
+    };
+    if begins("<!doctype html") || begins("<html") {
+        return Some("a web page, not media");
+    }
+    if begins("<?xml") {
+        return Some("an XML file, not media");
+    }
+    let text = match str::from_utf8(head) {
+        Ok(text) => text,
+        // A character that was cut in two where the reading stopped.
+        Err(error) if error.error_len().is_none() => {
+            str::from_utf8(&head[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return None,
+    };
+    // A few bytes can look like it by chance.
+    let is_text =
+        text.len() >= 8 && (text.chars()).all(|c| !c.is_control() || c.is_ascii_whitespace());
+    is_text.then_some("text, not media")
 }
 
 fn read_at(from: &mut (impl Read + Seek), at: u64, len: u64, into: &mut Vec<u8>) -> io::Result<()> {
@@ -133,7 +263,6 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::container::{Container, sniff};
 
     /// An ID3 tag that holds `len` bytes.
     fn id3(len: u8) -> Vec<u8> {
@@ -188,6 +317,10 @@ mod tests {
         }
     }
 
+    fn read(all: &[u8]) -> PackedSegment {
+        PackedSegment::read(&mut Cursor::new(all)).expect("read")
+    }
+
     #[test]
     fn only_the_sound_of_a_segment_is_taken() {
         let sound = mp3(b"").repeat(2);
@@ -203,13 +336,51 @@ mod tests {
             (mp3(b"Xing"), vec![]),
             (mp3(b"VBRI"), vec![]),
         ] {
-            let all = [&before[..], &sound, &after].concat();
-            let found = sound_in(&mut Cursor::new(&all)).expect("read");
+            let found = read(&[&before[..], &sound, &after].concat());
             let end = before.len() + sound.len();
-            assert_eq!(found, before.len() as u64..end as u64);
+            assert_eq!(found.sound, before.len() as u64..end as u64);
+            assert_eq!(found.holds, Holds::Media(Container::Mp3));
         }
         // Nothing but a tag, and one that is cut short.
-        let empty = |all: &[u8]| sound_in(&mut Cursor::new(all)).expect("read").is_empty();
-        assert!(empty(b"") && empty(&id3(63)) && empty(&id3(63)[..40]));
+        for empty in [&b""[..], &id3(63), &id3(63)[..40], &old] {
+            let found = read(empty);
+            assert!(found.sound.is_empty(), "{found:?}");
+            assert_eq!(found.holds, Holds::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_segment_says_what_it_is() {
+        let aac = [
+            &[0xFF, 0xF1, 0x50, 0x80, 0x19, 0x1F, 0xFC][..],
+            &[0x21; 193],
+        ]
+        .concat();
+        let mp3 = mp3(b"");
+        let ts = [&[0x47][..], &[0xAA; 187]].concat().repeat(4);
+        let page = b"\n<!DOCTYPE html><p>Your link has expired</p>".to_vec();
+        let denied = b"<?xml version=\"1.0\"?><Error/>".to_vec();
+        let (aac_holds, mp3_holds) = (Container::Aac, Container::Mp3);
+        for (piece, holds) in [
+            (aac.repeat(4), Holds::Media(aac_holds)),
+            (mp3.repeat(4), Holds::Media(mp3_holds)),
+            // Cut anywhere, at both ends.
+            (aac.repeat(5)[150..950].to_vec(), Holds::Media(aac_holds)),
+            (mp3.repeat(5)[9..2000].to_vec(), Holds::Media(mp3_holds)),
+            (mp3.repeat(2)[9..].to_vec(), Holds::Media(mp3_holds)),
+            // Not one whole frame.
+            (mp3[9..].to_vec(), Holds::Unknown),
+            (ts, Holds::Media(Container::MpegTs)),
+            (page, Holds::Foreign("a web page, not media")),
+            (denied, Holds::Foreign("an XML file, not media")),
+            (b"Forbidden".to_vec(), Holds::Foreign("text, not media")),
+            (vec![0; 5000], Holds::Unknown),
+        ] {
+            assert_eq!(read(&piece).holds, holds, "{:?}", &piece[..8]);
+            assert_eq!(read(&[id3(63), piece].concat()).holds, holds);
+        }
+        let mut tag = id3(63);
+        tag[20..56].copy_from_slice(ENCRYPTED);
+        assert_eq!(read(&[tag, aac].concat()).holds, Holds::Protected);
     }
 }

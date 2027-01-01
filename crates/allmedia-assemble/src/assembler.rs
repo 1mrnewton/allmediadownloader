@@ -502,12 +502,12 @@ async fn finish(
             parts
                 .into_iter()
                 .enumerate()
-                .map(|(index, part)| ready(&run.folder, index, part))
-                .map(|part| {
-                    let mut part = part?;
+                .map(|(index, part)| {
+                    let id = PartId::of(index, &part);
+                    let mut part = ready(&run.folder, index, part)?;
                     packed::as_found(&mut part, guessed);
                     if is_alone {
-                        packed::join(&mut part).map_err(|error| AssembleError::io(&work, error))?;
+                        packed::join(&mut part, id)?;
                     }
                     Ok(part)
                 })

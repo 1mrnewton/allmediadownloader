@@ -8,9 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use allmedia_media::{AudioCodec, Container, StreamDesc, StreamKind};
+use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind};
+use allmedia_stream::{Container as Found, Holds, PackedSegment};
 
-use crate::plan::Ready;
+use crate::{AssembleError, PartId, plan::Ready};
 
 /// The codec of sound that is in no container, if `container` says that, and
 /// what it is at home in.
@@ -61,7 +62,11 @@ pub(crate) fn as_found(part: &mut Ready, guessed: bool) {
 
 /// Makes one file of a part that is such sound. Other parts stay as they are.
 /// Blocks.
-pub(crate) fn join(part: &mut Ready) -> io::Result<()> {
+///
+/// Every piece is looked at before, and one that is something else is the end:
+/// a backend gets to see the joined file only, where it is a stretch of damage
+/// at best, and it may well go unnoticed there.
+pub(crate) fn join(part: &mut Ready, id: PartId) -> Result<(), AssembleError> {
     let Ready::Stream {
         pieces,
         joined,
@@ -70,14 +75,22 @@ pub(crate) fn join(part: &mut Ready) -> io::Result<()> {
     else {
         return Ok(());
     };
-    if home(input).is_none() || pieces.init.is_some() {
+    let (Some(said), None) = (pieces_of(input), &pieces.init) else {
         return Ok(());
-    }
+    };
+    let unusable = |cause| AssembleError::Finish {
+        part: Some(id),
+        cause: Box::new(cause),
+    };
+    let sound = look(&pieces.segments, said).map_err(unusable)?;
     let path = match pieces.segments.as_slice() {
         // With all that it says of itself.
         [only] => only.clone(),
         segments => {
-            lay_end_to_end(segments, joined)?;
+            lay_end_to_end(segments, &sound, joined).map_err(|error| {
+                let _ = std::fs::remove_file(&*joined);
+                AssembleError::io(joined, error)
+            })?;
             joined.clone()
         }
     };
@@ -88,11 +101,69 @@ pub(crate) fn join(part: &mut Ready) -> io::Result<()> {
     Ok(())
 }
 
-fn lay_end_to_end(segments: &[PathBuf], into: &Path) -> io::Result<()> {
+/// Where the sound is in each of these pieces, all of which have to be `said`.
+fn look(segments: &[PathBuf], said: Found) -> Result<Vec<PackedSegment>, MediaError> {
+    let count = segments.len();
+    let refused = |index: usize, why: String| {
+        let path = &segments[index];
+        MediaError::unreadable(path, format!("piece {} of {count} is {why}", index + 1))
+    };
+    let mut all = Vec::with_capacity(count);
+    let (mut is_known, mut odd) = (false, None);
+    for (index, path) in segments.iter().enumerate() {
+        let read = File::open(path).and_then(|mut file| PackedSegment::read(&mut file));
+        let segment = read.map_err(|error| MediaError::input(path, &error))?;
+        match segment.holds {
+            Holds::Media(found) if found == said => is_known = true,
+            Holds::Media(found) => {
+                let (found, said) = (name(found), name(said));
+                let why = match is_known {
+                    true => format!("{found}, and the ones before it are {said}"),
+                    false => format!("{found}, not {said}"),
+                };
+                return Err(refused(index, why));
+            }
+            Holds::Foreign(what) => return Err(refused(index, what.to_owned())),
+            Holds::Protected => return Err(MediaError::protected(path, "SAMPLE-AES")),
+            Holds::Nothing => {}
+            _ => odd = odd.or(Some(index)),
+        }
+        // When none of them is known, their names may have been wrong about
+        // the sound, and a backend may know better.
+        if let Some(odd) = odd.filter(|_| is_known) {
+            return Err(refused(odd, format!("not {}", name(said))));
+        }
+        all.push(segment);
+    }
+    if let (false, None, Some(first)) = (is_known, odd, segments.first()) {
+        return Err(MediaError::unreadable(first, "there is no sound in it"));
+    }
+    Ok(all)
+}
+
+/// What the pieces have to be for a part that is such sound.
+fn pieces_of(input: &[StreamDesc]) -> Option<Found> {
+    match home(input)? {
+        Container::Mp3 => Some(Found::Mp3),
+        _ => Some(Found::Aac),
+    }
+}
+
+fn name(found: Found) -> &'static str {
+    match found {
+        Found::MpegTs => "MPEG-TS",
+        Found::FragmentedMp4 => "MP4",
+        Found::WebM => "WebM",
+        Found::Aac => "raw AAC",
+        Found::Mp3 => "MP3",
+        _ => "something else",
+    }
+}
+
+fn lay_end_to_end(segments: &[PathBuf], sound: &[PackedSegment], into: &Path) -> io::Result<()> {
     let mut out = File::create(into)?;
-    for segment in segments {
+    for (segment, PackedSegment { sound, .. }) in segments.iter().zip(sound) {
         let mut segment = File::open(segment)?;
-        let sound = allmedia_stream::sound_in(&mut segment)?;
         segment.seek(SeekFrom::Start(sound.start))?;
         io::copy(&mut segment.take(sound.end - sound.start), &mut out)?;
     }

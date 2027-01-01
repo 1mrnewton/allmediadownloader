@@ -73,7 +73,7 @@ pub use control::{
 pub use error::{PieceError, PieceId, StreamError};
 pub use fetch::{FetchOptions, Fetched, Kept, PeriodTimes, fetch, kept};
 pub use limits::Limits;
-pub use packed::sound_in;
+pub use packed::{Holds, PackedSegment};
 pub use plan::{AudioTrack, MasterPlan, MediaPlan, Plan, Resolution, Variant, plan};
 pub use request::StreamRequest;
 pub use same::{Held, holds};
