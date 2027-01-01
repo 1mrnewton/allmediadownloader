@@ -1,4 +1,5 @@
-//! A job's format: its own selector, and the choice that stays with it.
+//! A job's format: its own selector, the choice that stays with it, and the
+//! kind of file that comes of it.
 
 #![allow(clippy::unwrap_used)]
 
@@ -6,11 +7,14 @@ mod support;
 
 use std::path::Path;
 
-use allmedia_core::{AddRequest, Core, CoreError, CoreHandle, FailureKind, JobId, JobState};
+use allmedia_core::{
+    AddRequest, Ask, Choice, Core, CoreConfig, CoreError, CoreHandle, FailureKind, Inspection,
+    JobId, JobState, MediaRouter, Offers,
+};
 use allmedia_extract::Url;
 use allmedia_store::Store;
 use allmedia_testkit::{Server, ServerConfig, serve};
-use support::*;
+use support::{av::*, *};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_downloads_the_format_its_own_selector_picks() {
@@ -215,4 +219,123 @@ async fn a_job_whose_format_is_gone_fails_instead_of_switching() {
     let (selector, format, meta) = saved(&dir.join("amd.sqlite3"), id).await;
     assert_eq!((selector.as_str(), format.as_str()), (OWN, "720"));
     assert_eq!(meta["failure"], "format_gone");
+}
+
+/// A DASH stream whose tracks are whole files: what each is called in the
+/// fixtures, its type and its codec.
+fn stream_of(server: &Server, folder: &str, tracks: &[(&str, &str, &str)]) -> Url {
+    let mut sets = String::new();
+    for (index, (name, kind, codec)) in tracks.iter().enumerate() {
+        server.add_body(&format!("{folder}{index}"), fixture(name), "\"track\"");
+        sets += &format!(
+            r#"<AdaptationSet mimeType="{kind}"><Representation id="{index}" codecs="{codec}"
+               bandwidth="9000"><BaseURL>{index}</BaseURL></Representation></AdaptationSet>"#
+        );
+    }
+    let manifest = format!(
+        r#"<MPD type="static" mediaPresentationDuration="PT1S"><Period>{sets}</Period></MPD>"#
+    );
+    let path = format!("{folder}film.mpd");
+    server.add_body(&path, manifest.into_bytes(), "\"mpd\"");
+    server.url_for(&path)
+}
+
+/// By what is in a file, and not by its name.
+fn kind_of(file: &Path) -> &'static str {
+    let bytes = std::fs::read(file).unwrap();
+    let has = |words: &[u8]| bytes.windows(words.len()).any(|here| here == words);
+    match &bytes[..] {
+        [0x1a, 0x45, 0xdf, 0xa3, ..] if has(b"webm") => "webm",
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "mkv",
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [b'I', b'D', b'3', ..] | [0xff, 0xfa | 0xfb, ..] => "mp3",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] if has(b"vide") => "mp4",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
+        other => panic!("{:?}", &other[..other.len().min(16)]),
+    }
+}
+
+/// What the list of formats says, what is offered and what comes out are one
+/// kind of file, which the codecs decide. `media` are the backends.
+async fn the_kind_is_kept(name: &str, media: impl Fn() -> Option<MediaRouter>) {
+    const H264: (&str, &str, &str) = ("h264.mp4", "video/mp4", "avc1.64000a");
+    const AAC: (&str, &str, &str) = ("aac.m4a", "audio/mp4", "mp4a.40.2");
+    const VP9: (&str, &str, &str) = ("webm/vp9.webm", "video/webm", "vp09.00.10.08");
+    const AV1: (&str, &str, &str) = ("webm/av1.webm", "video/webm", "av01.0.00M.08");
+    const AV1_IN_MP4: (&str, &str, &str) = ("av1.mp4", "video/mp4", "av01.0.00M.08");
+    const OPUS: (&str, &str, &str) = ("webm/opus.webm", "audio/webm", "opus");
+    let server = serve(ServerConfig::new(KIB)).await;
+    let dir = temp_dir(name);
+    let mut cfg = config(&dir);
+    cfg.extractors = CoreConfig::new("").extractors;
+    cfg.media = media();
+    let core = Core::spawn(cfg).await.unwrap();
+    for (index, (tracks, kind)) in [
+        (&[VP9][..], "webm"),
+        (&[AV1, OPUS], "webm"),
+        (&[AV1_IN_MP4, OPUS], "webm"),
+        (&[OPUS], "webm"),
+        (&[H264, AAC], "mp4"),
+        (&[AV1_IN_MP4], "mp4"),
+        (&[AAC], "m4a"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let link = stream_of(&server, &format!("/{index}/"), tracks);
+        let ids: Vec<String> = (0..tracks.len()).map(|id| format!("dash-{id}")).collect();
+
+        // The list of `amd info`, and what it takes by default.
+        let Inspection::Media { info, pick, .. } = core.inspect(link.as_str()).await.unwrap()
+        else {
+            panic!("no media at {link}");
+        };
+        if let [only] = info.formats.as_slice() {
+            assert_eq!(only.ext, kind, "{tracks:?}");
+        }
+        let pick = pick.unwrap();
+        let says = |label: &str| {
+            let label = label.split(',').next().unwrap().to_owned();
+            label.split(' ').next_back().unwrap().to_owned()
+        };
+        assert_eq!(says(&pick.label), kind, "{tracks:?}");
+
+        // The sheet's.
+        let mut request = AddRequest::new(link.as_str());
+        request.ask = Ask::Always;
+        let id = core.add(request).await.unwrap();
+        wait_for(&core, id, "the question", |j| j.details.awaiting_choice).await;
+        let Offers::Media { formats, .. } = core.offers(id, vec![]).await.unwrap() else {
+            panic!("no media at {link}");
+        };
+        let offered = match formats[0].with_sound.clone() {
+            Some(both) => both.unwrap(),
+            None => formats[0].alone.clone().unwrap(),
+        };
+        assert_eq!(says(&offered.label), kind, "{tracks:?}");
+
+        core.choose(id, Choice::Formats(ids)).await.unwrap();
+        let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        let file = done.dest.unwrap();
+        assert_eq!(file.extension().unwrap(), kind, "{tracks:?}");
+        assert_eq!(kind_of(&file), kind, "{tracks:?}");
+        core.remove(id, true).await.unwrap();
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kind_of_file_does_not_depend_on_ffmpeg() {
+    the_kind_is_kept("kind-without", || config(Path::new("")).media).await;
+    // One that could do all of it, and has no say in the kind.
+    let ffmpeg = Tape::default();
+    the_kind_is_kept("kind-with", || Some(ffmpeg.behind_cutlass())).await;
+    assert_eq!(ffmpeg.done(), [""; 0]);
+}
+
+/// The same with the one of this computer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn the_kind_of_file_is_the_same_with_a_real_ffmpeg() {
+    the_kind_is_kept("kind-real", || None).await;
 }
