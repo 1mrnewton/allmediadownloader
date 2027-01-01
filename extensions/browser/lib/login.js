@@ -69,7 +69,7 @@ async function read(cookies, tab, site) {
   return [...new Map(all.map((one) => [key(one), one])).values()];
 }
 
-/** Where the cookies of this tab are: a private window and a container have their own. */
+/** Where the cookies of this tab are: a container of Firefox has its own, and so has a private window. */
 async function storeOf(cookies, tab) {
   if (tab.cookieStoreId) return tab.cookieStoreId;
   const stores = await cookies.getAllCookieStores();

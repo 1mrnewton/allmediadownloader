@@ -265,8 +265,9 @@ export function start(api, navigator) {
       return {
         site: siteOf(tab?.url),
         siteOn: settings.siteOn(tab?.url),
-        // Nothing can be downloaded there, so a login would help nobody.
-        loginSite: isProtectedService(tab?.url) ? null : siteOf(tab?.url),
+        // Nothing can be downloaded from such a service, so a login would help
+        // nobody. And the app would keep one of a private window.
+        loginSite: !shown || shown.incognito || isProtectedService(tab?.url) ? null : siteOf(tab?.url),
         ...settings.all,
         rows: on ? tabs.rowsOf(tab, shown?.title) : [],
       };
@@ -287,7 +288,8 @@ export function start(api, navigator) {
     async login({ tabId, site }) {
       const tab = await api.tabs.get(tabId).catch(() => null);
       if (!site || siteOf(tab?.url) !== site) return { state: "moved" };
-      // The popup has no button there. This is for a message that comes anyway.
+      // The popup has no button in these two. This is for a message that comes anyway.
+      if (tab.incognito) return { state: "private" };
       if (isProtectedService(tab.url)) return { state: "protected" };
       const login = await loginOf(api, tab);
       if (login.state) return login;

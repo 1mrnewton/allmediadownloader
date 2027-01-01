@@ -120,7 +120,7 @@ export async function open(document, api) {
   function login(site) {
     loginSite = site;
     part("login").hidden = !site;
-    if (site) part("about").textContent = aboutLogin(site, tab.incognito === true);
+    if (site) part("about").textContent = aboutLogin(site);
   }
 
   /** The videos that have a row. */

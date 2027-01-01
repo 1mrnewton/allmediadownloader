@@ -211,16 +211,25 @@ test("the button goes when the tab goes on to a protected service", async () => 
   expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
 });
 
-test("a private window has its own cookies, and the popup says what becomes of them", async () => {
-  const browser = await site();
-  browser.tabs.set(2, { url: "https://example.com/", title: "", incognito: true });
-  browser.stores = { 1: [2] };
-  browser.cookies.push(cookie("example.com", "private", SECRET, { storeId: "1" }));
-  const page = await popup(browser, 2);
-  expect(page.part("about").textContent).toEndWith("If you keep them, they stay after this private window is closed.");
-  await page.click("send");
-  await (await popup(browser, 1)).click("send");
-  expect(browser.messages("cookies").map(names)).toEqual([["private"], ["own", "www"]]);
+test("a private window is not offered the button, and a message for it is refused", async () => {
+  for (const navigator of Object.values(NAVIGATORS)) {
+    const browser = await site("https://example.com/", { navigator });
+    browser.granted.add("cookies");
+    browser.tabs.set(2, { url: "https://example.com/", title: "", incognito: true });
+    browser.stores = { 1: [2] };
+    browser.cookies.push(cookie("example.com", "private", SECRET, { storeId: "1" }));
+    const page = await popup(browser, 2);
+    expect([page.part("login").hidden, page.part("about").textContent]).toEqual([true, ""]);
+    // The rest of the popup is there.
+    expect(page.switches()[0][0]).toBe("Catch videos on example.com");
+    await page.click("send");
+    expect(await browser.popup(2, { type: "login", site: "example.com" })).toEqual({ state: "private" });
+    expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
+
+    // The window beside it sends its own, and none of the private one.
+    await (await popup(browser, 1)).click("send");
+    expect(browser.messages("cookies").map(names)).toEqual([["own", "www"]]);
+  }
 });
 
 test("Firefox: a container has its own, and nothing is asked that only Chrome knows", async () => {

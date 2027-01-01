@@ -26,9 +26,7 @@ globalThis.AllMedia.words = {
 };
 
 /** What goes where with the login, before anybody clicks. */
-globalThis.AllMedia.aboutLogin = (site, isPrivate) =>
-  `Hands the cookies of ${site} to All Media Downloader on this computer.` +
-  (isPrivate ? " If you keep them, they stay after this private window is closed." : "");
+globalThis.AllMedia.aboutLogin = (site) => `Hands the cookies of ${site} to All Media Downloader on this computer.`;
 
 /** How long a message stays, in milliseconds. */
 globalThis.AllMedia.times = { sent: 2000, failed: 4000 };
