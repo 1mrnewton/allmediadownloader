@@ -15,8 +15,8 @@ use allmedia_ipc::Link;
 use allmedia_log::crash::Report;
 use gpui::{
     AnyView, AnyWindowHandle, AsyncApp, ClipboardItem, Context, DismissEvent, Div, Entity,
-    FocusHandle, Focusable, MouseMoveEvent, SharedString, StyleRefinement, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+    FocusHandle, Focusable, MouseMoveEvent, ScrollHandle, SharedString, StyleRefinement,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
 };
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{error, info, warn};
@@ -78,7 +78,7 @@ pub(crate) use keys::{
     ToggleFullScreen, ZoomWindow,
 };
 pub(crate) use messages::can_write;
-use model::{Columns, Downloads, Filter, Selection, Toggle};
+use model::{Columns, Downloads, Filter, NavItem, Selection, Toggle};
 pub(crate) use words::error_text;
 
 /// The view outlives its window: the app can go on without one, and show
@@ -127,9 +127,12 @@ pub(crate) struct MainView {
     copied: Entity<Watcher>,
     offered: Option<Offered>,
     list: Downloads,
-    filter: Filter,
-    /// The filter the keyboard is on, while the filters have it.
-    nav_at: Filter,
+    /// The item of the sidebar whose downloads the list shows.
+    filter: NavItem,
+    /// The item the keyboard is on, while the sidebar has it.
+    nav_at: NavItem,
+    nav_scroll: ScrollHandle,
+    nav_scrollbar: Entity<Scrollbar>,
     selection: Selection,
     presses: row::Presses,
     /// Indices into `rows` that pass `filter`; rebuilt every render.
@@ -188,7 +191,7 @@ pub(crate) struct MainView {
     /// change of this view.
     _subscriptions: [Subscription; 6],
     /// What the window that shows it tells.
-    _window: [Subscription; 3],
+    _window: [Subscription; 4],
 }
 
 /// A text in the link field that the core did not take.
@@ -296,6 +299,7 @@ impl MainView {
         });
 
         let (stage, scroll) = (Stage::default(), UniformListScrollHandle::new());
+        let nav_scroll = ScrollHandle::new();
         let main = cx.entity();
         let settings = Arc::<Settings>::default();
         let folder = downloads.folder(&settings).to_owned();
@@ -322,8 +326,10 @@ impl MainView {
             copied,
             offered: None,
             list: Downloads::default(),
-            filter: Filter::All,
-            nav_at: Filter::All,
+            filter: Filter::All.into(),
+            nav_at: Filter::All.into(),
+            nav_scrollbar: cx.new(|_| Scrollbar::new(nav_scroll.clone())),
+            nav_scroll,
             selection: Selection::default(),
             presses: row::Presses::default(),
             visible: Vec::new(),
@@ -520,6 +526,7 @@ impl MainView {
             self.folder = folder.to_owned();
             self.folder_name = paths::shown(&self.folder);
         }
+        self.follow_categories(cx);
         if is_new || before.categories != self.settings.categories {
             self.follow_folders(cx);
         }
@@ -668,7 +675,7 @@ impl MainView {
     /// Shows the new downloads even if the filter hides them. `refused` are
     /// those that were not added.
     fn show_added(&mut self, refused: Option<&Refused>, cx: &mut Context<Self>) {
-        let is_hidden = !matches!(self.filter, Filter::All | Filter::Active);
+        let is_hidden = !matches!(self.filter, NavItem::Filter(Filter::All | Filter::Active));
         if is_hidden && !refused.is_some_and(Refused::is_all) {
             self.set_filter(Filter::All, cx);
         }
@@ -855,7 +862,7 @@ impl MainView {
 
     // ---- selection ----------------------------------------------------------
 
-    /// The rows on screen under the filter, from the top.
+    /// The rows on screen under the chosen item, from the top.
     fn order(&self) -> Vec<JobId> {
         self.list.order(self.filter)
     }
@@ -881,11 +888,12 @@ impl MainView {
         }
     }
 
-    /// Shows another filter. The keyboard goes there too, for the next time
-    /// it comes to the filters.
-    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.filter = filter;
-        self.nav_at = filter;
+    /// Shows what another item of the sidebar holds. The keyboard goes there
+    /// too, for the next time it comes to the sidebar.
+    fn set_filter(&mut self, item: impl Into<NavItem>, cx: &mut Context<Self>) {
+        self.filter = item.into();
+        self.nav_at = self.filter;
+        self.reveal_nav_item(cx);
         self.scroll_to(0, gpui::ScrollStrategy::Top, cx);
         cx.notify();
     }

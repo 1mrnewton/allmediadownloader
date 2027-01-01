@@ -17,7 +17,7 @@ pub(super) fn hear(
     list_focus: &FocusHandle,
     window: &mut Window,
     cx: &mut Context<MainView>,
-) -> [Subscription; 3] {
+) -> [Subscription; 4] {
     let copied = copied.clone();
     [
         // The selection marker is neutral while another window is in front,
@@ -30,8 +30,12 @@ pub(super) fn hear(
         }),
         // gpui tells of the focus while it draws, and does not draw what
         // changes then. So the filters are made ready for the next time when
-        // they are left, and the list waits for the end of the drawing.
+        // they are left, and what comes with the focus waits for the end of the
+        // drawing.
         cx.on_blur(nav_focus, window, |this, _, _| this.nav_at = this.filter),
+        cx.on_focus(nav_focus, window, |_, window, cx| {
+            cx.defer_in(window, |this, _, cx| this.reveal_nav_item(cx));
+        }),
         cx.on_focus(list_focus, window, |_, window, cx| {
             cx.defer_in(window, |this, window, cx| this.list_focused(window, cx));
         }),
@@ -123,6 +127,8 @@ impl MainView {
             not_a_link: _,
             filter: _,
             nav_at: _,
+            nav_scroll: _,
+            nav_scrollbar: _,
             selection: _,
             presses: _,
             scroll: _,

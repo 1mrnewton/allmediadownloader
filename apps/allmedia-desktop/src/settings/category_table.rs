@@ -488,7 +488,7 @@ impl SettingsView {
 }
 
 /// The glyph of a category is that of its files in the list.
-fn glyph_of(kind: settings::FileKind) -> FileKind {
+pub(crate) fn glyph_of(kind: settings::FileKind) -> FileKind {
     match kind {
         settings::FileKind::Video => FileKind::Video,
         settings::FileKind::Audio => FileKind::Audio,

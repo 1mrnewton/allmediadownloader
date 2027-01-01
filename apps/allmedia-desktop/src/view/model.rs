@@ -10,7 +10,7 @@ use std::{
 
 use allmedia_core::{
     CoreEvent, FailureFacts, JobId, JobProgress, JobState, JobView, Settings, TorrentFacts,
-    TorrentStage, TorrentTrouble,
+    TorrentStage, TorrentTrouble, settings::Category,
 };
 
 use super::{
@@ -41,7 +41,7 @@ mod tests;
 
 pub(super) use actions::{Action, Question, Toggle};
 pub(super) use bar::Bar;
-pub(super) use filter::{Area, Counts, Filter};
+pub(super) use filter::{Area, Counts, Filter, NavItem};
 pub(super) use selection::{Selection, Step};
 pub(super) use state::{State, Tone};
 
@@ -630,6 +630,8 @@ pub(super) struct Downloads {
     rows: Vec<Row>,
     /// Bytes per second over all downloads; 0 is no limit.
     speed_limit: u64,
+    /// The user's categories in their order, once the core has told them.
+    categories: Option<Vec<Category>>,
 }
 
 impl Downloads {

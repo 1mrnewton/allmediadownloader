@@ -6,7 +6,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_core::{Change, DiskProblem, FailureKind, JobDetails, JobRange, Limit};
+use allmedia_core::{
+    Change, DiskProblem, FailureKind, JobDetails, JobRange, Limit, settings::standard,
+};
 
 use super::{super::needs::tests::only, *};
 
@@ -512,11 +514,173 @@ fn counts_agree_with_the_filters() {
             done: 2,
             attention: 3,
             failed: 3,
+            // Nobody knows a category yet.
+            categories: Vec::new(),
+            other: 10,
+            torrents: 0,
         }
     );
     for filter in Filter::EVERY {
         assert_eq!(counts.of(filter), list.visible(filter).len(), "{filter:?}");
     }
+}
+
+/// A download the core has in this category.
+fn sorted(name: &str, category: Option<&str>) -> JobView {
+    let mut job = job(JobState::Queued);
+    job.name = name.to_owned();
+    job.details.category = category.map(str::to_owned);
+    job
+}
+
+/// A torrent, which the core puts in a category as well, and a magnet link of
+/// which nothing else is known.
+fn two_torrents() -> [JobView; 2] {
+    let mut known = sorted("film.mkv", Some("Video"));
+    known.details.torrent = Some(TorrentFacts::default());
+    let mut magnet = sorted("magnet", None);
+    magnet.url = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a".to_owned();
+    [known, magnet]
+}
+
+fn labels(list: &Downloads) -> Vec<&str> {
+    let items = list.nav().into_iter();
+    items.map(|item| list.nav_label(item)).collect()
+}
+
+#[test]
+fn the_categories_stand_under_the_filters_in_the_order_of_the_settings() {
+    let mut list = Downloads::default();
+    let filters = Filter::EVERY.map(Filter::label);
+    // Before the core has said what there is.
+    assert_eq!(labels(&list), filters);
+
+    let mut all = standard();
+    all.swap(0, 1);
+    all.push(Category {
+        name: "Letters".to_owned(),
+        ..Category::default()
+    });
+    list.set_categories(&all);
+    let (above, below) = filters.split_at(filters.len());
+    assert!(below.is_empty());
+    let shown = labels(&list);
+    assert_eq!(&shown[..above.len()], above);
+    assert_eq!(
+        &shown[above.len()..],
+        [
+            "Audio",
+            "Video",
+            "Images",
+            "Archives",
+            "Documents",
+            "Programs",
+            "Letters",
+            "Other",
+            "Torrents"
+        ]
+    );
+
+    list.set_categories(&[]);
+    assert_eq!(&labels(&list)[filters.len()..], ["Other", "Torrents"]);
+}
+
+#[test]
+fn every_download_is_in_exactly_one_item_below_the_filters() {
+    let mut list = Downloads::default();
+    list.set_categories(&standard());
+    let [known, magnet] = two_torrents();
+    let jobs = vec![
+        sorted("a.mp4", Some("Video")),
+        sorted("b.zip", Some("Archives")),
+        sorted("c.xyz", None),
+        // The core is a moment behind the settings.
+        sorted("d.abc", Some("Gone")),
+        known,
+        magnet,
+    ];
+    let ids: Vec<_> = jobs.iter().map(|job| job.id).collect();
+    list.reset(jobs);
+    let counts = list.counts();
+    for (item, wanted) in [
+        (NavItem::Category(0), &ids[0..1]),
+        (NavItem::Category(1), &[]),
+        (NavItem::Category(3), &ids[1..2]),
+        (NavItem::Other, &ids[2..4]),
+        (NavItem::Torrents, &ids[4..6]),
+    ] {
+        let mut order = list.order(item);
+        order.reverse();
+        assert_eq!(order, wanted, "{item:?}");
+        assert_eq!(counts.of(item), wanted.len(), "{item:?}");
+        let area = match wanted {
+            [] => Area::EmptyFilter("Nothing here yet."),
+            _ => Area::Rows,
+        };
+        assert_eq!(list.area(item), area, "{item:?}");
+    }
+    let items = list.nav().into_iter().skip(Filter::EVERY.len());
+    assert_eq!(items.map(|item| counts.of(item)).sum::<usize>(), ids.len());
+    assert_eq!(counts.all, ids.len());
+
+    // One that leaves the list leaves both.
+    list.apply(CoreEvent::Removed(ids[0]));
+    let counts = list.counts();
+    assert_eq!((counts.of(NavItem::Category(0)), counts.all), (0, 5));
+}
+
+#[test]
+fn an_item_is_followed_through_a_change_of_the_categories() {
+    let mut list = Downloads::default();
+    assert_eq!(list.set_categories(&standard()), Some(Vec::new()));
+    assert_eq!(list.set_categories(&standard()), None);
+    list.reset(vec![sorted("a.mp4", Some("Video"))]);
+    let video = NavItem::Category(0);
+
+    // To the end.
+    let mut all = standard();
+    all.rotate_left(1);
+    let places = list.set_categories(&all).unwrap();
+    let video = video.moved(&places).unwrap();
+    assert_eq!(video, NavItem::Category(5));
+    assert_eq!(
+        (list.nav_label(video), list.counts().of(video)),
+        ("Video", 1)
+    );
+
+    // Under another name, and its downloads with it before the core says so.
+    all[5].name = "Films".to_owned();
+    let places = list.set_categories(&all).unwrap();
+    assert_eq!(video.moved(&places), Some(video));
+    assert_eq!(
+        (list.nav_label(video), list.counts().of(video)),
+        ("Films", 1)
+    );
+
+    // One that stands over it is gone, and it moves up.
+    all.remove(2);
+    let places = list.set_categories(&all).unwrap();
+    assert_eq!(NavItem::Category(2).moved(&places), None);
+    let video = video.moved(&places).unwrap();
+    assert_eq!(video, NavItem::Category(4));
+
+    // It is gone itself. The items that are always there stay.
+    all.pop();
+    let places = list.set_categories(&all).unwrap();
+    assert_eq!(video.moved(&places), None);
+    for item in [Filter::Done.into(), NavItem::Other, NavItem::Torrents] {
+        assert_eq!(item.moved(&places), Some(item));
+    }
+    assert_eq!(list.counts().of(NavItem::Other), 1);
+
+    // Another kind in the place of one is not that one with a new name.
+    let last = all.len() - 1;
+    all[last] = Category {
+        name: "Letters".to_owned(),
+        ..Category::default()
+    };
+    let places = list.set_categories(&all).unwrap();
+    assert_eq!(NavItem::Category(last).moved(&places), None);
 }
 
 fn row(state: JobState, downloaded: u64, total: Option<u64>) -> Row {

@@ -28,6 +28,7 @@ mod waiting;
 mod words;
 
 pub(crate) use {
+    category_table::glyph_of,
     ffmpeg::Ffmpeg,
     parts::note,
     values::{ChangeId, Row},
