@@ -98,6 +98,9 @@ impl<'a> Session<'a> {
     /// Ctrl-C: the core pauses what is running and saves it. A second Ctrl-C
     /// doesn't wait for that. Returns the core's last words.
     pub(crate) async fn pause(&mut self) -> Vec<CoreEvent> {
+        // A second one is only what comes after these words. Some programs send
+        // a signal to this process and then to its whole group.
+        while self.front.interrupts.try_recv().is_ok() {}
         self.say("Pausing… (press Ctrl-C again to stop immediately)");
         let answer = tokio::select! {
             answer = self.core.shutdown() => answer,

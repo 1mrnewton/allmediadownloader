@@ -75,12 +75,13 @@ FORMAT EXAMPLES:
 
 Press Ctrl-C to pause. Run the same command again to resume. With --items that
 also goes for a run in which some items failed: only those are tried again.
+Closing the terminal pauses too, unless the command was started with nohup.
 
 EXIT CODES:
     0      Done. For `get`: every file asked for is complete
     1      It failed. With --items: at least one item did
     2      The command is wrong: an unknown option or item, say, or no link
-    130    Stopped with Ctrl-C, so not everything is complete
+    130    Stopped with Ctrl-C or by the system, so not everything is complete
 
 What happened, and why a download failed, is in the log file. It holds no
 logins, no header values and no queries of links. At 1 MB it is renamed to

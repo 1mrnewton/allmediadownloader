@@ -2397,8 +2397,13 @@ async fn items_that_all_fail_leave_nothing_behind() {
 /// Presses Ctrl-C. That can only be done with the tools at hand on Unix.
 #[cfg(unix)]
 fn interrupt(child: &Child) {
+    send("-INT", child);
+}
+
+#[cfg(unix)]
+fn send(signal: &str, child: &Child) {
     let sent = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args([signal, &child.id().to_string()])
         .status()
         .unwrap();
     assert!(sent.success());
@@ -3095,6 +3100,61 @@ mod interrupted {
             std::fs::read(sandbox.path("out/file.bin")).unwrap(),
             *server.body
         );
+    }
+
+    /// `kill`, a logout, and a terminal that is closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_same_command_continues_after_any_signal() {
+        for signals in [&["-TERM"][..], &["-HUP"], &["-HUP", "-HUP"]] {
+            let server = slow_server(8 * MIB).await;
+            let sandbox = Sandbox::new(&format!("resume{}", signals.concat()));
+            let link = server.url();
+            let args = ["get", link.as_str(), "-c", "2"];
+            let child = sandbox.command(&args).spawn().unwrap();
+            until("some data", || {
+                server.state.bytes_served.load(Ordering::SeqCst) > 2 * MIB as u64
+            })
+            .await;
+            for signal in signals {
+                send(signal, &child);
+            }
+            let ran = finish(child).stopped();
+            let (_, saved) = ran.err.split_once("\nPaused at ").expect(&ran.err);
+            let (saved, _) = saved.split_once(" of 8.00 MB.").expect(&ran.err);
+
+            let served = server.state.bytes_served.load(Ordering::SeqCst);
+            let ran = sandbox.run(&args).ok();
+            let goes_on = format!("(8.00 MB; {saved} saved by the last run)");
+            assert!(ran.err.contains(&goes_on), "{saved}: {}", ran.err);
+            let served = server.state.bytes_served.load(Ordering::SeqCst) - served;
+            assert!(served < 7 * MIB as u64, "{served} is nearly all of it");
+            assert_eq!(sandbox.files(""), ["out/file.bin"]);
+            assert!(std::fs::read(sandbox.path("out/file.bin")).unwrap() == *server.body);
+        }
+    }
+
+    /// That is what `nohup` is for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_is_to_outlive_its_terminal_does() {
+        let server = serve(ServerConfig::new(4 * MIB)).await;
+        let sandbox = Sandbox::new("nohup");
+        let gate = server.hold("/file.bin", MIB as u64);
+        let link = server.url();
+        let plain = sandbox.command(&["get", link.as_str(), "-c", "1"]);
+        let mut command = Command::new("nohup");
+        command.arg(plain.get_program()).args(plain.get_args());
+        command.envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        command
+            .current_dir(sandbox.path("cwd"))
+            .stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        gate.holds(1).await;
+        send("-HUP", &child);
+        gate.open();
+        let ran = finish(child).ok();
+        assert!(!ran.err.contains("Pausing"), "{}", ran.err);
+        assert!(std::fs::read(sandbox.path("out/file.bin")).unwrap() == *server.body);
     }
 
     /// Every file and folder at `path`, and who may do what with it.
