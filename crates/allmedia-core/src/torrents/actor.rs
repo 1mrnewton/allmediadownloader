@@ -1282,6 +1282,7 @@ impl Actor {
         if let Some(torrent) = &mut entry.meta.torrent {
             torrent.origins = place.origins(&torrent.files);
             torrent.is_apart = place.is_apart;
+            torrent.folders = place.folders;
         }
         entry.rec.dest = Some(place.dest);
         self.save_meta(id).await;
@@ -1517,6 +1518,7 @@ impl Actor {
         let hub = self.torrents.hub.clone();
         let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
         let mut origins = torrent.origins.clone();
+        let folders = torrent.folders.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
         let root = entry.root();
         let ending = self.torrents.ending.clone();
@@ -1545,6 +1547,7 @@ impl Actor {
                     root,
                     past,
                     is_apart,
+                    folders,
                     all: delete_files,
                 };
                 #[cfg(test)]

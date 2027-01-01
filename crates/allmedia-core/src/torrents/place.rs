@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, Metadata},
     hash::Hash,
     io::{self, Read},
@@ -38,6 +38,8 @@ pub(crate) struct Place {
     pub(crate) is_apart: bool,
     /// What is known about the files, if they were checked.
     pub(crate) resume: Vec<u8>,
+    /// Those of the folders of the torrent that are there already, in `root`.
+    pub(crate) folders: Vec<PathBuf>,
 }
 
 impl Place {
@@ -76,6 +78,10 @@ pub(crate) fn find(
         is_adopted,
         is_apart: root != folder,
         resume,
+        folders: match is_adopted {
+            true => folders_there(root, info),
+            false => Vec::new(),
+        },
     };
     let dest = folder.join(&name);
     let is_others = others.iter().any(|other| is_same(other, &dest));
@@ -97,6 +103,21 @@ pub(crate) fn find(
     });
     let root = free.next().ok_or_else(nameless)?;
     Ok(place(&root, false, Vec::new()))
+}
+
+/// The folders of the torrent that are in `root`, as they are named there.
+fn folders_there(root: &Path, info: &Info) -> Vec<PathBuf> {
+    let files = (0..info.files().len()).filter_map(|file| info.safe_path(file));
+    let folders: BTreeSet<PathBuf> = files.flat_map(|path| folders_of(&path)).collect();
+    let is_there = |folder: &PathBuf| exists(&root.join(folder));
+    folders.into_iter().filter(is_there).collect()
+}
+
+/// The folders that a file of a torrent is in, but for the one that the
+/// torrent is in.
+fn folders_of(path: &Path) -> Vec<PathBuf> {
+    let folders = path.ancestors().skip(1).map(Path::to_owned);
+    folders.filter(|folder| depth(folder) > 0).collect()
 }
 
 /// Also where only upper and lower case differ: that is one name for most
@@ -817,6 +838,8 @@ pub(crate) struct Removal {
     pub(crate) info: Info,
     pub(crate) past: Past,
     pub(crate) is_apart: bool,
+    /// The folders of the torrent that were there before it, in `root`.
+    pub(crate) folders: Vec<PathBuf>,
     /// The user wants the files deleted.
     pub(crate) all: bool,
 }
@@ -824,7 +847,10 @@ pub(crate) struct Removal {
 impl Removal {
     /// Deletes the files that the torrent has made, or else only what is of
     /// no use to anybody without it: files that were never complete, and the
-    /// bytes of their neighbours. Then the folders that are empty.
+    /// bytes of their neighbours. Then the folders that are empty, but for
+    /// those that were there before the torrent. It can have been cut off
+    /// anywhere, and run another time: the folders of files that have gone
+    /// already go too.
     ///
     /// What somebody else has put there stays, and so do the folders it is
     /// in, also if it has taken the place of a file of the torrent's or was
@@ -882,23 +908,24 @@ impl Removal {
         side_file: Option<PathBuf>,
     ) -> Option<PathBuf> {
         let Self { root, info, .. } = self;
-        let mut useless = Vec::new();
         if let Some(side_file) = side_file {
             remove_file(&side_file);
-            useless.push(side_file);
         }
+        let mut useless = Vec::new();
         let mut left = None;
         for file in 0..info.files().len() {
-            let Some(path) = info.safe_path(file).map(|path| root.join(path)) else {
+            let Some(name) = info.safe_path(file) else {
                 continue;
             };
+            let path = root.join(&name);
             let is_as_seen = |seen: &FileMark| FileMark::at(&path).is_some_and(|at| at.is(*seen));
             if own.get(&file).is_some_and(is_as_seen) {
                 remove_file(&path);
-                useless.push(path);
-            } else if self.past.proofs.get(&file) == Some(&Proof::Making) && !exists(&path) {
-                // It never came to that, but its folders may be there.
-                useless.push(path);
+                useless.push(name);
+            } else if self.has_made(file) && !exists(&path) {
+                // It was deleted before, or it never came to be one. Its
+                // folders may be there.
+                useless.push(name);
             } else if self.all
                 && left.is_none()
                 && self.past.origins.of(file) != Origin::Unknown
@@ -907,23 +934,26 @@ impl Removal {
                 left = Some(path);
             }
         }
-        let mut folders = Vec::new();
-        for path in useless {
-            let within = path.ancestors().skip(1);
-            let within = within.take_while(|folder| folder.starts_with(root) && folder != root);
-            folders.extend(within.map(Path::to_owned));
-        }
-        if self.is_apart {
-            folders.push(root.clone());
-        }
+        let folders: HashSet<PathBuf> = useless.iter().flat_map(|name| folders_of(name)).collect();
+        let is_own = |folder: &PathBuf| !self.folders.contains(folder);
+        let mut folders: Vec<PathBuf> = folders.into_iter().filter(is_own).collect();
         // The deepest first.
         folders.sort_by_key(|folder| std::cmp::Reverse(depth(folder)));
-        folders.dedup();
         for folder in folders {
             // One that is not empty stays.
-            let _ = fs::remove_dir(folder);
+            let _ = fs::remove_dir(root.join(folder));
+        }
+        if self.is_apart {
+            let _ = fs::remove_dir(root);
         }
         left
+    }
+
+    /// Whether the torrent has made this file, or was about to.
+    fn has_made(&self, file: usize) -> bool {
+        let origin = self.past.origins.of(file);
+        matches!(origin, Origin::Made | Origin::Whole)
+            || self.past.proofs.get(&file) == Some(&Proof::Making)
     }
 
     /// The files to delete, but for the side file, and how each of them was

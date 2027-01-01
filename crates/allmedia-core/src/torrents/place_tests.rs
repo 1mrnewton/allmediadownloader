@@ -170,6 +170,7 @@ impl Stage {
             info: self.info.clone(),
             past: past.clone(),
             is_apart: false,
+            folders: Vec::new(),
             all,
         }
     }

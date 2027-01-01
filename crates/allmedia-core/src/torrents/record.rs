@@ -1,6 +1,6 @@
 //! What is saved with the job of a torrent, in its [`crate::meta::JobMeta`].
 
-use std::{collections::HashMap, fs::Metadata, time::Duration};
+use std::{collections::HashMap, fs::Metadata, path::PathBuf, time::Duration};
 
 use allmedia_settings::{RatioLimit, TimeLimit, Values};
 use allmedia_torrent::{
@@ -419,6 +419,11 @@ pub(crate) struct TorrentMeta {
     /// Its files are in a folder of their own, because their name was taken
     /// in the folder of the job.
     pub(crate) is_apart: bool,
+    /// The folders of the torrent that were there before it, in the folder
+    /// that it is in. It had its files there, and those folders are not its
+    /// to delete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) folders: Vec<PathBuf>,
     /// The session has its files open to write, or had when the app was cut
     /// off: what was saved about them is not the last word.
     pub(crate) is_open: bool,
