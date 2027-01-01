@@ -109,8 +109,13 @@ impl Actor {
 
     pub(super) async fn check_shutdown(&mut self) {
         let is_idle = !self.has_live_torrents() && self.jobs.values().all(|e| e.run.is_none());
-        if self.shutdown.is_some() && is_idle {
+        if !is_idle {
+            return;
+        }
+        if self.shutdown.is_some() {
             self.finish_shutdown(0).await;
+        } else {
+            self.stands_still().await;
         }
     }
 

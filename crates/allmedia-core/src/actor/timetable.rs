@@ -208,10 +208,12 @@ impl Actor {
         }
     }
 
-    /// Whether this is not the time for the download of this job.
+    /// Whether this is not the time for the download of this job. It is for
+    /// none while everything stands still (`still`).
     pub(super) fn is_out_of_time(&self, id: JobId) -> bool {
         let is_free = |entry: &Entry| entry.meta.is_free_of_times();
-        !self.timetable.is_open() && !self.jobs.get(&id).is_some_and(is_free)
+        let is_closed = !self.timetable.is_open() && !self.jobs.get(&id).is_some_and(is_free);
+        is_closed || self.still.is_some()
     }
 
     /// Everything about a job was found out before its time, `name` for its

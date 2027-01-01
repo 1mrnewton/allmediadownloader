@@ -66,6 +66,27 @@ async fn a_last_save_that_fails_is_an_error_and_the_core_stops() {
     assert!(matches!(core.shutdown().await, Err(CoreError::Shutdown)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn standing_still_tells_what_can_not_be_saved() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    hold_back(&server);
+    let dir = temp_dir("still-unsaved");
+    let cfg = on_a_full_disk(&dir);
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let id = core.add(AddRequest::new(server.url())).await.unwrap();
+    wait_for(&core, id, "progress", |j| j.downloaded > 0).await;
+    let answer = core.stand_still().await;
+    assert!(matches!(answer, Err(CoreError::NotSaved(_))), "{answer:?}");
+
+    // With room again it is saved, and goes on.
+    make_room(&cfg);
+    core.stand_still().await.unwrap();
+    let_through(&server);
+    core.go_on().await.unwrap();
+    wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    core.shutdown().await.unwrap();
+}
+
 struct Ended {
     completed: JobId,
     paused: JobId,

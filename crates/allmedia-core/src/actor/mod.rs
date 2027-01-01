@@ -12,6 +12,7 @@
 //! - `progress`: progress events and the periodic save
 //! - `row_facts`: what the rows show beside the jobs, such as their pictures
 //! - `save`: writing jobs to the database, and what did not get there
+//! - `still`: everything stands still for a moment, and goes on
 //! - `shutdown`: stopping without losing progress
 //! - `timetable`: the user's schedule, categories, and what follows a
 //!   download
@@ -91,6 +92,7 @@ mod row_facts;
 mod save;
 mod schedule;
 mod shutdown;
+mod still;
 mod timetable;
 #[path = "../torrents/actor.rs"]
 mod torrents;
@@ -499,6 +501,8 @@ pub(crate) struct Actor {
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
     shutdown: Option<Closing>,
+    /// Nothing may run for now: see `still`. Who waits for the last one to stop.
+    still: Option<Vec<still::Reply>>,
     /// How long a shutdown waits: see [`crate::Waits::shutdown`].
     grace: Duration,
     /// What the rows show beside the jobs.
@@ -632,6 +636,7 @@ impl Actor {
             itx,
             irx,
             shutdown: None,
+            still: None,
             row_facts,
             unsaved,
             closing: watch::Sender::new(false),
@@ -862,6 +867,11 @@ impl Actor {
             }
             Command::Queue(command) => self.queue_command(command).await,
             Command::Torrent(command) => self.torrent_command(command).await,
+            Command::StandStill(reply) => self.stand_still(reply).await,
+            Command::GoOn(reply) => {
+                self.go_on().await;
+                let _ = reply.send(());
+            }
             Command::Shutdown(reply) => self.begin_shutdown(Some(reply)).await,
         }
     }

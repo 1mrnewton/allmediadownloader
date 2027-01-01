@@ -320,11 +320,16 @@ impl Actor {
         }
     }
 
-    /// The times have begun, or there are none any more.
+    /// The times have begun, or there are none any more, or nothing has to
+    /// stand still any more.
     pub(super) async fn send_again(&mut self) {
         let held = std::mem::take(&mut self.torrents.held);
         for id in self.visible_where(Entry::is_seeding) {
             if !held.contains(&id) {
+                continue;
+            }
+            if self.is_out_of_time(id) {
+                self.torrents.held.insert(id);
                 continue;
             }
             match self.torrents.live.get_mut(&id) {
@@ -352,6 +357,17 @@ impl Actor {
             self.stop_torrent(id);
         }
         true
+    }
+
+    /// Stops a torrent because everything is to stand still. `false`: it does
+    /// nothing.
+    pub(super) fn still_torrent(&mut self, id: JobId) -> bool {
+        let is_live = self.torrents.live.contains_key(&id);
+        if is_live && self.jobs.get(&id).is_some_and(Entry::is_seeding) {
+            self.torrents.held.insert(id);
+        }
+        self.stop_torrent(id);
+        is_live
     }
 
     // ---- what the user does ------------------------------------------------

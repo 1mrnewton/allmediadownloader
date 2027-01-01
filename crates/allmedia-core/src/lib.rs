@@ -1020,6 +1020,8 @@ pub(crate) enum Command {
     ResumeAll(oneshot::Sender<Result<(), CoreError>>),
     Queue(QueueCommand),
     Torrent(TorrentCommand),
+    StandStill(oneshot::Sender<Result<(), CoreError>>),
+    GoOn(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<Result<(), CoreError>>),
 }
 
@@ -1703,6 +1705,28 @@ impl CoreHandle {
     /// with [`CoreError::SomeRefused`] when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
         self.ask(Command::ResumeAll).await?
+    }
+
+    /// Stops everything that runs, with its progress, and starts nothing until
+    /// [`CoreHandle::go_on`]. Answers when all of it has stopped and is saved.
+    ///
+    /// For an app that is about to do something in which it may end, such as
+    /// putting a new version in its place. Nobody has paused anything: what ran
+    /// waits in its queue, and goes on with `go_on`, or by itself when the app
+    /// is started the next time.
+    ///
+    /// Like [`CoreHandle::shutdown`] it waits 5 seconds for what does not stop,
+    /// and not longer: that is no error, for the download ends with the app and
+    /// has been saved. [`CoreError::NotSaved`]: something can't be saved even
+    /// now, and would be lost. It stands still then as well.
+    pub async fn stand_still(&self) -> Result<(), CoreError> {
+        let stopped = self.ask(Command::StandStill);
+        (tokio::time::timeout(actor::SHUTDOWN_GRACE, stopped).await).unwrap_or(Ok(Ok(())))?
+    }
+
+    /// Takes [`CoreHandle::stand_still`] back: what may run, runs again.
+    pub async fn go_on(&self) -> Result<(), CoreError> {
+        self.ask(Command::GoOn).await
     }
 
     /// What `link` leads to, as far as its text tells: at once, and nobody is

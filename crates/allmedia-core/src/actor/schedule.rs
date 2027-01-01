@@ -115,7 +115,7 @@ impl Actor {
     /// queues. One that waits for its time is passed over, and one that the user
     /// has started by hand needs no slot.
     pub(super) async fn schedule(&mut self) {
-        if self.shutdown.is_some() {
+        if self.shutdown.is_some() || self.still.is_some() {
             return;
         }
         // Without a network one after the other would only fail. They go on
