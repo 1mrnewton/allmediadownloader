@@ -15,7 +15,10 @@ use allmedia_extract::ExtractError;
 use gpui::Task;
 
 use super::{super::commands::Command as Act, choosing::Site, hand_over, *};
-use crate::cookies::tests::{SECRET, VALID, cookies_txt};
+use crate::{
+    cookies::tests::{SECRET, VALID, cookies_txt},
+    testing::{NATIVE_HOST, native_host},
+};
 
 const FILM: &str = "what is in the film";
 
@@ -408,7 +411,7 @@ fn no_cookie_is_ever_shown_or_logged() {
         .args(["--exact", "view::tests::logins::role", "--ignored"])
         .arg("--nocapture")
         .env(ROLE, "1")
-        .env(hand_over::HOST, hand_over::host())
+        .env(NATIVE_HOST, native_host())
         .env("ALLMEDIA_LOG", "debug")
         .output()
         .unwrap();

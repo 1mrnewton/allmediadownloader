@@ -1,10 +1,10 @@
 //! The row and its panel in the settings window, over a folder that stands in
-//! for the computer and scripts that stand in for the native host. One test
-//! has the real one, and the socket of an app.
+//! for the computer and scripts that stand in for the native host. A few tests
+//! have the real one, and one of them the socket of an app.
 
 use std::{
     cell::{Cell, RefCell},
-    env, fs,
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -958,26 +958,9 @@ fn a_click_beside_the_panel_does_nothing(cx: &mut TestAppContext) {
 
 // ---- with the real programs ------------------------------------------------------
 
-/// The folder with the native host as it is built. It is no part of this
-/// crate, so nobody else has seen to it that it is there and up to date.
+/// The folder with the native host as it is built.
 fn real_programs() -> PathBuf {
-    let target = testing::room().parent().unwrap().to_owned();
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let done = Command::new(cargo)
-        .args([
-            "build",
-            "--quiet",
-            "--offline",
-            "-p",
-            "allmedia-native-host",
-        ])
-        .arg("--target-dir")
-        .arg(&target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .unwrap();
-    assert!(done.status.success(), "{done:?}");
-    target.join("debug")
+    testing::native_host().parent().unwrap().to_owned()
 }
 
 /// The manifests in this folder and below.

@@ -3,11 +3,9 @@
 //! socket. No browser takes part, and all cookies are made up.
 
 use std::{
-    env,
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::OnceLock,
 };
 
 use allmedia_core::CookieSource;
@@ -20,46 +18,16 @@ use crate::{
         words::{ASKING, ONE_AT_A_TIME},
     },
     instance::Reception,
+    testing::native_host,
 };
 
 /// What the extension writes for a page of www.example.com, letter for letter.
 const FROM_EXTENSION: &str =
     include_str!("../../../../allmedia-native-host/tests/cookies-from-extension.json");
 
-/// Names the native host to a test that runs in a process of its own.
-pub(super) const HOST: &str = "ALLMEDIA_DESKTOP_TEST_HOST";
-
-/// The native host as it is now. Cargo builds it for its own tests only.
-///
-/// It is built once for all: each build takes the program away for a moment and
-/// puts it back, new or not, and nobody can start it in between. So a test that
-/// starts another process builds it before, and tells that process with `HOST`.
-pub(super) fn host() -> &'static Path {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT.get_or_init(|| {
-        if let Some(built) = env::var_os(HOST) {
-            return built.into();
-        }
-        let built = Command::new(env!("CARGO"))
-            .args(["build", "--package", "allmedia-native-host"])
-            .args(["--message-format", "json"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "the native host does not build");
-        let lines = built.stdout.split(|byte| *byte == b'\n');
-        let mut made = lines.filter_map(|line| serde_json::from_slice::<Value>(line).ok());
-        let program = made.find_map(|made| {
-            let is_host = made["target"]["name"] == "allmedia-native-host";
-            Some(made["executable"].as_str().filter(|_| is_host)?.to_owned())
-        });
-        program.unwrap().into()
-    })
-}
-
 /// Gives the host one message as a browser does. Its answer.
 fn through_the_host(data: &Path, message: &str) -> Value {
-    let mut child = Command::new(host())
+    let mut child = Command::new(native_host())
         .arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
         .env("ALLMEDIA_DATA_DIR", data)
         // It must not start the app of this computer, whatever happens.

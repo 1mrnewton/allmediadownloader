@@ -1,14 +1,17 @@
 //! What the tests of this app share.
 
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
-    process, thread,
+    process::{self, Command},
+    sync::OnceLock,
+    thread,
     time::{Duration, Instant},
 };
 
 use allmedia_core::{CoreHandle, JobView};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, VisualTestContext};
+use serde_json::Value;
 
 use crate::{
     paths::{Paths, SaveFolder},
@@ -25,6 +28,38 @@ pub(crate) fn room() -> PathBuf {
     let room = project.unwrap().join("target").join("t");
     fs::create_dir_all(&room).unwrap();
     room
+}
+
+/// Names the native host to a test that runs in a process of its own.
+pub(crate) const NATIVE_HOST: &str = "ALLMEDIA_DESKTOP_TEST_HOST";
+
+/// The native host as it is now. Cargo builds it for its own tests only.
+///
+/// It is built once for all: each build takes the program away for a moment and
+/// puts it back, new or not, and nobody can start it in between. So every test
+/// that needs it asks here, and a test that starts another process builds it
+/// before, and tells that process with `NATIVE_HOST`.
+pub(crate) fn native_host() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        if let Some(built) = env::var_os(NATIVE_HOST) {
+            return built.into();
+        }
+        let built = Command::new(env!("CARGO"))
+            .args(["build", "--package", "allmedia-native-host"])
+            .args(["--message-format", "json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "the native host does not build");
+        let lines = built.stdout.split(|byte| *byte == b'\n');
+        let mut made = lines.filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+        let program = made.find_map(|made| {
+            let is_host = made["target"]["name"] == "allmedia-native-host";
+            Some(made["executable"].as_str().filter(|_| is_host)?.to_owned())
+        });
+        program.unwrap().into()
+    })
 }
 
 /// The app's folders for one test, deleted when it passes.
