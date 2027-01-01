@@ -323,3 +323,119 @@ fn a_cancel_leaves_the_file_as_it_was() {
     assert_eq!(support::listing(&dir), ["long.mp4"]);
     assert!(fs::read(&path).expect("read") == before);
 }
+
+/// The fixture with these words in it, under its own name.
+fn worded(dir: &Path, name: &str, items: &[Vec<u8>]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, with(&bytes(name), &listed(&items.concat()))).expect("write");
+    path
+}
+
+/// A title, an artist and a cover.
+fn words() -> [Vec<u8>; 3] {
+    let cover = [&[0, 0, 0, 13, 0, 0, 0, 0], &bytes("cover.jpg")[..]].concat();
+    [
+        item(b"\xA9nam", "Zoë 東京"),
+        item(b"\xA9ART", "someone"),
+        boxed(b"covr", &boxed(b"data", &cover)),
+    ]
+}
+
+/// The names of the items in a file.
+fn names(path: &Path) -> Vec<String> {
+    items(path).into_iter().map(|(name, ..)| name).collect()
+}
+
+#[test]
+fn a_title_in_the_input_goes_into_the_copy() {
+    let dir = support::scratch("tags-carried");
+    let (mp4, m4a) = (Container::Mp4, Container::M4a);
+    let run = |op: MediaOp| support::run(op).expect("copied").path;
+    let out = |name: &str, container| Output::new(dir.join(name), container);
+
+    let whole = worded(&dir, "av.mp4", &words());
+    let input = || Input::new(&whole, vec![h264(mp4), aac(mp4)]);
+    let remuxed = run(MediaOp::Remux {
+        input: input(),
+        out: out("remuxed.mp4", mp4),
+    });
+    assert_eq!(items(&remuxed), items(&whole));
+    assert_eq!(names(&remuxed), ["©nam", "©ART", "covr"]);
+    // The sound alone is given the words and not the picture.
+    let sound = run(MediaOp::ExtractAudio {
+        input: input(),
+        out: out("sound.m4a", m4a),
+        convert: None,
+    });
+    assert_eq!(names(&sound), ["©nam", "©ART"]);
+    assert_eq!(text(&sound, "©nam").as_deref(), Some("Zoë 東京"));
+
+    // In a merge the first that has a title says it, whichever it is.
+    let untitled = worded(&dir, "h264.mp4", &[item(b"\xA9cmt", "a comment")]);
+    let titled = worded(&dir, "aac.m4a", &[item(b"\xA9nam", "of the sound")]);
+    let merge = |video: &Path, audio: &Path, name| {
+        run(MediaOp::Merge {
+            video: Input::new(video, vec![h264(mp4)]),
+            audio: vec![Input::new(audio, vec![aac(m4a)])],
+            subtitles: vec![],
+            out: out(name, mp4),
+        })
+    };
+    let merged = merge(&untitled, &titled, "second.mp4");
+    assert_eq!(names(&merged), ["©nam"]);
+    assert_eq!(text(&merged, "©nam").as_deref(), Some("of the sound"));
+    let silent = support::place("aac.m4a", &support::scratch("tags-carried-2"));
+    let merged = merge(&untitled, &silent.expect("place"), "first.mp4");
+    assert_eq!(names(&merged), ["©cmt"]);
+}
+
+#[test]
+fn a_title_in_the_first_piece_goes_into_the_whole() {
+    let dir = support::scratch("tags-joined");
+    let piece = |name: &str| support::place(name, &dir).expect("place");
+    let init = piece(support::INIT);
+    let start = fs::read(&init).expect("read");
+    fs::write(&init, with(&start, &listed(&words().concat()))).expect("write");
+    let output = support::run(MediaOp::JoinSegments {
+        init: Some(init),
+        segments: support::SEGMENTS.map(piece).to_vec(),
+        streams: streams("av.mp4"),
+        out: Output::new(dir.join("out.mp4"), Container::Mp4),
+    });
+    let output = output.expect("joined");
+    assert_eq!(names(&output.path), ["©nam", "©ART", "covr"]);
+}
+
+#[test]
+fn a_title_and_the_note_of_gapless_playing_share_a_list() {
+    let dir = support::scratch("tags-noted");
+    let m4a = Container::M4a;
+    let noted = tagged(&dir, "noted.m4a", &bytes("noted.m4a"), titled("t"), None);
+    let noted = noted.expect("tagged").path;
+    let output = support::run(MediaOp::Remux {
+        input: Input::new(&noted, vec![aac(m4a)]),
+        out: Output::new(dir.join("copy.m4a"), m4a),
+    });
+    let output = output.expect("copied").path;
+    assert_eq!(names(&output), ["iTunSMPB", "©nam"]);
+    let note = |path: &Path| items(path).into_iter().find(|item| item.0 == "iTunSMPB");
+    assert_eq!(note(&output), note(&noted));
+}
+
+#[test]
+fn a_broken_list_in_an_input_costs_nothing_but_the_tags() {
+    let dir = support::scratch("tags-broken-input");
+    let cut = item(b"\xA9ART", "someone");
+    let many = item(b"\xA9nam", "t").repeat(100_000);
+    for list in [&cut[..cut.len() - 1], &many, b"\xFF\xFF\xFF\xFF\xA9nam"] {
+        let path = dir.join("in.mp4");
+        fs::write(&path, with(&bytes("av.mp4"), &listed(list))).expect("write");
+        let output = support::run(MediaOp::Remux {
+            input: Input::new(&path, streams("av.mp4")),
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        });
+        let output = output.expect("copied").path;
+        assert_eq!(items(&output), []);
+        assert_eq!(read(&output).expect("read").tracks.len(), 2);
+    }
+}

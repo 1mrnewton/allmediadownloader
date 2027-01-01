@@ -19,6 +19,7 @@ use crate::{
     heads::Head,
     job::Control,
     mp4,
+    tags::Said,
     timing::Cut,
     ts::{self, Place},
 };
@@ -138,6 +139,8 @@ pub(crate) struct Opened<'a> {
     pub(crate) tracks: Vec<Found>,
     /// All video and audio that is in the input, whether it is copied or not.
     pub(crate) holds: Vec<StreamDesc>,
+    /// What the input says about itself.
+    pub(crate) said: Said,
 }
 
 /// Opens an input and picks the tracks to copy from it into a file of the

@@ -40,6 +40,7 @@ use crate::{
     input::{self, Found, Input, Known, Opened, Samples, Step, Stop},
     job::Control,
     language,
+    tags::{Said, list},
     timing::{self, Cut, Span},
     ts::Place,
 };
@@ -310,14 +311,13 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
     // an input that is missing or is not what was promised leaves the
     // output's folder as it was.
     let mut readings = Vec::with_capacity(job.inputs.len());
+    let mut said = Vec::with_capacity(job.inputs.len());
     for input in &job.inputs {
-        readings.push(Reading::new(input::open(
-            input,
-            job.out.container,
-            known,
-            watch,
-        )?));
+        let mut opened = input::open(input, job.out.container, known, watch)?;
+        said.push(std::mem::take(&mut opened.said));
+        readings.push(Reading::new(opened));
     }
+    let said = Said::pick(said);
     number(&mut readings);
     let total: u64 = readings.iter().map(|reading| reading.samples.len()).sum();
     watch.expect(total);
@@ -413,9 +413,10 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
     // In an MP4 Apple's reader does not take from it where the sound ends.
     let is_noted = shapes.len() == 1 && job.out.container == Container::M4a;
     let mut additions = Vec::new();
+    let mut words = Vec::new();
     for (track, cuts) in tracks(&readings).zip(edits) {
         if let Some(note) = track.whole().filter(|_| is_noted) {
-            additions.push(Addition::Movie(gapless::note(note)));
+            words = gapless::note(note);
             continue;
         }
         if cuts.is_empty() {
@@ -437,6 +438,12 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             .collect();
         mux.set_edits(track.to, edits)
             .map_err(|e| write_failed(&e))?;
+    }
+
+    let words = list::change(&words, &said)
+        .map_err(|_| MediaError::backend(NAME, "the tags could not be written"))?;
+    if !words.is_empty() {
+        additions.push(Addition::Movie(words));
     }
 
     for reading in &readings {
