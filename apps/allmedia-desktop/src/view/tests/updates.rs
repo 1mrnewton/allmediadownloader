@@ -129,6 +129,19 @@ impl<'a> Updated<'a> {
         this
     }
 
+    /// Like [`Self::bare`], at the next start after one that has downloaded
+    /// version 1.1.
+    fn with_one_ready(name: &str, cx: &'a mut TestAppContext) -> Self {
+        let (ground, key) = {
+            let mut app = Updated::new(name, true, cx);
+            app.publish(1, "1.1.0");
+            app.begin();
+            app.until_says("Version 1.1 is ready.");
+            (app.desk.quit(), app.key)
+        };
+        Self::bare(ground, key, cx)
+    }
+
     /// Nothing looks for updates yet.
     fn bare(ground: Ground, key: SigningKey, cx: &'a mut TestAppContext) -> Self {
         let config = config(&ground);
@@ -296,6 +309,15 @@ impl<'a> Updated<'a> {
     fn log(&self) -> Vec<String> {
         self.installer.log.lock().unwrap().clone()
     }
+
+    fn until_log(&mut self, last: &str) {
+        let end = Instant::now() + PATIENCE;
+        while self.log().last().is_none_or(|step| step != last) {
+            assert!(Instant::now() < end, "timed out: {:?}", self.log());
+            self.desk.screen.cx.run_until_parked();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 fn is_newer(what: What) -> Option<Newer> {
@@ -401,6 +423,30 @@ fn what_is_available_is_offered_and_downloaded_on_request(cx: &mut TestAppContex
     app.until("the second look", |update| *update != Update::Checking);
     assert_eq!(app.says().as_deref(), Some("Version 1.1 is ready."));
     assert_eq!((app.asked(MANIFEST), app.asked(FILE)), (2, before));
+}
+
+/// A look can take long. Who wants what it has found before does not wait.
+#[gpui::test]
+fn a_download_does_not_wait_for_a_look(cx: &mut TestAppContext) {
+    let mut app = Updated::new("update-impatient", false, cx);
+    app.publish(1, "1.1.0");
+    app.begin();
+    app.check_from_menu();
+    app.until_says("Version 1.1 is available.");
+    let gate = app.desk.screen.server.hold(MANIFEST, 0);
+    app.check_from_menu();
+    app.until("the request", |_| gate.held() == 1);
+    assert_eq!(app.in_about(), Update::Checking);
+    assert_eq!(app.banner(), is_newer(What::Available));
+
+    app.press("banner button 0");
+    app.until_says("Version 1.1 is ready.");
+    assert_eq!(app.banner(), is_newer(READY));
+    // Nobody hears of that look any more.
+    gate.open();
+    app.desk.screen.a_while();
+    assert_eq!(app.says().as_deref(), Some("Version 1.1 is ready."));
+    assert_eq!(app.asked(MANIFEST), 2);
 }
 
 #[gpui::test]
@@ -671,12 +717,7 @@ fn a_restart_saves_installs_and_goes_on_where_it_was(cx: &mut TestAppContext) {
         .screen
         .download("/big.bin", BIG, JobState::Downloading);
     app.press("banner button 0");
-    let end = Instant::now() + PATIENCE;
-    while !app.log().iter().any(|step| step == "quit") {
-        assert!(Instant::now() < end, "timed out: {:?}", app.log());
-        app.desk.screen.cx.run_until_parked();
-        thread::sleep(Duration::from_millis(5));
-    }
+    app.until_log("quit");
     // It had stopped and waited in its queue before the first step.
     let steps = ["Queued", "plan", "carry out", "start again", "quit"];
     assert_eq!(app.log(), steps);
@@ -702,6 +743,39 @@ fn a_restart_saves_installs_and_goes_on_where_it_was(cx: &mut TestAppContext) {
         ranges.iter().all(|range| !range.starts_with("bytes=0-")),
         "{ranges:?}"
     );
+}
+
+/// Every start with the setting on looks, and the banner is there already.
+#[gpui::test]
+fn a_restart_does_not_wait_for_a_look(cx: &mut TestAppContext) {
+    for (fails, last) in [(None, "quit"), (Some("plan"), "plan")] {
+        let name = format!("update-at-once-{last}");
+        let mut app = Updated::with_one_ready(&name, cx);
+        app.installer.fails = fails;
+        let gate = app.desk.screen.server.hold(MANIFEST, 0);
+        app.begin();
+        app.until("the request", |_| gate.held() == 1);
+        assert_eq!(app.in_about(), Update::Checking);
+        assert_eq!(app.banner(), is_newer(READY));
+
+        app.press("banner button 0");
+        app.until_log(last);
+        if fails.is_none() {
+            let steps = ["plan", "carry out", "start again", "quit"];
+            assert_eq!(app.log(), steps);
+            continue;
+        }
+        // The app goes on, and so does the looking.
+        app.until("the refusal", |update| {
+            matches!(update, Update::Ready { is_busy: false, .. })
+        });
+        assert_eq!(app.desk.screen.told(), [InstallError::NoApp.to_string()]);
+        gate.open();
+        let before = app.asked(MANIFEST);
+        app.pass(GLANCE);
+        app.until_says("Version 1.1 is ready.");
+        assert_eq!(app.asked(MANIFEST), before + 1);
+    }
 }
 
 #[gpui::test]

@@ -34,7 +34,7 @@ use gpui::{App, AppContext, Context, Entity, Global, SharedString, Task, WeakEnt
 use tokio::{
     runtime::{Builder, Runtime},
     sync::watch,
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
 use tracing::{info, warn};
 
@@ -158,6 +158,8 @@ struct Keeper {
     closed: Vec<(Version, What)>,
     /// What is done now. Dropping it stops nobody but the one who waits.
     _work: Option<Task<()>>,
+    /// Ends the look that goes on, or nothing.
+    look: Option<AbortHandle>,
     _clock: Task<()>,
 }
 
@@ -205,6 +207,7 @@ pub(crate) fn begin(
         pace: Pace::default(),
         closed: Vec::new(),
         _work: None,
+        look: None,
         _clock: cx.spawn(async move |this: WeakEntity<Keeper>, cx| {
             if core.list().await.is_err() {
                 return;
@@ -300,16 +303,16 @@ fn later(cx: &mut App, f: impl FnOnce(&mut Keeper, &mut Context<Keeper>) + 'stat
 }
 
 impl Keeper {
-    /// Runs something of `allmedia-update`, and gives its result to `then`.
+    /// Runs something of `allmedia-update`, and gives its result to `then`. What
+    /// it returns ends the work early.
     fn run<T: Send + 'static>(
         &mut self,
         work: impl Future<Output = T> + Send + 'static,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-    ) {
-        let Some(work) = self.spawn(work) else {
-            return;
-        };
+    ) -> Option<AbortHandle> {
+        let work = self.spawn(work)?;
+        let end = work.abort_handle();
         self._work = Some(cx.spawn(async move |this, cx| {
             // It is only an error if it has panicked, and the log has that.
             let Ok(result) = work.await else {
@@ -317,6 +320,7 @@ impl Keeper {
             };
             let _ = this.update(cx, |this, cx| then(this, result, cx));
         }));
+        Some(end)
     }
 
     fn spawn<T: Send + 'static>(
@@ -326,11 +330,26 @@ impl Keeper {
         Some(self.runtime.as_ref()?.spawn(work))
     }
 
+    /// Whether something goes on that nothing else may cut short. A look is not
+    /// that: see [`Self::leave_look`].
     fn is_at_work(&self) -> bool {
         let is_busy = |found: &Found| found.what == What::Ready { is_busy: true };
         !self.is_up
-            || matches!(self.last, Last::Checking | Last::Downloading { .. })
+            || matches!(self.last, Last::Downloading { .. })
             || self.found.as_ref().is_some_and(is_busy)
+    }
+
+    /// Ends a look that goes on, as if it had never begun. It can take a minute
+    /// for each address, and the user wants what was found before it. The next
+    /// one is as due as this one was.
+    fn leave_look(&mut self) {
+        if self.last == Last::Checking {
+            if let Some(look) = self.look.take() {
+                look.abort();
+            }
+            self._work = None;
+            self.last = Last::Nothing;
+        }
     }
 
     // ---- the start ---------------------------------------------------------------
@@ -374,7 +393,7 @@ impl Keeper {
 
     fn look(&mut self, cx: &mut Context<Self>) {
         self.is_wanted = !self.is_up;
-        if self.is_at_work() {
+        if self.is_at_work() || self.last == Last::Checking {
             return;
         }
         if self.pace.is_left_alone((self.setup.now)()) {
@@ -391,7 +410,7 @@ impl Keeper {
             // Also after a check that failed: what it offers may be gone.
             (check, ready_for(&updates, &running).await, why_not)
         };
-        self.run(work, cx, |this, (check, ready, why_not), cx| {
+        self.look = self.run(work, cx, |this, (check, ready, why_not), cx| {
             this.looked(check, ready, why_not, cx);
         });
     }
@@ -480,6 +499,7 @@ impl Keeper {
         if self.is_at_work() {
             return;
         }
+        self.leave_look();
         self.last = Last::Downloading { percent: 0 };
         self.tell(cx);
         let size = release.size().max(1);
@@ -541,6 +561,7 @@ impl Keeper {
             return;
         }
         found.what = What::Ready { is_busy: true };
+        self.leave_look();
         self.tell(cx);
         let (core, updates) = (self.setup.core.clone(), self.updates.clone());
         let running = self.setup.running.clone();
