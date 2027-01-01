@@ -225,6 +225,10 @@ impl PartShape {
         if let Some(shape) = Self::of_packed(format, container.filter(|_| is_stream)) {
             return shape;
         }
+        // Names that contradict the site say nothing.
+        let is_packed =
+            |container: &Container| matches!(container, Container::Aac | Container::Mp3);
+        let container = container.filter(|container| !is_packed(container));
         let mut is_guess = false;
         let mut streams = StreamDesc::from_format(format);
         for stream in &mut streams {

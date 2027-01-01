@@ -53,6 +53,9 @@ pub(crate) fn as_found(part: &mut Ready, guessed: bool) {
         sound.container = pieces.container;
         sound.language = said.and_then(|said| said.language.clone());
         *input = vec![sound];
+    } else {
+        // Nobody knows then what it is, and a backend has to look.
+        pieces.container = None;
     }
 }
 
