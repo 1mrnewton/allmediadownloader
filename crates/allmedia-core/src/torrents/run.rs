@@ -574,15 +574,13 @@ impl TorrentTask {
         past: Past,
     ) -> Result<Arc<DiskStorage>, Before> {
         let (id, generation) = (self.id, self.generation);
-        let (kept, itx) = (self.hub.kept.clone(), self.itx.clone());
-        let proofs = past.proofs.clone();
+        let itx = self.itx.clone();
+        // First of all what outlives a crash.
+        let is_news = self.hub.kept.note_news(id, past.proofs.clone());
         let owners = Owners::new(past.origins.owners(), move |file, note| {
-            let proof = Proof::of(note);
-            if proofs.get(&file) == Some(&proof) {
+            if !is_news(file, Proof::of(note)) {
                 return;
             }
-            // First of all what outlives a crash.
-            kept.note(id, file, proof);
             let step = match note {
                 // Only a crash makes that worth knowing.
                 Note::Making => return,
