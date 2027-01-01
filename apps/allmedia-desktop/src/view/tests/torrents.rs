@@ -17,6 +17,7 @@ use gpui::{FileDropEvent, Point};
 use super::{super::model::State, choosing::Site, *};
 use crate::{theme::ThemeChoice, torrents::TorrentSheet};
 
+mod limits;
 mod tabs;
 
 const KIB: usize = 1024;

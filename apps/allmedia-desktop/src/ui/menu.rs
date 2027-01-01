@@ -109,7 +109,6 @@ impl MenuItem {
     }
 
     /// Opens another menu beside this item instead of doing something.
-    #[allow(dead_code)] // For "Limit speed" and "Move to queue" in the row menu.
     pub(crate) fn submenu(mut self, entries: Vec<MenuEntry>) -> Self {
         self.submenu = entries;
         self

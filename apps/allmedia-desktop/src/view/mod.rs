@@ -51,6 +51,7 @@ mod fresh;
 mod header;
 mod history;
 mod keys;
+mod limits;
 mod list;
 mod lists;
 mod logins;
@@ -157,6 +158,8 @@ pub(crate) struct MainView {
     logins: logins::Logins,
     /// The dialog that takes another link for a download.
     linking: Option<fresh::Linking>,
+    /// The one that takes a limit for a torrent.
+    limiting: Option<limits::Limiting>,
     /// Opens a page in the browser.
     open_page: OpenLink,
     more_places: menu::MorePlaces,
@@ -340,6 +343,7 @@ impl MainView {
             choosing: choosing::Choosing::new(cx),
             logins: logins::Logins::new(cookies, cx),
             linking: None,
+            limiting: None,
             open_page: Rc::new(|page, cx| cx.open_url(page)),
             more_places: menu::MorePlaces::default(),
             pictures,
@@ -953,6 +957,7 @@ impl Render for MainView {
             .children(self.choosing.torrent_sheet())
             .children(self.logins.importer.read(cx).dialog())
             .children(self.link_dialog())
+            .children(self.limit_dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
             .children(notices::dialog(cx))
             // Over the scrims of these. A menu is over them wherever it is.

@@ -87,11 +87,11 @@ impl Row {
 
 /// The numbers a field takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Numbers {
-    pub(super) least: u32,
-    pub(super) most: u32,
+pub(crate) struct Numbers {
+    pub(crate) least: u32,
+    pub(crate) most: u32,
     /// What Up and Down add and take away.
-    pub(super) step: u32,
+    pub(crate) step: u32,
     /// They are tenths, and are written with one digit after the point.
     in_tenths: bool,
 }
@@ -103,18 +103,18 @@ pub(super) const DOWNLOADS_AT_ONCE: Numbers = Numbers::of(settings::DOWNLOADS_AT
 pub(super) const CONNECTIONS: Numbers = Numbers::of(settings::CONNECTIONS, 1);
 /// A speed in KB/s. The most is as long a number as its field has room for in
 /// the smallest window.
-pub(super) const SPEED: Numbers = Numbers::of(settings::SPEED, 64);
+pub(crate) const SPEED: Numbers = Numbers::of(settings::SPEED, 64);
 pub(super) const PORTS: Numbers = Numbers {
     least: *settings::PORTS.start() as u32,
     most: *settings::PORTS.end() as u32,
     step: 1,
     in_tenths: false,
 };
-pub(super) const RATIO: Numbers = Numbers {
+pub(crate) const RATIO: Numbers = Numbers {
     in_tenths: true,
     ..Numbers::of(settings::RATIO, 1)
 };
-pub(super) const SEED_MINUTES: Numbers = Numbers::of(settings::SEED_MINUTES, 1);
+pub(crate) const SEED_MINUTES: Numbers = Numbers::of(settings::SEED_MINUTES, 1);
 pub(super) const UPLOAD_SLOTS: Numbers = Numbers::of(settings::UPLOAD_SLOTS, 1);
 
 impl Numbers {
@@ -128,7 +128,7 @@ impl Numbers {
     }
 
     /// Reads what was typed. The error is for the user.
-    pub(super) fn read(self, text: &str) -> Result<u32, String> {
+    pub(crate) fn read(self, text: &str) -> Result<u32, String> {
         let number = match self.in_tenths {
             true => tenths(text),
             false => whole_number(text),
@@ -153,7 +153,7 @@ impl Numbers {
     }
 
     /// The number as its field has it.
-    pub(super) fn shown(self, number: u32) -> String {
+    pub(crate) fn shown(self, number: u32) -> String {
         match self.in_tenths {
             true => format!("{}.{}", number / 10, number % 10),
             false => number.to_string(),
@@ -161,7 +161,7 @@ impl Numbers {
     }
 
     /// The number one step on from this one, or ten. It stops at the ends.
-    pub(super) fn step(self, from: u32, up: bool, big: bool) -> u32 {
+    pub(crate) fn step(self, from: u32, up: bool, big: bool) -> u32 {
         let by = if big { self.step * BIG_STEP } else { self.step };
         let to = if up {
             from.saturating_add(by)

@@ -48,6 +48,7 @@ impl MainView {
         self.asking.is_some()
             || self.crashed.is_some()
             || self.linking.is_some()
+            || self.limiting.is_some()
             || self.choosing.is_open()
             || self.asks_for_cookies(cx)
             || notices::dialog(cx).is_some()
@@ -80,6 +81,7 @@ impl MainView {
             asking,
             crashed,
             linking,
+            limiting,
             logins,
             dragged,
             toasts,
@@ -147,6 +149,7 @@ impl MainView {
         *asking = None;
         *crashed = None;
         *linking = None;
+        *limiting = None;
         logins.leave_window(cx);
         // The rest of the pane hears from the next window, as it is.
         pane.lists.leave();
