@@ -156,10 +156,8 @@ impl Said {
     /// The same as it is written: every text by the rules of [`tidy`]. One
     /// that is empty then stays, and takes away what a file had.
     pub(crate) fn tidied(mut self) -> Self {
-        for field in fields_mut(&mut self.text) {
-            if let Some(text) = field {
-                *text = tidy(text);
-            }
+        for text in fields_mut(&mut self.text).into_iter().flatten() {
+            *text = tidy(text);
         }
         self
     }
@@ -229,10 +227,8 @@ pub(crate) fn found_wide(text: &[u8]) -> Option<String> {
     if text.len() > LONGEST_TEXT {
         return None;
     }
-    let units = text.chunks_exact(2);
-    let units: Vec<u16> = units
-        .map(|two| u16::from_be_bytes([two[0], two[1]]))
-        .collect();
+    let units = text.as_chunks().0.iter();
+    let units: Vec<u16> = units.map(|two| u16::from_be_bytes(*two)).collect();
     found(String::from_utf16(&units).ok()?.as_bytes())
 }
 

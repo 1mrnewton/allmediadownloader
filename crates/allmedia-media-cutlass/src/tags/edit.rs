@@ -538,8 +538,8 @@ fn widen(movie: &mut Vec<u8>, table: &Table, rule: Rule) -> Option<()> {
     let mut contents = movie
         .get(table.entries.start - 8..table.entries.start)?
         .to_vec();
-    for entry in movie.get(table.entries.clone())?.chunks_exact(4) {
-        let place = u64::from(u32::from_be_bytes(entry.try_into().ok()?));
+    for entry in movie.get(table.entries.clone())?.as_chunks().0 {
+        let place = u64::from(u32::from_be_bytes(*entry));
         contents.extend(rule.of(place)?.to_be_bytes());
     }
     contents.extend(movie.get(table.entries.end..table.place.end)?);
