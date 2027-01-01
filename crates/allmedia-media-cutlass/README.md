@@ -794,8 +794,9 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   their description in front and behind, with free space, with 64-bit places, in
   fragments and in MP3; what was there already, a second time, titles that go along
   in a copy, broken lists. The ignored tests have ffprobe read them.
-- `tests/tags_memory.rs`: 300 MB of a file, a cover of 100 MB, 100,000 items and a
-  list with no end, in a process that grows by less than 16 MiB.
+- `tests/tags_memory.rs`: 300 MB of a file, 300 MB of free space, a cover of
+  100 MB, 100,000 items and a list with no end, in a process that grows by less
+  than 16 MiB.
 - `tests/ts.rs`: transport streams. Pieces cut at every packet, slides alone in
   a piece with the sound of theirs in others, clips that end in a packet with no
   room to spare in front of one with a count of its own, or are cut there,

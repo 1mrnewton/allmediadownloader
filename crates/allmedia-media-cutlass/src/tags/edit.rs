@@ -59,9 +59,10 @@ const OTHER_KIND: &str = "its tags are in a list of another kind, which can't be
 pub(crate) struct Layout {
     /// Where the description lies in the old file.
     old: Range<u64>,
-    /// What takes its place: the new one, and free space where that is needed.
+    /// What takes its place: the new one, and the start of free space where that
+    /// is needed.
     new: Vec<u8>,
-    /// Where the old file goes on after it.
+    /// Where the old file goes on after it, which may be inside of free space.
     rest: u64,
     /// How far what comes after it moves.
     shift: i64,
@@ -137,11 +138,15 @@ pub(crate) fn plan(
         // A box of free space has eight bytes at least.
         Some(free) if free == 0 || free >= 8 => {
             let mut new = boxed(b"moov", &movie);
-            let free = usize::try_from(free).map_err(|_| damaged())?;
-            if let Some(inside) = free.checked_sub(8) {
-                new.extend(boxed(b"free", &vec![0; inside]));
-            }
-            layout.rest = found.room;
+            let head = free_head(free);
+            new.extend(&head);
+            // What is in it may be gigabytes, and is passed over like the
+            // media. Only what the old description had there is made empty,
+            // and that is no longer than it was.
+            let inside = found.room - (free - length(&head));
+            layout.rest = inside.max(layout.old.end);
+            let empty = usize::try_from(layout.rest - inside).map_err(|_| damaged())?;
+            new.resize(new.len() + empty, 0);
             new
         }
         _ if found.has_index => return Err(unfit(NO_ROOM)),
@@ -157,6 +162,16 @@ pub(crate) fn plan(
         }
     };
     Ok(layout)
+}
+
+/// The header of a box of free space with so many bytes in all, and nothing for
+/// none. One of four gigabytes has its size in eight bytes.
+fn free_head(size: u64) -> Vec<u8> {
+    match u32::try_from(size) {
+        Ok(0) => Vec::new(),
+        Ok(size) => [&size.to_be_bytes(), &b"free"[..]].concat(),
+        Err(_) => [&b"\0\0\0\x01free"[..], &size.to_be_bytes()].concat(),
+    }
 }
 
 fn length(bytes: &[u8]) -> u64 {
@@ -897,6 +912,78 @@ mod tests {
             let read = |bytes| samples(&mut cutlass_isobmff::SliceSource::new(bytes));
             assert_eq!(read(&new), read(&old));
         }
+    }
+
+    #[test]
+    fn what_the_old_description_said_is_not_left_in_free_space() {
+        let old = fixture("noted.m4a");
+        let long = rewritten("less", &old, &titled(&"secret ".repeat(100))).expect("written");
+        let short = rewritten("less", &long, &titled("t")).expect("written");
+        assert_eq!(short.len(), long.len());
+        assert!(!short.windows(6).any(|six| six == b"secret"));
+        let read = |bytes| samples(&mut cutlass_isobmff::SliceSource::new(bytes));
+        assert_eq!(read(&short), read(&old));
+    }
+
+    /// Free space that is larger than a size of four bytes can say, in one box
+    /// and in two. Hardly any of it is on the disk.
+    #[cfg(unix)]
+    #[test]
+    fn free_space_of_any_size_is_passed_over() {
+        use std::os::unix::fs::FileExt as _;
+
+        let old = fixture("noted.m4a");
+        let parts = top(&old);
+        let (free, media) = (parts[2].1.clone(), parts[3].1.clone());
+        let expected = samples(&mut cutlass_isobmff::SliceSource::new(&old));
+        let path = folder("space").join("space.m4a");
+        for boxes in [vec![5u64 << 30], vec![3 << 30, 3 << 30], vec![1 << 30]] {
+            // The media is so much further behind than it was.
+            let by = boxes.iter().sum::<u64>() - length(&old[free.clone()]);
+            let rule = Rule {
+                from: 0,
+                shift: i64::try_from(by).expect("fits"),
+            };
+            let mut movie = old[parts[1].1.clone()][8..].to_vec();
+            let size = length(&movie) + 8;
+            let mut tables = Vec::new();
+            collect(&movie, 0, [0; 4], 0, &mut tables).expect("well formed");
+            for table in tables.iter().rev() {
+                widen(&mut movie, table, rule).expect("widened");
+            }
+            // Wider tables take from the free space.
+            let wider = length(&movie) + 8 - size;
+            let file = File::create(&path).expect("create");
+            let front = [&old[..parts[1].1.start], &boxed(b"moov", &movie)].concat();
+            file.write_all_at(&front, 0).expect("write");
+            let mut at = length(&front);
+            for (number, whole) in boxes.iter().enumerate() {
+                let whole = whole - if number == 0 { wider } else { 0 };
+                file.write_all_at(&free_head(whole), at).expect("write");
+                at += whole;
+            }
+            file.write_all_at(&old[media.clone()], at).expect("write");
+
+            let control = Control::idle();
+            let watch = Watch::new(&control);
+            let mut pieces = Pieces::open(std::slice::from_ref(&path), &watch).expect("open");
+            let layout = plan(&mut pieces, &control, &titled("t")).expect("planned");
+            assert!(layout.new.len() < 10_000, "{}", layout.new.len());
+            assert_eq!(layout.shift, 0);
+            let mut planned = Planned {
+                pieces: &mut pieces,
+                layout: &layout,
+            };
+            assert_eq!(planned.len(), at + length(&old[media.clone()]));
+            assert_eq!(samples(&mut planned), expected);
+            // All of it is one box, which ends where the media starts.
+            let moov = u64::from(u32::from_be_bytes(number(&layout.new, 0).expect("a size")));
+            let inside = usize::try_from(moov).expect("small");
+            let head = free_head(at - layout.old.start - moov);
+            assert_eq!(head.len(), if boxes == [1 << 30] { 8 } else { 16 });
+            assert_eq!(layout.new[inside..][..head.len()], head);
+        }
+        fs::remove_file(&path).expect("remove");
     }
 
     #[test]

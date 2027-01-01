@@ -8,6 +8,7 @@ mod support;
 
 use std::{
     fs::{self, File},
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -16,7 +17,7 @@ use allmedia_media::{Container, Input, MediaError, MediaOp, Output, Tags};
 use support::{
     aac, fixture, h264,
     memory::most_in_use,
-    tags::{front, item, listed, text, with},
+    tags::{apart, front, item, listed, text, with},
 };
 
 /// By so much a run may go over the smallest: a cover of 16 MB is the most that
@@ -46,7 +47,6 @@ fn tag(path: &Path, cover: Option<PathBuf>) -> (Result<(), MediaError>, usize) {
 
 /// Makes a file longer by an empty box of so many bytes.
 fn longer(path: &Path, by: u64) {
-    use std::io::Write as _;
     let mut file = File::options().append(true).open(path).expect("open");
     let head = [b"\0\0\0\x01free", &by.to_be_bytes()[..]].concat();
     file.write_all(&head).expect("write");
@@ -87,6 +87,18 @@ fn tags_take_little_memory_whatever_the_file_is() {
         check(name, &long, None, true);
         fs::remove_file(long).expect("remove");
     }
+
+    // The same of free space between the two, all of which the output has too.
+    let space = 300usize << 20;
+    let (before, media) = apart(&bytes, space, false);
+    let long = dir.join("space.mp4");
+    fs::write(&long, before).expect("write");
+    longer(&long, u64::try_from(space).expect("fits"));
+    let mut file = File::options().append(true).open(&long).expect("open");
+    file.write_all(&media).expect("write");
+    drop(file);
+    check("free space", &long, None, true);
+    fs::remove_file(long).expect("remove");
 
     // A cover of 100 MB.
     let cover = dir.join("cover.jpg");

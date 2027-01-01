@@ -135,18 +135,24 @@ pub(crate) fn with(bytes: &[u8], more: &[u8]) -> Vec<u8> {
 /// The same file with its description in front of its media and `free` bytes
 /// of space between the two, if any. Its tables of places are found by name.
 pub(crate) fn front(bytes: &[u8], free: Option<usize>, wide: bool) -> Vec<u8> {
+    let space = free.map_or(Vec::new(), |free| boxed(b"free", &vec![0; free]));
+    let (before, media) = apart(bytes, space.len(), wide);
+    [before, space, media].concat()
+}
+
+/// The same in two halves, for so many bytes between the two.
+pub(crate) fn apart(bytes: &[u8], space: usize, wide: bool) -> (Vec<u8>, Vec<u8>) {
     let all = boxes(bytes);
     let (_, start) = all[0];
     let (_, contents) = *all.last().expect("boxes");
-    let space = free.map_or(Vec::new(), |free| boxed(b"free", &vec![0; free]));
     let media = &bytes[start.len() + 8..bytes.len() - contents.len() - 8];
     let was = start.len() + 8;
     // How long the new one is does not depend on what is in it.
     let long = placed(contents, 0, wide).len() + 8;
-    let by = u32::try_from(long + space.len()).expect("small");
+    let by = u32::try_from(long + space).expect("small");
     let movie = boxed(b"moov", &placed(contents, by, wide));
     assert_eq!(movie.len(), long);
-    [&bytes[..was], &movie, &space, media].concat()
+    ([&bytes[..was], &movie].concat(), media.to_vec())
 }
 
 /// The contents of a box with every place in its tables so much further, in
