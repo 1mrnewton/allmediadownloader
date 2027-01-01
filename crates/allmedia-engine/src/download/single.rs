@@ -10,10 +10,11 @@ use tracing::{debug, info, warn};
 #[cfg(doc)]
 use super::run;
 use super::{
-    DownloadRequest, Engine, FLUSH_EVERY, Outcome, PIECE,
+    DownloadRequest, Engine, Outcome,
     finish::finish,
     link::{Seat, send},
     partial::{discard, is_there, open_part_file},
+    segment::{FLUSH_EVERY, PIECE},
     shared::{Shared, UNKNOWN},
     waits::{asked_wait, retry_wait, stopped, wait_or_stop},
 };

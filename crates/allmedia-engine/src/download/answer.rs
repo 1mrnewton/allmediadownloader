@@ -1,7 +1,7 @@
 use allmedia_net::{NetResponse, StatusCode, header};
 use tracing::info;
 
-use super::{FetchError, ResumeState};
+use super::{ResumeState, segment::FetchError};
 #[cfg(doc)]
 use crate::Packing;
 use crate::{

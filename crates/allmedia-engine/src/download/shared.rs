@@ -3,8 +3,9 @@ use std::sync::{Mutex, MutexGuard, atomic::AtomicU64};
 use tokio::sync::watch;
 
 use super::{
-    FetchError, ResumeState,
+    ResumeState,
     answer::{Answer, EtagTrust, FileMeta, check_partial},
+    segment::FetchError,
 };
 use crate::{
     Segment, SegmentTable, limits::Limits, marks::Marks, synced::Synced, traffic::Traffic,
