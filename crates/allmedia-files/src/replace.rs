@@ -20,7 +20,7 @@ use std::{
 
 use crate::private::for_owner_only;
 
-/// How the names of files end that [`write`] has not put in place yet. What
+/// How the names of files end that [`write()`] has not put in place yet. What
 /// begins with the name of the file and ends like this was left by a process
 /// that ended in the middle of it, and can go once nobody is writing.
 pub const UNFINISHED: &str = ".new";
