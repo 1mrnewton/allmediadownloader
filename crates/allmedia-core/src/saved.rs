@@ -122,6 +122,15 @@ impl FileMark {
     pub(crate) fn is(self, other: Self) -> bool {
         self.id.is(other.id) && self.len == other.len && self.modified == other.modified
     }
+
+    /// Whether this other file is a copy of it that has kept the time, as those
+    /// have that come from a backup or go to another disk. A file that somebody
+    /// has written on their own has a time of its own.
+    pub(crate) fn is_copied_to(self, path: &Path) -> bool {
+        let copy = Self::at(path);
+        let is_alike = |copy: Self| self.len == copy.len && self.modified == copy.modified;
+        self.modified.is_some() && copy.is_some_and(is_alike)
+    }
 }
 
 fn nanos(time: SystemTime) -> Option<u64> {
@@ -160,22 +169,71 @@ impl Finished {
     }
 }
 
+/// How the partial file of a download is told from another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// By its size. That says little, for a partial file has its full size from
+    /// the start, but it takes no time: for the actor, and for what is looked
+    /// at again before anything is made of it ([`Kept`]).
+    Size,
+    /// Also by some of what is in it. This reads a few megabytes, on a disk
+    /// that may be slow, so it must not be done where others wait for it.
+    Content,
+}
+
+/// What a run has found in the partial file that its job left. It looks before
+/// it asks for the place of the file, so that the actor need not.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Kept {
+    /// The file that was looked at.
+    file: FileId,
+    /// It has the bytes that were saved, as far as [`Look::Content`] can tell.
+    is_in: bool,
+}
+
+impl Kept {
+    /// Looks at the file at `part`. Blocks. `None` if there is none, or
+    /// nothing of one file was saved.
+    pub(crate) fn look(saved: &Saved, part: &Path) -> Option<Self> {
+        if !matches!(saved, Saved::File(state) if state.downloaded() > 0) {
+            return None;
+        }
+        let file = FileId::at(part)?;
+        Some(Self {
+            file,
+            is_in: !saved.is_not_at(part, Look::Content),
+        })
+    }
+
+    /// Whether the file at `part` is still the one that was looked at, and has
+    /// the bytes.
+    pub(crate) fn is_at(self, part: &Path) -> bool {
+        self.is_in && self.file.is_at(part)
+    }
+}
+
 /// Whether the file at `part`, where the partial file of a job goes, is the
-/// job's own. `id` is what was saved about that file when it was made, and
-/// `saved` how far the download is.
+/// job's own, as far as `look` can tell. `id` is what was saved about that
+/// file when it was made, and `saved` how far the download is.
 ///
 /// If it is not known to be the same file, what is in it tells. It is for
 /// jobs from before the id was saved, and for a folder that was copied: then
-/// it is another file with the same data. That is enough to go on from it,
-/// but not to delete it ([`is_other_part`]): another download of the same
-/// link has made a file just like it.
-pub(crate) fn is_own_part(id: Option<FileId>, saved: Option<&Saved>, part: &Path) -> bool {
+/// it is another file with the same data. That is not enough to write to one
+/// that is known to be another, or to delete it ([`is_other_part`]): another
+/// download of the same link has made a file just like it, and only some of
+/// what is in it is looked at. What that one has not loaded yet can be between.
+pub(crate) fn is_own_part(
+    id: Option<FileId>,
+    saved: Option<&Saved>,
+    part: &Path,
+    look: Look,
+) -> bool {
     let is_known = match (id, FileId::at(part)) {
         (Some(id), Some(found)) if id.is(found) => return true,
         (id, found) => id.is_some() && found.is_some(),
     };
     match saved {
-        Some(saved) if !saved.is_empty_file() => !saved.is_not_at(part),
+        Some(saved) if !saved.is_empty_file() => !saved.is_not_at(part, look),
         // There is nothing it could be known by, and nothing to lose if it
         // is taken for another's.
         _ => !is_known || is_empty_file(part),
@@ -301,6 +359,58 @@ impl HomeId {
     }
 }
 
+/// A folder that was made for a download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MadeFolder {
+    path: PathBuf,
+    /// Somebody can have put another one in its place.
+    id: FileId,
+}
+
+impl MadeFolder {
+    /// The folders that have to be made for `folder`, the innermost first. The
+    /// download folder and those that it is in are not among them: whoever
+    /// made those, they stay.
+    pub(crate) fn missing(folder: &Path, downloads: &Path) -> Vec<PathBuf> {
+        let is_missing = |path: &&Path| matches!(path.try_exists(), Ok(false));
+        let missing = folder.ancestors().take_while(is_missing);
+        let own = missing.filter(|path| !downloads.starts_with(path));
+        own.map(Path::to_owned).collect()
+    }
+
+    /// These, now that they were made.
+    pub(crate) fn of(made: Vec<PathBuf>) -> Vec<Self> {
+        let id = |path: &Path| std::fs::symlink_metadata(path).ok().map(|m| FileId::of(&m));
+        (made.into_iter())
+            .filter_map(|path| {
+                Some(Self {
+                    id: id(&path)?,
+                    path,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether this one is still at its place.
+    fn is_there(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|found| found.is_dir() && self.id.is(FileId::of(&found)))
+    }
+
+    /// Takes the folders away that have nothing in them, and returns those that
+    /// have.
+    pub(crate) fn remove(made: Vec<Self>) -> Vec<Self> {
+        let mut left = made;
+        left.retain(|folder| folder.is_there() && std::fs::remove_dir(&folder.path).is_err());
+        left
+    }
+
+    /// Whether this is `folder` or one that it is in.
+    pub(crate) fn has(&self, folder: &Path) -> bool {
+        folder.starts_with(&self.path)
+    }
+}
+
 /// The top folder of the disk that `folder` is on, which has no links in it.
 fn top_of_disk(folder: &Path) -> Option<(FileId, PathBuf)> {
     let disk = disk_of(&std::fs::metadata(folder).ok()?);
@@ -373,12 +483,12 @@ impl Saved {
     }
 
     /// Looks for the data of job `id`, whose file is to be `dest`.
-    pub(crate) fn on_disk(&self, dest: &Path, id: JobId) -> OnDisk {
+    pub(crate) fn on_disk(&self, dest: &Path, id: JobId, look: Look) -> OnDisk {
         if !dest.parent().is_some_and(Path::is_dir) {
             return OnDisk::Away;
         }
         let is_gone = match self {
-            Self::File(_) => self.is_not_at(&part_path(dest)),
+            Self::File(_) => self.is_not_at(&part_path(dest), look),
             Self::Parts(_) => match std::fs::metadata(work_path(dest, id)) {
                 Ok(work) => !work.is_dir(),
                 Err(e) => e.kind() == ErrorKind::NotFound,
@@ -394,18 +504,21 @@ impl Saved {
     /// the name: one with something in it is another download's.
     ///
     /// Of a single file the engine tells, by its length and by some of what
-    /// is in it ([`ResumeState::is_in`]). That reads a few megabytes at most.
-    /// A record from before it could do that knows only the length.
-    pub(crate) fn is_not_at(&self, part: &Path) -> bool {
+    /// is in it ([`ResumeState::is_in`]). A record from before it could do that
+    /// knows only the length.
+    pub(crate) fn is_not_at(&self, part: &Path, look: Look) -> bool {
         let Self::File(state) = self else {
             return !is_empty_file(part);
         };
-        // No bytes are claimed, so there is nothing it could lack.
-        if state.downloaded() == 0 {
-            return matches!(std::fs::metadata(part), Err(e) if e.kind() == ErrorKind::NotFound);
-        }
         // A disk that doesn't answer has the file, as far as can be told.
-        !state.is_in(part).unwrap_or(true)
+        if state.downloaded() > 0 && look == Look::Content {
+            return !state.is_in(part).unwrap_or(true);
+        }
+        match std::fs::metadata(part) {
+            // If no bytes are claimed there is nothing it could lack.
+            Ok(found) => state.downloaded() > 0 && !(found.is_file() && found.len() == state.total),
+            Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        }
     }
 
     /// Whether the size of the download is worked out, and not known.
@@ -586,7 +699,9 @@ mod tests {
         std::fs::write(&part, "cut").unwrap();
         let own = FileId::at(&part);
         for saved in [None, Some(&some), Some(&none), Some(&parts)] {
-            assert!(is_own_part(own, saved, &part), "{saved:?}");
+            for look in [Look::Size, Look::Content] {
+                assert!(is_own_part(own, saved, &part, look), "{saved:?}");
+            }
         }
         assert!(!is_other_part(own, &part));
         // Another file: with the length of the job's own, with some other,
@@ -600,15 +715,25 @@ mod tests {
             std::fs::write(&part, text).unwrap();
             assert!(is_other_part(own, &part), "{text}");
             assert!(!is_other_part(None, &part), "{text}");
-            assert_eq!(is_own_part(own, Some(&some), &part), by_length, "{text}");
+            assert_eq!(
+                is_own_part(own, Some(&some), &part, Look::Content),
+                by_length,
+                "{text}"
+            );
             for saved in [None, Some(&none), Some(&parts)] {
-                let is_own = is_own_part(own, saved, &part);
+                let is_own = is_own_part(own, saved, &part, Look::Content);
                 assert_eq!(is_own, by_emptiness, "{text}: {saved:?}");
             }
             // As before there was an id.
-            assert_eq!(is_own_part(None, Some(&some), &part), by_length);
-            assert_eq!(is_own_part(None, Some(&parts), &part), by_emptiness);
-            assert!(is_own_part(None, None, &part));
+            assert_eq!(
+                is_own_part(None, Some(&some), &part, Look::Content),
+                by_length
+            );
+            assert_eq!(
+                is_own_part(None, Some(&parts), &part, Look::Content),
+                by_emptiness
+            );
+            assert!(is_own_part(None, None, &part, Look::Content));
         }
         std::fs::remove_dir_all(&folder).unwrap();
     }

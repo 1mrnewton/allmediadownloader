@@ -225,7 +225,11 @@ impl KnownBy<'_> {
             (Self::Length, len) if len == total => Ok(Found::Own),
             (Self::Length, _) => Ok(Found::Spoilt),
             (Self::NoData, len) if len != total => Ok(Found::Anothers),
-            _ => self.look_into(&File::open(path)?, total),
+            _ => {
+                #[cfg(feature = "slow-disk")]
+                crate::slow_disk::wait(crate::slow_disk::Slow::Read, path);
+                self.look_into(&File::open(path)?, total)
+            }
         }
     }
 
