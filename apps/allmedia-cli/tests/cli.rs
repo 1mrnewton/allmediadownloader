@@ -4447,9 +4447,20 @@ impl Disk {
 #[cfg(target_os = "macos")]
 impl Drop for Disk {
     fn drop(&mut self) {
-        // It may be out already.
-        let mut detach = Command::new("hdiutil");
-        let _ = detach.args(["detach", "-force"]).arg(&self.at).output();
+        use std::os::unix::fs::MetadataExt;
+
+        // It may be out already. If not, it must not stay, and somebody can be
+        // looking at it just now.
+        let number = |path: &Path| path.metadata().map(|found| found.dev()).ok();
+        let here = self.image.parent().and_then(number);
+        let is_in = || number(&self.at).is_some_and(|at| Some(at) != here);
+        for _ in 0..10 {
+            if !is_in() {
+                break;
+            }
+            let mut detach = Command::new("hdiutil");
+            let _ = detach.args(["detach", "-force"]).arg(&self.at).output();
+        }
     }
 }
 
@@ -5013,17 +5024,17 @@ mod unplugged {
             }
             let (disks, at) = (sandbox.path("disks"), sandbox.path("disks/usb"));
             let disk = Disk::new(&sandbox, system, "48m", &at);
-            disk.connect();
             if is_list {
-                // Its place stays, as on many a Linux system.
+                // Its place stays, as on many a Linux system. That can't be
+                // written to from the start: the next item begins as soon as
+                // the disk is out, and would make the folder again.
+                set_rights(&at, 0o555);
+                disk.connect();
                 let folder = at.join("clips");
-                let pull_out = || {
-                    disk.pull_out();
-                    set_rights(&at, 0o555);
-                };
-                let connect = || disk.connect();
+                let (pull_out, connect) = (|| disk.pull_out(), || disk.connect());
                 items_go_on(&sandbox, &folder, Meanwhile::Nothing, pull_out, connect).await;
             } else {
+                disk.connect();
                 // Its place goes with it, as in /Volumes.
                 let pull_out = || {
                     disk.pull_out();
