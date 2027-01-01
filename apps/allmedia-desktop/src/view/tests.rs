@@ -28,6 +28,7 @@ mod offers;
 mod opened;
 mod pictures;
 mod settings;
+mod sidebar;
 mod torrent_rows;
 mod torrents;
 mod tray;
