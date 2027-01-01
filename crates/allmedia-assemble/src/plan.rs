@@ -801,4 +801,34 @@ mod tests {
         let ops = afterwards(&router(|_| true), &sound, out, Container::Mp4).expect("planned");
         assert_eq!(words(&ops), ["join segments of Opus (M4A) into MP4"]);
     }
+
+    #[test]
+    fn raw_sound_is_made_an_m4a_before_it_is_merged() {
+        let aac = StreamDesc::audio(AudioCodec::Aac);
+        let raw = Ready::Raw {
+            path: "raw".into(),
+            joined: "joined".into(),
+            input: vec![aac.in_container(Container::Aac)],
+        };
+        let parts = [stream(vp9(), None), raw];
+        // Nothing merges raw AAC.
+        let usual = router(|spec| {
+            let is_raw = |s: &StreamDesc| s.container == Some(Container::Aac);
+            spec.kind == OpKind::ExtractAudio || !spec.inputs.iter().any(is_raw)
+        });
+        let out = Path::new("out");
+        let ops = operations(&usual, &parts, out, Container::Mp4).expect("planned");
+        assert_eq!(
+            words(&ops),
+            [
+                "join segments of VP9 into MP4",
+                "extract audio from AAC (AAC) into M4A",
+                "merge VP9 (MP4) + AAC (M4A) into MP4",
+            ]
+        );
+        assert_eq!(ops[1].out().path, Path::new("joined"));
+        let none = router(|spec| spec.kind != OpKind::ExtractAudio);
+        let no = operations(&none, &parts, out, Container::Mp4).unwrap_err();
+        assert_eq!(no.spec.kind, OpKind::ExtractAudio);
+    }
 }

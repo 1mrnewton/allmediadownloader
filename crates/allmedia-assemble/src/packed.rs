@@ -107,6 +107,9 @@ pub(crate) struct Told {
     pub(crate) start: Option<Moment>,
     /// An MP3 that is not the same to its end.
     pub(crate) change: Option<SoundChange>,
+    /// How many pieces do not begin where the ones before them end, by more
+    /// than [`ODD`]. They are left as they are.
+    breaks: usize,
 }
 
 /// Makes one file of a part that is such sound. Other parts stay as they are.
@@ -159,7 +162,7 @@ pub(crate) fn join(
                 }
                 _ => Told {
                     start: sound[0].time.map(Moment::of),
-                    change: None,
+                    ..Told::default()
                 },
             };
             (only.clone(), told)
@@ -280,9 +283,8 @@ fn follow(
 ) -> io::Result<(Told, Walk)> {
     let mut walk = Walk::new(kind);
     let mut start: Option<Moment> = None;
-    // How far the last piece was from where the ones before it end, and how
-    // many were further from there, or nearer, than the one before.
-    let (mut off, mut odd) = (0, 0);
+    // How far the last piece was from where the ones before it end.
+    let (mut off, mut breaks) = (0, 0);
     for (index, (path, segment)) in segments.iter().zip(sound).enumerate() {
         if segment.sound.is_empty() {
             continue;
@@ -291,8 +293,8 @@ fn follow(
             let first = time.earlier_by(walk.ticks());
             let now = first.since(*start.get_or_insert(first));
             if (now - off).abs() > ODD {
-                odd += 1;
-                if odd == 1 {
+                breaks += 1;
+                if breaks == 1 {
                     let (piece, count) = (index + 1, segments.len());
                     let seconds = start::seconds(now - off);
                     warn!("the sound is {seconds:+.3} s off at piece {piece} of {count}");
@@ -306,13 +308,18 @@ fn follow(
         })?;
     }
     // One line will do for a stream that is full of it.
-    if odd > 1 {
-        warn!("the sound is off at {odd} pieces in all");
+    if breaks > 1 {
+        warn!("the sound is off at {breaks} pieces in all");
     }
     walk.end();
     // What an AAC changes is for a media backend to find.
     let change = walk.change().filter(|_| kind == Found::Mp3);
-    Ok((Told { start, change }, walk))
+    let told = Told {
+        start,
+        change,
+        breaks,
+    };
+    Ok((told, walk))
 }
 
 /// Hands the sound in a piece to `take`, a block at a time.
@@ -331,6 +338,143 @@ fn read_sound(
             Ok(read) => take(&block[..read])?,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pieces::Pieces;
+
+    /// A frame of AAC at 48 kHz, which plays for 1920 ticks.
+    fn frame(fill: u8) -> Vec<u8> {
+        let head = [0xFF, 0xF1, 0x4C, 0x80, 0x19, 0x1F, 0xFC];
+        [&head[..], &vec![fill; 193]].concat()
+    }
+
+    /// A piece with a tag that says when it plays.
+    fn timed(ticks: u64, sound: &[u8]) -> Vec<u8> {
+        let owner = b"com.apple.streaming.transportStreamTimestamp\0";
+        let (head, frame) = (b"ID3\x04\0\0\0\0\0\x3f", b"PRIV\0\0\0\x35\0\0");
+        [&head[..], frame, owner, &ticks.to_be_bytes(), sound].concat()
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/allmedia-assemble-tests")
+                .join(format!("unit-packed-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("a folder");
+            Self(path)
+        }
+
+        /// A stream of AAC with these pieces.
+        fn stream(&self, pieces: &[Vec<u8>]) -> Ready {
+            let segments = pieces.iter().enumerate().map(|(index, piece)| {
+                let path = self.0.join(format!("{index}.aac"));
+                std::fs::write(&path, piece).expect("written");
+                path
+            });
+            Ready::Stream {
+                pieces: Pieces {
+                    segments: segments.collect(),
+                    container: Some(Container::Aac),
+                    ..Pieces::default()
+                },
+                joined: self.0.join("joined"),
+                input: vec![StreamDesc::audio(AudioCodec::Aac).in_container(Container::Aac)],
+            }
+        }
+
+        fn join(&self, part: &mut Ready) -> Told {
+            let id = PartId {
+                index: 1,
+                role: PartRole::Sound,
+            };
+            join(part, id, false, self.0.join("raw")).expect("joined")
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pieces_beside_a_picture_become_one_raw_file() {
+        let folder = Folder::new("raw");
+        let sound = [1, 2, 3].map(|fill| frame(fill).repeat(5));
+        let pieces = [
+            sound[0].clone(),
+            timed(20_000, &sound[1]),
+            timed(29_600, &sound[2]),
+        ];
+        let mut part = folder.stream(&pieces);
+        let told = folder.join(&mut part);
+        // The first piece says nothing, so it goes by the second.
+        let start = Some(Moment::of(20_000 - 5 * 1920));
+        assert_eq!((told.start, told.change, told.breaks), (start, None, 0));
+        let Ready::Raw { path, joined, .. } = &part else {
+            panic!("{part:?}");
+        };
+        assert_eq!(std::fs::read(path).expect("there"), sound.concat());
+        assert!(!joined.exists());
+        assert!(part.has(path) && part.has(joined));
+
+        // One is taken as it is.
+        let mut part = folder.stream(&pieces[1..2]);
+        let told = folder.join(&mut part);
+        assert_eq!(told.start, Some(Moment::of(20_000)));
+        assert!(part.has(&folder.0.join("0.aac")));
+    }
+
+    #[test]
+    fn gaps_and_overlaps_are_counted_and_left() {
+        let folder = Folder::new("gaps");
+        let sound = frame(7).repeat(50);
+        let plays = 50 * 1920_u64;
+        let round = 1 << 33;
+        for (starts, breaks) in [
+            ([0, plays, 2 * plays, 3 * plays], 0),
+            // The clock starts anew.
+            ([round - plays, 0, plays, 2 * plays], 0),
+            // Less than half a second, then more, and back again.
+            ([0, plays + 40_000, 2 * plays, 3 * plays], 0),
+            ([0, plays + 50_000, 2 * plays + 50_000, 3 * plays], 2),
+            ([90_000, plays + 30_000, 2 * plays, 3 * plays], 1),
+        ] {
+            let pieces = starts.map(|start| timed(start, &sound));
+            let mut part = folder.stream(&pieces);
+            let told = folder.join(&mut part);
+            assert_eq!(told.breaks, breaks, "{starts:?}");
+            assert_eq!(told.start, Some(Moment::of(starts[0])));
+            let all = std::fs::read(folder.0.join("raw")).expect("there");
+            assert_eq!(all.len(), 4 * sound.len());
+        }
+    }
+
+    #[test]
+    fn a_wrong_guess_may_have_a_picture() {
+        let folder = Folder::new("guess");
+        let sound = StreamDesc::audio(AudioCodec::Aac);
+        let picture = StreamDesc::video(VideoCodec::H264).in_container(Container::Ts);
+        for (guessed, right) in [
+            (
+                true,
+                vec![picture, sound.clone().in_container(Container::Ts)],
+            ),
+            (false, vec![sound.in_container(Container::Ts)]),
+        ] {
+            let mut part = folder.stream(&[frame(0)]);
+            if let Ready::Stream { pieces, .. } = &mut part {
+                pieces.container = Some(Container::Ts);
+            }
+            as_found(&mut part, guessed);
+            assert_eq!(part.input(), right);
         }
     }
 }

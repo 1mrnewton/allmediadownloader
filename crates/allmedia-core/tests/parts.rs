@@ -1548,6 +1548,9 @@ async fn a_picture_and_raw_sound_beside_it_stay_together_without_ffmpeg() {
 }
 
 /// For what only ffmpeg can do with them.
+///
+/// Without the picture whose clock starts anew right behind its start: there
+/// ffmpeg sees a start before zero, and the picture is a third of a second off.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs ffmpeg"]
 async fn a_picture_and_raw_sound_beside_it_stay_together_with_ffmpeg_alone() {

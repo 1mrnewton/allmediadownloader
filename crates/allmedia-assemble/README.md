@@ -96,6 +96,12 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   `AssembleError::OutOfStep`: there is no file rather than one that is out of
   step. Segments that begin after the end of their period are left out.
   That goes for a track that is saved alone too.
+- **Sound without a container.** Pieces of raw AAC or MP3 are laid end to end.
+  Beside a picture, raw AAC is made an M4A first, and the time in the tag of
+  its first piece says where it begins. A gap or an overlap of more than half a
+  second between pieces is logged and left. A joined MP3 gets one index for the
+  whole file. One that changes its layout or its rate part-way ends in
+  `AssembleError::Changes` if no backend can copy it.
 - **Work folder.** Everything lies in the assembly's own work folder until the
   end, and the folder goes with success. `discard` removes it for a download
   that is given up. With `options.keep_note` the folder stays after success,
@@ -134,7 +140,7 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   the result is written beside the destination either way. Both places need
   room for the whole download, and a stream that is joined before a merge, or
   is AAC or MP3 without a container, needs its size once more in the work
-  folder.
+  folder. Raw AAC beside a picture needs it twice more for a moment.
 
 ## Limits
 
