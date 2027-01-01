@@ -924,12 +924,45 @@ mod tests {
     }
 
     /// The clock is set back to before the last look of this program, which
-    /// sees it by that.
+    /// sees it by that. `rest` and `look_of_another` both see to this, and
+    /// either is enough here. The next test is for `rest` alone.
     #[tokio::test]
     async fn what_another_was_told_counts_when_the_clock_is_set_back() {
         let (place, app, server) = told_to_another("told").await;
         place.wall.is_set_back(2 * HOUR);
         leaves_the_server_alone_for_a_day(&place, &app, &server).await;
+    }
+
+    /// Not the pause from before, which was too short: it is what another
+    /// program was told that counts.
+    #[tokio::test]
+    async fn the_pause_is_worked_out_again_when_the_clock_is_set_back() {
+        let (server, source) = nothing_there().await;
+        let place = Place::new("pause-again");
+        let sites = place.sites(source.clone());
+        let fixes = sites.0.fixes.as_ref().unwrap();
+        let (file, pace) = (&fixes.patches, &fixes.pace);
+        let at = place.wall.now();
+        let look = Look {
+            at,
+            is_over: true,
+            failures: 0,
+            leave_alone: Duration::ZERO,
+        };
+        let mut last = file.has_looked(look, pace);
+        assert!(last.pause <= 7 * HOUR, "{:?}", last.pause);
+        place.another_was_told(source, at + HOUR).await;
+
+        place.wall.is_set_back(2 * HOUR);
+        let (_ask, mut asked) = mpsc::unbounded_channel();
+        tokio::select! {
+            _ = file.rest(&mut last, None, &mut asked, pace) => panic!("no look is due"),
+            () = place.wall.is_read() => {}
+        }
+        assert_eq!(last.look.at, at - 2 * HOUR);
+        assert_eq!(last.look.leave_alone, DAY);
+        assert!(last.pause >= DAY, "{:?}", last.pause);
+        assert_eq!(server.requests_to(FILE).len(), 0);
     }
 
     /// The clock is set back to before what the other one was told, and not to
