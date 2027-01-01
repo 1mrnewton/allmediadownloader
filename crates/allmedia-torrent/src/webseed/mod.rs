@@ -13,10 +13,10 @@
 //!   and cuts what comes into those blocks.
 //! - [`Reply`] looks at whether a server has sent what it was asked for, and
 //!   [`Fault`] names what can be wrong with it.
-//! - [`is_private`] and [`is_local_host`] tell addresses that a stranger must
-//!   not send us to.
 //!
-//! With the feature `net` the sessions use it by themselves.
+//! With the feature `net` the sessions use it by themselves. Whoever sends the
+//! requests has to see to it that a torrent can't lead them to the user's
+//! router: the sessions ask `is_private` and `is_local_host` of `allmedia-net`.
 //!
 //! ```
 //! use allmedia_torrent::Metainfo;
@@ -63,6 +63,6 @@ mod address;
 mod reply;
 mod run;
 
-pub use self::address::{WebSeed, is_local_host, is_private};
+pub use self::address::WebSeed;
 pub use self::reply::{Fault, Reply};
 pub use self::run::{Part, Run};

@@ -105,10 +105,11 @@ or by a host name that stands for `192.168.1.1`. `send_once` asks before it
 connects, and hands a redirect back instead of following it:
 
 ```rust
+use allmedia_net::is_private;
 # use allmedia_net::{Net, NetError, Url};
 # async fn run(net: Net, url: Url) -> Result<(), NetError> {
 let request = net.get(url).build()?;
-let reply = net.send_once(request, |address| !address.is_loopback()).await?;
+let reply = net.send_once(request, |address| !is_private(address)).await?;
 if let Some(to) = reply.redirect() {
     // Ask for `to` in the same way, or don't.
     # let _ = to;
@@ -126,6 +127,22 @@ if let Some(to) = reply.redirect() {
   could lead to an address that the rule refuses. So this is for a few small
   files, not for a download in parts.
 - It takes a host slot like the others, and is never retried.
+
+### What is private
+
+`is_private(address)` is true for every address that nobody on the internet
+could reach: this machine, private networks, link-local and shared address
+space, multicast, broadcast, documentation, and what is reserved. An IPv6 address
+that leads to an IPv4 one (mapped, compatible, NAT64, 6to4, Teredo) is judged by
+that. `198.18.0.0/15` and `2001:2::/48` do not count, though they are set aside
+for measurements: some VPN programs give every public name an address from the
+first. The documentation of the function has the whole list.
+
+`is_local_host(host)` judges the host of a link by itself, without looking it up:
+private addresses however they are written (`127.1`, `0x7f.0.0.1`, `[::1]`), names
+without a dot, and those below `.localhost`, `.local`, `.internal` and
+`.home.arpa`. Ask it before a request that goes through a proxy, and about the
+link of every redirect.
 
 ## Text
 

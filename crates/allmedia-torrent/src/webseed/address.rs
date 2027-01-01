@@ -1,6 +1,4 @@
-//! Where the files are, and where nobody may send us.
-
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+//! Where the files are.
 
 use crate::Info;
 use crate::magnet::percent;
@@ -56,87 +54,6 @@ impl WebSeed {
             let _ = percent::encode_bytes(&mut address, part, b"");
         }
         Some(address)
-    }
-}
-
-/// Whether `address` is this machine, or belongs to the user's own network or
-/// the provider's inner one. Whoever makes a torrent could otherwise have us
-/// ask the devices there for something.
-///
-/// `198.18.0.0/15` is not counted, although it is set aside for tests of
-/// devices: some VPN and proxy programs give every public name an address from
-/// it.
-pub fn is_private(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => is_private_v4(address),
-        IpAddr::V6(address) => match embedded_v4(address) {
-            Some(inner) => is_private_v4(inner),
-            None => is_private_v6(address),
-        },
-    }
-}
-
-fn is_private_v4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
-    address.is_loopback()
-        || address.is_private()
-        || address.is_link_local()
-        // "This network": systems connect to themselves for 0.0.0.0.
-        || a == 0
-        // Between a provider and its customers. Private VPNs use it too.
-        || (a == 100 && (64..128).contains(&b))
-        || (a, b, c) == (192, 0, 0)
-        // Groups, and what is reserved, up to the broadcast address.
-        || a >= 224
-}
-
-fn is_private_v6(address: Ipv6Addr) -> bool {
-    let segments = address.segments();
-    address.is_unspecified()
-        || address.is_loopback()
-        || address.is_unique_local()
-        || address.is_unicast_link_local()
-        || address.is_multicast()
-        // `fec0::/10`, the private addresses of old.
-        || segments[0] & 0xffc0 == 0xfec0
-        // Translation to IPv4 within one's own network.
-        || segments[..3] == [0x64, 0xff9b, 1]
-}
-
-/// The IPv4 address that an IPv6 address leads to, if it is of such a kind.
-fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
-    let v4 = |high: u16, low: u16| Some(Ipv4Addr::from(u32::from(high) << 16 | u32::from(low)));
-    match address.segments() {
-        // `::` and `::1` are addresses of their own.
-        [0, 0, 0, 0, 0, 0, 0, 0 | 1] => None,
-        // `::ffff:a.b.c.d`, and the older `::a.b.c.d`.
-        [0, 0, 0, 0, 0, 0xffff | 0, high, low] => v4(high, low),
-        // NAT64: how a network without IPv4 reaches such addresses.
-        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => v4(high, low),
-        // 6to4.
-        [0x2002, high, low, ..] => v4(high, low),
-        _ => None,
-    }
-}
-
-/// Whether the host of a link is this machine or in a private network, as far
-/// as the link itself says: by a private address, or by a name that is only
-/// known there (`localhost`, `nas.local`, `router`).
-///
-/// An ordinary name can stand for a private address all the same. That shows
-/// only when it is looked up, and then [`is_private`] has the answer.
-pub fn is_local_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.');
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(address) = bare.parse() {
-        return is_private(address);
-    }
-    let host = host.to_ascii_lowercase();
-    match host.rsplit_once('.') {
-        None => true,
-        Some((_, ending)) => {
-            matches!(ending, "localhost" | "local" | "internal") || host.ends_with(".home.arpa")
-        }
     }
 }
 
@@ -227,69 +144,5 @@ mod tests {
         }
         let seed = WebSeed::new(" HTTPS://H/x#part ").expect("a web seed");
         assert_eq!(seed.as_str(), "HTTPS://H/x");
-    }
-
-    #[test]
-    fn private_addresses_are_told_from_public_ones() {
-        for private in [
-            "0.0.0.0",
-            "10.1.2.3",
-            "100.64.0.1",
-            "127.0.0.1",
-            "169.254.169.254",
-            "172.16.0.1",
-            "192.0.0.1",
-            "192.168.1.1",
-            "224.0.0.1",
-            "255.255.255.255",
-            "::",
-            "::1",
-            "::ffff:127.0.0.1",
-            "::10.0.0.1",
-            "64:ff9b::7f00:1",
-            "64:ff9b:1::1",
-            "2002:c0a8:101::1",
-            "fc00::1",
-            "fe80::1",
-            "fec0::1",
-            "ff02::1",
-        ] {
-            assert!(is_private(private.parse().expect(private)), "{private}");
-        }
-        for public in [
-            "1.1.1.1",
-            "100.63.0.1",
-            "100.128.0.1",
-            "172.32.0.1",
-            "198.18.0.1",
-            "223.255.255.255",
-            "::ffff:1.1.1.1",
-            "64:ff9b::101:101",
-            "2002:101:101::1",
-            "2606:4700::1",
-        ] {
-            assert!(!is_private(public.parse().expect(public)), "{public}");
-        }
-    }
-
-    #[test]
-    fn some_names_say_that_they_are_local() {
-        for local in [
-            "localhost",
-            "LOCALHOST.",
-            "a.localhost",
-            "router",
-            "nas.local",
-            "x.internal",
-            "x.home.arpa",
-            "127.0.0.1",
-            "[::1]",
-            "::1",
-        ] {
-            assert!(is_local_host(local), "{local}");
-        }
-        for public in ["h.example", "1.1.1.1", "[2606:4700::1]", "local.example"] {
-            assert!(!is_local_host(public), "{public}");
-        }
     }
 }

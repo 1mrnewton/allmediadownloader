@@ -19,6 +19,8 @@
 //!   failure from the site's, and never prints the secret parts of a link.
 //! - [`Net::send_once`] is for links from a source that must not decide where
 //!   this machine connects to: it asks before a connection is opened.
+//! - [`is_private`] and [`is_local_host`] tell what is on this machine or in a
+//!   private network: where such links must not lead.
 //! - [`decode_text`] reads a page as text in the encoding it is in, and
 //!   [`names_encoding`] says whether the `Content-Type` alone tells which.
 //! - [`disposition_names`] and [`is_attachment`] read a `Content-Disposition`
@@ -46,6 +48,7 @@ mod retry;
 mod unpack;
 mod versions;
 
+pub use address::{is_local_host, is_private};
 pub use charset::{decode_text, names_encoding};
 pub use client::{Net, NetResponse};
 pub use config::{DEFAULT_USER_AGENT, NetConfig};

@@ -17,7 +17,7 @@ use std::time::Duration;
 use allmedia_net::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE,
 };
-use allmedia_net::{Method, Net, NetError, Request, Url, shown};
+use allmedia_net::{Method, Net, NetError, Request, Url, is_local_host, is_private, shown};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout};
@@ -29,7 +29,7 @@ use super::swarm::Swarm;
 use super::wire::FromPeer;
 use crate::picker::PeerKey;
 use crate::picker::rate::Rate;
-use crate::webseed::{Fault, Part, Reply, Run, WebSeed, is_local_host, is_private};
+use crate::webseed::{Fault, Part, Reply, Run, WebSeed};
 
 /// So many web seeds of a torrent are used. Anybody can write a torrent.
 const MOST_SEEDS: usize = 32;
