@@ -263,7 +263,7 @@ Written from scratch on tokio (§9). Likely split in two:
 - [x] Peer exchange (PEX)
 - [x] Web seeds (BEP 19)
 - [ ] Seed ratio / time limits, port setting, per-torrent speed limits. The core has all of them; the window shows them next
-- [ ] `magnet:` and `.torrent` handlers
+- [x] `magnet:` and `.torrent` handlers: the app takes the links and files that the system hands it, and the packages name it for them
 
 **Done when:** two AMD instances swap a torrent over localhost, and AMD
 downloads a public Linux ISO by magnet alongside a real client (interop test).
@@ -275,12 +275,12 @@ twice, with the published SHA-256.
 
 ## M7 Polish & ship 🚧
 
-- [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph
+- [ ] Sidebar (All / Downloading / Completed / Queues / Categories / Torrents) and a details pane with the segment bar and speed graph. The details pane is done, and the core keeps several queues, each with its own number of downloads at once; the sidebar shows them next
 - [x] Settings window; scheduler; categories (rules → folder), each with its section in the window
-- [ ] Post-download actions. The command after a download runs (done); still to come are showing or opening the file, and sleep or shutdown when everything has finished
-- [ ] Tray / menu bar and notifications. The app has its tray icon and menu, and goes on when the window is closed (done); notifications and keeping the computer awake follow
+- [x] Post-download actions: a command after a download, and showing the file, sleep or shutdown when everything has finished. Sleep is not offered on Windows; the real sleep and shutdown were tried with stand-ins only
+- [x] Tray / menu bar and notifications: the icon and its menu, downloads that go on when the window is closed, notifications, and the computer kept awake while something downloads
 - [ ] Installers: signed and notarized `.dmg`, signed `.msi` (SignPath), AppImage and `.deb`. Scripts build the macOS bundle and `.dmg`, the `.deb` and the AppImage, and the sources of the `.msi` are written, all unsigned. The Linux and Windows ones have not been tried on those systems
-- [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links
+- [ ] Installers register the native host, `magnet:`, `.torrent` and `allmedia:` links. All of them do so now; only the macOS bundle was made and checked, and none was installed
 - [ ] Self-update from GitHub Releases with a signed manifest. The library finds, downloads and checks an update and puts it in place on each system (done, tried with stand-ins on macOS only); the app uses it next
 - [x] Local crash reports → prefilled GitHub issue
 - [ ] Publish the reusable `allmedia-*` crates to crates.io
@@ -309,8 +309,11 @@ ffmpeg (§7.6):
 - [x] HLS with MPEG-TS segments (`cutlass-mpegts`)
 - [ ] MP4 tags and cover art (`ilst` / `covr`)
 - [ ] A copied AAC track starts at the right moment in Apple's players too
-- [ ] Embedded subtitles (saving them beside the video is in [M4](#m4-streams--youtube-))
 - [ ] Publish Cutlass's format crates to crates.io (needed before `allmedia-media-cutlass` can be published)
+
+Not on the list any more: subtitles inside the video. The app saves them as a
+file beside it (see [M4](#m4-streams--youtube-)), which every player reads, so
+nothing asks a backend to write them.
 
 When nothing routes to ffmpeg any more, delete `allmedia-media-ffmpeg`.
 
