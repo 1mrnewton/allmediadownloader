@@ -22,6 +22,7 @@ describe("off", () => {
 
     expect(await browser.popup(1, { type: "view" })).toEqual({
       site: "site.test",
+      loginSite: "site.test",
       siteOn: false,
       catchVideos: true,
       takeOver: false,
