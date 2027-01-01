@@ -7,31 +7,37 @@ mod support;
 
 use std::{
     collections::BTreeSet,
+    future::poll_fn,
     path::Path,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
 use allmedia_stream::{
     Cancel, FetchOptions, Fetched, Progress, ProgressFn, StreamError, StreamRequest, fetch,
 };
-use support::{Reply, Server, Vod, playlist, segment_index};
+use support::{Reply, Request, Server, Vod, playlist, segment_index};
 
 /// The segments the state file of `folder` lists as complete.
 fn recorded(folder: &Path) -> BTreeSet<usize> {
-    let text = std::fs::read_to_string(folder.join("stream.state")).unwrap();
+    listed(folder).unwrap()
+}
+
+/// [`recorded`], for a folder that may be without a state file.
+fn listed(folder: &Path) -> Option<BTreeSet<usize>> {
+    let text = std::fs::read_to_string(folder.join("stream.state")).ok()?;
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("allmedia-stream 2"));
-    lines
-        .map(|line| {
-            let name = line.split(' ').next().unwrap();
-            let number = name.strip_prefix("seg-").unwrap();
-            number.split('.').next().unwrap().parse().unwrap()
-        })
-        .collect()
+    let segments = lines.map(|line| {
+        let name = line.split(' ').next().unwrap();
+        segment_index(name).unwrap()
+    });
+    Some(segments.collect())
 }
 
 /// The names of everything in `folder`.
@@ -53,17 +59,41 @@ fn patient() -> FetchOptions {
 
 /// The segments the server was asked for, each exactly once.
 fn asked(server: &Server) -> BTreeSet<usize> {
-    let targets: Vec<String> = server
-        .targets()
-        .into_iter()
-        .filter(|target| !target.contains(".m3u8"))
-        .collect();
+    once(server.targets())
+}
+
+/// [`asked`], of the requests that fetch number `fetch` made.
+fn asked_by(server: &Server, fetch: usize) -> BTreeSet<usize> {
+    let mut requests = server.requests();
+    requests.retain(|request| number(request) == fetch);
+    once(requests.into_iter().map(|request| request.target).collect())
+}
+
+/// The segments among `targets`, each exactly once.
+fn once(mut targets: Vec<String>) -> BTreeSet<usize> {
+    targets.retain(|target| !target.contains(".m3u8"));
     let segments: BTreeSet<usize> = targets
         .iter()
         .map(|target| segment_index(target).unwrap())
         .collect();
     assert_eq!(segments.len(), targets.len(), "a segment was asked twice");
     segments
+}
+
+/// The header that says which fetch a request is of.
+const FETCH: &str = "x-fetch";
+
+/// `request` as fetch number `fetch` makes it. A fetch that is stopped can
+/// leave requests on the wire, and the server notes them when it comes to
+/// them, which may be long after the next fetch began. By their number they
+/// are told apart, whenever that is.
+fn numbered(request: &StreamRequest, fetch: usize) -> StreamRequest {
+    request.clone().header(FETCH, fetch.to_string())
+}
+
+/// The number of the fetch that made `request`.
+fn number(request: &Request) -> usize {
+    request.header(FETCH).unwrap().parse().unwrap()
 }
 
 fn assert_byte_exact(fetched: &Fetched, vod: &Vod) {
@@ -81,6 +111,22 @@ fn part_files(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = names(folder).into_iter().collect();
     names.retain(|name| name.ends_with(".part"));
     names
+}
+
+/// Lets `work` go on for as many `steps`, the times that it is polled, and no
+/// further. `None` when it has not ended by then. Where it stands after a step
+/// is the same on a slow machine and on a fast one.
+async fn steps<F: Future>(steps: usize, mut work: Pin<&mut F>) -> Option<F::Output> {
+    let mut taken = 0;
+    poll_fn(|cx| {
+        taken += 1;
+        match work.as_mut().poll(cx) {
+            Poll::Ready(ended) => Poll::Ready(Some(ended)),
+            Poll::Pending if taken >= steps => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// A server for `vod` that holds every segment for `delay`.
@@ -142,7 +188,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
         })),
         ..FetchOptions::default()
     };
-    let first = fetch(&support::net(), &request, &folder, &options).await;
+    let first = fetch(&support::net(), &numbered(&request, 1), &folder, &options).await;
     assert!(matches!(first, Err(StreamError::Cancelled)), "{first:?}");
 
     // The state file is whole and says only what is true: every piece it
@@ -193,7 +239,6 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
     std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
 
     // Second fetch, same folder.
-    server.forget();
     holds.store(false, Ordering::SeqCst);
     let seen: Arc<Mutex<Vec<Progress>>> = Arc::default();
     let options = FetchOptions {
@@ -203,7 +248,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
         })),
         ..FetchOptions::default()
     };
-    let second = fetch(&support::net(), &request, &folder, &options)
+    let second = fetch(&support::net(), &numbered(&request, 2), &folder, &options)
         .await
         .unwrap();
 
@@ -211,7 +256,7 @@ async fn a_cancelled_fetch_carries_on_with_only_the_missing_pieces() {
     // that was cut short. Nothing that was complete is asked for again.
     let mut missing: BTreeSet<usize> = (0..40).filter(|index| !complete.contains(index)).collect();
     missing.insert(truncated);
-    assert_eq!(asked(&server), missing);
+    assert_eq!(asked_by(&server, 2), missing);
 
     assert_byte_exact(&second, &vod);
     assert_eq!(recorded(&folder), (0..40).collect());
@@ -559,7 +604,7 @@ async fn a_cancelled_fetch_gives_up_the_pieces_of_another_stream() {
     assert_byte_exact(&fetched, &vod);
 
     server.forget();
-    let other = StreamRequest::new(server.url("/held/index.m3u8"));
+    let other = numbered(&StreamRequest::new(server.url("/held/index.m3u8")), 2);
     let options = patient();
     let (ended, ()) = tokio::join!(fetch(&net, &other, &folder, &options), async {
         while asked(&server).is_empty() {
@@ -572,9 +617,9 @@ async fn a_cancelled_fetch_gives_up_the_pieces_of_another_stream() {
     let files = (0..4).map(|index| format!("seg-00000{index}.ts"));
     assert_eq!(names(&folder), files.collect());
 
-    server.forget();
-    let fetched = fetch(&net, &first, &folder, &patient()).await.unwrap();
-    assert_eq!(asked(&server), (0..4).collect());
+    let again = numbered(&first, 3);
+    let fetched = fetch(&net, &again, &folder, &patient()).await.unwrap();
+    assert_eq!(asked_by(&server, 3), (0..4).collect());
     assert_byte_exact(&fetched, &vod);
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -695,34 +740,39 @@ async fn a_folder_another_fetch_keeps_is_busy_and_stays_as_it_is() {
         ..FetchOptions::default()
     };
 
-    let first = fetch(&net, &request, &folder, &options);
-    let second = async {
-        while server.targets().len() < 7 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let first = tokio::spawn({
+        let (net, request, folder) = (net.clone(), request.clone(), folder.clone());
+        async move { fetch(&net, &request, &folder, &options).await }
+    });
+    while server.targets().len() < 7 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let before = names(&folder);
+    for wait in [Duration::ZERO, Duration::from_millis(50)] {
+        let impatient = FetchOptions {
+            folder_wait: wait,
+            ..FetchOptions::default()
+        };
+        match fetch(&net, &request, &folder, &impatient).await {
+            Err(StreamError::Busy { folder: named }) => assert_eq!(named, folder),
+            other => panic!("expected a busy folder, got {other:?}"),
         }
-        let before = names(&folder);
-        for wait in [Duration::ZERO, Duration::from_millis(50)] {
-            let impatient = FetchOptions {
-                folder_wait: wait,
-                ..FetchOptions::default()
-            };
-            match fetch(&net, &request, &folder, &impatient).await {
-                Err(StreamError::Busy { folder: named }) => assert_eq!(named, folder),
-                other => panic!("expected a busy folder, got {other:?}"),
-            }
-        }
-        // Waiting for the folder can be cancelled too. This one would wait
-        // for an hour.
-        let waiting = patient();
-        let (result, ()) = tokio::join!(fetch(&net, &request, &folder, &waiting), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            waiting.cancel.cancel();
-        });
-        assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
-        assert_eq!(names(&folder), before);
-        cancel.cancel();
-    };
-    let (first, ()) = tokio::join!(first, second);
+    }
+    // Waiting for the folder can be cancelled too. This one would wait for an
+    // hour. It takes a few steps to come to that, and two for each look.
+    let waiting = patient();
+    let mut waits = pin!(fetch(&net, &request, &folder, &waiting));
+    let early = steps(30, waits.as_mut()).await;
+    assert!(early.is_none(), "{early:?}");
+    waiting.cancel.cancel();
+    // A minute only ends a hang.
+    let result = tokio::time::timeout(Duration::from_secs(60), waits)
+        .await
+        .expect("cancelled, and still there after 60 s");
+    assert!(matches!(result, Err(StreamError::Cancelled)), "{result:?}");
+    assert_eq!(names(&folder), before);
+    cancel.cancel();
+    let first = first.await.unwrap();
     assert!(matches!(first, Err(StreamError::Cancelled)), "{first:?}");
 
     // Free again, and nothing of any of them is in it.
@@ -738,15 +788,26 @@ async fn a_fetch_dropped_again_and_again_ends_byte_exact() {
     let request = StreamRequest::new(server.url("/v/index.m3u8"));
     let (net, options) = (support::net(), patient());
 
-    // Dropped after a little longer each time, wherever it happens to be,
-    // and started again at once.
-    for round in 0..40 {
-        let time = Duration::from_micros(500 * round);
-        let ended = tokio::time::timeout(time, fetch(&net, &request, &folder, &options)).await;
-        if let Ok(result) = ended {
-            result.unwrap();
+    // Dropped one step later each time, and started again at once, until one
+    // comes to its end.
+    let mut complete = Vec::new();
+    for fetches in 0.. {
+        complete.push(listed(&folder).unwrap_or_default());
+        let request = numbered(&request, fetches);
+        let fetching = pin!(fetch(&net, &request, &folder, &options));
+        if let Some(ended) = steps(fetches + 1, fetching).await {
+            ended.unwrap();
+            break;
         }
     }
+    // What was complete when a fetch began is not asked for again by it.
+    let again: Vec<(usize, usize)> = server
+        .requests()
+        .iter()
+        .filter_map(|request| Some((number(request), segment_index(&request.target)?)))
+        .filter(|(fetch, segment)| complete[*fetch].contains(segment))
+        .collect();
+    assert_eq!(again, [], "(fetch, segment) asked for again");
     let fetched = fetch(&net, &request, &folder, &options).await.unwrap();
     assert_byte_exact(&fetched, &vod);
     assert_eq!(part_files(&folder), Vec::<String>::new());

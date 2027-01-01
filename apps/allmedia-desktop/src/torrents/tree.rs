@@ -218,11 +218,13 @@ impl Tree {
         };
         let (on, before, end) = (node.check() != Check::On, node.ticked, node.end);
         for node in &mut self.nodes[ix..end] {
+            step();
             node.ticked = if on { node.files } else { 0 };
         }
         let after = self.nodes[ix].ticked;
         let mut folder = self.nodes[ix].folder;
         while let Some(ix) = folder {
+            step();
             let node = &mut self.nodes[ix];
             node.ticked = node.ticked - before + after;
             folder = node.folder;
@@ -230,6 +232,7 @@ impl Tree {
         self.ticked_size = self
             .nodes
             .iter()
+            .inspect(|_| step())
             .filter(|node| node.ticked > 0 && matches!(node.kind, Kind::File { .. }))
             .fold(0, |sum, node| sum.saturating_add(node.size));
     }
@@ -270,6 +273,12 @@ impl Tree {
     }
 }
 
+/// Counts a node that [`Tree::tick`] comes to, for a test.
+fn step() {
+    #[cfg(test)]
+    tests::STEPS.set(tests::STEPS.get() + 1);
+}
+
 /// The files and folders of a torrent. The first is the torrent's own folder.
 fn find(torrent: &Torrent) -> Vec<Found<'_>> {
     let mut found = vec![Found {
@@ -305,8 +314,14 @@ fn find(torrent: &Torrent) -> Vec<Found<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::torrents::TorrentFile;
+
+    thread_local! {
+        pub(super) static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// A torrent of files such as `extras/notes.txt`.
     fn torrent(files: &[(&str, u64)]) -> Torrent {
@@ -555,15 +570,25 @@ mod tests {
             .map(|(path, size)| (path.as_str(), *size))
             .collect();
         let mut tree = tree(&many);
-        tree.tick(at(&tree, "folder 7"));
+        // The torrent's own folder, a hundred in it, and the files.
+        let nodes = 20_101;
+        let tick = |tree: &mut Tree, ix| {
+            STEPS.set(0);
+            tree.tick(ix);
+            STEPS.get()
+        };
+        let folder = at(&tree, "folder 7");
+        // Itself and what is in it, what it is in, and all for the size.
+        assert_eq!(tick(&mut tree, folder), 201 + 1 + nodes);
         assert_eq!((tree.ticked(), tree.ticked_size()), (19_800, 19_800));
-        tree.tick(at(&tree, "file 107.txt"));
+        let file = at(&tree, "file 107.txt");
+        assert_eq!(tick(&mut tree, file), 1 + 2 + nodes);
         assert_eq!((tree.ticked(), tree.all()), (19_801, Check::Mixed));
         assert_eq!(tree.selected()[..9], [0, 1, 2, 3, 4, 5, 6, 8, 9]);
         assert!(tree.selected().contains(&107));
-        tree.tick(0);
+        assert_eq!(tick(&mut tree, 0), 2 * nodes);
         assert_eq!((tree.ticked(), tree.all()), (20_000, Check::On));
-        tree.tick(0);
+        assert_eq!(tick(&mut tree, 0), 2 * nodes);
         assert_eq!((tree.ticked(), tree.ticked_size()), (0, 0));
     }
 }

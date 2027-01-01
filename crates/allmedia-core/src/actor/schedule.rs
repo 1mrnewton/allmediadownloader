@@ -208,6 +208,7 @@ impl Actor {
             opens_torrents: !entry.meta.keep_torrent_file
                 && (entry.rec.dest.is_none() || entry.meta.torrent.is_some()),
             sync_every: self.config.save_interval,
+            retry_delay: self.config.waits.retry,
             resume,
             dest: entry.rec.dest.clone(),
         };

@@ -39,5 +39,10 @@ cross-resource = ["dep:embed-resource"]
 [build-dependencies]
 embed-resource = { version = "3", optional = true }
 
+[dev-dependencies]
+# `test-util` stops the runtime's clock, so that a test about how long an app
+# gets takes no time itself.
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

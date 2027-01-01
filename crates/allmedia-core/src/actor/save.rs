@@ -29,7 +29,7 @@ use crate::task::Internal;
 
 /// How long after a failure it is tried again for the first time. The pause
 /// doubles with every try that saves nothing.
-const FIRST_PAUSE: Duration = Duration::from_secs(1);
+pub(crate) const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 
 /// What is written about a job after it has been added, each with a call of
@@ -74,7 +74,6 @@ impl Write {
 }
 
 /// The parts of jobs that the database does not have as they are.
-#[derive(Default)]
 pub(super) struct Unsaved {
     /// With the number of the change that is missing, which tells whether
     /// there was another one while the part was written.
@@ -87,10 +86,24 @@ pub(super) struct Unsaved {
     due: Option<Instant>,
     /// How many tries in a row have saved nothing.
     vain: u32,
+    /// The pause before the first one: see [`crate::Waits::unsaved`].
+    first_pause: Duration,
     trying: Option<JoinHandle<()>>,
 }
 
 impl Unsaved {
+    pub(super) fn new(first_pause: Duration) -> Self {
+        Self {
+            parts: BTreeMap::new(),
+            changes: 0,
+            is_locked: false,
+            due: None,
+            vain: 0,
+            first_pause,
+            trying: None,
+        }
+    }
+
     pub(super) fn has(&self, id: JobId, part: Part) -> bool {
         self.parts.contains_key(&(id, part))
     }
@@ -143,7 +156,7 @@ impl Unsaved {
 
     fn pause(&self) -> Duration {
         let doubled = 2_u32.saturating_pow(self.vain);
-        FIRST_PAUSE.saturating_mul(doubled).min(LONGEST_PAUSE)
+        self.first_pause.saturating_mul(doubled).min(LONGEST_PAUSE)
     }
 
     /// Takes in what a try has saved, and sets the time of the next one.
@@ -346,7 +359,7 @@ mod tests {
     #[test]
     fn the_pause_grows_while_nothing_is_saved() {
         let id = JobId::new();
-        let mut unsaved = Unsaved::default();
+        let mut unsaved = Unsaved::new(FIRST_PAUSE);
         assert_eq!(unsaved.due(), None);
         unsaved.put_off(id, Part::Meta);
         unsaved.put_off(id, Part::State);
@@ -369,7 +382,7 @@ mod tests {
     #[test]
     fn what_changed_while_it_was_written_is_still_unsaved() {
         let id = JobId::new();
-        let mut unsaved = Unsaved::default();
+        let mut unsaved = Unsaved::new(FIRST_PAUSE);
         unsaved.put_off(id, Part::State);
         unsaved.put_off(id, Part::State);
         assert_eq!(unsaved.tried(&tried(&[(id, Part::State, 1)], true)), []);
@@ -385,7 +398,7 @@ mod tests {
     fn only_a_later_write_of_the_same_part_makes_up_for_a_failure() {
         let (id, other) = (JobId::new(), JobId::new());
         let failed = || Err(StoreError::Io("disk full".into()));
-        let mut unsaved = Unsaved::default();
+        let mut unsaved = Unsaved::new(FIRST_PAUSE);
         unsaved.note(id, Part::State, &failed());
         unsaved.note(id, Part::Progress, &failed());
         unsaved.note(other, Part::State, &failed());

@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use allmedia_torrent::tracker::udp::{Request, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::time::Instant;
 
 /// An HTTP server that notes what it is asked. It answers each request with
 /// the bytes `answer` gives and closes the connection.
@@ -96,7 +95,7 @@ pub(crate) fn parameter<'a>(target: &'a str, name: &str) -> Option<&'a str> {
 /// gives for it. `answer` also gets the number of the packet, from 0.
 pub(crate) struct UdpTracker {
     pub(crate) address: SocketAddr,
-    asked: Arc<Mutex<Vec<(Instant, Request)>>>,
+    asked: Arc<Mutex<Vec<Request>>>,
 }
 
 impl UdpTracker {
@@ -121,10 +120,7 @@ impl UdpTracker {
                     break;
                 };
                 let request = Request::read(&buffer[..length]).unwrap();
-                notes
-                    .lock()
-                    .unwrap()
-                    .push((Instant::now(), request.clone()));
+                notes.lock().unwrap().push(request.clone());
                 for packet in answer(number, &request) {
                     socket.send_to(&packet, client).await.unwrap();
                 }
@@ -138,14 +134,7 @@ impl UdpTracker {
     }
 
     pub(crate) fn asked(&self) -> Vec<Request> {
-        let asked = self.asked.lock().unwrap();
-        asked.iter().map(|(_, request)| request.clone()).collect()
-    }
-
-    /// When each packet came.
-    pub(crate) fn times(&self) -> Vec<Instant> {
-        let asked = self.asked.lock().unwrap();
-        asked.iter().map(|(time, _)| *time).collect()
+        self.asked.lock().unwrap().clone()
     }
 
     /// One letter for each packet: connect, announce, scrape.
