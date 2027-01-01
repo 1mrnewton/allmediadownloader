@@ -63,9 +63,14 @@ impl<'a> Tag<'a> {
 
     /// Whether it is broken and had something to say about times.
     pub(crate) fn has_lost_times(&self) -> bool {
-        ["begin", "end", "dur", "timeContainer", "Rate"]
+        ["begin", "end", "dur", "timeContainer", "Rate", "Multiplier"]
             .iter()
-            .any(|word| self.lost.contains(word))
+            .any(|word| {
+                let mut behind = self.lost.split(word).skip(1).map(str::trim_ascii_start);
+                // The name of a style may have such a word in it, and what is
+                // damaged may be the `=`.
+                behind.any(|behind| behind.is_empty() || behind.starts_with('='))
+            })
     }
 
     /// Whether a byte that was no UTF-8 is in it, outside of the values.

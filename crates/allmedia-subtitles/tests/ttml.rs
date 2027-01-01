@@ -541,8 +541,9 @@ fn a_timed_part_without_its_end() {
 #[test]
 fn a_broken_tag_around_the_cues() {
     const CUE: &str = "<p begin='{b}s' end='{e}s'>line {b}</p>\n";
-    let around: fn(&str) -> String =
-        |cues| format!("<tt xmlns='x' xml:lang='en'><body style='s'><div>{cues}</div></body></tt>");
+    let around: fn(&str) -> String = |cues| {
+        format!("<tt xmlns='x' xml:lang='en'><body style='legend'><div>{cues}</div></body></tt>")
+    };
     let timed: fn(&str) -> String =
         |cues| format!("<tt><body xml:id='s' begin='0s'>{cues}</body></tt>");
     let all: Vec<u64> = (0..100).collect();
@@ -550,7 +551,8 @@ fn a_broken_tag_around_the_cues() {
         ("'en'>", "'en>"),
         ("'en'>", "'en'"),
         ("='x'", "=x'"),
-        ("'s'>", "'s>"),
+        // It has the name of a time in it, and is none.
+        ("'legend'>", "'legend>"),
         ("<div>", "<div"),
     ] {
         assert_eq!(hundred(CUE, around, from, to), (all.clone(), 0), "{to}");
