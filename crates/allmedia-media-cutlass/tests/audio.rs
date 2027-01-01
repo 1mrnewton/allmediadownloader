@@ -618,6 +618,28 @@ fn one_frame_of_noise_is_silence_and_not_another_kind_of_aac() {
     }
 }
 
+/// A stretch of a file that was overwritten with one byte.
+#[test]
+fn frames_of_one_byte_over_and_over_are_silence_however_many_follow() {
+    let dir = scratch("audio-one-byte");
+    let file = dir.join("in.aac");
+    let whole = Aac::tones(44_100, 2, 6.0);
+    for byte in [0x00, 0x40, 0x55, 0xA0, 0xAA, 0xFF] {
+        for (from, count) in [(3, 7), (30, 8), (30, 20)] {
+            let mut sound = whole.clone();
+            for frame in &mut sound.frames[from..from + count] {
+                frame.fill(byte);
+            }
+            fs::write(&file, sound.raw()).expect("write");
+            let op = extract(file.clone(), vec![aac(Container::Aac)], Container::Mp3);
+            let what = format!("{count} frames of {byte:#04X}");
+            let done = run(op).unwrap_or_else(|error| panic!("{what}: {error}"));
+            let heard = Mp3::read(&done.path);
+            assert_eq!(heard.samples(), whole.frames.len() * FRAME, "{what}");
+        }
+    }
+}
+
 #[test]
 fn he_aac_with_damage_in_it_is_still_refused() {
     let dir = scratch("audio-noise-sbr");

@@ -5,10 +5,20 @@
 //! channel to mix in, a layout of channels, or the upper half of HE-AAC. So one
 //! frame that says so proves nothing. Sound that is of such a kind says the
 //! same in one frame after the other.
+//!
+//! So do frames that were overwritten with one byte over and over, if that
+//! happens to read as something: 0x55 as a channel to mix in, 0xAA as a layout.
+//! Of all bytes, the odd ones from 0xC3 to 0xDF read as HE-AAC that way,
+//! and a longer stretch of those is still taken for it.
 
-/// So many frames in a row that ask for the same are no damage. The likeliest
-/// comes up in one of six frames of noise, so in eight in a row about once in a
-/// million.
+/// The upper half of HE-AAC, in the decoder's word. It may start anywhere in
+/// sound that says it is AAC-LC, and all that follows has it.
+const SBR: &str = "sbr";
+
+/// So many frames in a row that have it are no damage. The likeliest thing comes
+/// up in one of six frames of noise, so in eight in a row about once in a
+/// million. Of anything else a row proves nothing: the settings say how the
+/// channels are laid out, and there the share of all frames decides.
 const IN_A_ROW: u32 = 8;
 
 /// Nor is it damage when more than one in so many of all frames asks for the
@@ -50,7 +60,8 @@ impl Foreign {
 
     /// What the last frames asked for, when they were too many to be damaged.
     pub(super) fn in_a_row(&self) -> Option<&'static str> {
-        self.last.filter(|_| self.row >= IN_A_ROW)
+        self.last
+            .filter(|what| *what == SBR && self.row >= IN_A_ROW)
     }
 
     /// What more than half of the frames asked for. That is for a look at the
@@ -85,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn eight_frames_in_a_row_are_believed() {
+    fn eight_frames_of_he_aac_in_a_row_are_believed() {
         let (sbr, other) = (Some("sbr"), Some("coupling"));
         assert_eq!(saw(&[sbr; 7]).in_a_row(), None);
         assert_eq!(saw(&[sbr; 8]).in_a_row(), sbr);
@@ -95,6 +106,8 @@ mod tests {
         }
         let later = [&[None; 100][..], &[other], &[sbr; 8]].concat();
         assert_eq!(saw(&later).in_a_row(), sbr);
+        // One byte over and over may read as this.
+        assert_eq!(saw(&[other; 40]).in_a_row(), None);
     }
 
     #[test]

@@ -370,6 +370,7 @@ cases:
 | A clip on a clock of its own, such as an advert, is cut in between slides whose sound lies in other pieces than they do | The slides after it may be out of step with their sound, by as long as some of them stand |
 | A piece ends early, exactly between two packets, in front of a clip with a count of its own. The cut is inside a picture that moves, all sound of the clip is written before it, and that ends within half a picture of where this one does. It is the last picture of the clip, or one a little before that when the sound ends earlier | That picture is shown in part |
 | The same in slides, when the piece has no sound of its own, or that was written so far ahead that it is over with the slide | The slide may be shown in part |
+| The same with pictures that move, in the middle of a clip whose sound is written less and less ahead of them, so that it seems to run out at each. Seen only in streams made for a test | That picture is shown in part: in 64 of 10373 cuts, with sound that falls from 0.4 s ahead to nothing |
 | A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
 | The first picture of slides is decoded early, the time it is shown at is wrong, and the sound of its clip has not started when the next two pictures have | It is shown when it is decoded, and the sound starts after it by as much as that is early |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
@@ -441,9 +442,9 @@ often that is, among clips of 71 to 173 pictures that all fill their last packet
 | By ffmpeg, 0.2 s shorter | 11 of 96, nearly all that end with a picture |
 | Ahead by 0.1 s or more, 25 or 30 pictures a second | 2 or 3 of 16 |
 | The same by 0.1 s, some pictures decoded early. The sound may be no less ahead of the last than of others | 4 to 10 of 16, and all with one frame in a PES packet at 30 a second |
-| Ahead by 0.05 s with one or two frames in a PES packet, 25 a second | 15 of 16 |
+| Ahead by 0.05 s with one or two frames in a PES packet, 25 or 30 a second | 15 of 16, and all with one frame at 30 a second |
 | When it is due, three frames or more in a PES packet, 25 or 30 a second. The last one may be full | Up to 8 of 16 |
-| Either way, 60 pictures a second. A frame of sound is longer than one of them | Up to 13 of 16 |
+| Either way, 60 pictures a second. A frame of sound is longer than one of them | Up to nearly all |
 | Shorter than the pictures by 0.2 s, or longer and ahead by more than that | Nearly all |
 
 **A hole that can't be seen.** When the number of bytes that are missing is a
@@ -505,8 +506,10 @@ does with every such answer.
 | Fewer than three frames | refused: ffmpeg does not open most such files | taken |
 
 What the frames alone show counts when enough of them do, because a damaged
-frame reads like anything, HE-AAC among it: eight in a row, more than half of
-the first 16, or, at the end, at least three and more than one in eight of all.
+frame reads like anything, HE-AAC among it: eight in a row with HE-AAC, more than
+half of the first 16 with the same thing, or, at the end, at least three and more
+than one in eight of all. A stretch that was overwritten with one byte is silence,
+unless it is eight frames of an odd byte from 0xC3 to 0xDF, which read as HE-AAC.
 So HE-AAC that starts only after the first 16 frames is met in the middle of
 the work. The run ends with the same error then, and the temporary file is
 removed.
@@ -534,12 +537,12 @@ times, so every one is closed up.
 
 **Damage.** In MP3 a frame that can't be decoded becomes silence of the same
 length, and what follows keeps its time. A frame that holds something the decoder
-doesn't do is taken for damaged as well while there are few of them. When more than half of all frames are
-like that, or all of the first 16, the input is refused. In raw AAC frames are
-copied unread, damaged or not, once one of the first 16 is good; players do with
-them what they do with the input. A raw file as an input may start in the middle
-of a frame, end in one, and have tags between them. Anything else between two
-frames is damage, and refused.
+doesn't do is taken for damaged as well while there are few of them. When more
+than half of all frames are like that, or all of the first 16, the input is
+refused. In raw AAC frames are copied unread, damaged or not, once one of the
+first 16 is good; players do with them what they do with the input. A raw file as
+an input may start in the middle of a frame, end in one, and have tags between
+them. Anything else between two frames is damage, and refused.
 
 **Memory** does not grow with the length, but for the index of an MP4 that is
 read. Two hours of sound took 12 MB in all in a debug build, two minutes 7 MB.

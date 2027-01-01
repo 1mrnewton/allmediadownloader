@@ -696,6 +696,8 @@ fn without_sound_a_picture_is_cut_when_its_last_packet_is_full() {
 fn the_last_picture_before_a_clip_with_its_own_count_stays() {
     // Nothing says that it is whole when its last packet has no room to spare,
     // or for the flags of its filling alone.
+    // The sound of these clips ends with a PES packet that is shorter than the
+    // others, which says that it ran out.
     let slides: Vec<f64> = (0..6).map(|at| f64::from(at) * 7.0).collect();
     for fixture in ["plain", "h264", "hevc"] {
         for (what, (pictures, end)) in [
@@ -725,6 +727,25 @@ fn the_last_picture_before_a_clip_with_its_own_count_stays() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The price of leaving out pictures that were cut: nothing tells this end of a
+/// clip from a cut, as its last PES packet of sound is a full one. A rule that
+/// keeps these has to show that it lets no part of a picture through.
+#[test]
+fn the_last_picture_is_left_out_when_nothing_shows_that_the_sound_ran_out() {
+    let (pictures, end) = moving(100, 25.0);
+    for fixture in ["plain", "h264", "hevc"] {
+        for (spare, lost) in [(0, 1), (1, 0), (2, 1), (3, 0)] {
+            let mut clip = clip(fixture, &pictures, end, 0.0, 14, 0.0);
+            clip.spare_at_the_end(spare);
+            clip.recount(true);
+            let both = Pieces([clip.0.clone(), clip.0].concat());
+            let got = joined(&format!("ts-count-full-{fixture}-{spare}"), &both);
+            let there = got.video().samples.len();
+            assert_eq!(there, 2 * pictures.len() - lost, "{fixture}, {spare}");
         }
     }
 }
