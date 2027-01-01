@@ -57,8 +57,8 @@ pub fn wait_for_old_version() {
         if let Some(old) = args.next().as_deref().and_then(old_process) {
             unix::wait_for(old);
             let error = unix::begin(name, args);
-            // It has waited, so it can go on as it is. The app gets to see
-            // one argument that it does not know.
+            // It has waited, so it can go on as it is. The app gets to see the
+            // word as well, and has to pass over it.
             tracing::warn!(%error, "the new version could not begin anew");
         }
     }
