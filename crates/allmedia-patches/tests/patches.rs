@@ -524,6 +524,31 @@ fn look(at: SystemTime, failures: u32, leave_alone: Duration) -> Look {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn the_cache_is_for_its_owner_only_and_not_behind_a_link() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (key, folder) = (test_key(), Folder::new("owner"));
+    let site = Site::new(Answer::File(signed(&key, 1, "one"), None)).await;
+    let patches = start(&site.url, &folder, &[&key]);
+    assert!(matches!(patches.refresh().await, Ok(Refresh::New(_))));
+    let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(folder.0.clone()), 0o700);
+    for name in ["patches.signed", "patches.seen.json", "patches.lock"] {
+        assert_eq!(mode(folder.0.join(name)), 0o600, "{name}");
+    }
+
+    let other = Folder::new("owner-other");
+    fs::create_dir(&other.0).unwrap();
+    fs::remove_dir_all(&folder.0).unwrap();
+    symlink(&other.0, &folder.0).unwrap();
+    let refreshed = start(&site.url, &folder, &[&key]).refresh().await;
+    fs::remove_file(&folder.0).unwrap();
+    assert!(matches!(refreshed, Err(Error::Cache { .. })));
+    assert_eq!(fs::read_dir(&other.0).unwrap().count(), 0);
+}
+
 /// A command of a second often ends while the cache is being written.
 #[tokio::test]
 async fn what_a_program_has_left_half_written_is_cleared() {
@@ -537,6 +562,8 @@ async fn what_a_program_has_left_half_written_is_cleared() {
     let half = |name: &str| fs::write(folder.0.join(name), "{").unwrap();
     half("patches.1-0.new");
     half("patches.seen.1-1.new");
+    half("patches.signed.1-2.new");
+    half("patches.seen.json.1-3.new");
     patches
         .keep_look(look(UNIX_EPOCH + DAY, 0, Duration::ZERO))
         .await

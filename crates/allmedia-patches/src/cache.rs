@@ -4,20 +4,20 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io,
     path::{Path, PathBuf},
-    process,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-use allmedia_signed::{KeyId, Kind, MAX_LEN, PublicKey};
+use allmedia_files::{
+    private::{for_owner_only, make_folder},
+    replace::{self, UNFINISHED},
+    small,
+};
+use allmedia_signed::{KeyId, Kind, MAX_LEN, PublicKey, Refusal};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::warn;
 
 use crate::{Error, look::Noted};
-
-/// The end of the name of a file until it is put in place.
-const UNFINISHED: &str = ".new";
 
 /// Longer than any note written here.
 const MAX_NOTE: usize = 64 * 1024;
@@ -107,11 +107,12 @@ impl Cache {
     /// Reading needs no lock: each file is put in place whole, and the signed
     /// one before the note about it.
     pub(crate) fn hold(&self) -> Result<Hold, Error> {
-        fs::create_dir_all(&self.folder).map_err(failed(&self.folder))?;
+        make_folder(&self.folder).map_err(failed(&self.folder))?;
         let path = self.file("lock");
         let mut options = File::options();
         options.create(true).truncate(false).write(true);
-        let file = options.open(&path).map_err(failed(&path))?;
+        let file = for_owner_only(&mut options).open(&path);
+        let file = file.map_err(failed(&path))?;
         loop {
             match file.lock() {
                 Ok(()) => {
@@ -150,8 +151,11 @@ impl Cache {
 
     /// The signed file, not checked in any way. `None` if there is none.
     pub(crate) fn read_signed(&self) -> Result<Option<Vec<u8>>, Error> {
-        // One byte more than allowed is enough to have it refused.
-        read(&self.signed(), MAX_LEN + 1)
+        let path = self.signed();
+        small::read(&path, MAX_LEN).map_err(|e| match e.kind() {
+            io::ErrorKind::FileTooLarge => Error::Refused(Refusal::TooLarge),
+            _ => failed(&path)(e),
+        })
     }
 
     /// An empty one if there is none, or none that can be read. The signed
@@ -185,28 +189,14 @@ impl Cache {
 
     /// Puts a file in place whole or not at all. The caller holds the lock.
     fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        // A name of its own even where the system has no locks.
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let new = path.with_extension(format!("{}-{count}{UNFINISHED}", process::id()));
-        let write = || {
-            let mut file = File::create(&new)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&new, path)
-        };
-        write().map_err(|e| {
-            let _ = fs::remove_file(&new);
-            failed(path)(e)
-        })
+        replace::write(path, bytes).map_err(failed(path))
     }
 }
 
 /// A note. `None` if there is none, or none that can be read: then the log says
 /// why.
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let json = match read(path, MAX_NOTE) {
+    let json = match small::read(path, MAX_NOTE).map_err(failed(path)) {
         Ok(json) => json?,
         Err(e) => {
             warn!(error = %e, "a note on signed files can't be read");
@@ -219,20 +209,6 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
             warn!(path = %path.display(), error = %e, "a note on signed files is damaged");
             None
         }
-    }
-}
-
-/// The first `limit` bytes of a file.
-fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Error> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(failed(path)(e)),
-    };
-    let mut bytes = Vec::new();
-    match file.take(limit as u64).read_to_end(&mut bytes) {
-        Ok(_) => Ok(Some(bytes)),
-        Err(e) => Err(failed(path)(e)),
     }
 }
 

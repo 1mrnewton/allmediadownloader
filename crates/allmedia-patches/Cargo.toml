@@ -11,6 +11,8 @@ readme = "README.md"
 
 [dependencies]
 allmedia-extract.workspace = true
+# Files that are replaced whole, for their owner only.
+allmedia-files = { path = "../allmedia-files", version = "0.1.0" }
 allmedia-net.workspace = true
 # The envelope and its signature. By path: only this crate and the signing
 # tool use it.

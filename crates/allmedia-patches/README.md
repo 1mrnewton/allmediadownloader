@@ -120,6 +120,10 @@ Each file is written whole or not at all, and its name begins with the kind:
   from reading a note to writing it. So the app and the command-line tool can
   refresh at the same moment, and the higher number stays.
 
+On Unix only their owner can read the files, and the folder if it is made here.
+A link in place of the folder is not followed. On Windows they have the rights
+of the folder above.
+
 A program that ends while it writes leaves a file that ends in `.new`. Nobody
 reads it, and the next one that writes deletes it.
 

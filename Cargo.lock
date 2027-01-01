@@ -358,6 +358,7 @@ name = "allmedia-patches"
 version = "0.1.0"
 dependencies = [
  "allmedia-extract",
+ "allmedia-files",
  "allmedia-net",
  "allmedia-signed",
  "h2",
