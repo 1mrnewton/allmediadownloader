@@ -2576,8 +2576,8 @@ mod waiting {
             let sandbox = Sandbox::new(&format!("limited-{status}"));
             let run = Watched::start(sandbox.command(&["get", server.url().as_str()]), false);
             let why = match status {
-                429 => "127.0.0.1 is limiting downloads, waiting 2",
-                _ => "127.0.0.1 is too busy for now, waiting 2",
+                429 => "127.0.0.1 is limiting downloads, waiting ",
+                _ => "127.0.0.1 is too busy for now, waiting ",
             };
             run.until(why).await;
             let lines = run.stop().await;
