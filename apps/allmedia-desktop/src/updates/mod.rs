@@ -359,17 +359,8 @@ impl Keeper {
 
     /// What can be installed now, without a question to anybody.
     fn is_ready(&mut self, ready: Option<Ready>, cx: &mut Context<Self>) {
-        let known = self.found.take();
-        self.found = ready.map(|ready| Found {
-            // The manifest has the page, and is read at the next look.
-            notes: known
-                .filter(|known| known.version == ready.version)
-                .and_then(|known| known.notes),
-            version: ready.version,
-            what: What::Ready { is_busy: false },
-            release: None,
-            in_banner: true,
-        });
+        let what = What::Ready { is_busy: false };
+        self.found = ready.map(|ready| Found::new(ready.news().clone(), what));
         self.tell(cx);
     }
 

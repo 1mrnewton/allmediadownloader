@@ -433,8 +433,10 @@ fn a_closed_banner_comes_back_at_the_next_start(cx: &mut TestAppContext) {
     app.begin();
     app.until_says("Version 1.1 is ready.");
     assert_eq!(app.asked(MANIFEST), 2);
-    let banner = app.banner().expect("the banner");
-    assert_eq!((banner.version.as_ref(), banner.what), ("1.1", READY));
+    assert_eq!(app.banner(), is_newer(READY));
+    app.press("banner button 1");
+    let notes = format!("{REPOSITORY}/releases/tag/v1.1.0");
+    assert_eq!(*app.pages.borrow(), [notes]);
 }
 
 #[gpui::test]
