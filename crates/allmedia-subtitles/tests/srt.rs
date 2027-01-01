@@ -369,3 +369,18 @@ fn a_cue_without_its_words_is_counted() {
         check(&[(cue, &file, &["3000-4000 a"], left_out)], read_srt);
     }
 }
+
+/// What the README says is not undone, so that it stays true.
+#[test]
+fn damage_that_is_not_undone() {
+    check(
+        &[(
+            "a line break in the arrow, without numbers",
+            "00:00:01,000 --> 00:00:02,000\na\n\n00:00:03,000 --\n 00:00:04,000\nb\n\n\
+             00:00:05,000 --> 00:00:06,000\nc\n",
+            &["1000-2000 a/00:00:03,000 --/00:00:04,000/b", "5000-6000 c"],
+            0,
+        )],
+        read_srt,
+    );
+}

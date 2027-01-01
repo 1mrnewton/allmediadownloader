@@ -1022,3 +1022,16 @@ fn initialization_sections() {
         assert!(matches!(error.kind, ErrorKind::InvalidMp4(_)), "{error}");
     }
 }
+
+/// A cue whose words are all in a tag that does not end is counted here too.
+#[test]
+fn a_damaged_cue_in_mp4() {
+    let track = Mp4Track::read(&mp4::init(b"wvtt", 1000)).unwrap();
+    let words = ["a", "<v Ann\u{fffd}line</v>", "<c></c>"].map(str::to_owned);
+    let piece = mp4::piece(0, &[(1000, mp4::wvtt(&words))]);
+    let mut joiner = Joiner::new(Clock::Piece);
+    joiner.push_mp4(&track, &piece, 0).unwrap();
+    let subtitles = joiner.finish();
+    assert_eq!(show(&subtitles.track), ["0-1000 a"]);
+    assert_eq!(subtitles.left_out, 1);
+}

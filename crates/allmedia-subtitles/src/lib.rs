@@ -32,10 +32,11 @@
 //! [`Subtitles::left_out`]. A file is refused only when it is something else
 //! or passes one of the [`Limits`], and the [`Error`] says where. Nothing
 //! panics, whatever the file, nothing calls itself, and the work grows only
-//! with the length of the file.
+//! with the length of the file. One damaged mark never takes other cues with
+//! it.
 //!
-//! The README lists every refusal, and what is not kept: above all where a
-//! cue is on the screen, and its colours.
+//! The README lists the damage that is not undone, every refusal, and what is
+//! not kept: above all where a cue is on the screen, and its colours.
 
 mod error;
 #[cfg(test)]

@@ -757,10 +757,13 @@ mod tests {
         }
     }
 
+    /// What a cue says, by its number.
+    type CueOf = fn(usize) -> String;
+
     /// Reads a hundred cues, of which the one with the number 40 is this one.
     /// Gives the numbers of the lines that were read, those of the cues that
     /// may have lost words, and how many were left out, with the first.
-    fn hundred(cue: fn(usize) -> String, damaged: &str) -> (Vec<usize>, Vec<At>, Option<At>) {
+    fn hundred(cue: CueOf, damaged: &str) -> (Vec<usize>, Vec<At>, Option<At>) {
         let mut text = "<tt><body><div>\n".to_owned();
         for number in 0..100 {
             let (begin, end) = (number + 10, number + 11);
@@ -811,7 +814,7 @@ mod tests {
     /// The next cue has the same mark, and its end is not that of this one.
     #[test]
     fn an_end_is_not_borrowed_from_the_next_cue() {
-        let cues: [(fn(usize) -> String, &str); 5] = [
+        let cues: [(CueOf, &str); 5] = [
             (|n| format!("line {n}<!-- x -->"), "line 40<!-- x --"),
             (|n| format!("<!-- x -->line {n}"), "<!-- x -- >line 40"),
             (|n| format!("<![CDATA[line {n}]]>"), "<![CDATA[line 40]]"),

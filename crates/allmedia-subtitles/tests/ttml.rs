@@ -525,3 +525,53 @@ fn a_broken_tag_around_the_cues() {
         assert_eq!(hundred(CUE, timed, from, to), (vec![], 100), "{to}");
     }
 }
+
+/// What the README says is not undone, so that it stays true.
+#[test]
+fn damage_that_is_not_undone() {
+    check(
+        &[
+            (
+                "the name of a time around cues",
+                &body("<div b\u{fffd}gin='10s' end='20s'><p begin='1s' end='2s'>a</p></div>"),
+                &["1000-2000 a"],
+                0,
+            ),
+            (
+                "the end of a part that only says when it begins",
+                &body(
+                    "<div begin='10s'><p begin='0s' end='1s'>a</p></di\u{fffd}>\
+                     <div begin='20s'><p begin='0s' end='1s'>b</p></div>",
+                ),
+                &["10000-11000 a", "30000-31000 b"],
+                0,
+            ),
+            (
+                "the end of a comment between two cues, and an arrow in the words",
+                &body(
+                    "<!-- x -\u{fffd}><p begin='1s' end='2s'>a</p><p begin='2s' end='3s'>b --> c</p>\
+                     <p begin='3s' end='4s'>d</p>",
+                ),
+                &["3000-4000 d"],
+                1,
+            ),
+            (
+                "a comment inside a comment",
+                &body("<!-- <p begin='1s' end='2s'>a</p><!-- x --> -->"),
+                &["1000-2000 a"],
+                1,
+            ),
+            (
+                "a paragraph in a comment or a CDATA section of a cue",
+                &body(
+                    "<p begin='1s' end='2s'>a<!-- <p>x</p> --></p>\
+                     <p begin='2s' end='3s'><![CDATA[b</p>]]></p>",
+                ),
+                &["1000-2000 a", "2000-3000 b"],
+                // The paragraph in the comment, and what is left of both.
+                3,
+            ),
+        ],
+        read_ttml,
+    );
+}

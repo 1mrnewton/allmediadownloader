@@ -18,7 +18,8 @@ them, joined into one.
   pieces. It becomes one again. `X-TIMESTAMP-MAP` is followed, also when its
   clock starts again.
 - **Built for files you do not trust**: it never panics, the work grows only
-  with the length of the file, and it stops at limits you can set.
+  with the length of the file, it stops at limits you can set, and one damaged
+  mark costs one cue.
 
 ## A file
 
@@ -127,6 +128,37 @@ milliseconds between them are taken for rounding. So a line that is said twice
 without a pause, exactly at a cut, becomes one longer cue: nothing in the
 pieces tells the two apart.
 
+## What is promised
+
+Whatever is in the file:
+
+- **Nothing panics.**
+- **The work grows only with the length** of the file, also when it is made to
+  hurt. Twice as many comments that never end are twice the work.
+- **A cue that cannot be read is counted** in `left_out`, with the place of the
+  first. So is one that has lost all its words.
+- **One damaged mark never takes other cues with it.** When the end of a tag, a
+  comment or a CDATA section is missing, reading goes on behind its beginning
+  or at the next tag. Nothing in a cue reaches past the end of that cue.
+
+The tests put other signs in the place of every byte of a cue, in all three
+formats, and compare the other cues. This is the damage that is not undone,
+because the file does not say enough or because a good file would suffer from
+it:
+
+| Damage | What becomes of it |
+|---|---|
+| The word `WEBVTT`, the name of the root element `tt`, or a sign in front of it that becomes a tag | The file is refused as something else, with an error |
+| One digit of a time becomes another | The cue is shown at that time |
+| The name of a time, like `b?gin`, on a `body` or `div` | It is passed over, and the cues inside count from the wrong moment |
+| A `body` or `div` with times has lost a quote or its `>`, or the root with its frame rate | The times of the cues in it cannot be known. All of them are left out, and counted |
+| The end tag of a `div` with times, when what comes next could be inside it: a `p`, a `div` that begins before the other is over, or any when it has no end or stands in a `seq` | What follows counts from the beginning of that `div`, and is left out where that ends |
+| The end of a comment between two cues, when words further on have a bare `-->` and no other comment is in between | The cues up to there are taken for the comment |
+| A comment inside a comment, which XML forbids | The outer one ends where the inner one begins, and what follows is read |
+| `<p` or `</p` in a comment or a CDATA section in a cue, or `<` in a `<?...?>` | The comment, the section or the instruction ends there |
+| In SRT without numbers, a line break in the middle of the times | What is in front of it is shown with the cue before. If it is in the arrow, the words are too, and the cue is not counted |
+| A word, or a mark that is still a mark | It is shown as it is |
+
 ## What is refused, and what is left out
 
 A file is refused when it is something else, and when it passes a limit. In a
@@ -152,14 +184,15 @@ This is every refusal:
 - **The limits**, below.
 
 A cue is left out and counted when its times cannot be read or are in the
-wrong order, when a tag with its times is broken, when it is cut off, and in a
-TTML file when nothing says when it ends. Words in a WebVTT or TTML file that
+wrong order, when a tag with its times is broken, when it is cut off, when a
+damaged mark or the line with its times has taken all its words, and in a TTML
+file when nothing says when it ends. Words in a WebVTT or TTML file that
 belong to no cue count too, once until the next cue, and so does a sample that
 is not where the piece says it is.
 
 A cue that has lost only some of its words is kept with the others, and not
-counted. In TTML that happens to words inside a broken tag, or in an element
-with another prefix than the document's own. An element with the right prefix
+counted. In TTML that happens to words inside a broken tag, in a comment
+without its end, or in an element with another prefix than the document's own. An element with the right prefix
 and a name that TTML does not have is taken for a damaged one, and its words are
 read.
 
@@ -194,8 +227,8 @@ you take from a server.
 Entities are the ones that WebVTT and XML define, and numbers. Others, like
 `&eacute;`, stay as they are written. SRT has no way to write a `<` that is not
 a mark, so where one would be taken for a mark `to_srt` writes `&lt;`, and
-`read_srt` reads that. In the same way it writes the first digit of a line of
-words that would be taken for times.
+`read_srt` reads that. In the same way it writes the arrow in a line of words
+that would be taken for times, or the first digit of it.
 
 What is written is read back to the same track, for both formats, but for two
 things. SRT has no speakers. And `max_cue_bytes` counts a cue as it is written:

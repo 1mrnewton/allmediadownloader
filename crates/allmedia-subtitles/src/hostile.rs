@@ -165,10 +165,14 @@ fn five_megabytes_of_openings() {
         "<!--<![CDATA[<?x<!x",
         "<!-- x\n",
     ] {
-        for beginning in ["<tt><body>", "<tt><body><p begin='0s' end='1s'>"] {
+        for (beginning, end) in [
+            ("<tt><body>", ""),
+            ("<tt><body><p begin='0s' end='1s'>", ""),
+            // This closes the last one only.
+            ("<tt><body>", "-->]]>?>"),
+        ] {
             let steps = |length: usize| {
-                // At the end stands what closes the last one only.
-                let text = format!("{beginning}{}-->]]>?>", repeated(opening, length));
+                let text = format!("{beginning}{}{end}", repeated(opening, length));
                 (steps(read, &text), text.len())
             };
             // The short ones first: if each did look through all the others,
