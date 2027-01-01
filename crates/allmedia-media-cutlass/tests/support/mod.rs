@@ -11,6 +11,7 @@
 pub(crate) mod ffmpeg;
 pub(crate) mod memory;
 pub(crate) mod sound;
+pub(crate) mod tags;
 pub(crate) mod ts;
 pub(crate) mod webm;
 

@@ -149,4 +149,8 @@ ff -i av.mp4 -c copy $PLAIN -encryption_scheme cenc-aes-ctr \
     -encryption_key 00112233445566778899aabbccddeeff \
     -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
 
+# Two small pictures for covers.
+ff -f lavfi -i testsrc=size=32x32 -frames:v 1 -q:v 20 $PLAIN -f image2 cover.jpg
+ff -f lavfi -i color=red:size=16x16 -frames:v 1 $PLAIN -f image2 cover.png
+
 ls -l . segments ts webm
