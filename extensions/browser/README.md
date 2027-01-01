@@ -216,7 +216,7 @@ The same without the app's help:
    (`--browser edge` for Edge). The id belongs to the folder's path: after
    moving the folder, do this again.
 
-### Firefox (128 or newer)
+### Firefox (140 or newer)
 
 1. `bun run firefox` in this folder.
 2. Open `about:debugging#/runtime/this-firefox`, choose "Load Temporary
@@ -273,6 +273,91 @@ Worth a closer look, because the documentation leaves it open:
 - whether a small file is finished before the app has answered. Then both have
   it;
 - how the badge and the grey icon look on the browser's own themes.
+
+## For the maintainer: signing
+
+**Not tried.** These steps are from Mozilla's documentation, read on
+2027-01-01, and nobody has gone through them for this add-on. They need an
+account, so only the owner can take them. Nothing in this repository signs or
+uploads anything.
+
+Firefox installs only add-ons that
+[Mozilla has signed](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/),
+also those that are in no store. That is "self-distribution", or unlisted:
+Mozilla checks and signs the file, and it can't be found or installed on
+addons.mozilla.org.
+
+**Decide first.** [Mozilla's policies](https://extensionworkshop.com/documentation/publish/add-on-policies/)
+hold for unlisted add-ons too, and for what goes to a program on the same
+computer. Two things here may not fit them:
+
+- Every message names the browser and the version of the add-on. That may count
+  as `technicalAndInteraction`, which can only be optional: the user may
+  decline it, and everything has to work without it. The manifest does not name
+  it, and the app refuses a login from a sender that it can't tell.
+- "Data from private browsing sessions must not be stored." A login that is
+  sent from a private window stays in the app if the user says Import there.
+
+**The files.** From the repository's folder, with everything committed:
+
+```text
+python3 packaging/test_extension.py
+python3 packaging/extension.py --zip target/signing
+git archive --format=zip -o target/signing/sources.zip HEAD Cargo.toml packaging/extension.py extensions/browser apps/allmedia-desktop/src/theme.rs
+```
+
+`allmedia-firefox-VERSION.zip` is the one to sign. `allmedia-chromium-VERSION.zip`
+is for Chrome and Edge and has no place at Mozilla.
+
+**The steps**, by
+[Submitting an add-on](https://extensionworkshop.com/documentation/publish/submitting-an-add-on/):
+
+1. On [addons.mozilla.org](https://addons.mozilla.org/) click "Log in" with a
+   Mozilla account, or "Register".
+2. In the [Developer Hub](https://addons.mozilla.org/developers/) click "Submit
+   Your First Add-on" or "Submit a New Add-on". Choose **"On your own"**, not
+   "On this site", and "Continue".
+3. "Select a file": `allmedia-firefox-VERSION.zip`. The validator looks at it.
+   After an error it does not go on. Warnings don't stop it, but Mozilla advises
+   to see to them.
+4. Select the platforms: Firefox for the desktop only. The app that the add-on
+   belongs to does not run on Android. "Continue".
+5. The question about source code: "Yes", and "Browse" to `sources.zip`. Two
+   files of the add-on, `theme.css` and `content/theme.js`, are written by a
+   tool, and [Mozilla asks for the sources](https://extensionworkshop.com/documentation/publish/source-code-submission/)
+   of such files, with every version. How to build it is
+   [below](#building-the-add-on-for-firefox). "Continue".
+6. "Go to My Submissions", and wait for the e-mail that says it is signed.
+7. Follow the link in it, or in My Add-ons open the add-on and click "View All"
+   under the latest version. Select the version, right-click the link of the
+   file and "Save Link As…". That is the signed copy.
+8. Try it: in Firefox, "Add-ons and themes", the cog, "Install Add-on From
+   File", as in
+   [Installing a self-distributed add-on](https://extensionworkshop.com/documentation/publish/install-self-distributed/).
+
+Mozilla may look at it again at any time later. The manifest has no
+`update_url`, so Firefox looks for a
+[newer version](https://extensionworkshop.com/documentation/publish/self-distribution/)
+only among the listed add-ons and finds none: users have to install each new
+one themselves.
+
+### Building the add-on for Firefox
+
+For a reviewer who has the sources: it was made on macOS with Python 3.9 and
+[Bun 1.4.0](https://bun.com/docs/installation), and needs no packages. In the
+folder of the sources:
+
+```text
+bun extensions/browser/tools/theme.js
+python3 packaging/extension.py --zip dist
+```
+
+The first line writes `theme.css` and `content/theme.js` from the app's
+`theme.rs`. They are there already, and it changes nothing in them. All other
+files are as they were written, except for `manifest.json`, which is
+`manifest.json` with `manifest.firefox.json` laid over it. The second line
+writes `dist/allmedia-firefox-VERSION.zip`, the same to the byte as the one
+that was uploaded.
 
 ## Known limits
 
@@ -468,18 +553,21 @@ Read on 2026-12-25.
   [host_permissions](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/host_permissions) and
   [browser_specific_settings](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/browser_specific_settings),
   [differences to Chrome](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Chrome_incompatibilities)
-- The oldest versions, 112 and 128, from
+- The oldest versions, 112 and 140, from
   [MDN's compatibility data](https://github.com/mdn/browser-compat-data/tree/main/webextensions):
   Chrome 112 has ten megabytes for `storage.session`; Firefox 127 began to ask
-  for access to websites when an add-on is installed, and 128 is the first
-  long-term release after that.
+  for access to websites when an add-on is installed. Firefox 140 is the first
+  that asks the user about the data an add-on hands on; for an older one
+  [Mozilla wants](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/)
+  a page of the add-on's own that does.
 - Mozilla on [data that leaves an add-on](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/).
-  It does not say whether a program on the same computer counts as outside.
-  The manifest takes the strict reading and names what the app may get; look
-  at it again before the add-on is signed. By that reading the name of the
-  browser and the version of the add-on, sent since 2026-12-30, would be
-  `technicalAndInteraction`, which can only be optional: the user could say no.
-  The manifest does not name it yet.
+  Read again on 2027-01-01, with the names of the keys: `required` and
+  `optional` in `data_collection_permissions`, which every new add-on needs.
+  A program on the same computer counts as outside: the
+  [policies](https://extensionworkshop.com/documentation/publish/add-on-policies/)
+  "apply to any data sent to the native application as well". So the manifest
+  names what the app may get. What it does not name yet is under
+  [signing](#for-the-maintainer-signing).
 - The names of the browsers, read on 2026-12-30: Microsoft on
   [detecting Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance),
   MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands),
