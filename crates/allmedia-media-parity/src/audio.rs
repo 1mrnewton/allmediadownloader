@@ -4,9 +4,10 @@
 //! says nothing once sound was encoded again, where every encoder comes to
 //! other bytes, and little about raw AAC, whose frames each program wraps in
 //! its own way. So here ffmpeg takes the frames out of their wrapping, or
-//! decodes a file, and the numbers it gives are compared.
+//! decodes a file, and the numbers it gives are compared. Where sound starts is
+//! also asked of Apple's tools, which decide that in their own way.
 
-use std::{path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 /// How far the error of MP3 has to lie below the sound it was made of, in
 /// decibels, with tones and a little noise.
@@ -74,24 +75,89 @@ pub fn decode(program: &Path, file: &Path) -> Result<Sound, String> {
     // The format with the shortest head that says the rate and the channels.
     let mut command = ffmpeg(program, file);
     command.args(["-map", "0:a:0", "-c:a", "pcm_f32be", "-f", "au", "-"]);
-    let bytes = run(&mut command)?;
+    au(&run(&mut command)?).ok_or_else(|| "ffmpeg gave no sound".into())
+}
+
+/// The sound of a file in the format of `decode`, in 32-bit floats.
+fn au(bytes: &[u8]) -> Option<Sound> {
     let word = |at: usize| {
         let bytes = bytes.get(at..at + 4)?;
         Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     };
-    let head = || {
-        let start = usize::try_from(word(4)?).ok()?;
-        let channels = usize::try_from(word(20)?).ok()?;
-        Some((bytes.get(start..)?, word(16)?, channels))
-    };
-    let (sound, rate, channels) = head().ok_or("ffmpeg gave no sound")?;
-    let (words, _) = sound.as_chunks::<4>();
+    let start = usize::try_from(word(4)?).ok()?;
+    let (words, _) = bytes.get(start..)?.as_chunks::<4>();
     let samples = words.iter().map(|word| f32::from_be_bytes(*word));
-    Ok(Sound {
-        rate,
-        channels,
+    Some(Sound {
+        rate: word(16)?,
+        channels: usize::try_from(word(20)?).ok()?,
         samples: samples.collect(),
     })
+}
+
+/// Apple's converters, which come with every Mac.
+const AFCONVERT: &str = "/usr/bin/afconvert";
+const AVCONVERT: &str = "/usr/bin/avconvert";
+
+/// Whether they are there.
+pub fn has_apples() -> bool {
+    [AFCONVERT, AVCONVERT]
+        .iter()
+        .all(|tool| Path::new(tool).exists())
+}
+
+/// Decodes the sound of a file with Apple's decoder, by what the track itself
+/// says is played. `spare` is a place for a file in between.
+pub fn decode_by_apple(file: &Path, spare: &Path) -> Result<Sound, String> {
+    let mut command = Command::new(AFCONVERT);
+    command
+        .args(["-f", "NeXT", "-d", "BEF32"])
+        .args([file, spare]);
+    run(&mut command)?;
+    let bytes = fs::read(spare).map_err(|error| error.to_string())?;
+    fs::remove_file(spare).map_err(|error| error.to_string())?;
+    au(&bytes).ok_or_else(|| "afconvert gave no sound".into())
+}
+
+/// The sound of a file as Apple's players have it, with the wait before it. It
+/// is encoded again on the way, and as long as the file.
+pub fn play_by_apple(file: &Path, spare: &Path) -> Result<Sound, String> {
+    let played = spare.with_extension("m4a");
+    let mut command = Command::new(AVCONVERT);
+    command.args(["--preset", "PresetAppleM4A", "--source"]);
+    command.arg(file).arg("--output").arg(&played);
+    let done = command.output().map_err(|error| error.to_string())?;
+    if !done.status.success() {
+        let words = String::from_utf8_lossy(&done.stderr);
+        return Err(format!("{command:?}: {}", words.trim()));
+    }
+    let sound = decode_by_apple(&played, spare);
+    fs::remove_file(played).map_err(|error| error.to_string())?;
+    sound
+}
+
+/// When the brightest picture of a file is shown, in seconds.
+pub fn flash(program: &Path, file: &Path) -> Result<f64, String> {
+    let mut command = ffmpeg(program, file);
+    let print = "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-";
+    command.args(["-map", "0:v:0", "-vf", print, "-f", "null", "-"]);
+    let bytes = run(&mut command)?;
+    let lines = String::from_utf8_lossy(&bytes);
+    // A line with the time of a picture, and one with how bright it is.
+    let after = |line: &str, name: &str| {
+        let (_, value) = line.split_once(name)?;
+        value.trim().parse::<f64>().ok()
+    };
+    let (mut shown, mut brightest) = (None, (0.0, None));
+    for line in lines.lines() {
+        if let Some(time) = after(line, "pts_time:") {
+            shown = Some(time);
+        } else if let Some(bright) = after(line, "YAVG=")
+            && bright > brightest.0
+        {
+            brightest = (bright, shown);
+        }
+    }
+    brightest.1.ok_or_else(|| "ffmpeg gave no picture".into())
 }
 
 /// The size and the MD5 of every frame of AAC in a file, without the headers
@@ -122,6 +188,13 @@ impl Sound {
 
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
+    }
+
+    /// The place of the loudest sample.
+    pub fn loudest(&self) -> usize {
+        let samples = self.samples.iter().enumerate();
+        let loudest = samples.max_by(|one, other| one.1.abs().total_cmp(&other.1.abs()));
+        loudest.map_or(0, |(at, _)| at / self.channels.max(1))
     }
 
     /// How far the difference to `copy` lies below this sound, in decibels,
@@ -189,6 +262,13 @@ mod tests {
         assert_eq!(sound.late(&later, 100), 23);
         assert_eq!(later.late(&sound, 100), -23);
         assert!(sound.error_below(&later) < 0.0);
+    }
+
+    #[test]
+    fn a_click_is_found_in_any_channel() {
+        let mut sound = noise(1000, 2);
+        sound.samples[2 * 700 + 1] = -0.9;
+        assert_eq!(sound.loudest(), 700);
     }
 
     #[test]
