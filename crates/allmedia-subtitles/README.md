@@ -139,7 +139,8 @@ Whatever is in the file:
   first. So is one that has lost all its words.
 - **One damaged mark never takes other cues with it.** When the end of a tag, a
   comment or a CDATA section is missing, reading goes on behind its beginning
-  or at the next tag. Nothing in a cue reaches past the end of that cue.
+  or at the next tag. Nothing in a cue reaches past the end of that cue,
+  and metadata without its end is over where the next cue begins.
 
 The tests put other signs in the place of every byte of a cue, in all three
 formats, and compare the other cues. This is the damage that is not undone,
@@ -156,6 +157,8 @@ it:
 | The end of a comment between two cues, when words further on have a bare `-->` and no other comment is in between | The cues up to there are taken for the comment |
 | A comment inside a comment, which XML forbids | The outer one ends where the inner one begins, and what follows is read |
 | `<p` or `</p` in a comment or a CDATA section in a cue, or `<` in a `<?...?>` | The comment, the section or the instruction ends there |
+| The beginning of a `div` inside a `div` with times | The end of the inner one is taken for that of the outer, and what follows counts from the wrong moment |
+| The number of an SRT cue, when no empty line is in front of it, or when a line break is in it | What is left of it is shown with the cue before |
 | In SRT without numbers, a line break in the middle of the times | What is in front of it is shown with the cue before. If it is in the arrow, the words are too, and the cue is not counted |
 | A word, or a mark that is still a mark | It is shown as it is |
 
