@@ -18,6 +18,8 @@ path = "tests/crash.rs"
 harness = false
 
 [dependencies]
+# Who may read the log, and renames that wait for a virus scanner.
+allmedia-files = { path = "../allmedia-files", version = "0.1.0" }
 # The events come through it. Writing lines to a file is little enough to do
 # here, so there is no subscriber crate behind this.
 tracing.workspace = true

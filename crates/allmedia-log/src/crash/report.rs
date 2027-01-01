@@ -2,11 +2,13 @@
 
 use std::{
     env::consts::{ARCH, OS},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+use allmedia_files::{replace, small};
 
 use super::{About, link};
 use crate::line::Utc;
@@ -15,7 +17,7 @@ use crate::line::Utc;
 const KEPT: usize = 10;
 
 /// More than any report of ours has.
-const MAX_SIZE: u64 = 128 * 1024;
+const MAX_SIZE: usize = 128 * 1024;
 
 /// The longest message in an issue's title, in characters.
 const TITLE: usize = 80;
@@ -64,7 +66,7 @@ pub(super) fn set_ended(path: &Path, ended: bool) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut text = Vec::new();
     Read::by_ref(&mut file)
-        .take(MAX_SIZE)
+        .take(MAX_SIZE as u64)
         .read_to_end(&mut text)?;
     // The first one: a message further down may hold the same words.
     let found = text
@@ -190,12 +192,10 @@ impl Report {
         let path = folder.join(name.file());
         // Only a real file: opening a pipe would wait for its other end.
         let about = fs::symlink_metadata(&path).ok()?;
-        if !about.is_file() || about.len() > MAX_SIZE {
+        if !about.is_file() {
             return None;
         }
-        let mut text = Vec::new();
-        let file = File::open(&path).ok()?;
-        file.take(MAX_SIZE).read_to_end(&mut text).ok()?;
+        let text = small::read(&path, MAX_SIZE).ok()??;
         // A full disk may have cut its end, in the middle of a character.
         Self::parse(path, String::from_utf8_lossy(&text).into_owned())
     }
@@ -239,7 +239,7 @@ impl Report {
         let Some(seen) = self.seen_path() else {
             return Ok(());
         };
-        match fs::rename(&self.path, &seen) {
+        match replace::rename(&self.path, &seen) {
             // Deleted since: it cannot come again either.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             renamed => renamed?,

@@ -43,8 +43,10 @@ use std::{
 
 pub use report::{Report, unseen};
 
+use allmedia_files::private::{for_owner_only, make_chosen_folder, make_one_folder};
+
 use crate::{
-    file::{for_owner_only, make_folder, make_one_folder, newest_lines},
+    file::newest_lines,
     line::{cut, one_line},
 };
 use marker::Marker;
@@ -263,7 +265,7 @@ pub fn install(folder: impl Into<PathBuf>, about: About) -> Installed {
     let folder = folder.into();
     // The app may change its current folder.
     let folder = path::absolute(&folder).unwrap_or(folder);
-    let _ = make_folder(&folder);
+    let _ = make_chosen_folder(&folder);
     let crashed = marker::left_behind(&folder);
     let last_run = last_run(&folder, &crashed);
     report::remove_old(&folder, &crashed);

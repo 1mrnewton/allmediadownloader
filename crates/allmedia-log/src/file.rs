@@ -2,9 +2,14 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+};
+
+use allmedia_files::{
+    private::{close_to_others, for_owner_only, make_chosen_folder, make_one_folder},
+    replace,
 };
 
 #[derive(Debug)]
@@ -19,12 +24,11 @@ pub(crate) struct CappedFile {
 impl CappedFile {
     pub(crate) fn open(path: &Path, max_size: u64) -> io::Result<Self> {
         if let Some(folder) = path.parent() {
-            make_folder(folder)?;
+            make_chosen_folder(folder)?;
         }
         let mut file = open_or_make(path)?;
         // Moved aside by a version of the app that let others read the log.
-        #[cfg(unix)]
-        close_to_others(&older(path));
+        let _ = close_to_others(&older(path));
         // A full disk is what cuts a line short, and it may be full still.
         // That is no reason to go without a log: the next line tries again.
         let ready = end_last_line(&mut file).is_ok();
@@ -83,7 +87,7 @@ impl CappedFile {
     /// Makes room at the path: the file moves aside, or loses its older half
     /// where it cannot.
     fn start_over(&self) {
-        if fs::rename(&self.path, older(&self.path)).is_err() {
+        if replace::rename(&self.path, &older(&self.path)).is_err() {
             let text = fs::read(&self.path).unwrap_or_default();
             let half = usize::try_from(self.max_size / 2).unwrap_or(usize::MAX);
             let tail = &text[text.len().saturating_sub(half)..];
@@ -105,8 +109,9 @@ fn open_or_make(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).read(true);
     let file = for_owner_only(&mut options).open(path)?;
-    #[cfg(unix)]
-    close_to_others(path);
+    // If that cannot be done (the file is somebody else's), a log is still
+    // better than none.
+    let _ = close_to_others(path);
     Ok(file)
 }
 
@@ -125,58 +130,6 @@ fn end_last_line(file: &mut File) -> io::Result<u64> {
     }
     file.write_all(b"\n")?;
     Ok(size + 1)
-}
-
-/// Read and write for the file's owner. A log names what somebody downloads.
-#[cfg(unix)]
-const OWNER_ONLY: u32 = 0o600;
-
-/// Whatever these options make, nobody but its owner can read. On Windows it
-/// has the rights of its folder.
-pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(options, OWNER_ONLY);
-    options
-}
-
-/// Makes a folder in one that is there. Nobody but its owner can open it. On
-/// Windows it has the rights of the one it is in.
-pub(crate) fn make_one_folder(folder: &Path) -> io::Result<()> {
-    let builder = &mut DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    builder.create(folder)
-}
-
-/// Makes `folder` for its owner only, if there is none. The folders above it
-/// are made as the system makes them. One that is there stays as it is: the
-/// user may have let somebody in.
-pub(crate) fn make_folder(folder: &Path) -> io::Result<()> {
-    // That of a bare file name: the one the process is in.
-    if folder.as_os_str().is_empty() {
-        return Ok(());
-    }
-    if let Some(above) = folder.parent() {
-        fs::create_dir_all(above)?;
-    }
-    match make_one_folder(folder) {
-        Err(_) if folder.is_dir() => Ok(()),
-        made => made,
-    }
-}
-
-/// For a file that was there before with other rights. If it cannot be done
-/// (the file is somebody else's), a log is still better than none.
-#[cfg(unix)]
-fn close_to_others(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Not a folder that is in the way of the file.
-    let open = fs::metadata(path)
-        .is_ok_and(|about| about.is_file() && about.permissions().mode() & 0o077 != 0);
-    if open {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(OWNER_ONLY));
-    }
 }
 
 /// The lines in the last `max` bytes of the log at `path`. If that is all of

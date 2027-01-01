@@ -13,8 +13,9 @@ use std::{
     time::Duration,
 };
 
+use allmedia_files::private::for_owner_only;
+
 use super::report::is_run;
-use crate::file::for_owner_only;
 
 const NAME: &str = "running-";
 
