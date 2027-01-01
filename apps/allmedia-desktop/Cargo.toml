@@ -35,6 +35,9 @@ allmedia-notify = { path = "../../crates/allmedia-notify" }
 # The icon and its menu that keep the app within reach while its window is
 # closed. By path: only this app has one.
 allmedia-tray = { path = "../../crates/allmedia-tray" }
+# Finds new versions of the app and puts them in place. By path: only this app
+# is updated so.
+allmedia-update = { path = "../../crates/allmedia-update" }
 gpui = "0.2.2"
 # Cuts the small pictures to their slot. gpui decodes them with it, and
 # takes points in its type only, so this is the version that gpui has.

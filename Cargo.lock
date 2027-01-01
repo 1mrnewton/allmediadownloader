@@ -164,6 +164,7 @@ dependencies = [
  "allmedia-testkit",
  "allmedia-torrent",
  "allmedia-tray",
+ "allmedia-update",
  "embed-resource",
  "gpui",
  "image",

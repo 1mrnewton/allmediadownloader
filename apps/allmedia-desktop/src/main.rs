@@ -89,6 +89,11 @@ const LIST_WAIT: Duration = QUIT_WAIT.saturating_add(Duration::from_secs(1));
 const SETTINGS_WAIT: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
+    // **Never take this out, and put nothing before it.** The version before
+    // this one counts on it: it has started this process and is still running.
+    // Without the wait the new version finds the old one at its place, hands
+    // over to it and ends, and then there is none.
+    allmedia_update::wait_for_old_version();
     let to_open = match options::read(std::env::args_os().skip(1)) {
         Ok(to_open) => to_open,
         Err(answer) => return answer.give(),
@@ -534,6 +539,17 @@ mod tests {
         quit::wait_for,
         testing::{Folders, PATIENCE, wait_until},
     };
+
+    /// In the text, for nothing that runs could tell it: where there is no
+    /// version before, it does nothing.
+    #[test]
+    fn the_first_thing_is_to_wait_for_the_version_before() {
+        let text = include_str!("main.rs");
+        let (_, main) = text.split_once("\nfn main() -> ExitCode {\n").unwrap();
+        let mut lines = main.lines().map(str::trim);
+        let first = lines.find(|line| !line.is_empty() && !line.starts_with("//"));
+        assert_eq!(first, Some("allmedia_update::wait_for_old_version();"));
+    }
 
     /// The whole difference between the app now and with a key and an address
     /// built in.
