@@ -110,7 +110,7 @@ ff $TONE -t 0.2 -c:a eac3 -b:a 64k -ac 1 $PLAIN ts/eac3-alone.ts
 ff -display_rotation 90 -i av.mp4 -c copy $PLAIN rotated.mp4
 
 # The codecs of WebM. The VP9 is marked as HDR, with pixels of 3:2.
-mkdir -p webm
+mkdir -p webm ogg
 VP9="-c:v libvpx-vp9 -b:v 0 -crf 60 -g 12 -pix_fmt yuv420p -row-mt 0 -threads 1"
 OPUS="-c:a libopus -b:a 16k -ac 1"
 TONE48="-f lavfi -i sine=frequency=440:sample_rate=48000 -t 1"
@@ -138,6 +138,10 @@ ff $PICTURE -vf "format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a=
 # And of MP4, in Matroska.
 ff -i av.mp4 -c copy $PLAIN webm/av.mkv
 
+# Opus in Ogg, with a title, and with six channels in a WebM.
+ff $TONE48 $OPUS $PLAIN -metadata title="Zoë 東京" -metadata artist=someone ogg/opus.ogg
+ff $TONE48 -t 0.3 -c:a libopus -b:a 48k -ac 6 $PLAIN webm/surround.webm
+
 # A second audio track, marked as French.
 ff -i av.mp4 -i aac.m4a -map 0 -map 1 -c copy $PLAIN \
     -metadata:s:a:1 language=fra two-audio.mp4
@@ -153,4 +157,4 @@ ff -i av.mp4 -c copy $PLAIN -encryption_scheme cenc-aes-ctr \
 ff -f lavfi -i testsrc=size=32x32 -frames:v 1 -q:v 20 $PLAIN -f image2 cover.jpg
 ff -f lavfi -i color=red:size=16x16 -frames:v 1 $PLAIN -f image2 cover.png
 
-ls -l . segments ts webm
+ls -l . segments ts webm ogg
