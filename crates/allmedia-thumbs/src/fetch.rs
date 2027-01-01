@@ -12,13 +12,14 @@ use allmedia_net::{
         HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE,
         RANGE, TRANSFER_ENCODING,
     },
+    is_private,
 };
 use tokio::time::timeout;
 use tracing::debug;
 
 use crate::{
     Limits, ThumbRequest,
-    address::{is_local, is_private},
+    address::is_local,
     picture::{self, Format, Header},
     slots::Slots,
 };

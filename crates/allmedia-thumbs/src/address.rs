@@ -1,69 +1,6 @@
 //! Which addresses a page from the internet may not send us to.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-use allmedia_net::Url;
-
-/// Whether `address` is this machine, or belongs to the user's own network or
-/// the provider's inner one: nothing that a page on the internet could reach
-/// itself.
-///
-/// `198.18.0.0/15` is not counted, although it is set aside for tests of
-/// devices. Some VPN and proxy programs give every public name an address from
-/// it, and their users would see no picture at all.
-pub fn is_private(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => is_private_v4(address),
-        IpAddr::V6(address) => match embedded_v4(address) {
-            Some(inner) => is_private_v4(inner),
-            None => is_private_v6(address),
-        },
-    }
-}
-
-fn is_private_v4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
-    address.is_loopback()
-        || address.is_private()
-        || address.is_link_local()
-        // "This network": systems connect to themselves for 0.0.0.0.
-        || a == 0
-        // Between a provider and its customers. Also used by private VPNs.
-        || (a == 100 && (64..128).contains(&b))
-        || (a, b, c) == (192, 0, 0)
-        // Groups, and what is reserved, up to the broadcast address.
-        || a >= 224
-}
-
-fn is_private_v6(address: Ipv6Addr) -> bool {
-    let first = address.segments()[0];
-    address.is_unspecified()
-        || address.is_loopback()
-        || address.is_unique_local()
-        || address.is_unicast_link_local()
-        || address.is_multicast()
-        // `fec0::/10`, the private addresses of old.
-        || first & 0xffc0 == 0xfec0
-        // Translation to IPv4 within one's own network.
-        || address.segments()[..3] == [0x64, 0xff9b, 1]
-}
-
-/// The IPv4 address that an IPv6 address stands for, if it is of a kind that
-/// ends up there.
-fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
-    let v4 = |high: u16, low: u16| Some(Ipv4Addr::from(u32::from(high) << 16 | u32::from(low)));
-    match address.segments() {
-        // `::` and `::1` are addresses of their own.
-        [0, 0, 0, 0, 0, 0, 0, 0 | 1] => None,
-        // `::ffff:a.b.c.d`, and the older `::a.b.c.d`.
-        [0, 0, 0, 0, 0, 0xffff | 0, high, low] => v4(high, low),
-        // NAT64: how a network without IPv4 reaches such addresses.
-        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => v4(high, low),
-        // 6to4.
-        [0x2002, high, low, ..] => v4(high, low),
-        _ => None,
-    }
-}
+use allmedia_net::{Url, is_local_host};
 
 /// Whether `url` leads to this machine or into a private network, as far as
 /// the link itself says: by a private address, or by a name that is only
@@ -73,22 +10,13 @@ fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
 /// ordinary name that stands for a private address is not recognised, because
 /// nothing is looked up here.
 pub fn is_local(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_end_matches('.');
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(address) = bare.parse() {
-        return is_private(address);
-    }
-    // `Url` has made the name lower case.
-    let ending = host.rsplit_once('.').map(|(_, ending)| ending);
-    matches!(ending, None | Some("localhost" | "local" | "internal"))
-        || host.ends_with(".home.arpa")
+    url.host_str().is_some_and(is_local_host)
 }
 
 #[cfg(test)]
 mod tests {
+    use allmedia_net::is_private;
+
     use super::*;
 
     #[test]

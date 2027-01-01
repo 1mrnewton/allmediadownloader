@@ -4,7 +4,7 @@
 //! this machine, its format and its size. [`Thumbs::cached`] does so without
 //! asking anybody. The README says what is refused and why.
 //!
-//! - `address`: where a page from the internet may not send us.
+//! - `address`: which links lead into the user's own network.
 //! - `picture`: format and size from the first bytes, without decoding.
 //! - `key`: by which name a picture is known.
 //! - `folder`: the files, the cap, and what happens in a crash.
@@ -26,7 +26,7 @@ mod slots;
 mod testing;
 mod thumbs;
 
-pub use address::{is_local, is_private};
+pub use address::is_local;
 pub use error::Error;
 pub use folder::Thumb;
 pub use limits::Limits;

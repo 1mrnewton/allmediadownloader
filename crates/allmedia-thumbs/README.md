@@ -65,12 +65,12 @@ The picture comes from a stranger, and the window decodes the whole file.
   could cost 64 MB. A file whose parts name different sizes is refused.
 - **Place:** a page on the internet can't name a picture in the user's network or
   on this machine, neither directly nor by a redirect nor by a host name that
-  stands for such an address. No request is sent there. `is_private` is the rule;
-  a name is judged when the connection is opened. Only a page that is there itself
-  (`page_is_local`) may do that. For a private address in the link the answer is
-  `Ok(None)`. For a name that stands for one it is `Err(Error::Network)`, because
-  that can pass: a public Wi-Fi often gives every name its own address until one has
-  logged in.
+  stands for such an address. No request is sent there. The rule is `is_private`
+  of `allmedia-net`; a name is judged when the connection is opened. Only a page
+  that is there itself (`page_is_local`) may do that. For a private address in the
+  link the answer is `Ok(None)`. For a name that stands for one it is
+  `Err(Error::Network)`, because that can pass: a public Wi-Fi often gives every
+  name its own address until one has logged in.
 
 Through a proxy, names are looked up by the proxy. Then only links with a private
 address or a name like `localhost`, `router` or `nas.local` are recognised.
