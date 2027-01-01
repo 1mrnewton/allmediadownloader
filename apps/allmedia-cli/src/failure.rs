@@ -15,7 +15,7 @@ use std::{
 };
 
 use allmedia_core::{
-    CoreError, DiskFull, DiskProblem, FailureKind, JobState, JobView, local_offset,
+    CoreError, DiskFull, DiskProblem, FailureKind, JobState, JobView, TorrentProblem, local_offset,
 };
 use allmedia_engine::free_space;
 
@@ -305,6 +305,17 @@ pub(crate) fn explain(
                     Run the same command to download the new one.";
         return failed(why, Some(next.into()), false);
     }
+    if job.details.facts.torrent == Some(TorrentProblem::DataDamaged) && left != Left::Away {
+        let (why, next) = damaged(reason);
+        let of_total = ui::of_total(saved(job), Size::of(job));
+        let kept = match (unsaved, left) {
+            (Some(why), _) => format!(" The progress couldn't be saved: {why}."),
+            (None, Left::There) => format!(" Progress kept ({of_total})."),
+            _ => String::new(),
+        };
+        // The record has to stay in any case: it knows that this was told.
+        return failed(why, Some(next.to_owned() + &kept), true);
+    }
     match left {
         Left::There => {}
         Left::Away => return failed(why, Some(away(job, folder, unsaved)), true),
@@ -353,6 +364,23 @@ pub(crate) fn explain(
         next += " To take another format, choose it with -f; `amd info` lists them.";
     }
     failed(why, Some(next), true)
+}
+
+/// What is wrong with files of a torrent that are not any more as it has left
+/// them, and what to do. The core's `reason` names them, and its advice is for
+/// the app, where a file can be left out.
+fn damaged(reason: &str) -> (String, &'static str) {
+    let (what, advice) = reason.rsplit_once("; ").unwrap_or((reason, ""));
+    let next = if advice.contains("put the old one back") {
+        "Put the old one back or move it away, and run the same command again."
+    } else if advice.contains("move it away") {
+        "Move it away, and run the same command again."
+    } else {
+        "The same command downloads those pieces again. To keep a file as it is now, move it \
+         away first."
+    };
+    let why = format!("some data on disk didn't pass its check: {what}");
+    (why, next)
 }
 
 /// How many items there are, as in `3 items`, if the core failed because the
@@ -463,6 +491,11 @@ fn disk(job: &JobView, reason: &str, folder: &Path) -> String {
         };
     }
     let reason = plain(reason);
+    // Here all files of a torrent are downloaded.
+    let reason = reason
+        .strip_suffix(" or leave this file out")
+        .unwrap_or(&reason)
+        .to_owned();
     match trouble(folder) {
         Some(why) => why,
         None if reason.contains(&*folder.to_string_lossy()) => reason,
@@ -578,6 +611,49 @@ mod tests {
         }
         for over in [0, -1, i64::MIN] {
             assert_eq!(told(over, Some(0)), None);
+        }
+    }
+
+    /// The words of the core for each of them.
+    #[test]
+    fn damaged_files_of_a_torrent_come_with_what_can_be_done_here() {
+        let again = "The same command downloads those pieces again. To keep a file as it is now, \
+                     move it away first.";
+        let away = "Move it away, and run the same command again.";
+        let back = "Put the old one back or move it away, and run the same command again.";
+        for (what, advice, next) in [
+            (
+                "/d/a; b has changed since it was downloaded",
+                "try again to download its damaged parts anew, or leave this file out",
+                again,
+            ),
+            (
+                "the files have changed since they were downloaded",
+                "try again to download the damaged parts anew",
+                again,
+            ),
+            (
+                "/d/a isn't the file that was downloaded any more, so nothing is written to it",
+                "move it away or leave this file out",
+                away,
+            ),
+            (
+                "/d/a was there before the torrent and has changed since, so nothing is written \
+                 to it",
+                "put the old one back, move it away or leave this file out",
+                back,
+            ),
+        ] {
+            let mut job = away_job(FailureKind::Other);
+            job.details.out_of_reach = None;
+            job.details.facts.torrent = Some(TorrentProblem::DataDamaged);
+            let reason = format!("{what}; {advice}");
+            let failed = explain(&job, &reason, true, Path::new("/no/such/folder"), None);
+            assert!(failed.keep, "the record knows that this was told");
+            let words = failed.stop.words().unwrap();
+            let why = format!("some data on disk didn't pass its check: {what}");
+            assert_eq!(words.why, why);
+            assert_eq!(words.next.as_deref(), Some(next));
         }
     }
 

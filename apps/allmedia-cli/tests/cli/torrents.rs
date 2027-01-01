@@ -562,6 +562,68 @@ async fn a_torrent_goes_on_with_other_headers_too() {
     seeder.stop().await;
 }
 
+/// A file that was complete is another one when the command goes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_was_changed_meanwhile_is_told_with_the_way_on() {
+    for is_replaced in [false, true] {
+        let sandbox = Sandbox::new(&format!("torrent-changed-{is_replaced}"));
+        let tracker = Tracker::new().await;
+        let torrent = Torrent::new(&tracker.link);
+        let file = torrent.save_as(&sandbox.path("a.torrent"));
+        let args = ["get", &file];
+        let seeder = Seeder::new(&sandbox, &torrent, &[0]).await;
+        tracker.names(&seeder);
+        let out = sandbox.path("out");
+        let child = command(&sandbox, &args).spawn().unwrap();
+        until("the first file", || torrent.is_in(&out, 0)).await;
+        interrupt(&child);
+        finish(child).stopped();
+        seeder.stop().await;
+
+        let first = out.join("Album/one.bin");
+        if is_replaced {
+            // Both are there for a moment, so they can't pass for one.
+            let other = sandbox.path("other");
+            std::fs::write(&other, "mine").unwrap();
+            std::fs::rename(&other, &first).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&first).unwrap();
+            bytes[5] ^= 1;
+            std::fs::write(&first, bytes).unwrap();
+        }
+        let before = std::fs::read(&first).unwrap();
+        let seeder = Seeder::new(&sandbox, &torrent, &[0, 1, 2]).await;
+        tracker.names(&seeder);
+        let (what, next) = match is_replaced {
+            false => (
+                "has changed since it was downloaded",
+                "The same command downloads those pieces again. To keep a file as it is now, \
+                 move it away first.",
+            ),
+            true => (
+                "isn't the file that was downloaded any more, so nothing is written to it",
+                "Move it away, and run the same command again.",
+            ),
+        };
+        let shown = first.display();
+        let said =
+            format!("error: some data on disk didn't pass its check: {shown} {what}\n{next}");
+        let ran = run(&sandbox, &args).fails_with(&said);
+        assert!(!ran.err.contains("leave this file out"), "{}", ran.err);
+        assert!(
+            std::fs::read(&first).unwrap() == before,
+            "it is not touched"
+        );
+        if is_replaced {
+            std::fs::rename(&first, sandbox.path("mine")).unwrap();
+        }
+        run(&sandbox, &args).ok();
+        torrent.assert_in(&sandbox);
+        seeder.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn info_tells_what_a_torrent_says_itself() {
     let sandbox = Sandbox::new("torrent-info");
