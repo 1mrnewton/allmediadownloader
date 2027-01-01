@@ -13,6 +13,7 @@ use std::{
 
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
+    MediaRouter,
 };
 use allmedia_extract::{ExtractError, Url, types::Format};
 use allmedia_media::{AudioCodec, MediaError};
@@ -1496,18 +1497,23 @@ fn flash_and_click(file: &[u8], click: usize) -> (f64, f64) {
 
 /// Sites that have the sound beside the picture, as HLS allows: frames of AAC
 /// with a tag in front that says when they play.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_picture_and_raw_sound_beside_it_stay_together_without_ffmpeg() {
-    let s = Setup::new("parts-beside", |cfg| {
+async fn a_picture_and_its_raw_sound(
+    name: &str,
+    pictures: &[&str],
+    media: impl FnOnce(&mut CoreConfig),
+) {
+    let s = Setup::new(name, |cfg| {
         cfg.extractors = CoreConfig::new("").extractors;
+        media(cfg);
     })
     .await;
-    // When the first picture is shown.
-    for (picture, start) in [
-        ("ts", 1_026_000),
-        ("wraps", ROUND - 28_592),
-        ("mp4", 900_000),
-    ] {
+    for &picture in pictures {
+        // When the first one is shown.
+        let start = match picture {
+            "ts" => 1_026_000,
+            "wraps" => ROUND - 28_592,
+            _ => 900_000,
+        };
         // From the start, a little before it as an encoder does, and half a
         // second later. Once the clock starts anew between the two.
         for (first, lead) in [(0, 0), (0, FRAME), (24, 0), (24, 700)] {
@@ -1534,6 +1540,21 @@ async fn a_picture_and_raw_sound_beside_it_stay_together_without_ffmpeg() {
         }
     }
     s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_and_raw_sound_beside_it_stay_together_without_ffmpeg() {
+    a_picture_and_its_raw_sound("parts-beside", &["ts", "wraps", "mp4"], |_| {}).await;
+}
+
+/// For what only ffmpeg can do with them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn a_picture_and_raw_sound_beside_it_stay_together_with_ffmpeg_alone() {
+    let ffmpeg = allmedia_media_ffmpeg::FfmpegBackend::find();
+    let router = MediaRouter::new(vec![Arc::new(ffmpeg)]);
+    let media = |cfg: &mut CoreConfig| cfg.media = Some(router);
+    a_picture_and_its_raw_sound("parts-beside-real", &["ts", "mp4"], media).await;
 }
 
 /// Serves pieces under these names, and their playlist, which says no more of
