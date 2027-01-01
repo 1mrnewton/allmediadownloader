@@ -9,7 +9,7 @@ use std::{
 use allmedia_engine::{
     BoxFuture, DownloadRequest, Engine, EngineError, Outcome, ProbeInfo, Source, SourceRequest,
 };
-use allmedia_net::{NetError, RetryPolicy};
+use allmedia_net::{NetError, RetryPolicy, StatusCode};
 use allmedia_stream::{Cancel, Connections, ProgressFn, StreamError, Throttle};
 use tokio::sync::watch;
 
@@ -26,6 +26,11 @@ use crate::{
 /// How often a stream may ask for a fresh link without having got a single
 /// piece with the last one.
 const MAX_REFRESHES: u32 = 3;
+
+/// How many runs in a row a server can turn away with 429 or 503, without a
+/// time it can be asked again, before a file that comes in one piece is given
+/// up. As many as in the engine, which repeats nothing of such a file here.
+const MAX_REFUSALS: u32 = 3;
 
 /// How long a stream that is given up has to leave its folder in order. That
 /// takes a moment, unless the disk is slow, and whoever removes the folder
@@ -129,13 +134,19 @@ impl Run {
             None => None,
         };
 
-        let mut failures = 0;
+        let (mut failures, mut refusals) = (0, 0);
         let ended = loop {
             match self.download(index, request.clone(), &paused).await {
                 Err(error) if failures < retries && is_transient(&error) => {
+                    let refused = refusal(&error);
+                    refusals = refused.map_or(0, |_| refusals + 1);
+                    if refusals >= MAX_REFUSALS {
+                        break Err(error);
+                    }
                     failures += 1;
                     self.shared.stand(index, Saved::Nothing);
-                    let wait = retry_wait(self.options.files.retry_delay, failures);
+                    let wait = retry_wait(self.options.files.retry_delay, failures)
+                        .max(refused.unwrap_or_default());
                     tokio::select! {
                         biased;
                         () = self.shared.halted() => return Ok(()),
@@ -351,8 +362,23 @@ fn is_transient(error: &EngineError) -> bool {
         EngineError::Net(error) => error.status().is_some_and(RetryPolicy::is_retryable_status),
         // Mostly a connection that broke in the middle of the file.
         EngineError::Protocol(_) => true,
+        // One that has named a time is not asked before it.
+        EngineError::RateLimited { wait, .. } => wait.is_none(),
         _ => false,
     }
+}
+
+/// How long a server that turned a request away with 429 or 503 wants to wait,
+/// if that is what went wrong. Zero if it doesn't say.
+fn refusal(error: &EngineError) -> Option<Duration> {
+    let (EngineError::Net(answer) | EngineError::RateLimited { answer, .. }) = error else {
+        return None;
+    };
+    let is_refusal = matches!(
+        answer.status(),
+        Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE)
+    );
+    is_refusal.then(|| answer.retry_after().unwrap_or_default())
 }
 
 /// The wait before retry number `failures`, as in the engine: it doubles
@@ -416,7 +442,7 @@ impl Source for Stoppable {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_net::{StatusCode, Url};
+    use allmedia_net::Url;
 
     use super::*;
 
@@ -456,6 +482,15 @@ mod tests {
             })
         };
         assert!(is_transient(&status(503)));
+        for (wait, is_again) in [(None, true), (Some(Duration::from_secs(60)), false)] {
+            let EngineError::Net(answer) = status(429) else {
+                unreachable!("made above");
+            };
+            let limited = EngineError::RateLimited { wait, answer };
+            assert_eq!(is_transient(&limited), is_again);
+            assert_eq!(refusal(&limited), Some(Duration::ZERO));
+        }
+        assert_eq!(refusal(&status(500)), None);
         assert!(is_transient(&EngineError::Protocol("cut short".into())));
         assert!(!is_transient(&status(404)));
         assert!(!is_transient(&EngineError::LinkExpired));

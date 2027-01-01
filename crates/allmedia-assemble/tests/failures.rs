@@ -150,6 +150,43 @@ async fn a_file_without_ranges_is_tried_again_from_zero() {
     world.clean_up();
 }
 
+/// Nothing in the engine repeats such a download, so what it knows of a server
+/// with too many requests has to count here as well.
+#[tokio::test]
+async fn a_file_without_ranges_is_not_asked_for_again_and_again() {
+    let world = World::new("limited", 100_000, Duration::ZERO).await;
+    let state = &world.server.state;
+    state.ranges.store(false, Ordering::SeqCst);
+    for (status, retry_after, times) in [(429, "3600", 1), (429, "", 3), (503, "", 3)] {
+        state.cap_status.store(status, Ordering::SeqCst);
+        *state.retry_after.lock().unwrap() = retry_after.to_owned();
+        state.rejected.store(0, Ordering::SeqCst);
+        // What the file is.
+        world.server.answer_only(1);
+        let mut assembly = world.merge(vec![world.video()]);
+        assembly.options.files.max_retries = 9;
+        let ended = world.assembler.start(assembly, None).wait().await;
+        let AssembleError::Part { cause, .. } = ended.expect_err("it is limited") else {
+            panic!("it is about a part");
+        };
+        match *cause {
+            PartError::File(EngineError::RateLimited { wait, .. }) => {
+                assert_eq!((status, wait.is_some()), (429, !retry_after.is_empty()));
+            }
+            PartError::File(EngineError::Net(e)) => {
+                assert_eq!(status, 503);
+                assert_eq!(e.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            cause => panic!("{cause}"),
+        }
+        assert_eq!(state.rejected.load(Ordering::SeqCst), times, "{status}");
+    }
+    allmedia_assemble::discard(&world.work())
+        .await
+        .expect("removed");
+    world.clean_up();
+}
+
 /// A stream that fails when it is told to.
 #[derive(Debug, Default)]
 struct FailsLater(Notify);
