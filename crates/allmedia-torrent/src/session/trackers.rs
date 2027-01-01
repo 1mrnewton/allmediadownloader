@@ -114,7 +114,7 @@ async fn announce(
             announcer.due_in()
         };
         // If it is time for both, the first one goes first.
-        let more = match is_served && !wish.is_private {
+        let more = match announcer.has_answer() && !wish.is_private {
             true => announcer.more_in(wish.hungry),
             false => None,
         };
@@ -163,7 +163,8 @@ async fn announce(
         let next = match (&result, is_due) {
             (_, true) => announcer.due_in(),
             (Ok(announced), false) => announced.reply.interval,
-            (Err(_), false) => LAST_RETRY,
+            (Err(_), false) if announcer.is_served() => LAST_RETRY,
+            (Err(_), false) => announcer.due_in(),
         };
         if reports.send(Report { result, next }).await.is_err() {
             return has_answer;

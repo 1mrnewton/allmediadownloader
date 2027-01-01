@@ -177,7 +177,7 @@ enum Asked {
         due: Instant,
     },
     /// It gave no answer. Until then nobody asks it just for more peers. If
-    /// no other one has answered either, that is when all are asked again.
+    /// the last announce failed, that is no later than the next one.
     Failed { until: Instant },
 }
 
@@ -251,10 +251,18 @@ impl Announcer {
             .min()
     }
 
-    /// Whether a tracker has answered that was asked last, or had answered a
-    /// moment before so that it need not be asked.
+    /// Whether the last [`announce`](Self::announce) had an answer, or came
+    /// too soon after one. If not, the next one is due after a growing pause.
     pub fn is_served(&self) -> bool {
         self.failures == 0 && self.current.is_some()
+    }
+
+    /// Whether any tracker gave an answer when it was asked last. That can be
+    /// so while the first ones fail: then the others can still be
+    /// [asked for more peers](Self::announce_more).
+    pub fn has_answer(&self) -> bool {
+        let mut asked = self.asked.values();
+        asked.any(|asked| matches!(asked, Asked::Answered { .. }))
     }
 
     /// How long a tracker that has answered wants to hear of events only.
@@ -303,8 +311,9 @@ impl Announcer {
     /// If only a regular announce is due and the tracker does not want one
     /// yet, nothing is sent and the error is [`Error::TooSoon`]. Nor is
     /// anything sent to one that has just answered
-    /// [`announce_more`](Self::announce_more): those behind it are not asked,
-    /// as if it had answered now.
+    /// [`announce_more`](Self::announce_more), or to those behind it. If all
+    /// in front of it fail, they are asked again after the same growing pause
+    /// as if it was not there.
     pub async fn announce(
         &mut self,
         progress: Progress,
@@ -336,30 +345,35 @@ impl Announcer {
             self.current = Some(link.clone());
             return Ok(self.take(&link, reply, progress, false));
         }
-        if let Some(link) = resting
+        if errors.is_empty()
+            && let Some(link) = resting
             && let Some(Asked::Answered { due, .. }) = self.asked.get(link)
         {
             self.failures = 0;
             self.due = Some(*due);
             self.current = Some(link.clone());
-            return Err(match errors.is_empty() {
-                true => Error::TooSoon(self.allowed_in()),
-                false => Error::AllFailed(errors),
-            });
+            return Err(Error::TooSoon(self.allowed_in()));
         }
+        // Also if one rests behind those that failed. That it has answered once
+        // is no reason to leave them alone until it is due itself.
+        self.current = None;
         let pause = FIRST_RETRY.saturating_mul(1 << self.failures.min(10));
         self.failures = self.failures.saturating_add(1);
         let due = Instant::now() + pause.min(LAST_RETRY);
         self.due = Some(due);
-        // If nobody answers it is hardly the fault of each of them: there may
-        // be no network. So each can be asked for more peers, too, as soon as
-        // the next round begins.
+        self.forgive(due);
+        Err(Error::AllFailed(errors))
+    }
+
+    /// If nobody answers it is hardly the fault of each of them: there may be
+    /// no network. So each can be asked for more peers, too, as soon as the
+    /// next round begins.
+    fn forgive(&mut self, due: Instant) {
         for asked in self.asked.values_mut() {
             if let Asked::Failed { until } = asked {
                 *until = due.min(*until);
             }
         }
-        Err(Error::AllFailed(errors))
     }
 
     /// Announces to another tier as well, for more peers than the tracker
@@ -367,7 +381,9 @@ impl Announcer {
     /// that [may be asked](Self::more_in), and there to the first tracker that
     /// answers. One that has answered is asked again after the least interval
     /// it has named, or else after its whole interval. One that gives no answer
-    /// is left alone for a while. If there is nobody to ask, the error is
+    /// is left alone for a while, but no longer than those that
+    /// [`announce`](Self::announce) has asked in vain. If there is nobody to
+    /// ask, the error is
     /// [`Error::TooSoon`] or [`Error::NoTrackers`].
     ///
     /// Not for a private torrent: that uses one tracker at a time, and another
@@ -398,7 +414,14 @@ impl Announcer {
         let Round { answer, errors } = self.ask(&links, progress, limit).await;
         match answer {
             Some((link, reply)) => Ok(self.take(&link, reply, progress, true)),
-            None => Err(Error::AllFailed(errors)),
+            None => {
+                if self.failures > 0
+                    && let Some(due) = self.due
+                {
+                    self.forgive(due);
+                }
+                Err(Error::AllFailed(errors))
+            }
         }
     }
 

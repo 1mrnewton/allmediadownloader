@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use allmedia_torrent::tracker::udp::Request;
-use allmedia_torrent::tracker::{Error, Event};
+use allmedia_torrent::tracker::{Announcer, Error, Event};
 
 use crate::servers::{HttpTracker, UdpTracker, ok, parameter, proper, response};
 use crate::{FINISHED, LIMIT, UNFINISHED, announcer, dead_link, quick};
@@ -286,35 +286,88 @@ async fn one_that_failed_together_with_all_others_is_asked_as_soon_as_they_are()
     assert_eq!(named, format!("http://{}", trackers[1].address));
 }
 
-/// The first tracker fails when it is asked again, and the second wants to
-/// hear nothing for two hours.
-#[tokio::test]
-async fn one_that_was_asked_for_more_peers_is_not_asked_again_too_soon() {
+/// Trackers that say so, each a tier of its own, and a switch that makes them
+/// all fail.
+async fn with_a_switch(replies: &[&'static [u8]]) -> (Vec<HttpTracker>, Arc<AtomicBool>) {
     let to_fail = Arc::new(AtomicBool::new(false));
-    let is_broken = to_fail.clone();
-    let first = HttpTracker::start(move |_| match is_broken.load(Ordering::Relaxed) {
-        true => response("500 Oops", b""),
-        false => ok(REPLY),
-    })
-    .await;
-    let second = HttpTracker::saying(b"d8:intervali7200e12:min intervali7200e5:peers0:e").await;
-    let mut announcer = announcer(&[&[first.link("/announce")], &[second.link("/announce")]]);
+    let mut trackers = Vec::new();
+    for reply in replies {
+        let (reply, is_broken) = (*reply, to_fail.clone());
+        let answer = move |_: &str| match is_broken.load(Ordering::Relaxed) {
+            true => response("500 Oops", b""),
+            false => ok(reply),
+        };
+        trackers.push(HttpTracker::start(answer).await);
+    }
+    (trackers, to_fail)
+}
+
+/// An announcer for them that has heard from each.
+async fn that_knows(trackers: &[HttpTracker]) -> Announcer {
+    let links: Vec<_> = trackers.iter().map(|t| [t.link("/announce")]).collect();
+    let tiers: Vec<&[String]> = links.iter().map(|tier| &tier[..]).collect();
+    let mut announcer = announcer(&tiers);
     announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    for _ in 1..trackers.len() {
+        let more = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+        more.unwrap();
+    }
     announcer
-        .announce_more(UNFINISHED, true, LIMIT)
-        .await
-        .unwrap();
+}
+
+/// The second has named no least interval, and was asked for more peers only:
+/// it is asked neither instead of the first nor every minute, and the first
+/// does not wait for it.
+#[tokio::test]
+async fn a_first_tracker_that_fails_is_asked_again_soon_while_another_one_rests() {
+    const PLAIN: &[u8] = b"d8:intervali1800e5:peers0:e";
+    let (trackers, to_fail) = with_a_switch(&[PLAIN, PLAIN]).await;
+    let mut announcer = that_knows(&trackers).await;
+    let asked = || [&trackers[0], &trackers[1]].map(|tracker| tracker.asked().len());
 
     to_fail.store(true, Ordering::Relaxed);
-    pass(Duration::from_secs(1_800)).await;
-    assert_eq!(announcer.due_in(), Duration::ZERO);
-    let error = announcer.announce(UNFINISHED, LIMIT).await;
-    assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 1));
-    assert_eq!((first.asked().len(), second.asked().len()), (2, 1));
-    // The second one serves the torrent now.
+    // More than the minute after which the one in use may be asked again.
+    pass(Duration::from_secs(70)).await;
+    for (round, pause) in [30, 60, 120].into_iter().enumerate() {
+        let error = announcer.announce(UNFINISHED, LIMIT).await;
+        assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 1));
+        assert_eq!(asked(), [2 + round, 1]);
+        assert!(!announcer.is_served() && announcer.has_answer());
+        assert_about(announcer.due_in(), pause);
+        pass(announcer.due_in()).await;
+    }
+    to_fail.store(false, Ordering::Relaxed);
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
     assert!(announcer.is_served());
-    assert_about(announcer.due_in(), 5_400);
-    assert_about(announcer.allowed_in(), 5_400);
+    assert_about(announcer.due_in(), 1_800);
+    assert_eq!(asked(), [5, 1]);
+}
+
+/// The third may be asked for more peers while the first fails and the second
+/// rests. That it fails too is no reason to leave it alone for longer.
+#[tokio::test]
+async fn one_that_fails_while_the_first_does_is_asked_as_soon_as_that_one() {
+    let resting = b"d8:intervali7200e12:min intervali7200e5:peers0:e";
+    let (trackers, to_fail) = with_a_switch(&[REPLY, resting, REPLY]).await;
+    let mut announcer = that_knows(&trackers).await;
+
+    to_fail.store(true, Ordering::Relaxed);
+    pass(Duration::from_secs(300)).await;
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap_err();
+    assert_eq!(announcer.more_in(true), Some(Duration::ZERO));
+    let error = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+    assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 1));
+    let more_in = announcer.more_in(true).unwrap();
+    assert!(!more_in.is_zero() && more_in <= Duration::from_secs(30));
+
+    to_fail.store(false, Ordering::Relaxed);
+    pass(Duration::from_secs(30)).await;
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    let more = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+    let named = more.unwrap().tracker.to_string();
+    assert_eq!(named, format!("http://{}", trackers[2].address));
+    let asked = trackers.iter().map(|tracker| tracker.asked().len());
+    assert_eq!(asked.collect::<Vec<_>>(), [3, 1, 3]);
 }
 
 #[tokio::test]

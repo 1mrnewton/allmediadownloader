@@ -497,6 +497,9 @@ async fn peers(torrent: &Metainfo) -> Result<(), Box<dyn std::error::Error>> {
   named, or after its whole interval if it has named none. A session does so
   ten seconds after the last announce while it needs peers, and never for a
   private torrent, which uses one tracker at a time (BEP 27).
+- **Failures.** Trackers that fail are asked again after 30 seconds, and after
+  twice as long each time, up to half an hour. That another tier has answered
+  `announce_more` and rests does not put this off.
 - **Events.** `started`, `completed` and `stopped` are added where they
   belong, for each tracker on its own. `stopped` goes only to trackers that
   answered. A torrent that was complete from the start never sends
