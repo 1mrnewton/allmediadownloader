@@ -387,7 +387,8 @@ impl TorrentHandle {
         self.ask(Command::WebSeeds).await
     }
 
-    /// The pieces that are there and good. `None` before the first check.
+    /// The pieces that are there and good. While the files are checked those
+    /// that were found so far, and `None` if that is none.
     pub async fn pieces(&self) -> Result<Option<Bitfield>, Error> {
         self.ask(Command::Pieces).await
     }

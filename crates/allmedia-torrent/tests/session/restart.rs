@@ -267,6 +267,8 @@ async fn what_the_storage_saved_will_do_as_well() {
 #[derive(Debug)]
 struct Gated {
     memory: MemoryStorage,
+    /// A check of all pieces waits at the gate once it has come so far.
+    check_waits_at: Option<u32>,
     is_open: Mutex<bool>,
     opened: Condvar,
 }
@@ -297,12 +299,7 @@ impl Storage for Gated {
     }
 
     fn verify(&self, piece: u32) -> Result<bool, storage::Error> {
-        let is_open = self.is_open.lock().unwrap();
-        drop(
-            self.opened
-                .wait_while(is_open, |is_open| !*is_open)
-                .unwrap(),
-        );
+        self.wait();
         Ok(piece > 0 && self.memory.verify(piece)?)
     }
 
@@ -311,7 +308,13 @@ impl Storage for Gated {
         progress: &mut dyn FnMut(CheckProgress),
         cancel: &AtomicBool,
     ) -> Result<Bitfield, storage::Error> {
-        self.memory.check(progress, cancel)
+        let mut progress = |at: CheckProgress| {
+            progress(at);
+            if self.check_waits_at == Some(at.done) {
+                self.wait();
+            }
+        };
+        self.memory.check(&mut progress, cancel)
     }
 }
 
@@ -319,6 +322,7 @@ impl Gated {
     fn new(torrent: &Torrent) -> Arc<Self> {
         Arc::new(Self {
             memory: MemoryStorage::new(&torrent.info, Selection::all()).unwrap(),
+            check_waits_at: None,
             is_open: Mutex::new(false),
             opened: Condvar::new(),
         })
@@ -339,6 +343,12 @@ impl Gated {
         until(&taken, "all", |stats| stats.downloaded == all).await;
         assert_eq!(taken.stats().bytes_have, 0);
         (taker, taken)
+    }
+
+    fn wait(&self) {
+        let is_open = self.is_open.lock().unwrap();
+        let wait = self.opened.wait_while(is_open, |is_open| !*is_open);
+        drop(wait.unwrap());
     }
 
     fn open(&self) {
@@ -378,6 +388,44 @@ async fn what_is_checked_while_it_stops_is_told_too() {
     let stats = taken.stats();
     assert_eq!((stats.bytes_have, stats.pieces_have), (96 * KIB as u64, 3));
     stop([giver, taker]).await;
+}
+
+#[tokio::test]
+async fn a_check_tells_what_it_has_found_so_far() {
+    const PIECE: usize = 16 * KIB;
+    let torrent = Torrent::single("a", PIECE, 8 * PIECE);
+    let storage = Gated::new(&torrent);
+    let mut storage = Arc::into_inner(storage).unwrap();
+    storage.check_waits_at = Some(5);
+    for (piece, bytes) in torrent.data.chunks(PIECE).enumerate() {
+        let block = Block {
+            index: piece as u32,
+            begin: 0,
+            length: PIECE as u32,
+        };
+        // The third is damaged.
+        let bytes = if piece == 2 { &[1; PIECE] } else { bytes };
+        storage.write_block(block, bytes).unwrap();
+    }
+    let storage = Arc::new(storage);
+    let _opens = OpensAtTheEnd(storage.clone());
+    let as_storage: Arc<dyn Storage> = storage.clone();
+    let session = session().await;
+    let request = TorrentRequest::new(metainfo(&torrent, &[]), as_storage);
+    let handle = session.add(request).unwrap();
+    until(&handle, "five pieces", |stats| {
+        matches!(stats.state, TorrentState::Checking { done: 5, .. })
+    })
+    .await;
+    let found = handle.pieces().await.unwrap().unwrap();
+    assert_eq!(found.iter().collect::<Vec<_>>(), [0, 1, 3, 4]);
+    // So it does when it was broken off.
+    handle.pause().await.unwrap();
+    assert_eq!(handle.pieces().await.unwrap(), Some(found));
+    storage.open();
+    handle.resume().await.unwrap();
+    until(&handle, "the end", |stats| stats.pieces_have == 7).await;
+    stop([session]).await;
 }
 
 #[tokio::test]

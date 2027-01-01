@@ -528,6 +528,52 @@ fn a_folder_that_was_there_before_the_torrent_stays() {
     assert!(!dest.join("z").exists());
 }
 
+/// What was found so far is shown, and before anything was looked at what was
+/// known when it was saved last.
+#[tokio::test]
+async fn a_torrent_whose_files_are_checked_tells_which_bytes_are_there() {
+    let mut stage = Stage::new("ranges").await;
+    let root = stage.config.download_dir.clone();
+    std::fs::create_dir_all(root.join("Test")).unwrap();
+    std::fs::write(root.join("Test/a"), [0; 40_000]).unwrap();
+    std::fs::write(root.join("Test/b"), [0; 30_000]).unwrap();
+    let open = || DiskStorage::open(&root, stage.torrent.info(), Selection::all()).unwrap();
+    let (looked, other) = (Arc::new(open()), open());
+    for piece in [0, 1, 3] {
+        looked.verify(piece).unwrap();
+        other.verify(piece).unwrap();
+    }
+    other.verify(4).unwrap();
+    let saved = other.save_state().unwrap();
+    stage.actor.jobs.get_mut(&stage.id).unwrap().rec.dest = Some(root.join("Test"));
+    let kept = stage.actor.torrents.hub.kept.clone();
+
+    let session = session().await;
+    let piece = PIECE as u64;
+    let cases = [
+        // Broken off after a few pieces.
+        (looked, [(0, 2 * piece), (3 * piece, 4 * piece)]),
+        (Arc::new(open()), [(0, 2 * piece), (3 * piece, 70_000)]),
+    ];
+    for (storage, expected) in cases {
+        let mut request = TorrentRequest::new(stage.torrent.clone(), storage);
+        request.paused = true;
+        request.resume = saved.clone();
+        let handle = session.add(request).unwrap();
+        let state = handle.resume_state().await.unwrap();
+        kept.keep_resume(stage.id, state).await;
+        let live = stage.actor.torrents.live.get_mut(&stage.id).unwrap();
+        live.handle = Some(handle.clone());
+        let (reply, details) = oneshot::channel();
+        stage.actor.torrent_details(stage.id, reply);
+        let details = details.await.unwrap().unwrap();
+        let ranges: Vec<_> = details.ranges.iter().map(|r| (r.start, r.end)).collect();
+        assert_eq!(ranges, expected);
+        handle.stop().await.unwrap();
+    }
+    session.stop().await;
+}
+
 /// A disk can take long for what it is given last, and that would be deleted
 /// right after.
 #[tokio::test(flavor = "multi_thread")]

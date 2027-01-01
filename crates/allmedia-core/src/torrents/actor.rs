@@ -891,9 +891,14 @@ impl Actor {
                 None => hub.kept.metainfo(id).await.map(Arc::new),
             };
             let runs = handle.as_ref().is_some_and(|(_, has_files)| *has_files);
-            let have = match (&handle, &known, root) {
-                (Some((handle, true)), ..) => handle.pieces().await.ok().flatten(),
-                (_, Some(known), Some(root)) => {
+            let have = match &handle {
+                Some((handle, true)) => handle.pieces().await.ok().flatten(),
+                _ => None,
+            };
+            let have = match (have, &known, root) {
+                (Some(have), ..) => Some(have),
+                // It does not run, or its files wait to be checked.
+                (None, Some(known), Some(root)) => {
                     let saved = hub.kept.resume(id).await;
                     let known = known.clone();
                     let look = tokio::task::spawn_blocking(move || {

@@ -477,18 +477,23 @@ impl Torrent {
                 let _ = answer.send(self.crowd.web_seeds());
             }
             Command::Pieces(answer) => {
-                let _ = answer.send(
-                    self.crowd
-                        .swarm
-                        .as_ref()
-                        .map(|swarm| swarm.pieces().clone()),
-                );
+                let _ = answer.send(self.pieces());
             }
             Command::Choose(_, _, answer) => {
                 let _ = answer.send(Err(Error::AlreadyStarted));
             }
             // The loop has taken it.
             Command::Stop(..) => {}
+        }
+    }
+
+    /// The pieces that are there, as far as anybody knows.
+    fn pieces(&self) -> Option<Bitfield> {
+        match &self.crowd.swarm {
+            Some(swarm) => Some(swarm.pieces().clone()),
+            // A check is under way, or was broken off. One that has not begun
+            // or has found nothing so far has nothing to say.
+            None => Some(self.disk.have()).filter(|have| have.count() > 0),
         }
     }
 
