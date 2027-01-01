@@ -4,7 +4,7 @@ use std::{fmt, time::Duration};
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{
-    HopHeaders, Net, NetError, NetResponse, RequestBuilder, SendOptions,
+    HopHeaders, HostPermit, Net, NetError, NetResponse, RequestBuilder, SendOptions,
     header::{
         ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderName, HeaderValue, ORIGIN, RANGE, REFERER,
         USER_AGENT,
@@ -165,6 +165,13 @@ impl Sender {
                 .each_hop(&request.each_hop),
             headers,
         })
+    }
+
+    /// Waits until the host of `url` has room for a request.
+    /// [`HostPermit::offer`] hands that on to [`send`](Self::send), so that
+    /// what has changed meanwhile can be looked at in between.
+    pub(crate) async fn slot(&self, url: &Url) -> Result<HostPermit, NetError> {
+        self.net.limiter().acquire(url).await
     }
 
     /// Sends a request that was built here.

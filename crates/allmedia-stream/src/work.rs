@@ -509,10 +509,14 @@ async fn ask(
     if let Some(part) = &part {
         request = request.header(IF_RANGE, part.validator.as_str());
     }
-    // As late as can be: a worker may have waited for its place.
+    let slot = job.until_halt(job.sender.slot(&piece.url)).await?;
+    let slot = slot.map_err(|error| refused(&job.sender, piece.id, error))?;
+    // As late as can be: others may have been turned away while this worker
+    // waited for its place, or for the slot.
     let may_ask = job.queue.may_ask(&piece.url, served);
     may_ask.map_err(Failure::Stop)?;
-    let response = match job.until_halt(job.sender.send(request)).await? {
+    let sent = slot.offer(job.sender.send(request));
+    let response = match job.until_halt(sent).await? {
         Ok(response) => {
             served.set(Server::of(&piece.url));
             response

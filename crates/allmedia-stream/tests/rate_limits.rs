@@ -110,6 +110,21 @@ async fn a_server_that_asks_for_an_hour_gets_one_request_per_worker() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// The others wait for the one slot of the host when the first is refused.
+#[tokio::test(start_paused = true)]
+async fn who_waits_for_a_slot_does_not_ask_a_server_that_was_closed_meanwhile() {
+    let vod = Arc::new(Vod::ts(20));
+    let server = serve(&vod, |_, _| Some(turned_away(429, Some("3600")))).await;
+    let folder = support::folder("rate-slot");
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let (net, options) = (patient_net(), FetchOptions::default());
+    net.limiter().set_max_per_host(1);
+    let fetched = fetch(&net, &request, &folder, &options);
+    assert_about(limited(soon("the end", fetched).await), HOUR);
+    assert_eq!(segments_asked(&server).len(), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_is_complete_is_kept_and_the_next_fetch_goes_on() {
     let vod = Arc::new(Vod::ts(20));
