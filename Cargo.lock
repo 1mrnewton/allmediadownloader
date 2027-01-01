@@ -160,6 +160,7 @@ dependencies = [
  "allmedia-extract",
  "allmedia-ipc",
  "allmedia-log",
+ "allmedia-notify",
  "allmedia-testkit",
  "allmedia-torrent",
  "allmedia-tray",

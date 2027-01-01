@@ -261,6 +261,7 @@ impl MainView {
 
     /// Starts these downloads before their turn, or their time.
     pub(super) fn start_now(&mut self, ids: Vec<JobId>, cx: &mut Context<Self>) {
+        self.user_has_more(cx);
         self.run(cx, async move |core| {
             each(ids, "started", async |id| core.start_now(id).await).await
         });

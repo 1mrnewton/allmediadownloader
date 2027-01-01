@@ -14,6 +14,22 @@ pub(super) enum System {
     Linux,
 }
 
+/// What leaves the app, as this system calls it.
+pub(crate) fn quit_label() -> &'static str {
+    System::HERE.quit()
+}
+
+/// Whether this can be chosen here.
+#[cfg(test)]
+pub(crate) fn when_all_done_offers(wanted: WhenAllDone) -> bool {
+    WhenAllDone::ALL.contains(&wanted)
+}
+
+/// Where the app stays while its window is closed, as this system calls it.
+pub(crate) fn place_of_icon() -> &'static str {
+    System::HERE.tray()
+}
+
 impl System {
     pub(super) const HERE: Self = if cfg!(target_os = "macos") {
         Self::Mac
@@ -118,7 +134,11 @@ impl Choices for WhenDone {
 }
 
 impl Choices for WhenAllDone {
+    #[cfg(not(windows))]
     const ALL: &'static [Self] = &[Self::Nothing, Self::Sleep, Self::ShutDown];
+    /// Nothing that comes with Windows puts it to sleep (`notices/power.rs`).
+    #[cfg(windows)]
+    const ALL: &'static [Self] = &[Self::Nothing, Self::ShutDown];
 
     fn label(&self) -> SharedString {
         match self {

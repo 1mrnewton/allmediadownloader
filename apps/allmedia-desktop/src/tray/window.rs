@@ -22,8 +22,8 @@ use tracing::{error, info};
 
 use super::{Hiding, Keeper, on_icon, with};
 use crate::{
-    main_window,
-    settings::Row,
+    main_window, notices,
+    settings::{Row, place_of_icon},
     settings_window,
     ui::{Toast, ToastKind},
     view::MainView,
@@ -66,11 +66,24 @@ pub(super) fn watch(window: &mut Window, cx: &mut Context<MainView>) {
     });
     // One that was minimised can come back without us.
     cx.observe_window_activation(window, |_, window, cx| {
-        if window.is_window_active() {
-            cx.defer(came_back);
-        }
+        let is_active = window.is_window_active();
+        cx.defer(move |cx| {
+            if is_active {
+                came_back(cx);
+            }
+            notices::main_window(is_active, cx);
+        });
     })
     .detach();
+}
+
+/// Whether the main window is the one that the user works in.
+pub(crate) fn is_in_front(cx: &mut App) -> bool {
+    let window = with(cx, |keeper| keeper.place.window()).flatten();
+    window.is_some_and(|window| {
+        let is_active = window.update(cx, |_, window, _| window.is_window_active());
+        is_active.unwrap_or_default()
+    })
 }
 
 /// The user closes the main window: it goes and the app goes on, or the app
@@ -91,10 +104,15 @@ pub(crate) fn close(cx: &mut App) {
     }
     // A panel can go away while the app runs. Without one, and without a
     // Dock, nobody could get at the app any more.
-    let is_in_reach =
-        keeper.setup.system.has_dock || keeper.icon.as_ref().is_some_and(|icon| icon.is_shown());
-    if is_in_reach && keeper.view.read(cx).goes_on() {
+    let is_in_reach = keeper.setup.system.has_dock || keeper.has_icon();
+    let counts_down = notices::counts_down(cx);
+    let goes_on = || !notices::is_ending(cx) && keeper.view.read(cx).goes_on();
+    if is_in_reach && (counts_down || goes_on()) {
         hide(cx);
+    } else if counts_down {
+        // Closing it is no answer to the question, and nobody could get at the
+        // question any more.
+        info!("the window stays: the app counts down");
     } else {
         let quit = keeper.setup.quit.clone();
         quit(cx);
@@ -148,10 +166,21 @@ fn hide(cx: &mut App) {
 
 /// The app goes on without its window from here on.
 fn went_on(place: Place, cx: &mut App) {
-    with(cx, |keeper| {
+    let is_first = with(cx, |keeper| {
         keeper.place = place;
-        keeper.notice.went_on();
+        keeper.notice.went_on()
     });
+    notices::main_window(false, cx);
+    if is_first == Some(true) && !notices::counts_down(cx) {
+        let has_icon = with(cx, |keeper| keeper.has_icon()) == Some(true);
+        // Only a Mac lets the window go without one ([`close`]).
+        let place = if has_icon {
+            place_of_icon()
+        } else {
+            "the Dock"
+        };
+        notices::tell_it_runs(place, cx);
+    }
 }
 
 /// An unseen window, so that the main one is not the last.
@@ -251,19 +280,34 @@ fn open_again(cx: &mut App) -> gpui::Result<WindowHandle<MainView>> {
 }
 
 /// The window is on the screen. If the app has gone on without it for the
-/// first time, the user hears of it now.
+/// first time, and no notification has said so, the user hears of it now.
 fn came_back(cx: &mut App) {
-    let told = with(cx, |keeper| {
+    let now = with(cx, |keeper| {
         // News of a window that has gone since.
         let window = keeper.place.window()?;
         keeper.place = Place::Open(window);
-        keeper.notice.take().then(|| keeper.view.clone())
+        let told = keeper.notice.take().then(|| keeper.view.clone());
+        Some((window, told))
     });
-    if let Some(view) = told.flatten() {
+    let Some((window, told)) = now.flatten() else {
+        return;
+    };
+    notices::has_window(window, cx);
+    if let Some(view) = told
+        && !notices::told_it_runs(cx)
+    {
         let toast = Toast::new(ToastKind::Info, WENT_ON).action("Settings", |_, cx| {
             settings_window::open(Some(Row::OnClose), cx);
         });
         view.update(cx, |view, cx| view.show_toast(toast, cx));
+    }
+}
+
+/// The app ends, perhaps without its window having come back. What a
+/// notification has said is not said again after the next start.
+pub(super) fn ends(cx: &mut App) {
+    if notices::told_it_runs(cx) {
+        with(cx, |keeper| keeper.notice.take());
     }
 }
 

@@ -14,6 +14,7 @@ mod format;
 mod input;
 mod instance;
 mod log;
+mod notices;
 mod open_links;
 mod paths;
 mod quit;
@@ -44,8 +45,8 @@ use allmedia_core::{Core, CoreConfig, CoreHandle, LiveFixes, Settings};
 use allmedia_ipc::{Endpoint, Link};
 use allmedia_log::crash::Report;
 use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, point, px, size,
+    App, AppContext, Application, Bounds, KeyBinding, Task, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{error, info, warn};
@@ -365,6 +366,7 @@ fn open_main(
         }
     });
     let kept = main.and_then(|window| {
+        let last_save = last_save.clone();
         let setup = tray::Setup {
             data: paths.data.clone(),
             quit: Rc::new(move |cx| quit(last_save.clone(), cx)),
@@ -395,8 +397,17 @@ fn open_main(
         open_path: Rc::new(|path, cx| cx.open_with_system(path)),
         try_folder: settings_window::try_folder(),
     };
-    settings_window::begin(setup, now, view, cx);
+    settings_window::begin(setup, now, view.clone(), cx);
     tray::show_icon(cx);
+    if let Some(system) = notices::OfSystem::here(cx) {
+        let for_save = last_save.clone();
+        let setup = notices::Setup {
+            system: Rc::new(system),
+            save: Rc::new(move |cx| save(for_save.clone(), cx)),
+            quit: Rc::new(move |cx| quit(last_save.clone(), cx)),
+        };
+        notices::begin(setup, &view, cx);
+    }
     cx.activate(true);
     if let Some(report) = report {
         let in_browser = Rc::new(|link: &str, cx: &mut App| cx.open_url(link));
@@ -482,24 +493,34 @@ fn quit_on_signals(
     .detach();
 }
 
-/// Pauses and saves every download, then exits. The wait is on another
-/// thread, so the window stays alive while the core stops.
+/// Pauses and saves every download, then exits.
 fn quit(last_save: Arc<LastSave>, cx: &mut App) {
-    // The way out may begin inside of the window that is to be closed.
-    cx.defer(move |cx| {
-        settings_window::close(cx);
-        // By then the core has what was typed there.
-        cx.defer(move |cx| {
-            let stopped = cx
-                .background_executor()
-                .spawn(async move { last_save.run() });
-            cx.spawn(async move |cx| {
-                stopped.await;
-                let _ = cx.update(|cx| cx.quit());
-            })
-            .detach();
+    cx.spawn(async move |cx| {
+        let saved = cx.update(|cx| {
+            notices::quits(cx);
+            save(last_save, cx)
         });
-    });
+        if let Ok(saved) = saved {
+            saved.await;
+            let _ = cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+/// Pauses and saves every download, and stops the core: see [`LastSave::run`].
+/// Says whether everything is saved ([`LastSave::saves_everything`]). The wait
+/// is on another thread, so the window stays alive meanwhile.
+fn save(last_save: Arc<LastSave>, cx: &mut App) -> Task<bool> {
+    // Later, for the way out may begin inside of the window that is to be
+    // closed. After that the core has what was typed there.
+    cx.spawn(async move |cx| {
+        if cx.update(settings_window::close).is_err() {
+            return false;
+        }
+        cx.background_spawn(async move { last_save.saves_everything() })
+            .await
+    })
 }
 
 #[cfg(test)]

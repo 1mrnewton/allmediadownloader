@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use crate::{
     format::{is_hidden, is_magnet},
     instance::{self, is_torrent_file},
+    notices,
     sheet::decoded,
     tray,
 };
@@ -49,18 +50,40 @@ pub(crate) fn listen(app: &Application) -> Opened {
 
 /// Does what the app was started with asks for, and then what the system hands
 /// to it: once each, in turn.
+///
+/// What the system hands over shows the window at once, and stops a countdown:
+/// the core can still be busy with what came before.
 pub(crate) fn serve(started_with: Vec<Link>, mut opened: Opened, core: CoreHandle, cx: &App) {
+    let (queue, mut in_turn) = unbounded_channel();
+    cx.spawn(async move |cx| {
+        while let Some(texts) = opened.recv().await {
+            // Whoever opens something wants to see what comes of it.
+            let _ = cx.update(|cx| {
+                if texts.iter().any(|text| has_more(text)) {
+                    notices::user_has_more(cx);
+                }
+                tray::show(cx);
+            });
+            if queue.send(texts).is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         if !started_with.is_empty() {
             open(&core, started_with, cx).await;
         }
-        while let Some(texts) = opened.recv().await {
-            // Whoever opens something wants to see what comes of it.
-            let _ = cx.update(tray::show);
+        while let Some(texts) = in_turn.recv().await {
             open(&core, texts.into_iter().map(Link::new).collect(), cx).await;
         }
     })
     .detach();
+}
+
+/// Whether the user wants something downloaded that is not in the list yet.
+fn has_more(text: &str) -> bool {
+    matches!(read(text), Wish::Add(_) | Wish::Offer(_))
 }
 
 async fn open(core: &CoreHandle, links: Vec<Link>, cx: &AsyncApp) {

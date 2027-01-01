@@ -229,6 +229,9 @@ pub(crate) struct Options {
     pub(crate) browsers: Option<browsers::Setup>,
     /// The saved cookies. Without them there is no table of them.
     pub(crate) cookies: Option<Entity<Cookies>>,
+    /// Why the system shows no notifications of the app, if it is known to
+    /// show none.
+    pub(crate) no_notifications: Option<SharedString>,
     pub(crate) pick_path: PickPath,
 }
 
@@ -258,6 +261,7 @@ pub(crate) struct SettingsView {
     wishes: Wishes,
     downloads: SaveFolder,
     pub(super) facts: Facts,
+    pub(super) no_notifications: Option<SharedString>,
     pub(super) pick_path: PickPath,
     font: &'static str,
     hidden: Vec<Row>,
@@ -338,6 +342,7 @@ impl SettingsView {
             wishes: Wishes::default(),
             downloads: options.downloads,
             facts,
+            no_notifications: options.no_notifications,
             pick_path: options.pick_path,
             font: options.font,
             hidden: options.hidden,

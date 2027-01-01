@@ -79,6 +79,16 @@ pub(crate) fn has_work(downloads: &[impl Download]) -> bool {
     })
 }
 
+/// Whether something comes in or is put together now. That keeps the computer
+/// awake (§5.13): what is stopped, or waits, or only sends, does not.
+///
+/// A page that is read counts, though nothing comes in yet. Otherwise the
+/// computer, untouched for hours, could go to sleep between two of a queue.
+pub(crate) fn comes_in(downloads: &[impl Download]) -> bool {
+    let mut states = downloads.iter().map(|download| &download.job().state);
+    states.any(JobState::is_active)
+}
+
 /// Whether it is a torrent that is complete and sends to others.
 fn sends(job: &JobView) -> bool {
     let torrent = job.details.torrent.as_ref();
@@ -269,6 +279,31 @@ mod tests {
             assert_eq!(state(&downloads, None), says, "{what}");
             assert_eq!(has_work(&downloads), stays, "{what}");
         }
+    }
+
+    #[test]
+    fn only_what_comes_in_keeps_the_computer_awake() {
+        let table = [
+            ("runs", running(300), true),
+            ("runs, and nothing comes in", running(0), true),
+            ("a page is read", one("m", JobState::Probing), true),
+            ("is put together", one("m", JobState::Finalizing), true),
+            ("in the queue", one("q.zip", JobState::Queued), false),
+            ("waits for its time", scheduled(), false),
+            ("waits for its quality", choosing(), false),
+            ("waits for the network", no_network(), false),
+            ("stopped", paused(), false),
+            ("failed", failed(), false),
+            ("done", done("a.zip", 1), false),
+            ("sends", sending(), false),
+        ];
+        for (what, download, is_awake) in table {
+            assert_eq!(comes_in(&[download]), is_awake, "{what}");
+        }
+        assert!(comes_in(&[paused(), running(0), sending()]));
+        assert!(!comes_in(&[paused(), sending(), scheduled()]));
+        let none: [One; 0] = [];
+        assert!(!comes_in(&none));
     }
 
     #[test]

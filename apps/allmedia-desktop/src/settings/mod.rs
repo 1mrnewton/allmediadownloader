@@ -27,8 +27,6 @@ pub(crate) mod view;
 mod waiting;
 mod words;
 
-#[cfg(test)]
-pub(crate) use waiting::NOT_BUILT;
 pub(crate) use {
     ffmpeg::Ffmpeg,
     parts::note,
@@ -38,4 +36,7 @@ pub(crate) use {
         window_options,
     },
     waiting::{NO_UPDATES, WAITING},
+    words::{place_of_icon, quit_label},
 };
+#[cfg(test)]
+pub(crate) use {waiting::NOT_BUILT, words::when_all_done_offers};

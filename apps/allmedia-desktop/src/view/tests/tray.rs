@@ -10,6 +10,7 @@ use std::{
 };
 
 use allmedia_core::settings::{Change, OnClose};
+use allmedia_notify::Unavailable;
 use allmedia_tray::{LimitChoice, Panel, TrayEvent, TrayState};
 use gpui::App;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -20,6 +21,7 @@ use super::{
 };
 use crate::{
     quit::{LastSave, QUIT_WAIT},
+    settings::place_of_icon,
     tray::{self, Chosen, Hiding, Icon, Setup, System},
 };
 
@@ -91,6 +93,10 @@ impl Screen<'_> {
         self.keep_on(DOCK, &Asked::default(), quit);
     }
 
+    pub(super) fn keep_out_of_reach(&mut self) {
+        self.keep_on(NO_DOCK, &Asked::default(), |_| panic!("it quits"));
+    }
+
     fn keep_on(&mut self, system: System, asked: &Asked, quit: impl Fn(&mut App) + 'static) {
         let main = self.cx.window_handle().downcast().unwrap();
         let Asked {
@@ -135,6 +141,11 @@ impl Screen<'_> {
         let done = cx.update(f);
         self.cx.run_until_parked();
         done
+    }
+
+    /// The app ends, as it does after its last save.
+    pub(super) fn end(&mut self) {
+        self.app(App::shutdown);
     }
 
     pub(super) fn close(&mut self) {
@@ -619,6 +630,94 @@ fn the_user_hears_once_that_the_app_went_on(cx: &mut TestAppContext) {
     app.desk.screen.close();
     app.desk.screen.show_again();
     assert_eq!(app.desk.screen.told(), [""; 0]);
+}
+
+#[gpui::test]
+fn a_notification_says_that_the_app_goes_on(cx: &mut TestAppContext) {
+    let mut app = kept("tray-notes", DOCK, cx);
+    let system = app.desk.screen.notice();
+    system.answers(Ok(()));
+    let screen = &mut app.desk.screen;
+    screen.download("/a.bin", LEN, JobState::Downloading);
+    assert!(system.notes().is_empty());
+    screen.close();
+    let body = format!("Downloads continue. Open it from {}.", place_of_icon());
+    let note = ["All Media Downloader is still running".to_owned(), body];
+    assert_eq!(system.notes(), [note]);
+    // Nobody has to hear it twice.
+    screen.show_again();
+    assert_eq!(screen.told(), [""; 0]);
+    screen.close();
+    screen.show_again();
+    assert_eq!(screen.told(), [""; 0]);
+    assert!(system.notes().is_empty());
+}
+
+/// Closes the window and shows it again, where the system answers this to a
+/// notification.
+fn is_told_by_a_toast(name: &str, answer: Option<Unavailable>, cx: &mut TestAppContext) {
+    let mut app = kept(name, DOCK, cx);
+    let system = app.desk.screen.notice();
+    if let Some(why) = answer {
+        system.answers(Err(why));
+    }
+    let screen = &mut app.desk.screen;
+    screen.download("/a.bin", LEN, JobState::Downloading);
+    screen.close();
+    assert_eq!(system.notes().len(), 1);
+    screen.show_again();
+    assert_eq!(screen.told(), [WENT_ON]);
+}
+
+#[gpui::test]
+fn a_toast_says_it_if_notifications_are_not_allowed(cx: &mut TestAppContext) {
+    is_told_by_a_toast("tray-refused", Some(Unavailable::NotAllowed), cx);
+}
+
+#[gpui::test]
+fn a_toast_says_it_as_long_as_the_system_has_not_answered(cx: &mut TestAppContext) {
+    is_told_by_a_toast("tray-no-answer", None, cx);
+}
+
+#[gpui::test]
+fn a_toast_says_it_if_no_notifications_are_wanted(cx: &mut TestAppContext) {
+    let mut app = kept("tray-not-wanted", DOCK, cx);
+    app.set(Change::Notify(false));
+    let screen = &mut app.desk.screen;
+    screen.until("the setting", |view| !view.settings.notify);
+    let system = screen.notice();
+    system.answers(Ok(()));
+    screen.download("/a.bin", LEN, JobState::Downloading);
+    screen.close();
+    assert!(system.notes().is_empty());
+    screen.show_again();
+    assert_eq!(screen.told(), [WENT_ON]);
+}
+
+/// Whether it counts as said when the app ends without its window.
+fn is_said_at_the_end(
+    name: &str,
+    answer: Result<(), Unavailable>,
+    cx: &mut TestAppContext,
+) -> bool {
+    let mut app = kept(name, DOCK, cx);
+    app.desk.screen.notice().answers(answer);
+    let screen = &mut app.desk.screen;
+    screen.download("/a.bin", LEN, JobState::Downloading);
+    screen.close();
+    screen.end();
+    screen.folders.0.data.join("told-of-background").exists()
+}
+
+#[gpui::test]
+fn what_a_notification_has_said_is_not_said_after_the_next_start(cx: &mut TestAppContext) {
+    assert!(is_said_at_the_end("tray-said", Ok(()), cx));
+}
+
+#[gpui::test]
+fn what_no_notification_has_said_is_said_after_the_next_start(cx: &mut TestAppContext) {
+    let refused = Err(Unavailable::NotAllowed);
+    assert!(!is_said_at_the_end("tray-not-said", refused, cx));
 }
 
 // ---- the menu ---------------------------------------------------------------

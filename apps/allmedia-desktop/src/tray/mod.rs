@@ -25,8 +25,8 @@ use tracing::info;
 pub(crate) use self::window::close;
 use self::{notice::Notice, window::Place};
 pub(crate) use self::{
-    state::{Download, has_work, state},
-    window::{close_soon, show, show_if_gone},
+    state::{Download, comes_in, has_work, state},
+    window::{close_soon, is_in_front, show, show_if_gone},
 };
 use crate::{
     cookies::words::NO_WINDOW, refused::Refused, settings::Row, settings_window, view::MainView,
@@ -139,6 +139,13 @@ struct Keeper {
 
 impl Global for Keeper {}
 
+impl Keeper {
+    /// Whether the app can be reached by its icon.
+    fn has_icon(&self) -> bool {
+        self.icon.as_ref().is_some_and(|icon| icon.is_shown())
+    }
+}
+
 /// Keeps the main window from now on: it decides what closing it does. Called
 /// once, when the window is open. Without an icon until there is one.
 pub(crate) fn begin(main: WindowHandle<MainView>, setup: Setup, cx: &mut App) -> gpui::Result<()> {
@@ -158,6 +165,11 @@ pub(crate) fn begin(main: WindowHandle<MainView>, setup: Setup, cx: &mut App) ->
         view,
     };
     cx.set_global(keeper);
+    cx.on_app_quit(|cx| {
+        window::ends(cx);
+        async {}
+    })
+    .detach();
     Ok(())
 }
 

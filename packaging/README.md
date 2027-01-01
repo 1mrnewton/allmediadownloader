@@ -10,6 +10,7 @@ and not built yet.
 | `macos/package.sh` | Makes the app bundle and the disk image |
 | `macos/test.sh` | Tests that `package.sh` stops where it can't work and lets go of its image, with two small programs in the place of the app |
 | `macos/Info.plist` | What macOS reads about the app |
+| `macos/app.entitlements` | What the app may do under the hardened runtime: ask another app for something |
 | `macos/opens/` | The links and files the app is offered for, each a part of its own |
 | `macos/icon/` | The icon: two drawings, the PNGs and the `.icns` made from them |
 | `linux/package.sh` | Makes the `.deb` and the AppImage from programs that were built on Linux |
@@ -205,7 +206,10 @@ Two things are left outside of that folder even so:
 **Not tried.** It needs the owner's Apple Developer account. Without it the
 signature is ad-hoc: good on the Mac that made it, refused by Gatekeeper on
 any other. The hardened runtime is on in both cases, and the app starts and
-works with it, without an entitlement.
+works with it. It has one entitlement, `macos/app.entitlements`: to shut down
+the computer after the last download it asks System Events, and macOS asks the
+user for leave with the words in `Info.plist`. **That was not tried**, neither
+with the ad-hoc signature nor with a real one.
 
 1. The *Developer ID Application* certificate is in the keychain. Its name
    goes into `SIGN_IDENTITY`, at the top of `package.sh` or outside:

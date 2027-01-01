@@ -161,12 +161,18 @@ impl SettingsView {
             .help("Stops the moving bar and the spinner, and opens panels without a fade."),
             Row::OnClose => FormRow::new("When the window is closed", self.select(row).clone())
                 .help(System::HERE.on_close_help()),
-            Row::Notify => FormRow::checkbox(self.checkbox(
-                "Tell me when downloads finish or fail",
-                values.notify,
-                Change::Notify,
-                cx,
-            )),
+            Row::Notify => {
+                let row = FormRow::checkbox(self.checkbox(
+                    "Tell me when downloads finish or fail",
+                    values.notify,
+                    Change::Notify,
+                    cx,
+                ));
+                match &self.no_notifications {
+                    Some(why) => row.help(why.clone()),
+                    None => row,
+                }
+            }
             Row::WatchClipboard => FormRow::checkbox(self.checkbox(
                 "Watch the clipboard for links",
                 values.watch_clipboard,

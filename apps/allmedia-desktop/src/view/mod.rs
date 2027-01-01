@@ -28,6 +28,7 @@ use crate::{
     format::Day,
     input::{Clip, Submit, TextInput},
     instance::add_each,
+    notices::{self, News},
     paths::{self, SaveFolder},
     refused::Refused,
     settings::{PickPath, system_picker},
@@ -58,6 +59,7 @@ mod messages;
 mod meter;
 mod model;
 mod needs;
+mod news;
 mod pane;
 mod pieces;
 mod quality;
@@ -466,6 +468,7 @@ impl MainView {
         )
         .then(|| self.order());
         let done = self.list.newly_done(&event);
+        let news = News::of(&event);
         let failed = match &event {
             CoreEvent::Changed(job) if self.list.newly_failed(&event).is_some() => Some(job.id),
             _ => None,
@@ -473,8 +476,12 @@ impl MainView {
         if self.list.apply(event) {
             cx.notify();
         }
+        if let Some(news) = news {
+            cx.emit(news);
+        }
         if let Some(id) = failed {
             self.note_failure(id, cx);
+            cx.emit(News::Failed(id));
         }
         if let Some(before) = before {
             let after = self.order();
@@ -596,6 +603,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.user_has_more(cx);
         let is_free = self.input.read(cx).text().trim().is_empty();
         if let Some(first) = links.first().filter(|_| is_free) {
             let first = first.clone();
@@ -626,6 +634,7 @@ impl MainView {
         if links.is_empty() {
             return;
         }
+        self.user_has_more(cx);
         let typed = typed.then(|| text.to_owned());
         if typed.is_some() {
             if self.adding == typed {
@@ -705,6 +714,9 @@ impl MainView {
     }
 
     fn resume_each(&mut self, mut ids: Vec<JobId>, cx: &mut Context<Self>) {
+        if !ids.is_empty() {
+            self.user_has_more(cx);
+        }
         // The core knows nothing of a failure that is only this window's.
         ids.retain(|&id| match self.list.let_wait_again(id) {
             Some(job) => {
@@ -941,6 +953,7 @@ impl Render for MainView {
             .children(self.logins.importer.read(cx).dialog())
             .children(self.link_dialog())
             .children(self.crashed.as_ref().map(|crashed| crashed.dialog.clone()))
+            .children(notices::dialog(cx))
             // Over the scrims of these. A menu is over them wherever it is.
             .child(self.toasts.clone())
     }

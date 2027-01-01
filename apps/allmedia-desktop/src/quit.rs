@@ -34,8 +34,19 @@ pub(crate) struct LastSave {
     /// Where other processes hand links to the core.
     reception: Option<Reception>,
     wait: Duration,
-    /// Whether the core stopped. Set once it has, or was given up on.
-    stopped: OnceLock<bool>,
+    /// Set once the core has stopped, or was given up on.
+    ended: OnceLock<Ended>,
+}
+
+/// How a last save has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// The core has stopped, and everything is saved.
+    Saved,
+    /// It has stopped, and says that something is not saved.
+    NotSaved,
+    /// It was given up on.
+    GivenUp,
 }
 
 impl LastSave {
@@ -45,7 +56,7 @@ impl LastSave {
             core,
             reception: None,
             wait,
-            stopped: OnceLock::new(),
+            ended: OnceLock::new(),
         }
     }
 
@@ -60,14 +71,25 @@ impl LastSave {
     ///
     /// That is no promise that every download was saved: the core stops just
     /// the same when its database refuses the last writes, or when a download
-    /// takes too long to end. It says so, and the log has its words.
+    /// takes too long to end. It says so, and the log has its words. Whoever
+    /// needs that promise calls [`LastSave::saves_everything`].
     ///
     /// Our own quit is followed by the system's hook, so this is called twice
     /// on most ways out. A call that comes while another one waits gets the
     /// answer with it; a later one gets it at once, also when the core was
     /// given up on: nobody waits twice.
     pub(crate) fn run(&self) -> bool {
-        *self.stopped.get_or_init(|| {
+        self.end() != Ended::GivenUp
+    }
+
+    /// The same, but says whether the core has stopped and everything is
+    /// saved.
+    pub(crate) fn saves_everything(&self) -> bool {
+        self.end() == Ended::Saved
+    }
+
+    fn end(&self) -> Ended {
+        *self.ended.get_or_init(|| {
             info!("quitting");
             if let Some(reception) = &self.reception {
                 reception.close();
@@ -75,20 +97,20 @@ impl LastSave {
             match wait_for(self.core.shutdown(), self.wait) {
                 Some(Ok(())) => {
                     info!("the core has stopped");
-                    true
+                    Ended::Saved
                 }
                 Some(Err(e @ CoreError::NotSaved(_))) => {
                     error!("the core has stopped: {e}");
-                    true
+                    Ended::NotSaved
                 }
                 // It stops only when asked, and that was just now.
                 Some(Err(e)) => {
                     error!("quitting without a last save: {e}");
-                    false
+                    Ended::GivenUp
                 }
                 None => {
                     error!(waited = ?self.wait, "quitting without waiting longer: the core has not stopped");
-                    false
+                    Ended::GivenUp
                 }
             }
         })
@@ -201,7 +223,7 @@ pub(crate) fn wait_for<T>(future: impl Future<Output = T>, wait: Duration) -> Op
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         fs,
         sync::{
@@ -312,7 +334,7 @@ mod tests {
 
         // Our own quit, then the system's hook.
         let (stopped, last_save) = run(LastSave::new(core.clone(), PATIENCE));
-        assert!(stopped);
+        assert!(stopped && last_save.saves_everything());
         assert!(run_again(last_save));
         drop(core);
 
@@ -549,12 +571,13 @@ mod tests {
         let folders = Folders::new("gone");
         let core = start_core(&folders.0.paths()).unwrap();
         wait_for(core.shutdown(), PATIENCE).unwrap().unwrap();
-        assert!(!LastSave::new(core, QUIT_WAIT).run());
+        let last_save = LastSave::new(core, QUIT_WAIT);
+        assert!(!last_save.run() && !last_save.saves_everything());
     }
 
     /// Takes new downloads and refuses every change to one, like a disk that
     /// has run full.
-    const REFUSES_CHANGES: &[u8] =
+    pub(crate) const REFUSES_CHANGES: &[u8] =
         include_bytes!("../../../crates/allmedia-core/tests/fixtures/refuses-changes.sqlite3");
 
     #[test]
@@ -571,7 +594,9 @@ mod tests {
             only_job(&core).state == JobState::Completed
         });
 
-        assert!(LastSave::new(core.clone(), PATIENCE).run());
+        let last_save = LastSave::new(core.clone(), PATIENCE);
+        assert!(last_save.run());
+        assert!(!last_save.saves_everything());
         assert!(matches!(
             wait_for(core.shutdown(), PATIENCE),
             Some(Err(CoreError::Shutdown))

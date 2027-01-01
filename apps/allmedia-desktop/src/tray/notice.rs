@@ -1,6 +1,7 @@
 //! The one time the user is told that the app goes on without its window
-//! (§5.22). It is said when the window is back, and never again: a file in
-//! the data folder remembers it.
+//! (§5.22). A notification says it when the window goes, and where there can be
+//! none, a toast says it when the window is back. Never again after that: a
+//! file in the data folder remembers it.
 
 use std::{
     fs,
@@ -39,11 +40,14 @@ impl Notice {
         Self { file, state }
     }
 
-    /// The window has gone, and the app goes on.
-    pub(super) fn went_on(&mut self) {
-        if self.state == State::NotYet {
+    /// The window has gone, and the app goes on. Whether that is the first
+    /// time, so that it is to be said.
+    pub(super) fn went_on(&mut self) -> bool {
+        let is_first = self.state == State::NotYet;
+        if is_first {
             self.state = State::Due;
         }
+        is_first
     }
 
     /// Whether it is to be said now. It counts as said from here on.
@@ -71,15 +75,15 @@ mod tests {
         let data = &folders.0.data;
         let mut notice = Notice::new(data);
         assert!(!notice.take());
-        notice.went_on();
-        notice.went_on();
+        assert!(notice.went_on());
+        assert!(!notice.went_on());
         assert!(notice.take());
-        notice.went_on();
+        assert!(!notice.went_on());
         assert!(!notice.take());
 
         // Nor after the next start.
         let mut notice = Notice::new(data);
-        notice.went_on();
+        assert!(!notice.went_on());
         assert!(!notice.take());
     }
 

@@ -324,6 +324,7 @@ fn main() {
                     hidden: sample.hidden,
                     browsers: Some(some_browsers()),
                     cookies: saved_cookies(sample.sites, cx),
+                    no_notifications: None,
                     pick_path: system_picker(),
                 };
                 let view = cx.new(|cx| {

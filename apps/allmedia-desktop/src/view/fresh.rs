@@ -88,6 +88,7 @@ impl MainView {
         let Some(id) = self.list.needs_link(ids, true) else {
             return;
         };
+        self.user_has_more(cx);
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             let page = core.wait_for_fresh_link(id).await;
@@ -114,7 +115,9 @@ impl MainView {
             return;
         };
         let (id, name, core) = (row.job.id, row.name().into_owned(), self.core.clone());
+        let main = cx.weak_entity();
         let go_on = move |link: String, cx: &mut Context<LinkDialog>| {
+            let _ = main.update(cx, |this, cx| this.user_has_more(cx));
             let core = core.clone();
             cx.background_spawn(async move { core.use_link(id, &link).await })
         };
