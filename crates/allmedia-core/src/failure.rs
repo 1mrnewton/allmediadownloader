@@ -1,12 +1,18 @@
 //! Why a download failed, as a kind a UI can act on plus words for the user.
 
-use std::{error::Error, fmt, io, path::Path, str::FromStr};
+use std::{
+    error::Error,
+    fmt, io,
+    path::Path,
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use allmedia_assemble::{AssembleError, PartError};
 use allmedia_engine::EngineError;
 use allmedia_extract::ExtractError;
 use allmedia_media::MediaError;
-use allmedia_net::{NetError, StatusCode, Url};
+use allmedia_net::{NetError, RetryPolicy, StatusCode, Url};
 use allmedia_stream::{PieceError, StreamError};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{error, warn};
@@ -45,6 +51,7 @@ pub enum FailureKind {
     /// The page has no video or audio.
     NoMedia,
     /// The site is limiting how often it may be asked; later works.
+    /// [`FailureFacts::retry_at`] says when, if the site does.
     RateLimited,
     /// The site said no for a reason of its own (a quota, an age check).
     Refused,
@@ -161,6 +168,13 @@ pub struct FailureFacts {
     /// The HTTP status of the answer that ended the download, such as 404.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// The server wants to be left alone until then, in Unix seconds: it said
+    /// how long, and the clock was asked when that arrived. Only with
+    /// [`FailureKind::RateLimited`]. What there is of the download is kept, and
+    /// before this a new try ends the same way. It can be as far off as a
+    /// server likes, up to a year.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     /// What was wrong with the disk. Always there with
     /// [`FailureKind::Disk`].
     #[serde(
@@ -178,11 +192,11 @@ pub struct FailureFacts {
     /// What the link is, if it is of a kind that is known and not handled: its
     /// name in the plural, such as "GitHub repositories".
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub not_handled: Option<String>,
+    pub not_handled: Option<Box<str>>,
     /// What the user can do about that, as the end of a sentence: "open a
     /// release and copy the link of a file".
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub instead: Option<String>,
+    pub instead: Option<Box<str>>,
     /// What was wrong with a torrent. Its [`FailureKind`] is only the
     /// nearest of those that count for every download.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -262,8 +276,8 @@ impl FailureFacts {
                 if let Some((before, after)) = reason.split_once(" aren't supported yet") {
                     // A link that led elsewhere is named in front.
                     let name = before.rsplit(": ").next().unwrap_or(before);
-                    facts.not_handled = Some(name.to_owned());
-                    facts.instead = after.strip_prefix("; ").map(str::to_owned);
+                    facts.not_handled = Some(name.into());
+                    facts.instead = after.strip_prefix("; ").map(Into::into);
                 }
             }
             _ => {}
@@ -608,7 +622,7 @@ impl Error for Failure {}
 fn net_kind(e: &NetError) -> FailureKind {
     // A status first: a transport error can carry one too.
     if let Some(status) = e.status() {
-        return if status == StatusCode::TOO_MANY_REQUESTS {
+        return if status == StatusCode::TOO_MANY_REQUESTS || long_wait(e).is_some() {
             FailureKind::RateLimited
         } else {
             FailureKind::Server
@@ -625,9 +639,35 @@ fn net_kind(e: &NetError) -> FailureKind {
     }
 }
 
+/// The moment after `wait`, in Unix seconds. Rounded up, so that it is never
+/// too early.
+fn in_unix_seconds(wait: Duration) -> i64 {
+    const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let then = now.unwrap_or_default() + wait.min(YEAR);
+    i64::try_from(then.as_secs() + u64::from(then.subsec_nanos() > 0)).unwrap_or(i64::MAX)
+}
+
+/// The facts about a server that turns requests away for now, with `answer`.
+fn limit_facts(wait: Option<Duration>, answer: &NetError) -> FailureFacts {
+    FailureFacts {
+        retry_at: wait.map(in_unix_seconds),
+        ..net_facts(answer)
+    }
+}
+
+/// How long the server wants to be left alone, if that is more than a client
+/// waits before it asks again.
+fn long_wait(e: &NetError) -> Option<Duration> {
+    let is_for_now = RetryPolicy::is_retryable_status(e.status()?);
+    let wait = e.retry_after().filter(|_| is_for_now)?;
+    (wait > RetryPolicy::default().max_delay).then_some(wait)
+}
+
 fn net_facts(e: &NetError) -> FailureFacts {
     FailureFacts {
         status: e.status().map(|status| status.as_u16()),
+        retry_at: long_wait(e).map(in_unix_seconds),
         unreached: Unreached::of(e).map(Box::new),
         ..FailureFacts::default()
     }
@@ -649,8 +689,8 @@ impl From<ExtractError> for Failure {
                     Some((name, instead)) => (name, Some(instead)),
                     None => (*what, None),
                 };
-                facts.not_handled = Some(name.to_owned());
-                facts.instead = instead.map(str::to_owned);
+                facts.not_handled = Some(name.into());
+                facts.instead = instead.map(Into::into);
                 FailureKind::Unsupported
             }
             ExtractError::NoMedia(_) => FailureKind::NoMedia,
@@ -672,8 +712,12 @@ impl From<ExtractError> for Failure {
                 FailureKind::Internal
             }
             ExtractError::Net(e) => {
+                let kind = net_kind(e);
+                if kind == FailureKind::RateLimited {
+                    return Self::new(kind, e.limit_words()).with(net_facts(e));
+                }
                 facts = net_facts(e);
-                net_kind(e)
+                kind
             }
             _ => FailureKind::Other,
         };
@@ -686,6 +730,10 @@ impl From<EngineError> for Failure {
         let kind = match &e {
             EngineError::Net(net) => {
                 return Self::new(net_kind(net), e.to_string()).with(net_facts(net));
+            }
+            EngineError::RateLimited { wait, answer } => {
+                let facts = limit_facts(*wait, answer);
+                return Self::new(FailureKind::RateLimited, e.to_string()).with(facts);
             }
             EngineError::DiskFull { needed, free } => {
                 let (needed, free) = (*needed, *free);
@@ -761,6 +809,10 @@ impl From<StreamError> for Failure {
             StreamError::Net(e) => {
                 facts = net_facts(e);
                 net_kind(e)
+            }
+            StreamError::RateLimited { wait, answer } => {
+                facts = limit_facts(*wait, answer);
+                FailureKind::RateLimited
             }
             StreamError::Piece { cause, .. } | StreamError::Index { cause, .. } => {
                 facts = piece_facts(cause);
@@ -1019,7 +1071,8 @@ mod tests {
     fn status(code: u16) -> NetError {
         NetError::Status {
             status: StatusCode::from_u16(code).unwrap(),
-            url: url(),
+            url: Box::new(url()),
+            retry_after: None,
         }
     }
 
@@ -1054,7 +1107,11 @@ mod tests {
             ),
         ];
         for (error, kind) in cases {
-            let text = error.to_string();
+            let text = match &error {
+                // Here they are those of a download that ends so.
+                ExtractError::Net(e) if kind == K::RateLimited => e.limit_words(),
+                error => error.to_string(),
+            };
             let failure = Failure::from(error);
             assert_eq!(failure.kind, kind, "{text}");
             assert_eq!(failure.message, text, "the words stay the error's own");
@@ -1118,7 +1175,8 @@ mod tests {
                 to: link(),
                 error: ExtractError::Net(NetError::Status {
                     status: StatusCode::NOT_FOUND,
-                    url: link(),
+                    url: Box::new(link()),
+                    retry_after: None,
                 }),
             })),
         ] {
@@ -1340,6 +1398,56 @@ mod tests {
             )
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_limit_keeps_the_time_it_ends_at() {
+        let hour = Some(Duration::from_secs(3600));
+        let answer = |code, retry_after| NetError::Status {
+            status: StatusCode::from_u16(code).unwrap(),
+            url: Box::new(Url::parse("https://files.example/a").unwrap()),
+            retry_after,
+        };
+        let now = in_unix_seconds(Duration::ZERO);
+        let left = |failure: &Failure| failure.facts.retry_at.map(|at| at - now);
+        let engine = |wait, answer| Failure::from(EngineError::RateLimited { wait, answer });
+        for failure in [
+            engine(hour, answer(429, hour)),
+            // The time that is left, and not what the server said at first.
+            engine(hour, answer(503, Some(Duration::from_secs(4000)))),
+            StreamError::RateLimited {
+                wait: hour,
+                answer: answer(429, hour),
+            }
+            .into(),
+            ExtractError::Net(answer(429, hour)).into(),
+            ExtractError::Net(answer(503, hour)).into(),
+        ] {
+            assert!(failure.message.starts_with("files.example is "));
+            assert_eq!(failure.kind, FailureKind::RateLimited);
+            assert!((3600..3660).contains(&left(&failure).unwrap()));
+            let written = serde_json::to_string(&failure.facts).unwrap();
+            let read: FailureFacts = serde_json::from_str(&written).unwrap();
+            assert_eq!(read, failure.facts);
+        }
+
+        // A wait that is over was none, and one that no clock holds is long.
+        for none in [
+            engine(None, answer(429, Some(Duration::from_secs(2)))),
+            ExtractError::Net(answer(429, Some(Duration::ZERO))).into(),
+            // Sat out, and it did not help.
+            ExtractError::Net(answer(503, Some(Duration::from_secs(20)))).into(),
+            ExtractError::Net(answer(429, None)).into(),
+            // Not about how often the server is asked.
+            ExtractError::Net(answer(404, hour)).into(),
+        ] {
+            assert_eq!(none.facts.retry_at, None);
+        }
+        let endless = engine(Some(Duration::MAX), answer(429, Some(Duration::MAX)));
+        assert!(left(&endless).unwrap() > 300 * 24 * 3600);
+        // What an older version wrote says nothing about it.
+        let old: FailureFacts = serde_json::from_str(r#"{"status":429}"#).unwrap();
+        assert_eq!(old.retry_at, None);
     }
 
     #[test]

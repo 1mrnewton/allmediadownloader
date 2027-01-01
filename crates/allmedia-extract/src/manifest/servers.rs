@@ -307,7 +307,11 @@ mod tests {
         let status = |status: u16| {
             let status = allmedia_net::StatusCode::from_u16(status).expect("status");
             let url = Url::parse("https://cdn.example/a").expect("url");
-            ExtractError::Net(NetError::Status { status, url })
+            ExtractError::Net(NetError::Status {
+                status,
+                url: Box::new(url),
+                retry_after: None,
+            })
         };
         let nobody = Url::parse("http://127.0.0.1:1/").expect("url");
         let no_answer = cx().get_text(&nobody, &[]).await.expect_err("no server");

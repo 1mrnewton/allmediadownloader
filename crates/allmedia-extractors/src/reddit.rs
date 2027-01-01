@@ -1260,7 +1260,8 @@ mod tests {
         let refused = |status, body: &str| {
             let error = allmedia_net::NetError::Status {
                 status,
-                url: url("https://www.reddit.com/comments/1abc23/.json"),
+                url: Box::new(url("https://www.reddit.com/comments/1abc23/.json")),
+                retry_after: None,
             };
             refusal(error.into(), body, &PatchSet::new())
         };

@@ -130,12 +130,18 @@ pub struct State {
     /// The status of a request refused because of `max_conns`: 429 (at
     /// start), 503 and 403 are what servers use.
     pub cap_status: AtomicU16,
+    /// What is asked for in `Retry-After` with such a refusal: seconds or a
+    /// date. Empty (at start) for no such header.
+    pub retry_after: Mutex<String>,
+    /// How many more requests get something ([`Server::answer_only`]).
+    left: Mutex<Option<usize>>,
     /// See [`Server::count_ended`].
     ended: tokio::sync::Mutex<Ended>,
     /// Transfers `max_conns` counts. A request is counted from the moment it
     /// is let in, so two that arrive together never both get the last place.
     admitted: AtomicUsize,
-    /// Requests refused because of `max_conns` or [`Server::count_ended`].
+    /// Requests refused because of `max_conns`, [`Server::count_ended`] or
+    /// [`Server::answer_only`].
     pub rejected: AtomicUsize,
     /// Every request received, in order, with its headers: lets a test
     /// assert which headers reached this server (cookies after a redirect,
@@ -248,6 +254,19 @@ struct PathStats {
 }
 
 impl State {
+    /// Whether a request is one more than [`Server::answer_only`] allows. If
+    /// not, it is counted.
+    fn is_used_up(&self) -> bool {
+        match self.left.lock().unwrap().as_mut() {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// The logged requests for one path (including its query string).
     pub fn requests_to(&self, path: &str) -> Vec<RequestRecord> {
         let log = self.request_log.lock().unwrap();
@@ -499,6 +518,14 @@ impl Server {
         };
     }
 
+    /// From now on only so many requests for a file get it, the 1-byte probe
+    /// among them. Every one after that is refused with `cap_status` and
+    /// `retry_after`, like by a server that counts requests and not
+    /// connections. `None` takes that back.
+    pub fn answer_only(&self, requests: impl Into<Option<usize>>) {
+        *self.state.left.lock().unwrap() = requests.into();
+    }
+
     /// Cuts every transfer in flight at its next 16 KiB chunk. Later requests
     /// are served normally. Use it after changing a knob such as `etag` or
     /// `last_modified`, to make the client reconnect and see the change.
@@ -678,12 +705,14 @@ async fn handle(
     } else {
         usize::MAX
     };
+    if state.is_used_up() {
+        return turn_away(&mut socket, &state).await;
+    }
     let mut ended = state.ended.lock().await;
     if ended.owed > 0 {
         ended.owed -= 1;
         drop(ended);
-        state.rejected.fetch_add(1, Ordering::SeqCst);
-        return refuse(&mut socket, state.cap_status.load(Ordering::SeqCst)).await;
+        return turn_away(&mut socket, &state).await;
     }
     ended.owed = ended.refusals;
     // Held until the transfer is over too, so that the next request is looked
@@ -691,8 +720,7 @@ async fn handle(
     let _turn = (ended.refusals > 0).then_some(ended);
     // Held until the transfer is over, however it ends.
     let Some(_place) = Place::take(&state, limit) else {
-        state.rejected.fetch_add(1, Ordering::SeqCst);
-        return refuse(&mut socket, state.cap_status.load(Ordering::SeqCst)).await;
+        return turn_away(&mut socket, &state).await;
     };
     if ranged {
         state.range_requests.fetch_add(1, Ordering::SeqCst);
@@ -780,11 +808,26 @@ async fn handle(
 
 /// Answers with a status and no body.
 async fn refuse(socket: &mut TcpStream, status: u16) -> std::io::Result<()> {
+    refuse_with(socket, status, "").await
+}
+
+async fn refuse_with(socket: &mut TcpStream, status: u16, headers: &str) -> std::io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n",
         reason(status)
     );
     socket.write_all(resp.as_bytes()).await
+}
+
+/// Refuses a request that is one too many.
+async fn turn_away(socket: &mut TcpStream, state: &State) -> std::io::Result<()> {
+    state.rejected.fetch_add(1, Ordering::SeqCst);
+    let wait = state.retry_after.lock().unwrap().clone();
+    let wait = match wait.as_str() {
+        "" => String::new(),
+        wait => format!("Retry-After: {wait}\r\n"),
+    };
+    refuse_with(socket, state.cap_status.load(Ordering::SeqCst), &wait).await
 }
 
 /// What a server that notices late that a client is gone has still to refuse.

@@ -546,14 +546,14 @@ mod tests {
             ),
             (
                 K::Unsupported,
-                facts(|facts| facts.not_handled = Some("folders this large".to_owned())),
+                facts(|facts| facts.not_handled = Some("folders this large".into())),
                 "Folders this large can’t be downloaded yet.",
             ),
             (
                 K::Unsupported,
                 facts(|facts| {
-                    facts.not_handled = Some("GitHub repositories".to_owned());
-                    facts.instead = Some("open a release and copy the link of a file".to_owned());
+                    facts.not_handled = Some("GitHub repositories".into());
+                    facts.instead = Some("open a release and copy the link of a file".into());
                 }),
                 "GitHub repositories can’t be downloaded yet. Open a release and copy the link of \
                  a file.",

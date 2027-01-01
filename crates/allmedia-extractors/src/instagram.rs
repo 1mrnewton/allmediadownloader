@@ -1654,7 +1654,8 @@ mod tests {
         let failed = |status: u16| {
             let net = NetError::Status {
                 status: StatusCode::from_u16(status).expect("status"),
-                url: url("https://www.instagram.com/p/CxAmPlE0001/"),
+                url: Box::new(url("https://www.instagram.com/p/CxAmPlE0001/")),
+                retry_after: None,
             };
             by_status(ExtractError::Net(net))
         };

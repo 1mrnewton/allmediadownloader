@@ -1,10 +1,12 @@
 //! Why a plan or a fetch ended without a result.
 
-use std::{error::Error, fmt, io, path::PathBuf};
+use std::{error::Error, fmt, io, path::PathBuf, time::Duration};
 
 use allmedia_dash::DashError;
 use allmedia_hls::HlsError;
-use allmedia_net::NetError;
+use allmedia_net::{Net, NetError, StatusCode};
+
+use crate::queue::long_wait;
 
 /// One piece of a stream: what a failure is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,6 +151,20 @@ pub enum StreamError {
         /// login. `None` when no server has said it.
         answer: Option<NetError>,
     },
+    /// A server wants to be left alone for now: one of the playlist, of a
+    /// piece or of a key. It answered with 429 Too Many Requests, or asked with
+    /// any temporary refusal for a longer wait than
+    /// [`Net::sits_out`](allmedia_net::Net::sits_out) allows. What is complete
+    /// stays in the folder for the next fetch.
+    RateLimited {
+        /// How long the server wants to be left alone, from the moment of this
+        /// error. Its own figure, or a year if that is longer still. `None` if
+        /// it named no time, or only short ones that led to nothing.
+        wait: Option<Duration>,
+        /// What it answered. [`NetError::url`] is only the server's address,
+        /// not the link that was asked for.
+        answer: NetError,
+    },
     /// A piece could not be downloaded. The pieces already complete stay in
     /// the folder for the next fetch.
     Piece {
@@ -263,6 +279,20 @@ impl StreamError {
         }
     }
 
+    /// The end for a request that is not repeated any more: as
+    /// [`StreamError::RateLimited`], if that is what `error` says. Otherwise
+    /// `error` comes back.
+    pub(crate) fn rate_limited(net: &Net, error: NetError) -> Result<Self, NetError> {
+        let wait = long_wait(net, &error);
+        if wait.is_none() && error.status() != Some(StatusCode::TOO_MANY_REQUESTS) {
+            return Err(error);
+        }
+        Ok(Self::RateLimited {
+            wait,
+            answer: server_only(&error),
+        })
+    }
+
     /// True for [`StreamError::Expired`]: the caller should plan again and
     /// fetch into the same folder.
     pub fn is_expired(&self) -> bool {
@@ -302,6 +332,29 @@ impl StreamError {
             path: path.into(),
             source,
         }
+    }
+}
+
+/// An answer with an error status, without the link that was asked for: that
+/// can be a secret, and whose server it was is all there is to tell.
+///
+/// A failure of any other kind has no status. It is none that says to wait.
+pub(crate) fn server_only(error: &NetError) -> NetError {
+    let mut url = error.url().cloned();
+    if let Some(url) = &mut url {
+        url.set_path("");
+        url.set_query(None);
+        url.set_fragment(None);
+        // Fails for an address without a host, which has neither.
+        let _ = url.set_username("").and_then(|()| url.set_password(None));
+    }
+    match (error.status(), url) {
+        (Some(status), Some(url)) => NetError::Status {
+            status,
+            url: Box::new(url),
+            retry_after: error.retry_after(),
+        },
+        _ => NetError::Config("no answer".to_owned()),
     }
 }
 
@@ -393,6 +446,7 @@ impl fmt::Display for StreamError {
                 status,
                 ..
             } => write!(f, "the link of {piece} has expired (status {status})"),
+            Self::RateLimited { answer, .. } => f.write_str(&answer.limit_words()),
             Self::Piece {
                 piece,
                 tries,
@@ -434,7 +488,7 @@ impl fmt::Display for StreamError {
 impl Error for StreamError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Net(error) => Some(error),
+            Self::Net(error) | Self::RateLimited { answer: error, .. } => Some(error),
             Self::Playlist(error) => Some(error),
             Self::Manifest(error) | Self::PieceLink { cause: error, .. } => Some(error),
             Self::Piece { cause, .. } | Self::Index { cause, .. } => Some(cause),
@@ -530,7 +584,8 @@ mod tests {
         let link = "https://me:hunter2@cdn.example/init.mp4?token=s3cr3t";
         let answer = NetError::Status {
             status: allmedia_net::StatusCode::FORBIDDEN,
-            url: link.parse().unwrap(),
+            url: Box::new(link.parse().unwrap()),
+            retry_after: None,
         };
         let error = StreamError::expired(Some(PieceId::Init), answer);
         assert!(error.is_expired());

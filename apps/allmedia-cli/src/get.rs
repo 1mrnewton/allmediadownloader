@@ -380,7 +380,9 @@ impl Run<'_, '_> {
                         false => saved.is_none(),
                     };
                     if is_told {
-                        self.meter.draw(self.session.screen(), "", p, &job);
+                        let by = self.session.core.limited();
+                        self.meter
+                            .draw(self.session.screen(), by.as_ref(), "", p, &job);
                     }
                 }
                 Next::Event(_) => continue,

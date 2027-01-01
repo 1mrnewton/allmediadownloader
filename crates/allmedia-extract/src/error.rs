@@ -271,7 +271,8 @@ mod tests {
             net(NetError::NoHost(link())),
             net(NetError::Status {
                 status: StatusCode::FORBIDDEN,
-                url: link(),
+                url: Box::new(link()),
+                retry_after: None,
             }),
             net(NetError::BadRedirect { to: link() }),
             net(NetError::NotHttps { url: link() }),
@@ -307,7 +308,8 @@ mod tests {
         let gone = |at: &Url| {
             ExtractError::Net(NetError::Status {
                 status: StatusCode::NOT_FOUND,
-                url: at.clone(),
+                url: Box::new(at.clone()),
+                retry_after: None,
             })
         };
         let words = |error: ExtractError, to: &Url| error.led_from(&page, to).to_string();

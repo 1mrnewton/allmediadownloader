@@ -317,6 +317,7 @@ mod tests {
             failure: Some(FailureKind::FormatGone),
             facts: FailureFacts {
                 status: Some(404),
+                retry_at: Some(1_900_000_000),
                 disk: Some(DiskProblem::Full {
                     room: Some(DiskFull { needed: 2, free: 1 }),
                 }),

@@ -21,6 +21,7 @@ use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, SendOptions, address,
     charset::decode_text,
     error::{is_about_the_version, may_be_the_version},
+    limits::{LimitNotes, Limiting, Served},
     link::{ShortUrl, remove_login},
     options::Kind,
     proxy::Proxies,
@@ -43,6 +44,8 @@ pub struct Net {
     retry: RetryPolicy,
     /// See [`Net::answers`].
     answers: Arc<AtomicU64>,
+    /// See [`Net::limited`].
+    limits: LimitNotes,
 }
 
 impl Net {
@@ -62,6 +65,7 @@ impl Net {
             limiter: HostLimiter::new(config.max_connections_per_host),
             retry: config.retry,
             answers: Arc::default(),
+            limits: LimitNotes::default(),
         })
     }
 
@@ -81,6 +85,24 @@ impl Net {
 
     pub fn limiter(&self) -> &HostLimiter {
         &self.limiter
+    }
+
+    /// Whether a server that asks with `Retry-After` for this `wait` is asked
+    /// again after it, as often as the [`RetryPolicy`] says. One that asks for
+    /// more is left alone: its first refusal is the answer.
+    pub fn sits_out(&self, wait: Duration) -> bool {
+        wait <= self.retry.max_delay
+    }
+
+    /// The server that turned the latest request away with 429 or 503, and when
+    /// it is asked again. `None` if it asked for more than is
+    /// [sat out](Net::sits_out), for then it is not asked again, and for as long
+    /// as another request is served: a [`NetResponse`] with a 2xx is there. Any
+    /// other answer and every failure of a connection takes it back. So with
+    /// one piece of work at a time it says what that waits for. All clones are
+    /// one.
+    pub fn limited(&self) -> Option<Limiting> {
+        self.limits.now()
     }
 
     /// How many replies have come in by now, whatever they said, redirects and
@@ -114,6 +136,8 @@ impl Net {
     /// Returns only 2xx responses; anything else becomes [`NetError::Status`].
     /// Use [`Net::send_any`] to read what the server says when it refuses.
     /// Requests with a streaming body can't be cloned and are sent once.
+    /// A server that asks for a longer wait than [`RetryPolicy::max_delay`] is
+    /// not asked again either, and the error says how long that is.
     /// [`RetryPolicy`] says which failures are retried for which method.
     ///
     /// Redirects are followed, up to [`NetConfig::max_redirects`]. A redirect
@@ -187,36 +211,47 @@ impl Net {
             let next =
                 next.filter(|_| RetryPolicy::repeats_after_redirect(&method) || followed == 0);
 
-            let wait_headers: Option<HeaderMap> = match result {
+            let (next, wait) = match result {
                 Ok(reply) => {
                     let status = reply.response.status();
-                    if next.is_none() || !RetryPolicy::repeats_after_status(&method, status) {
+                    let headers = reply.response.headers();
+                    let next = next
+                        .filter(|_| RetryPolicy::repeats_after_status(&method, status))
+                        .zip(self.retry.delay(attempt, Some(headers)));
+                    let wait = match &next {
+                        Some((_, wait)) => Some(*wait),
+                        // Whoever wanted it may ask again after that.
+                        None => Some(retry_after(headers).unwrap_or_default())
+                            .filter(|wait| !options.once && self.sits_out(*wait)),
+                    };
+                    self.limits.answered(&reply.link, status, wait);
+                    let Some(next) = next else {
                         return Ok(NetResponse {
                             response: reply.response,
                             url: reply.link,
                             left_origin: reply.left_origin,
+                            _served: status.is_success().then(|| self.limits.serve()),
                             _permit: permit,
                         });
-                    }
+                    };
                     debug!(url = %ShortUrl(&url), %status, attempt, "retryable status");
-                    Some(reply.response.headers().clone())
+                    next
                 }
                 Err(err) => {
-                    if next.is_none()
-                        || options.no_reconnect
-                        || !RetryPolicy::repeats_after_error(&method, &err)
-                    {
+                    self.limits.clear();
+                    let next = next
+                        .filter(|_| {
+                            !options.no_reconnect && RetryPolicy::repeats_after_error(&method, &err)
+                        })
+                        .zip(self.retry.delay(attempt, None));
+                    let Some(next) = next else {
                         return Err(err);
-                    }
+                    };
                     warn!(url = %ShortUrl(&url), error = %err, attempt, "retryable transport error");
-                    None
+                    next
                 }
             };
-
-            let Some(next) = next else {
-                unreachable!("checked above: no retry copy means we already returned");
-            };
-            tokio::time::sleep(self.retry.delay(attempt, wait_headers.as_ref())).await;
+            tokio::time::sleep(wait).await;
             current = next;
             attempt += 1;
         }
@@ -263,6 +298,7 @@ impl Net {
                         response,
                         url,
                         left_origin: false,
+                        _served: None,
                         _permit: permit,
                     })
                 }
@@ -561,6 +597,8 @@ pub struct NetResponse {
     response: Response,
     url: Url,
     left_origin: bool,
+    /// See [`Net::limited`].
+    _served: Option<Served>,
     _permit: HostPermit,
 }
 
@@ -610,13 +648,14 @@ impl NetResponse {
         let status = self.status();
         (!status.is_success()).then(|| NetError::Status {
             status,
-            url: self.url().clone(),
+            url: Box::new(self.url().clone()),
+            retry_after: self.retry_after(),
         })
     }
 
     /// How long the server asks to wait before the next request
     /// (`Retry-After`, given in seconds or as a date). This is the server's
-    /// own figure, not capped by [`RetryPolicy::max_delay`].
+    /// own figure, also where it is more than [`RetryPolicy::max_delay`].
     pub fn retry_after(&self) -> Option<Duration> {
         retry_after(self.headers())
     }

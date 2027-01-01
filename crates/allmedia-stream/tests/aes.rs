@@ -1539,3 +1539,113 @@ async fn a_fetch_dropped_while_it_decrypts_leaves_the_folder_to_the_next_one() {
     }
     println!("{whole:?} for the pieces, {dropped} of {round} dropped");
 }
+
+/// Runs a fetch of `/v/index.m3u8` with the waits the apps have.
+async fn fetch_patiently(server: &Server, folder: &Path) -> Result<Fetched, StreamError> {
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let net = support::patient_net();
+    let options = FetchOptions {
+        decryptor: Some(Arc::new(Aes128::new(net.clone(), &request).unwrap())),
+        ..FetchOptions::default()
+    };
+    support::soon("the end", fetch(&net, &request, folder, &options)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_server_that_asks_for_an_hour_is_asked_once() {
+    let plain = segments(30);
+    let files = one_key(&plain, 0, Some(IV), "key.bin");
+    let refuses = Arc::new(AtomicBool::new(true));
+    let server = Server::start({
+        let refuses = Arc::clone(&refuses);
+        move |request| match request.path() {
+            "/v/key.bin" if refuses.load(Ordering::SeqCst) => {
+                support::turned_away(429, Some("3600"))
+            }
+            _ => answer(&files, request),
+        }
+    })
+    .await;
+    let folder = support::folder("aes-hour");
+    match fetch_patiently(&server, &folder).await {
+        Err(StreamError::RateLimited {
+            wait: Some(wait),
+            answer,
+        }) => {
+            assert!(wait > Duration::from_secs(3500), "{wait:?}");
+            assert_eq!(answer.url().unwrap().path(), "/");
+        }
+        other => panic!("expected a limit, got {other:?}"),
+    }
+    assert_eq!(server.hits("/v/key.bin"), 1);
+    let brought = server.targets().len() - 2;
+    assert!(brought <= 12, "{brought}");
+
+    // What had arrived waits for its key on the disk.
+    server.forget();
+    refuses.store(false, Ordering::SeqCst);
+    let fetched = fetch_patiently(&server, &folder).await;
+    assert_plain(&fetched.unwrap(), &plain);
+    assert_eq!(server.targets().len() - 2, 30 - brought);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Each piece has a key of its own, and the host has one slot for all.
+#[tokio::test(start_paused = true)]
+async fn a_key_that_waits_for_a_slot_is_not_asked_for_after_another_was_refused() {
+    let plain = segments(6);
+    let mut text = String::new();
+    for index in 0..plain.len() {
+        text += &format!("#EXT-X-KEY:METHOD=AES-128,URI=\"key-{index}.bin\",IV={IV_TEXT}\n");
+        text += &lines(index..index + 1);
+    }
+    let mut files = one_key(&plain, 0, Some(IV), "key.bin");
+    files[0].1 = media(0, &text);
+    let server = Server::start(move |request| match request.path() {
+        path if path.starts_with("/v/key-") => support::turned_away(429, Some("3600")),
+        _ => answer(&files, request),
+    })
+    .await;
+    let folder = support::folder("aes-slot");
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let net = support::patient_net();
+    net.limiter().set_max_per_host(1);
+    let options = options(Aes128::new(net.clone(), &request).unwrap());
+    let fetched = fetch(&net, &request, &folder, &options);
+    let ended = support::soon("the end", fetched).await;
+    assert!(
+        matches!(ended, Err(StreamError::RateLimited { wait: Some(_), .. })),
+        "{ended:?}"
+    );
+    let targets = server.targets();
+    let keys = targets.iter().filter(|t| t.starts_with("/v/key-")).count();
+    assert_eq!(keys, 1, "{targets:?}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_is_waited_for_when_the_wait_is_short_and_not_for_ever_without_one() {
+    let plain = segments(8);
+    for (name, wait, refusals) in [("short", Some("2"), 2), ("none", None, usize::MAX)] {
+        let files = one_key(&plain, 0, Some(IV), "key.bin");
+        let server = Server::start(move |request| match request.path() {
+            "/v/key.bin" if request.nth < refusals => support::turned_away(429, wait),
+            _ => answer(&files, request),
+        })
+        .await;
+        let folder = support::folder(&format!("aes-{name}"));
+        let ended = fetch_patiently(&server, &folder).await;
+        let hits = server.hits("/v/key.bin");
+        if wait.is_some() {
+            assert_plain(&ended.unwrap(), &plain);
+            assert_eq!(hits, 3);
+        } else {
+            assert!(
+                matches!(ended, Err(StreamError::RateLimited { wait: None, .. })),
+                "{ended:?}"
+            );
+            assert!(hits <= support::ATTEMPTS * (8 + 2), "{hits}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

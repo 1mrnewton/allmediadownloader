@@ -272,6 +272,7 @@ pub use allmedia_extract::{
 };
 pub use allmedia_media::MediaRouter;
 pub use allmedia_media_ffmpeg::PassedOver;
+pub use allmedia_net::Limiting;
 use allmedia_net::NetConfig;
 /// Everything about the settings: what each can be, the rules of categories
 /// and of the schedule. The types that are needed most are here at the top
@@ -1715,6 +1716,15 @@ impl CoreHandle {
     /// last looked for. Nothing of either without [`CoreConfig::live_fixes`].
     pub fn live_fixes(&self) -> LiveStatus {
         self.sites.status()
+    }
+
+    /// The server that turned the latest request away because there are too
+    /// many, and when it is asked again. It says what a job waits for that gets
+    /// nothing, where there is one at a time: any other answer, to whomever,
+    /// takes it back. `None` while anything is being received, and when the
+    /// server asked for a wait that is too long to sit out.
+    pub fn limited(&self) -> Option<Limiting> {
+        self.sites.limited()
     }
 
     /// Pauses running downloads, saves their progress and stops the core.

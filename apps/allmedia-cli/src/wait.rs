@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_core::{JobId, JobProgress, JobState, JobView, TorrentStage};
+use allmedia_core::{CoreHandle, JobId, JobProgress, JobState, JobView, Limiting, TorrentStage};
 
 use crate::{
     torrent,
@@ -20,6 +20,26 @@ pub(crate) const MAGNET: &str = "Asking others what is in the torrent…";
 /// Up to here a wait is nothing to talk about.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How often a look checks whether a server has asked for a wait.
+const TICK: Duration = Duration::from_secs(1);
+
+/// Says that a server turns requests away, and when it is asked again.
+pub(crate) fn limited(by: &Limiting) -> String {
+    let Limiting {
+        host, status, wait, ..
+    } = by;
+    let what = match status.as_u16() {
+        429 => "is limiting downloads",
+        _ => "is too busy for now",
+    };
+    if wait.is_zero() {
+        return format!("{host} {what}, still trying");
+    }
+    // One that is about to end is not over yet.
+    let wait = waited(*wait + Duration::from_millis(999));
+    format!("{host} {what}, waiting {wait}")
+}
+
 /// The time until it is known what is behind the link. A server may take its
 /// time over that, or never answer.
 #[derive(Debug)]
@@ -28,16 +48,26 @@ pub(crate) struct Look {
     since: Instant,
     /// How long the wait has to be to be told next.
     next: Duration,
+    /// How long it was when a server's limit was last looked for.
+    looked: Duration,
+    /// That a server asked for a wait has been told.
+    is_limited: bool,
 }
 
 impl Look {
     /// Says at once that there is something going on.
     pub(crate) fn start(screen: &mut Screen, what: &'static str) -> Self {
         screen.passing(what);
+        Self::new(what)
+    }
+
+    fn new(what: &'static str) -> Self {
         Self {
             what,
             since: Instant::now(),
             next: PATIENCE,
+            looked: Duration::ZERO,
+            is_limited: false,
         }
     }
 
@@ -47,22 +77,24 @@ impl Look {
         if screen.is_live() {
             screen.passing(LINK);
         }
-        Self {
-            what: LINK,
-            since: Instant::now(),
-            next: PATIENCE,
-        }
+        Self::new(LINK)
     }
 
-    /// Comes back when there is more to [`tell`](Self::tell).
+    /// Comes back when there may be more to [`tell`](Self::tell).
     pub(crate) async fn goes_on(&self) {
-        tokio::time::sleep_until((self.since + self.next).into()).await;
+        let next = self.next.min(self.looked + TICK);
+        tokio::time::sleep_until((self.since + next).into()).await;
     }
 
-    pub(crate) fn tell(&mut self, screen: &mut Screen) {
+    /// Says how long it has taken, once that is worth a word. That a server
+    /// asked for a wait is, at once.
+    pub(crate) fn tell(&mut self, screen: &mut Screen, by: Option<&Limiting>) {
         let time = self.since.elapsed();
-        let (what, time_so_far) = (self.what, waited(time));
-        screen.passing(format!("{what} still waiting after {time_so_far}"));
+        self.looked = time;
+        let Some(words) = self.words(time, by) else {
+            return;
+        };
+        screen.passing(words);
         self.next = if screen.is_live() {
             time + Duration::from_secs(1)
         } else {
@@ -71,17 +103,32 @@ impl Look {
         };
     }
 
-    /// Waits for `answer`, and tells how long that takes.
+    /// What to say after `time`, if anything.
+    fn words(&mut self, time: Duration, by: Option<&Limiting>) -> Option<String> {
+        let is_news = by.is_some() && !self.is_limited;
+        self.is_limited = by.is_some();
+        if !is_news && time < self.next {
+            return None;
+        }
+        let what = self.what;
+        Some(match by {
+            Some(by) => format!("{what} {}", limited(by)),
+            None => format!("{what} still waiting after {}", waited(time)),
+        })
+    }
+
+    /// Waits for `answer` from `core`, and tells how long that takes.
     pub(crate) async fn wait_for<T>(
         &mut self,
         screen: &mut Screen,
+        core: &CoreHandle,
         answer: impl Future<Output = T>,
     ) -> T {
         let mut answer = std::pin::pin!(answer);
         loop {
             tokio::select! {
                 answer = &mut answer => return answer,
-                () = self.goes_on() => self.tell(screen),
+                () = self.goes_on() => self.tell(screen, core.limited().as_ref()),
             }
         }
     }
@@ -114,9 +161,20 @@ impl Flow {
         }
     }
 
-    /// What to say in place of the speed when nothing arrives any more.
-    pub(crate) fn silence(&mut self, p: &JobProgress, now: Instant) -> Option<String> {
-        let time = waited(self.quiet_for(p, now)?);
+    /// What to say in place of the speed when nothing arrives any more. With
+    /// a server that asked for a wait, `by`, that is the reason, and it is
+    /// said at once.
+    pub(crate) fn silence(
+        &mut self,
+        p: &JobProgress,
+        by: Option<&Limiting>,
+        now: Instant,
+    ) -> Option<String> {
+        let quiet_for = self.quiet_for(p, now);
+        if let Some(by) = by.filter(|_| p.speed == 0) {
+            return Some(limited(by));
+        }
+        let time = waited(quiet_for?);
         Some(if self.has_moved {
             format!("server stopped sending {time} ago, still trying")
         } else {
@@ -170,10 +228,12 @@ impl Meter {
     /// Draws `p`, which is the progress of `job` or of what it is about to
     /// be, unless that was done a moment ago. `place` is where the
     /// download stands among several, or empty; what is said of each of those
-    /// at the end is all that has to stay of it.
+    /// at the end is all that has to stay of it. `by` is the server that asked
+    /// for a wait, if one did.
     pub(crate) fn draw(
         &mut self,
         screen: &mut Screen,
+        by: Option<&Limiting>,
         place: &str,
         p: &JobProgress,
         job: &JobView,
@@ -184,7 +244,7 @@ impl Meter {
         let now = Instant::now();
         let torrent = job.details.torrent.as_ref();
         let silence = match torrent {
-            None => self.flow.silence(p, now),
+            None => self.flow.silence(p, by, now),
             Some(torrent) => {
                 let time = self.flow.quiet_for(p, now).map(waited);
                 time.map(|time| torrent::silence(torrent, p, &time))
@@ -229,12 +289,14 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_net::StatusCode;
+
     use super::*;
 
     #[test]
     fn a_silence_is_told_when_it_is_one() {
         let start = Instant::now();
-        let told = |limit, readings: &[(u64, u64, u64)]| {
+        let told_by = |by: Option<&Limiting>, limit, readings: &[(u64, u64, u64)]| {
             let mut flow = Flow::new(limit);
             let mut said = None;
             for &(secs, downloaded, speed) in readings {
@@ -247,10 +309,11 @@ mod tests {
                     eta_secs: None,
                     ranges: None,
                 };
-                said = flow.silence(&p, start + Duration::from_secs(secs));
+                said = flow.silence(&p, by, start + Duration::from_secs(secs));
             }
             said
         };
+        let told = |limit, readings: &[_]| told_by(None, limit, readings);
         // Nothing yet, or only what an earlier run saved.
         assert_eq!(told(0, &[(0, 0, 0), (9, 0, 0)]), None);
         let none = "no data from the server for 10 s, still trying";
@@ -268,5 +331,52 @@ mod tests {
         assert_eq!(told(0, &[flow[0], flow[1], (7, 5, 0), (8, 6, 0)]), None);
         // The limit makes the pauses.
         assert_eq!(told(1024, &[flow[0], flow[1], (17, 5, 0)]), None);
+        // The server has said why, and that needs no patience.
+        let by = limiting(429, 20_000);
+        let why = "files.example is limiting downloads, waiting 20 s";
+        let all = [(0, 0, 0), (1, 0, 0)];
+        assert_eq!(told_by(Some(&by), 0, &all).unwrap(), why);
+        let stalled = [flow[0], flow[1], (6, 5, 0)];
+        assert_eq!(told_by(Some(&by), 0, &stalled).unwrap(), why);
+        // Other connections still get something.
+        assert_eq!(told_by(Some(&by), 0, &flow), None);
+    }
+
+    fn limiting(status: u16, millis: u64) -> Limiting {
+        Limiting {
+            host: "files.example".into(),
+            status: StatusCode::from_u16(status).expect("a status"),
+            wait: Duration::from_millis(millis),
+        }
+    }
+
+    #[test]
+    fn a_limit_is_told_with_its_reason() {
+        for (status, millis, words) in [
+            (429, 20_000, "is limiting downloads, waiting 20 s"),
+            (429, 300, "is limiting downloads, waiting 1 s"),
+            (429, 0, "is limiting downloads, still trying"),
+            (503, 180_000, "is too busy for now, waiting 3 min"),
+        ] {
+            let told = limited(&limiting(status, millis));
+            assert_eq!(told, format!("files.example {words}"));
+        }
+    }
+
+    #[test]
+    fn a_look_tells_a_limit_at_once_and_not_every_second() {
+        let secs = Duration::from_secs;
+        let by = limiting(429, 20_000);
+        let why = "Looking at the link… files.example is limiting downloads, waiting 20 s";
+        let mut look = Look::new(LINK);
+        assert_eq!(look.words(secs(1), None), None);
+        assert_eq!(look.words(secs(2), Some(&by)).as_deref(), Some(why));
+        look.next = secs(4);
+        assert_eq!(look.words(secs(3), Some(&by)), None);
+        assert_eq!(look.words(secs(4), Some(&by)).as_deref(), Some(why));
+        look.next = secs(8);
+        assert_eq!(look.words(secs(7), None), None);
+        let slow = "Looking at the link… still waiting after 8 s";
+        assert_eq!(look.words(secs(8), None).as_deref(), Some(slow));
     }
 }

@@ -160,7 +160,8 @@ impl DashManifest {
         request: &StreamRequest,
         options: &FetchOptions,
     ) -> Result<Self, StreamError> {
-        Self::read_metered(&Sender::new(net, request)?, request, options).await
+        let sender = Sender::new(net, request)?;
+        Self::read_metered(&sender, request, options).await
     }
 
     async fn read_metered(

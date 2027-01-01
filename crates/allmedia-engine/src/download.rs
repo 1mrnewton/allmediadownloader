@@ -22,8 +22,9 @@ use tracing::{debug, info, warn};
 use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
     SegmentTable, Source, SourceRequest,
-    error::PartFileGone,
+    error::{PartFileGone, nameless},
     file::{PartFile, create_beside},
+    limits::{Limits, long_wait},
     marks::{Found, KnownBy, Marks},
     packed::Encoding,
     probe::{self, Target, content_range_len, content_range_start, content_range_total},
@@ -329,12 +330,14 @@ impl Engine {
     /// last one. So a link that is really dead takes 3.5 seconds. A 429 or
     /// 503 is repeated by [`Net`] as its [`RetryPolicy`] says: by default
     /// with the same waits, or those the server asks for in `Retry-After`, up
-    /// to 30 seconds each. Drop the future to stop waiting.
+    /// to 30 seconds each. One that asks for more is not asked again:
+    /// [`EngineError::RateLimited`]. Drop the future to stop waiting.
     ///
     /// [`RetryPolicy`]: allmedia_net::RetryPolicy
     pub async fn probe(&self, source: &dyn Source) -> Result<ProbeInfo, EngineError> {
         let req = source.request().await?;
-        probe::probe(&self.net, &req).await
+        let probed = probe::probe(&self.net, &req).await;
+        probed.map_err(|e| e.into_ending(&self.net))
     }
 
     /// Starts a download in the background. Needs a tokio runtime.
@@ -346,12 +349,18 @@ impl Engine {
             downloaded: AtomicU64::new(0),
             total: AtomicU64::new(UNKNOWN),
             traffic: Traffic::default(),
+            limits: Limits::default(),
             signal: stop_tx,
             claimable: watch::Sender::new(true),
             marks: Mutex::default(),
             synced: Synced::default(),
         });
-        let task = tokio::spawn(run(self.clone(), request, shared.clone()));
+        let (engine, of_run) = (self.clone(), shared.clone());
+        let task = tokio::spawn(async move {
+            let net = engine.net.clone();
+            let ended = run(engine, request, of_run).await;
+            ended.map_err(|e| e.into_ending(&net))
+        });
         DownloadHandle { shared, task }
     }
 }
@@ -716,6 +725,7 @@ struct Shared {
     downloaded: AtomicU64,
     total: AtomicU64,
     traffic: Traffic,
+    limits: Limits,
     signal: watch::Sender<Signal>,
     /// Whether the table has a range another connection could take
     /// ([`SegmentTable::claimable`]), kept current by [`Shared::with_table`].
@@ -1150,12 +1160,14 @@ const MAX_REFRESHES: u32 = 3;
 enum SegmentEnd {
     /// This segment has nothing left (finished, or its end moved by a steal).
     Done,
-    /// Paused or aborted.
+    /// Paused or aborted. Or there was nothing to do but to send a request,
+    /// and the server wants none ([`Limits::is_closed`]).
     Stopped,
     /// The server refused another connection (429, 503, or 403 for the link
     /// the others use) while others are still downloading. This connection
     /// steps aside for as long as the link lasts; the rest carry on and take
-    /// over its range.
+    /// over its range. Or it wants to be left alone for longer than can be sat
+    /// out, and this connection asks no more, whether there are others or not.
     Yield {
         /// The link that was refused.
         generation: u64,
@@ -1269,6 +1281,7 @@ async fn run_segmented(
     let etag_varies = meta.trust == EtagTrust::Useless;
     *shared.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
 
+    shared.limits.ask(&info.url);
     let ctx = Arc::new(Ctx {
         engine: engine.clone(),
         source: request.source.clone(),
@@ -1493,6 +1506,11 @@ impl Workers {
             if shared.signal() != Signal::Run {
                 return Ok(false);
             }
+            // All have left because the server wants no more requests. The ones
+            // that got data were the last.
+            if let Some(e) = shared.limits.end() {
+                return Err(e);
+            }
             // Nobody paused, no connection failed, and bytes are missing: the
             // last connection found nothing to claim and left in the very
             // moment in which another one stepped aside for it (the server
@@ -1566,8 +1584,14 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
     let mut signal = ctx.shared.signal.subscribe();
     let mut claimable = ctx.shared.claimable.subscribe();
     let mut resting = false;
+    // Whether the server still gives this one something: it goes on with the
+    // next range also if the server wants no others.
+    let mut is_served = false;
     loop {
         if ctx.shared.signal() != Signal::Run {
+            return left();
+        }
+        if !is_served && ctx.shared.limits.is_closed() {
             return left();
         }
         // A connection is asked for only when there is a range to use it
@@ -1582,6 +1606,7 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
                 biased;
                 _ = stopped(&mut signal) => continue,
                 _ = nothing_to_claim(&mut claimable) => continue,
+                _ = ctx.shared.limits.closed() => continue,
                 _ = ctx.shared.traffic.rested(id) => resting = false,
             }
         }
@@ -1594,11 +1619,11 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
             // must not wait for a slot it has no use for, and nobody
             // should give a connection up for it.
             _ = nothing_to_claim(&mut claimable) => continue,
-            slot = connection(&ctx, id, &mut signal) => slot,
+            slot = connection(&ctx, id, is_served, &mut signal) => slot,
         };
         let slot = match slot {
             Ok(Some(slot)) => slot,
-            Ok(None) => return left(), // paused or aborted
+            Ok(None) => return left(), // paused, aborted or not wanted
             Err(e) => {
                 ctx.shared.tell(Signal::Abort);
                 return Err(e);
@@ -1607,7 +1632,7 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
         let Some(idx) = ctx.shared.with_table(|t| t.claim(id)) else {
             return left(); // the others took it meanwhile
         };
-        let result = drive_segment(&ctx, id, idx, slot).await;
+        let result = drive_segment(&ctx, id, idx, slot, &mut is_served).await;
         ctx.shared.with_table(|t| t.release(idx));
         ctx.shared.traffic.let_go(id);
         match result {
@@ -1641,10 +1666,12 @@ async fn worker(ctx: Arc<Ctx>, id: usize) -> Result<Left, EngineError> {
 /// Waits until `worker` may send a request ([`Traffic::turn`]), and then for a
 /// connection slot on the host the download fetches from. When a fresh link
 /// is asked for meanwhile, it leaves that host's queue, and waits again on
-/// the host of the new link. `None`: paused or aborted.
+/// the host of the new link. `None`: paused or aborted, or the server wants no
+/// more requests and this worker [`is_served`](worker) no longer.
 async fn connection(
     ctx: &Ctx,
     worker: usize,
+    is_served: bool,
     signal: &mut watch::Receiver<Signal>,
 ) -> Result<Option<Slot>, EngineError> {
     let mut refreshing = ctx.refreshing.subscribe();
@@ -1654,6 +1681,7 @@ async fn connection(
         tokio::select! {
             biased;
             _ = stopped(signal) => return Ok(None),
+            _ = ctx.shared.limits.closed(), if !is_served => return Ok(None),
             _ = ctx.shared.traffic.turn(worker) => {}
         }
         // Marked as seen before the seat is read: a refresh that starts
@@ -1669,6 +1697,7 @@ async fn connection(
         tokio::select! {
             biased;
             _ = stopped(signal) => return Ok(None),
+            _ = ctx.shared.limits.closed(), if !is_served => return Ok(None),
             _ = changed(&mut refreshing) => {}
             permit = seat.connection() => {
                 let permit = permit?;
@@ -1686,6 +1715,7 @@ async fn drive_segment(
     worker: usize,
     idx: SegmentIdx,
     slot: Slot,
+    is_served: &mut bool,
 ) -> Result<SegmentEnd, EngineError> {
     let mut slot = Some(slot);
     let cursor = || ctx.shared.with_table(|t| t.segment(idx).cursor());
@@ -1702,7 +1732,11 @@ async fn drive_segment(
     let mut patient = !ctx.side_by_side;
     loop {
         let generation = *ctx.generation.borrow();
-        let expired = match fetch_segment(ctx, worker, idx, slot.take(), patient).await {
+        let fetched = fetch_segment(ctx, worker, idx, slot.take(), patient, is_served).await;
+        if let Err(FetchError::Refused(_) | FetchError::Other { .. }) = fetched {
+            *is_served = false;
+        }
+        let expired = match fetched {
             Ok(end) => return Ok(end),
             Err(FetchError::Expired { generation }) => generation,
             Err(FetchError::Refused(refused)) => {
@@ -1783,6 +1817,7 @@ async fn drive_segment(
                 // If the server caps connections per client, use fewer
                 // instead of failing. Only when another connection is making
                 // progress; otherwise this is the only way forward, so retry.
+                let mut wait = Duration::ZERO;
                 if e.is_overloaded() {
                     let others = tokio::select! {
                         biased;
@@ -1792,6 +1827,21 @@ async fn drive_segment(
                     if others {
                         return Ok(SegmentEnd::Yield { generation });
                     }
+                    // One goes on asking for all of them.
+                    let rest = |times| retry_wait(ctx.options.retry_delay, times);
+                    let next = tokio::select! {
+                        biased;
+                        _ = stopped(&mut signal) => return Ok(SegmentEnd::Stopped),
+                        next = ctx.shared.traffic.unanswered(worker, rest) => next,
+                    };
+                    if next == Unanswered::Rest {
+                        return Ok(SegmentEnd::Rest);
+                    }
+                    let downloaded = ctx.shared.downloaded.load(Ordering::Relaxed);
+                    if ctx.shared.limits.is_over(downloaded) {
+                        return Err(e);
+                    }
+                    wait = asked_wait(&e);
                 }
                 let now = cursor();
                 if now > cursor_at_failure {
@@ -1803,7 +1853,7 @@ async fn drive_segment(
                     return Err(e);
                 }
                 failures += 1;
-                let wait = retry_wait(ctx.options.retry_delay, failures);
+                let wait = wait.max(retry_wait(ctx.options.retry_delay, failures));
                 warn!(segment = idx, error = %e, failures, "connection failed, retrying");
                 if wait_or_stop(&ctx.shared, wait).await {
                     return Ok(SegmentEnd::Stopped);
@@ -1841,6 +1891,15 @@ fn retry_wait(base: Duration, failures: u32) -> Duration {
     base * 2u32.pow(failures.clamp(1, 6) - 1)
 }
 
+/// The wait a server has asked for that turned a request away. One that is too
+/// long to sit out doesn't get here.
+fn asked_wait(e: &EngineError) -> Duration {
+    match e {
+        EngineError::Net(e) => e.retry_after().unwrap_or_default(),
+        _ => Duration::ZERO,
+    }
+}
+
 /// Resolves once the download is paused or aborted. Drops the watch guard
 /// immediately so the future stays `Send`.
 async fn stopped(rx: &mut watch::Receiver<Signal>) {
@@ -1872,12 +1931,14 @@ async fn asking_for_a_link(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Sleeps, but wakes early on pause/abort. Returns `true` if stopped.
+/// Sleeps, but wakes early on pause/abort, and when the server wants no more
+/// requests. Returns `true` if stopped.
 async fn wait_or_stop(shared: &Shared, wait: Duration) -> bool {
     let mut rx = shared.signal.subscribe();
     tokio::select! {
         _ = tokio::time::sleep(wait) => false,
         _ = stopped(&mut rx) => true,
+        _ = shared.limits.closed() => true,
     }
 }
 
@@ -1914,6 +1975,7 @@ async fn refresh(ctx: &Ctx, worker: usize, seen: u64) -> Result<(), EngineError>
         cur.seat = Arc::new(Seat::take(&ctx.engine.net, &fresh.url)?);
     }
     cur.url = fresh.url.clone();
+    ctx.shared.limits.ask(&fresh.url);
     cur.left_origin = false;
     cur.cookies = HopCookies::default();
     cur.req = fresh;
@@ -1940,6 +2002,8 @@ async fn fetch_segment(
     mut slot: Option<Slot>,
     // Whether the HTTP layer repeats the request if no answer comes.
     patient: bool,
+    // See [`worker`].
+    is_served: &mut bool,
 ) -> Result<SegmentEnd, FetchError> {
     if ctx.shared.with_table(|t| t.segment(idx).is_done()) {
         return Ok(SegmentEnd::Done);
@@ -1959,7 +2023,7 @@ async fn fetch_segment(
         // doesn't end in a request gives it back.
         let held = match slot.take() {
             Some(held) => held,
-            None => match connection(ctx, worker, &mut signal).await? {
+            None => match connection(ctx, worker, *is_served, &mut signal).await? {
                 Some(slot) => slot,
                 None => return Ok(SegmentEnd::Stopped),
             },
@@ -1995,6 +2059,9 @@ async fn fetch_segment(
         };
         if !Arc::ptr_eq(&held.seat, &cur.seat) {
             continue;
+        }
+        if !*is_served && ctx.shared.limits.is_closed() {
+            return Ok(SegmentEnd::Stopped);
         }
         // Counted from here on. If it is another one's turn by now, the slot
         // is given back as well.
@@ -2051,12 +2118,18 @@ async fn fetch_segment(
         }
         Err(e) if e.is_link_expired() => return Err(FetchError::Expired { generation }),
         Err(e) => {
+            if let Some(wait) = long_wait(net, &e) {
+                info!(status = ?e.status(), ?wait, "server wants to be left alone for a while");
+                ctx.shared.limits.close(&url, nameless(e), wait);
+                return Ok(SegmentEnd::Yield { generation });
+            }
             return Err(FetchError::Other {
                 unanswered: e.status().is_none(),
                 error: e.into(),
             });
         }
     };
+    *is_served = true;
     // Before a single byte of the body is read: is this still our file?
     let answer = Answer::of(&res);
     ctx.shared
@@ -2401,6 +2474,8 @@ async fn run_single(
     // Refusals in a row, which are no failures yet: the server may still be
     // counting the connection of the probe, or the one that broke.
     let mut refusals = 0;
+    // All bytes of the attempts so far.
+    let mut received = 0;
     loop {
         let attempt = Attempt {
             engine,
@@ -2446,14 +2521,25 @@ async fn run_single(
             discard(shared, held, reserved);
             return Err(error);
         }
-        if !error.is_transient() || failures >= opts.max_retries {
+        let has_closed = matches!(
+            &error,
+            EngineError::Net(e) if long_wait(&engine.net, e).is_some()
+        );
+        if !error.is_transient() || has_closed || failures >= opts.max_retries {
+            return Err(error);
+        }
+        if !error.is_overloaded() {
+            // It did get something, though that is thrown away now.
+            received += shared.downloaded.load(Ordering::Relaxed);
+        } else if shared.limits.is_over(received) {
             return Err(error);
         }
         // No ranges: the only way to retry is from the start.
         failures += 1;
         warn!(%error, failures, "download failed, restarting from zero");
         shared.downloaded.store(0, Ordering::Relaxed);
-        if wait_or_stop(shared, retry_wait(opts.retry_delay, failures)).await {
+        let wait = retry_wait(opts.retry_delay, failures).max(asked_wait(&error));
+        if wait_or_stop(shared, wait).await {
             discard(shared, held, reserved);
             return Ok(Outcome::Paused(None));
         }

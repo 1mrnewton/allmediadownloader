@@ -244,7 +244,8 @@ mod tests {
     fn status(code: u16) -> NetError {
         NetError::Status {
             status: StatusCode::from_u16(code).expect("a status"),
-            url: Url::parse("https://cdn.example/v.mp4?sig=s3cr3t").expect("a url"),
+            url: Box::new(Url::parse("https://cdn.example/v.mp4?sig=s3cr3t").expect("a url")),
+            retry_after: None,
         }
     }
 

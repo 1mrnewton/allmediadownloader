@@ -759,10 +759,7 @@ async fn read_or_note(
     let Err(e) = read(kit, info, playlists, link, format).await else {
         return;
     };
-    let status = match &e {
-        StreamError::Net(e) => e.status(),
-        _ => None,
-    };
+    let is_limited = matches!(e, StreamError::RateLimited { .. });
     let why = Failure::from(e);
     playlists.put_out_of_reach(format, why.clone());
     // One playlist that breaks off or doesn't come says as little about the
@@ -774,7 +771,7 @@ async fn read_or_note(
         .filter(|f| playlists.why_out_of_reach(f).is_some())
         .map(|f| &f.url)
         .collect();
-    let is_enough = status == Some(StatusCode::TOO_MANY_REQUESTS) || failed.len() >= enough;
+    let is_enough = is_limited || failed.len() >= enough;
     for other in &info.formats {
         // The tracks of a manifest have its link.
         let is_same = other.url == format.url;
@@ -808,6 +805,7 @@ async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, Stre
         // This can be otherwise in a minute. Another format is for good, so
         // it is not taken because of this.
         Err(StreamError::Net(e)) if !is_final(&e) => Err(StreamError::Net(e)),
+        Err(e @ StreamError::RateLimited { .. }) => Err(e),
         // The link is a moment old, so a refusal is not about its age.
         Err(e) => Ok(Pieces::No(e.into())),
     }
@@ -828,6 +826,7 @@ async fn read_manifest(
     let read = match read {
         // As for a playlist: this can be otherwise in a minute.
         Err(StreamError::Net(e)) if !is_final(&e) => return Err(StreamError::Net(e)),
+        Err(e @ StreamError::RateLimited { .. }) => return Err(e),
         Err(e) => Err(Failure::from(e)),
         Ok(read) => Ok(read),
     };

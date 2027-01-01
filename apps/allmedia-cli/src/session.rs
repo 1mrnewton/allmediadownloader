@@ -83,7 +83,7 @@ impl<'a> Session<'a> {
                     Err(RecvError::Lagged(_)) => Ok(Next::Lagged),
                     Err(RecvError::Closed) => Err(CoreError::Shutdown),
                 },
-                () = look.goes_on(), if looking => look.tell(screen),
+                () = look.goes_on(), if looking => look.tell(screen, self.core.limited().as_ref()),
             }
         }
     }

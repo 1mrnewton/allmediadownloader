@@ -297,7 +297,8 @@ mod tests {
         let (own, other) = ("https://example.com/a", "https://cdn.example/b");
         let refused = |status, link: &str| NetError::Status {
             status,
-            url: Url::parse(link).unwrap(),
+            url: Box::new(Url::parse(link).unwrap()),
+            retry_after: None,
         };
         let status = |link: &str| ExtractError::Net(refused(StatusCode::FORBIDDEN, link));
         // Links in the order they are asked, the error, and whether it is

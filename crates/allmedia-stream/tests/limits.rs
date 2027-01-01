@@ -5,17 +5,25 @@
 
 mod support;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use allmedia_net::{
     HopHeaders,
     header::{COOKIE, HeaderMap},
 };
 use allmedia_stream::{
-    FetchOptions, Fetched, Limits, PieceError, PieceId, Plan, StreamError, StreamRequest, fetch,
-    plan,
+    BoxFuture, FetchOptions, Fetched, Limits, PieceError, PieceId, Plan, StreamError,
+    StreamRequest, Throttle, fetch, plan,
 };
 use support::{Length, Reply, Server, Vod, bytes, playlist};
+use tokio::sync::Notify;
 
 /// The size of the largest file in `folder`, and of all of them together.
 fn disk_use(folder: &Path) -> (u64, u64) {
@@ -26,12 +34,21 @@ fn disk_use(folder: &Path) -> (u64, u64) {
     (sizes.iter().copied().max().unwrap_or(0), sizes.iter().sum())
 }
 
-fn part_files(folder: &Path) -> Vec<String> {
-    std::fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".part"))
-        .collect()
+/// Segment 1 was refused, and nothing of it is in `folder`. One beside it can
+/// have had its last byte in the moment the fetch ended, and only its name was
+/// missing. That one is kept as it is, and is not asked for again.
+#[track_caller]
+fn assert_nothing_refused_stays(folder: &Path, size_of: impl Fn(usize) -> u64) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let Some(number) = name.strip_prefix("seg-") else {
+            continue;
+        };
+        let index: usize = number.split('.').next().unwrap().parse().unwrap();
+        assert_ne!(index, 1, "{name}");
+        assert_eq!(entry.metadata().unwrap().len(), size_of(index), "{name}");
+    }
 }
 
 async fn fetch_from(
@@ -263,7 +280,7 @@ async fn a_piece_larger_than_its_declared_range_is_cut_off() {
     let (largest, total) = disk_use(&folder);
     assert!(largest <= 1000, "a file of {largest} bytes");
     assert!(total <= 2200, "{total} bytes in the folder");
-    assert_eq!(part_files(&folder), Vec::<String>::new());
+    assert_nothing_refused_stays(&folder, |_| 1000);
     assert!(!folder.join("seg-000001.ts").exists());
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -291,7 +308,7 @@ async fn a_declared_length_past_the_range_is_refused_from_the_headers() {
         ),
         "{result:?}"
     );
-    assert_eq!(part_files(&folder), Vec::<String>::new());
+    assert_nothing_refused_stays(&folder, |_| 1000);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -401,9 +418,85 @@ async fn a_whole_file_piece_past_the_piece_limit_is_refused() {
         );
         let (largest, _) = disk_use(&folder);
         assert!(largest <= 4096, "{name}: a file of {largest} bytes");
-        assert_eq!(part_files(&folder), Vec::<String>::new(), "{name}");
+        assert_nothing_refused_stays(&folder, |index| vod.segments[index].len() as u64);
         std::fs::remove_dir_all(&folder).unwrap();
     }
+}
+
+/// Lets everything through until `bytes` have come, in however many parts.
+/// Holds the last of those back, and says that they are there.
+#[derive(Debug)]
+struct Holds {
+    bytes: u64,
+    seen: AtomicU64,
+    there: Arc<Notify>,
+}
+
+impl Throttle for Holds {
+    fn consume(&self, bytes: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // Who is about to ask for something has no bytes yet.
+            if bytes > 0 && self.seen.fetch_add(bytes, Ordering::SeqCst) + bytes == self.bytes {
+                self.there.notify_one();
+                std::future::pending().await
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_is_all_there_outlives_one_that_ends_the_fetch() {
+    let vod = Arc::new(Vod::ts(3));
+    let (arrived, refuses) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(true)));
+    let server = Server::start({
+        let (vod, arrived, refuses) =
+            (Arc::clone(&vod), Arc::clone(&arrived), Arc::clone(&refuses));
+        move |request| match request.path() {
+            "/v/seg-1.ts" if refuses.load(Ordering::SeqCst) => {
+                Reply::ok(bytes(5, 5000)).after(&arrived)
+            }
+            _ => vod.reply(request),
+        }
+    })
+    .await;
+    let folder = support::folder("whole-beside");
+    let limits = Limits {
+        max_piece_bytes: 4096,
+        ..Limits::default()
+    };
+    // The first segment has arrived, and waits for the speed limit. Then the
+    // second one ends the fetch.
+    let options = FetchOptions {
+        limits: limits.clone(),
+        throttle: Some(Arc::new(Holds {
+            bytes: (vod.playlist.len() + vod.segments[0].len()) as u64,
+            seen: AtomicU64::new(0),
+            there: arrived,
+        })),
+        parallel: 2,
+        ..FetchOptions::default()
+    };
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let ended = fetch(&support::net(), &request, &folder, &options).await;
+    assert!(
+        matches!(
+            ended,
+            Err(StreamError::Piece {
+                cause: PieceError::TooLarge { limit: 4096 },
+                ..
+            })
+        ),
+        "{ended:?}"
+    );
+    let kept = std::fs::read(folder.join("seg-000000.ts.part")).unwrap();
+    assert_eq!(kept, vod.segments[0]);
+    assert_nothing_refused_stays(&folder, |index| vod.segments[index].len() as u64);
+
+    refuses.store(false, Ordering::SeqCst);
+    let fetched = fetch_from(&server, &folder, limits).await.unwrap();
+    assert_eq!(fetched.segments.len(), 3);
+    assert_eq!(server.hits("/v/seg-0.ts"), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

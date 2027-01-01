@@ -5,7 +5,11 @@
 
 mod support;
 
-use std::{path::Path, sync::atomic::Ordering, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreError, CoreHandle, FailureKind, JobId, JobState,
@@ -401,6 +405,60 @@ async fn a_file_replaced_during_the_download() {
     let_through(&server);
     let reason = expect_failure(&core, id, FailureKind::FileChanged).await;
     assert!(reason.contains("changed on the server"), "{reason}");
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_asks_for_an_hour_says_when_to_try_again() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    let gate = server.hold("/file.bin", 300 * KIB as u64);
+    *server.state.retry_after.lock().unwrap() = "3600".into();
+    let dir = temp_dir("fail-limited");
+    let mut cfg = config(&dir);
+    cfg.connections = Some(1);
+    cfg.resume_on_start = false;
+    cfg.database = Some(dir.join("amd.sqlite3"));
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let id = core
+        .add(AddRequest::new(server.url().as_str()))
+        .await
+        .unwrap();
+    wait_for(&core, id, "saved progress", |j| j.downloaded > 0).await;
+
+    let now = || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        i64::try_from(now.as_secs()).unwrap()
+    };
+    let before = now();
+    server.answer_only(0);
+    server.cut_connections();
+    gate.open();
+    let reason = expect_failure(&core, id, FailureKind::RateLimited).await;
+    assert_eq!(reason, "127.0.0.1 is limiting downloads");
+    assert_eq!(server.state.rejected.load(Ordering::SeqCst), 1);
+    let failed = job(&core, id).await;
+    assert!(failed.downloaded > 0);
+    let facts = failed.details.facts.clone();
+    assert_eq!(facts.status, Some(429));
+    let retry_at = facts.retry_at.unwrap();
+    assert!((before + 3600..=now() + 3601).contains(&retry_at));
+    // That is over, and nothing waits for the server.
+    assert_eq!(core.limited(), None);
+    core.shutdown().await.unwrap();
+
+    // All of that is there after a restart, and the download goes on.
+    let core = Core::spawn(cfg).await.unwrap();
+    let again = job(&core, id).await;
+    assert_eq!(again.details.facts, facts);
+    assert_eq!(again.downloaded, failed.downloaded);
+    server.answer_only(None);
+    let seen = server.state.range_log.lock().unwrap().len();
+    core.resume(id).await.unwrap();
+    let done = wait_for(&core, id, "completion", is(JobState::Completed)).await;
+    assert_eq!(std::fs::read(done.dest.unwrap()).unwrap(), *server.body);
+    assert_eq!(done.details.facts.retry_at, None);
+    let asked = ranges_since(&server, seen);
+    assert!(asked.iter().all(|r| range_start(r) > 0), "{asked:?}");
     core.shutdown().await.unwrap();
 }
 

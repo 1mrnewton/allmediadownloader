@@ -292,7 +292,9 @@ impl Traffic {
                     rested = true;
                     return false;
                 };
-                if rest.scout.is_some() {
+                // Nobody gets anything yet, and one asks for all of them.
+                let has_lead = state.lead.is_some() && rest.open == 0;
+                if rest.scout.is_some() || has_lead {
                     return false;
                 }
                 if rest.until > Instant::now() {
@@ -732,6 +734,14 @@ mod tests {
             assert_eq!(now(traffic.unanswered(3, HOUR)), Some(Unanswered::GoOn));
             assert_eq!(now(traffic.unanswered(4, HOUR)), Some(Unanswered::Rest));
         }
+        // It asks for all of them.
+        let traffic_at_once = Traffic::default();
+        for worker in [3, 4] {
+            now(traffic_at_once.unanswered(worker, AT_ONCE));
+        }
+        assert_eq!(now(traffic_at_once.rested(4)), None);
+        traffic_at_once.let_go(3);
+        assert_eq!(now(traffic_at_once.rested(4)), Some(()));
         // It is as good as gone, and somebody has to.
         traffic.let_go(3);
         assert_eq!(now(traffic.unanswered(4, HOUR)), Some(Unanswered::GoOn));

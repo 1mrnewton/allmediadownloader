@@ -5,7 +5,8 @@ use allmedia_hls::ByteRange;
 
 use crate::{
     FetchOptions, PieceError, PieceId, StreamError,
-    answer::{Failure, expect, is_web_page, refused, transport, with_retries},
+    answer::{Failure, Retries, expect, is_web_page, refused, transport, with_retries},
+    crowd::Crowd,
     request::Sender,
 };
 
@@ -29,7 +30,8 @@ pub(super) enum Index {
 ///
 /// # Errors
 ///
-/// Only when the link has run out: the whole file would not come either.
+/// Only when the link has run out or the server wants to be left alone: the
+/// whole file would not come either.
 pub(super) async fn read(
     sender: &Sender,
     file: &SegmentBase,
@@ -46,20 +48,32 @@ pub(super) async fn read(
         length: range.length,
         offset: range.offset,
     };
-    let (retries, delay) = (options.piece_retries, options.retry_delay);
+    let crowd = Crowd::default();
+    let retries = Retries {
+        most: options.piece_retries,
+        delay: options.retry_delay,
+        stop: &options.cancel,
+        crowd: &crowd,
+    };
     let part = with_retries(
         first,
         retries,
-        delay,
-        &options.cancel,
         || 0,
-        || read_part(sender, file, range, first, options),
+        |turn| {
+            // There is nobody else whose turn it could be.
+            drop(turn);
+            read_part(sender, file, range, first, options)
+        },
     );
     let (bytes, size) = match part.await {
         Ok(part) => part,
         Err(StreamError::Piece { cause, .. }) if !is_passing(&cause) => return Ok(Index::None),
         Err(StreamError::Piece { tries, cause, .. }) => {
             return Ok(Index::Unreached(StreamError::Index { tries, cause }));
+        }
+        // A server that asks for a long wait is not asked for the file either.
+        Err(error @ StreamError::RateLimited { wait: None, .. }) => {
+            return Ok(Index::Unreached(error));
         }
         Err(error) => return Err(error),
     };
@@ -101,7 +115,7 @@ async fn read_part(
     let mut response = match sender.send(request).await {
         Ok(response) => response,
         Err(error) => {
-            return Err(match refused(first, error) {
+            return Err(match refused(sender, first, error) {
                 // Asking again would not help.
                 Failure::Retry(cause) if !is_passing(&cause) => Failure::Final(cause),
                 failure => failure,
