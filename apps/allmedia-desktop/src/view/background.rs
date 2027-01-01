@@ -82,6 +82,7 @@ impl MainView {
             crashed,
             linking,
             limiting,
+            asking_pieces,
             logins,
             dragged,
             toasts,
@@ -112,7 +113,6 @@ impl MainView {
             _subscriptions: _,
             // What it asks goes on too, and the answer needs no window.
             adding: _,
-            asking_pieces: _,
             pick_path: _,
             picking: _,
             pick_files: _,
@@ -150,6 +150,8 @@ impl MainView {
         *crashed = None;
         *linking = None;
         *limiting = None;
+        // It can be waiting for a frame of this window.
+        *asking_pieces = None;
         logins.leave_window(cx);
         // The rest of the pane hears from the next window, as it is.
         pane.lists.leave();
