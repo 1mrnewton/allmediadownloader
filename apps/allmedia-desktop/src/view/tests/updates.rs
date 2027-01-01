@@ -826,6 +826,33 @@ fn a_step_that_fails_leaves_the_app_as_it_was(cx: &mut TestAppContext) {
     }
 }
 
+/// The new version is up: the one before it, which the install has put aside, and
+/// the file it came from are of no more use.
+#[gpui::test]
+fn the_start_after_an_update_cleans_up(cx: &mut TestAppContext) {
+    let mut app = Updated::new("update-cleans", false, cx);
+    let setup = app.setup();
+    let program = setup.running.program.clone();
+    let bundle = program.ancestors().nth(3).unwrap().to_owned();
+    let list = "<plist><dict>\
+        <key>CFBundleExecutable</key><string>allmedia</string>\
+        <key>CFBundleIdentifier</key><string>example.app</string>\
+        <key>CFBundleShortVersionString</key><string>1.0.0</string>\
+        </dict></plist>";
+    fs::write(bundle.join("Contents/Info.plist"), list).unwrap();
+    let old = bundle.with_file_name(".All Media Downloader.app.update-old");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("program"), "the one before").unwrap();
+    let folder = setup.config.folder.clone();
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("update-1.0.0-0123456789abcdef.dmg");
+    fs::write(&file, "its image").unwrap();
+
+    app.begin_with(Some(setup));
+    app.until("the end of both", |_| !old.exists() && !file.exists());
+    assert!(program.is_file());
+}
+
 /// The file was changed after the user was told that it is ready.
 #[gpui::test]
 fn a_file_that_has_changed_is_not_installed(cx: &mut TestAppContext) {
