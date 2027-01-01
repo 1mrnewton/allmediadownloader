@@ -2,7 +2,7 @@
 //! shows a download that waits.
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -25,7 +25,14 @@ pub struct Limiting {
 /// Where a client notes that a server turns requests away. Clones share the
 /// note. There is one at a time, the latest.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LimitNotes(Arc<Mutex<Option<Note>>>);
+pub(crate) struct LimitNotes(Arc<Mutex<Notes>>);
+
+#[derive(Debug, Default)]
+struct Notes {
+    latest: Option<Note>,
+    /// How many requests get what they asked for right now.
+    served: usize,
+}
 
 #[derive(Debug)]
 struct Note {
@@ -37,8 +44,9 @@ struct Note {
 impl LimitNotes {
     /// See [`Net::limited`](crate::Net::limited).
     pub(crate) fn now(&self) -> Option<Limiting> {
-        let note = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        note.as_ref().map(|note| Limiting {
+        let notes = self.notes();
+        let note = notes.latest.as_ref().filter(|_| notes.served == 0)?;
+        Some(Limiting {
             host: note.host.clone(),
             status: note.status,
             wait: note.until.saturating_duration_since(Instant::now()),
@@ -46,21 +54,43 @@ impl LimitNotes {
     }
 
     /// `url` was answered with `status`, and is asked again after `wait`.
-    pub(crate) fn answered(&self, url: &Url, status: StatusCode, wait: Duration) {
+    /// `None`: nobody waits to ask again.
+    pub(crate) fn answered(&self, url: &Url, status: StatusCode, wait: Option<Duration>) {
         let host = url.host_str().filter(|_| is_overloaded(status));
-        self.set(host.map(|host| Note {
+        self.notes().latest = host.zip(wait).map(|(host, wait)| Note {
             host: host.to_owned(),
             status,
             until: after(wait),
-        }));
+        });
     }
 
     pub(crate) fn clear(&self) {
-        self.set(None);
+        self.notes().latest = None;
     }
 
-    fn set(&self, note: Option<Note>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = note;
+    /// A request gets what it asked for, for as long as this lives.
+    pub(crate) fn serve(&self) -> Served {
+        self.notes().served += 1;
+        Served(self.clone())
+    }
+
+    fn notes(&self) -> MutexGuard<'_, Notes> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One answer on its way.
+#[derive(Debug)]
+pub(crate) struct Served(LimitNotes);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let mut notes = self.0.notes();
+        notes.served -= 1;
+        // Of a refusal from before that nobody waits for any more there is
+        // nothing to tell.
+        let now = Instant::now();
+        notes.latest.take_if(|note| note.until <= now);
     }
 }
 
@@ -91,7 +121,11 @@ mod tests {
         let url = Url::parse("http://files.example:8080/a?key=1").unwrap();
         assert_eq!(notes.now(), None);
 
-        notes.answered(&url, StatusCode::TOO_MANY_REQUESTS, Duration::from_secs(20));
+        notes.answered(
+            &url,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(Duration::from_secs(20)),
+        );
         let noted = |wait| Limiting {
             host: "files.example".into(),
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -103,11 +137,45 @@ mod tests {
         tokio::time::advance(Duration::from_secs(15)).await;
         assert_eq!(notes.now(), Some(noted(0)));
 
-        notes.answered(&url, StatusCode::BAD_GATEWAY, Duration::ZERO);
+        notes.answered(&url, StatusCode::BAD_GATEWAY, Some(Duration::ZERO));
         assert_eq!(notes.now(), None);
-        notes.answered(&url, StatusCode::SERVICE_UNAVAILABLE, Duration::MAX);
+        notes.answered(&url, StatusCode::SERVICE_UNAVAILABLE, Some(Duration::MAX));
         assert!(notes.now().unwrap().wait > Duration::from_secs(1_000_000));
         notes.clear();
+        assert_eq!(notes.now(), None);
+    }
+
+    #[test]
+    fn a_refusal_that_nobody_waits_for_is_not_noted() {
+        let notes = LimitNotes::default();
+        let url = Url::parse("http://files.example/a").unwrap();
+        let refused = |wait| notes.answered(&url, StatusCode::TOO_MANY_REQUESTS, wait);
+        refused(Some(Duration::from_secs(20)));
+        refused(None);
+        assert_eq!(notes.now(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_told_while_a_request_is_served() {
+        let notes = LimitNotes::default();
+        let url = Url::parse("http://files.example/a").unwrap();
+        let refused = |wait| {
+            let wait = Some(Duration::from_secs(wait));
+            notes.answered(&url, StatusCode::TOO_MANY_REQUESTS, wait);
+        };
+        let (first, second) = (notes.serve(), notes.serve());
+        refused(20);
+        drop(first);
+        assert_eq!(notes.now(), None);
+        // The one that was refused still waits.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        drop(second);
+        assert_eq!(notes.now().unwrap().wait, Duration::from_secs(15));
+
+        // What was refused has gone on, or has been given up.
+        let served = notes.serve();
+        refused(0);
+        drop(served);
         assert_eq!(notes.now(), None);
     }
 }

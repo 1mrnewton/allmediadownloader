@@ -442,8 +442,8 @@ async fn a_server_that_asks_for_an_hour_says_when_to_try_again() {
     assert_eq!(facts.status, Some(429));
     let retry_at = facts.retry_at.unwrap();
     assert!((before + 3600..=now() + 3601).contains(&retry_at));
-    let limiting = core.limited().unwrap();
-    assert_eq!(limiting.host, "127.0.0.1");
+    // That is over, and nothing waits for the server.
+    assert_eq!(core.limited(), None);
     core.shutdown().await.unwrap();
 
     // All of that is there after a restart, and the download goes on.

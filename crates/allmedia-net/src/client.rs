@@ -21,7 +21,7 @@ use crate::{
     HostLimiter, HostPermit, NetConfig, NetError, ProxyFailure, RetryPolicy, SendOptions, address,
     charset::decode_text,
     error::{is_about_the_version, may_be_the_version},
-    limits::{LimitNotes, Limiting},
+    limits::{LimitNotes, Limiting, Served},
     link::{ShortUrl, remove_login},
     options::Kind,
     proxy::Proxies,
@@ -95,9 +95,12 @@ impl Net {
     }
 
     /// The server that turned the latest request away with 429 or 503, and when
-    /// it is asked again. Any other answer and every failure of a connection
-    /// takes that back. So with one piece of work at a time it says what that
-    /// waits for, once nothing arrives any more. All clones are one.
+    /// it is asked again. `None` if it asked for more than is
+    /// [sat out](Net::sits_out), for then it is not asked again, and for as long
+    /// as another request is served: a [`NetResponse`] with a 2xx is there. Any
+    /// other answer and every failure of a connection takes it back. So with
+    /// one piece of work at a time it says what that waits for. All clones are
+    /// one.
     pub fn limited(&self) -> Option<Limiting> {
         self.limits.now()
     }
@@ -216,8 +219,10 @@ impl Net {
                         .filter(|_| RetryPolicy::repeats_after_status(&method, status))
                         .zip(self.retry.delay(attempt, Some(headers)));
                     let wait = match &next {
-                        Some((_, wait)) => *wait,
-                        None => retry_after(headers).unwrap_or_default(),
+                        Some((_, wait)) => Some(*wait),
+                        // Whoever wanted it may ask again after that.
+                        None => Some(retry_after(headers).unwrap_or_default())
+                            .filter(|wait| !options.once && self.sits_out(*wait)),
                     };
                     self.limits.answered(&reply.link, status, wait);
                     let Some(next) = next else {
@@ -225,6 +230,7 @@ impl Net {
                             response: reply.response,
                             url: reply.link,
                             left_origin: reply.left_origin,
+                            _served: status.is_success().then(|| self.limits.serve()),
                             _permit: permit,
                         });
                     };
@@ -292,6 +298,7 @@ impl Net {
                         response,
                         url,
                         left_origin: false,
+                        _served: None,
                         _permit: permit,
                     })
                 }
@@ -590,6 +597,8 @@ pub struct NetResponse {
     response: Response,
     url: Url,
     left_origin: bool,
+    /// See [`Net::limited`].
+    _served: Option<Served>,
     _permit: HostPermit,
 }
 

@@ -2587,6 +2587,31 @@ mod waiting {
         }
     }
 
+    /// One connection is served and the others are refused. `amd` doesn't wait
+    /// for those, so neither the start nor a stall has to do with them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_limit_for_the_other_connections_is_no_reason_for_a_silence() {
+        let mut runs = Vec::new();
+        for wait in ["3600", "29", ""] {
+            let server = serve(ServerConfig::new(5 * MIB)).await;
+            // The first place is taken by the look at the link, which the
+            // server holds as well.
+            server.state.max_conns.store(2, Ordering::SeqCst);
+            *server.state.retry_after.lock().unwrap() = wait.into();
+            let gate = server.hold("/file.bin", 300 * 1024);
+            let sandbox = Sandbox::new(&format!("one-served-{wait}"));
+            let run = Watched::start(sandbox.command(&["get", server.url().as_str()]), false);
+            gate.holds(2).await;
+            runs.push((wait, server, gate, run, sandbox));
+        }
+        for (wait, server, _gate, run, _sandbox) in runs {
+            run.until("server stopped sending ").await;
+            assert!(server.state.rejected.load(Ordering::SeqCst) > 0);
+            let lines = run.stop().await;
+            assert!(!lines.concat().contains("limiting"), "{wait}: {lines:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_that_stops_sending() {
         let mut runs = Vec::new();

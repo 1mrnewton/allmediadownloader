@@ -1679,7 +1679,8 @@ impl CoreHandle {
     /// The server that turned the latest request away because there are too
     /// many, and when it is asked again. It says what a job waits for that gets
     /// nothing, where there is one at a time: any other answer, to whomever,
-    /// takes it back.
+    /// takes it back. `None` while anything is being received, and when the
+    /// server asked for a wait that is too long to sit out.
     pub fn limited(&self) -> Option<Limiting> {
         self.sites.limited()
     }

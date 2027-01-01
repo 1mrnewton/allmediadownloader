@@ -180,7 +180,8 @@ the end of a link.
   the refusal is the answer, and `NetError::retry_after` says how long it wants to
   be left alone.
 - `Net::limited` tells whoever shows a download that a server has turned it away,
-  and when it is asked again.
+  and when it is asked again. It says nothing of one that is not asked again, or
+  while another request gets what it asked for.
 - A request with a streaming body is sent once, because it can't be copied.
 
 ## What it promises
