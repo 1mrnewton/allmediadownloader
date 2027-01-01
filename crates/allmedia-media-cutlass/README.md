@@ -617,7 +617,9 @@ names, and what goes beyond that is cut off, the comment first. A cover that is 
 is refused by name.
 
 **Left to another backend:** an MP4 with its words in the list that has names of
-any length (`mdta`), and an MP3 with a tag of version 2.2 or one that is packed.
+any length (`mdta`), and an MP3 with a tag of version 2.2 or one that is packed. Some programs wrote
+the size of a frame of 2.4 like one of 2.3: what follows it says which it is, and
+where neither leads to another frame, that file is left as well.
 
 ### WebM and Matroska
 

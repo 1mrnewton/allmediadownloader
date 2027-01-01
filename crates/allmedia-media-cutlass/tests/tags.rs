@@ -754,6 +754,24 @@ fn the_tags_of_other_programs_are_changed_or_left_alone() {
         [old("TPE1", b"\x03she"), old("TIT2", "\u{3}Zoë".as_bytes())]
     );
 
+    // A picture whose size is written like one of the version before.
+    let picture = [b"\0image/png\0\x03\0", &[7; 307][..]].concat();
+    let frame = [b"APIC\0\0\x01\x40\0\0", &picture[..], &newer[10..]].concat();
+    let length = [
+        u8::try_from(frame.len() >> 7),
+        u8::try_from(frame.len() & 127),
+    ];
+    let length = length.map(|byte| byte.expect("a byte"));
+    let got = run(&[b"ID3\x04\0\0\0\0", &length[..], &frame].concat(), b"");
+    assert_eq!(
+        got.expect("tagged"),
+        [
+            ("APIC".to_owned(), picture),
+            old("TPE1", b"\x03she"),
+            old("TIT2", "\u{3}Zoë".as_bytes())
+        ]
+    );
+
     // Those that are written in ways not known here.
     let older = b"ID3\x02\0\0\0\0\0\x0ATT2\0\0\x04\0old";
     let packed = b"ID3\x03\0\x80\0\0\0\x0ATIT2\0\0\0\0\0\0";

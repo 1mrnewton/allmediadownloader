@@ -234,6 +234,27 @@ fn is_name(name: [u8; 4]) -> bool {
         .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
+/// How long the contents of a frame are, which `rest` starts with. `None` when
+/// that can't be told.
+///
+/// A size has seven bits in each byte in 2.4. Some programs wrote it like one of
+/// 2.3 all the same. The two are the same up to 127. Above, the right one is the
+/// one that leads to another frame, to free space or to the end.
+fn size_of(version: Version, size: [u8; 4], rest: &[u8]) -> Option<usize> {
+    let plain = usize::try_from(u32::from_be_bytes(size)).ok()?;
+    let sevens = of_sevens(size);
+    if version == Version::Three || sevens == Some(plain) {
+        return Some(plain);
+    }
+    let leads_on = |size: &usize| {
+        rest.get(*size..).is_some_and(|next| {
+            let name = next.first_chunk().filter(|_| next.len() > HEAD);
+            name.is_some_and(|name| is_name(*name)) || next.iter().all(|byte| *byte == 0)
+        })
+    };
+    sevens.into_iter().chain([plain]).find(leads_on)
+}
+
 /// The frames of a tag that stay. The list ends at free space, or where it is
 /// broken. `None` when it is written in a way that is not known here.
 fn kept(version: Version, mut list: &[u8], said: &Said) -> Option<Kept> {
@@ -245,10 +266,7 @@ fn kept(version: Version, mut list: &[u8], said: &Said) -> Option<Kept> {
         if !is_name(name) {
             break;
         }
-        let size = match version {
-            Version::Three => usize::try_from(u32::from_be_bytes(size)).ok()?,
-            Version::Four => of_sevens(size)?,
-        };
+        let size = size_of(version, size, rest)?;
         let Some((contents, next)) = rest.split_at_checked(size) else {
             break;
         };
@@ -497,5 +515,41 @@ mod tests {
         stay.fields[1] = true;
         stay.genre = true;
         assert_eq!(moved(&end, Version::Four, &stay, &new), b"");
+    }
+
+    #[test]
+    fn a_size_that_is_written_the_old_way_is_found_out() {
+        let frame = |name: &[u8; 4], size: [u8; 4], contents: &[u8]| {
+            [&name[..], &size, b"\0\0", contents].concat()
+        };
+        // Zeros in the picture do not pass for free space.
+        let mut picture = vec![7; 320];
+        picture[180..250].fill(0);
+        let plain = frame(COVER, 320u32.to_be_bytes(), &picture);
+        let right = frame(COVER, in_sevens(320), &picture);
+        // One whose size has a byte that no number of seven bits has.
+        let odd = frame(b"PRIV", 200u32.to_be_bytes(), &[9; 200]);
+        let right_odd = frame(b"PRIV", in_sevens(200), &[9; 200]);
+        let artist = frame(ARTIST, in_sevens(4), b"\x03she");
+        let track = frame(TRACK, in_sevens(2), b"\x037");
+        let of = |list: &[u8]| kept(Version::Four, list, &said("new"));
+        let want = [&right[..], &artist, &right_odd, &track].concat();
+        for list in [
+            [&plain[..], &artist, &odd, &track].concat(),
+            [&right[..], &artist, &right_odd, &track, &[0; 30]].concat(),
+        ] {
+            let kept = of(&list).expect("understood");
+            assert_eq!(kept.frames, want);
+            assert_eq!(kept.fields, [false, true, false, false, false]);
+            assert!(kept.track && !kept.genre);
+        }
+        // At the end, and in front of free space.
+        for end in [0, 5, 40] {
+            let list = [&plain[..], &vec![0; end]].concat();
+            assert_eq!(of(&list).map(|kept| kept.frames), Some(right.clone()));
+        }
+        // One that leads nowhere either way.
+        let lost = frame(COVER, 300u32.to_be_bytes(), &picture);
+        assert_eq!(of(&[&lost[..], &artist].concat()), None);
     }
 }
