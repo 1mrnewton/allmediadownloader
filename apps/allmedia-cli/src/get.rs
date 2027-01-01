@@ -25,7 +25,7 @@ use allmedia_core::{
 use crate::{
     Result,
     args::GetArgs,
-    dest::{Dest, options_key},
+    dest::{self, Dest, options_key},
     failure::{self, Failed, Left},
     ffmpeg, formats,
     link::Source,
@@ -341,7 +341,9 @@ impl Run<'_, '_> {
                     // Takes the partial file along, so its name is free.
                     self.session.remove(&job).await?;
                 }
-                if let Err(e) = self.record.save_note(OPTIONS, &self.options) {
+                let noted = (self.record.save_note(OPTIONS, &self.options))
+                    .and_then(|()| self.record.note_disk(self.dest.folder()));
+                if let Err(e) = noted {
                     return Ok(End::Nothing(Err(e)));
                 }
                 let id = self.session.core.add(request).await?;
@@ -486,7 +488,13 @@ impl Run<'_, '_> {
             }
             // The record stays, so the same command (with `--force`, say)
             // finishes the move without downloading again.
-            Err(e) => End::Kept(Err(Stop::failed(e))),
+            Err(e) => {
+                let stop = Stop::failed(e);
+                End::Kept(Err(match dest::is_gone(saved) {
+                    true => stop.with_next(failure::file_went_away(self.dest.folder())),
+                    false => stop,
+                }))
+            }
         }
     }
 
@@ -553,7 +561,10 @@ pub(crate) async fn still_away(
     record: &Record,
 ) -> Answer<Option<Stop>> {
     let folder = dest.folder();
-    Ok(match session.is_away(jobs).await? {
+    // The core waits for what it can go on with, and not for finished files.
+    let is_away = session.is_away(jobs).await?
+        || failure::has_lost_file(jobs) && folder.is_dir() && record.has_lost_disk(folder);
+    Ok(match is_away {
         true => Some(failure::still_away(jobs, folder, record.database())),
         false => failure::finished_away(jobs, folder),
     })

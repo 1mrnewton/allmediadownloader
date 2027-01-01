@@ -11,7 +11,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    io::ErrorKind,
     path::Path,
     time::Duration,
 };
@@ -23,7 +22,7 @@ use allmedia_core::{
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    dest::{Dest, options_key},
+    dest::{Dest, is_gone, options_key},
     failure::{self, COMES_BACK, Failed, Left, RetryAfter},
     ffmpeg, formats,
     get::{Command, End, downloading, no_sound, of_total, started_over, still_away},
@@ -166,6 +165,9 @@ impl<'a, 'f> Several<'a, 'f> {
         // Before anything is forgotten.
         if let Some(stop) = still_away(self.session, &jobs, dest, record).await? {
             return Ok(Some(End::Kept(Err(stop))));
+        }
+        if let Err(e) = record.note_disk(dest.folder()) {
+            return Ok(Some(End::Kept(Err(e))));
         }
         let note = std::fs::read_to_string(record.note(NOTE));
         let note = note.ok().and_then(|note| Note::read(&note));
@@ -724,11 +726,6 @@ impl<'a, 'f> Several<'a, 'f> {
             };
         }
         let place = match &row.job.dest {
-            // It can be long ago that it was complete.
-            Some(saved) if is_gone(saved) => Err(format!(
-                "{} was saved, and isn't there any more",
-                self.command.dest.shown(saved).display()
-            )),
             Some(saved) => self.command.dest.place(saved),
             None => Err("the core didn't say where it saved the file".into()),
         };
@@ -812,12 +809,6 @@ struct Ended {
 
 fn is_running(state: &JobState) -> bool {
     matches!(state, JobState::Downloading | JobState::Finalizing)
-}
-
-/// A file that can't be looked at just now is not gone.
-fn is_gone(file: &Path) -> bool {
-    let found = file.symlink_metadata();
-    found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// Whether what the `rows` have written is not where it was. The next of them

@@ -16,13 +16,16 @@ use allmedia_store::{
     private::{close_to_others, for_owner_only},
 };
 
-use crate::{Result, failure, paths, stop::Stop, ui};
+use crate::{Result, disk::Disk, failure, paths, stop::Stop, ui};
 
 /// How long to wait for the core to close its database.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// The end of the name of [`Record::torrents`].
 const TORRENTS: &str = ".torrents";
+
+/// The name of the note about the disk of the files.
+const DISK: &str = "disk";
 
 /// The files of one command, all named after its key.
 #[derive(Debug)]
@@ -72,6 +75,22 @@ impl Record {
             file.write_all(text.as_bytes())
         };
         write().map_err(|e| Stop::failed(format!("couldn't write {}: {e}", path.display())))
+    }
+
+    /// Notes which disk `folder` is on, where the files of the command go. For
+    /// [`Self::has_lost_disk`].
+    pub(crate) fn note_disk(&self, folder: &Path) -> Result<()> {
+        // One that can't be told from others is none that is waited for.
+        let disk = Disk::of(folder).map_or(String::new(), |disk| disk.to_string());
+        self.save_note(DISK, &disk)
+    }
+
+    /// Whether `folder` was on another disk when the last run began, and that
+    /// one is not connected there now. `false` if nobody can tell.
+    pub(crate) fn has_lost_disk(&self, folder: &Path) -> bool {
+        let disk = std::fs::read_to_string(self.note(DISK)).ok();
+        let disk = disk.and_then(|disk| Disk::read(&disk));
+        disk.is_some_and(|disk| !disk.is_at(folder))
     }
 
     /// Why the core couldn't start with this database.
@@ -176,7 +195,7 @@ impl Record {
         let aside = self.free_name();
         // The database last: with its log still there, SQLite would take that
         // for the one of the next database.
-        for end in ["-wal", "-shm", ".options", ".items", TORRENTS, ""] {
+        for end in ["-wal", "-shm", ".options", ".items", ".disk", TORRENTS, ""] {
             let (from, to) = (with_end(&self.database, end), with_end(&aside, end));
             match std::fs::rename(&from, &to) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(e)),

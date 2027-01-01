@@ -9,6 +9,7 @@
 
 mod args;
 mod dest;
+mod disk;
 mod failure;
 mod ffmpeg;
 mod formats;

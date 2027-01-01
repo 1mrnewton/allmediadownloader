@@ -113,6 +113,13 @@ impl Dest {
     /// complete) or when the core had to change the name to one that is safe
     /// on every system.
     pub(crate) fn place(&self, saved: &Path) -> Result<Placed, String> {
+        // It can be long ago that it was complete.
+        if is_gone(saved) {
+            return Err(format!(
+                "{} was saved, and isn't there any more",
+                self.shown(saved).display()
+            ));
+        }
         let stays = |packed| {
             Ok(Placed {
                 path: saved.to_owned(),
@@ -225,6 +232,12 @@ fn hash<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
         hash.field(field);
     }
     format!("{:016x}", hash.0)
+}
+
+/// A file that can't be looked at just now is not gone.
+pub(crate) fn is_gone(file: &Path) -> bool {
+    let found = file.symlink_metadata();
+    found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// Something is at `path`, even if only a broken link.
@@ -467,6 +480,13 @@ mod tests {
             assert_eq!(dest.place(&new), Ok(placed));
             assert_eq!(std::fs::read(&old).unwrap(), b"new");
             assert!(!new.exists());
+
+            // Nor is it said to be where it isn't.
+            let gone = format!("{} was saved, and isn't there any more", old.display());
+            assert_eq!(dest.place(&new), Err(gone));
+            let gone = format!("{} was saved, and isn't there any more", new.display());
+            let dest = Dest::new(&folder(dir), dir).unwrap();
+            assert_eq!(dest.place(&new), Err(gone));
         });
     }
 

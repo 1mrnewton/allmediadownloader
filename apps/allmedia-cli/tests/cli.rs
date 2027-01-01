@@ -3571,6 +3571,55 @@ mod interrupted {
         assert_eq!(sandbox.files("").len(), 5, "{:?}", sandbox.files(""));
     }
 
+    /// What is finished is on a disk that is out, and there is another folder
+    /// in its place. The other item has nothing that it could wait for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_item_is_waited_for_when_another_folder_is_in_its_place() {
+        let (media, link, bodies) = five_clips(64 * KIB).await;
+        let sandbox = Sandbox::new("items-another-folder");
+        let (folder, away) = (sandbox.path("clips"), sandbox.path("away"));
+        let shown = folder.to_str().unwrap();
+        let args = ["get", &link, "--items", "1-2", "-d", shown];
+        media.state.expired_status.store(410, Ordering::SeqCst);
+        media.expire("/clip-2.mp4");
+        let ran = sandbox.run(&args).fails_with("1 of 2 items failed: 2\n");
+        assert_saved(&ran.err, &bodies, &[1]);
+
+        std::fs::rename(&folder, &away).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut notes = sandbox.files("data");
+        notes.retain(|file| file.ends_with(".sqlite3.disk"));
+        let note = sandbox.path("data").join(&notes[0]);
+        let own = std::fs::read(&note).unwrap();
+        // As if the folder that is away were on a disk of its own.
+        std::fs::write(&note, "disk-1 5 5\n").unwrap();
+        media.add_body("/clip-2.mp4", bodies[1].to_vec(), "\"2\"");
+        let requests = || media.state.requests.load(Ordering::SeqCst);
+        let before = requests();
+        let record = sandbox.path("data").join(&sandbox.databases()[0]);
+        let next = format!(
+            "error: the folder {shown} is gone, and another one is in its place\nWhat the last \
+             run saved was in it. Connect its disk again, or put the folder back, and the same \
+             command goes on from there. To start over instead, delete {}.\n",
+            record.display()
+        );
+        for _ in 0..2 {
+            let ran = sandbox.run(&args).fails_with(&next);
+            assert!(!ran.err.contains("Saved"), "{}", ran.err);
+        }
+        assert_eq!(requests(), before, "nothing is asked for");
+        assert_eq!(sandbox.files("clips"), [""; 0]);
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        std::fs::write(&note, own).unwrap();
+        let asked = media.state.requests_to("/clip-1.mp4").len();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2]);
+        assert_eq!(media.state.requests_to("/clip-1.mp4").len(), asked);
+        assert_eq!(sandbox.files("").len(), 2, "{:?}", sandbox.files(""));
+    }
+
     /// The disk is unplugged in the middle of a run that goes on to its end.
     #[tokio::test(flavor = "multi_thread")]
     async fn items_that_fail_as_the_folder_went_away_name_it() {
@@ -4993,6 +5042,30 @@ mod unplugged {
         }
     }
 
+    /// The one item is complete and the other one has nothing, so the core
+    /// waits for neither of them.
+    #[cfg(target_os = "macos")]
+    async fn a_finished_item_is_waited_for(sandbox: &Sandbox, disk: &Disk) {
+        let (media, link, bodies) = five_clips(64 * KIB).await;
+        let shown = disk.at.to_str().unwrap();
+        let args = ["get", &link, "--items", "1-2", "-d", shown];
+        media.state.expired_status.store(410, Ordering::SeqCst);
+        media.expire("/clip-2.mp4");
+        let ran = sandbox.run(&args).fails_with("1 of 2 items failed: 2\n");
+        assert_saved(&ran.err, &bodies, &[1]);
+        media.add_body("/clip-2.mp4", bodies[1].to_vec(), "\"2\"");
+
+        disk.pull_out();
+        let gone = Meanwhile::Open.gone(shown);
+        waits(sandbox, &disk.at, &args, &gone, &media, WAS_IN_IT);
+        disk.connect();
+        let asked = media.state.requests_to("/clip-1.mp4").len();
+        let ran = sandbox.run(&args).ok();
+        assert_saved(&ran.err, &bodies, &[1, 2]);
+        assert_eq!(media.state.requests_to("/clip-1.mp4").len(), asked);
+        assert_eq!(files(&disk.at).len(), 2, "{:?}", files(&disk.at));
+    }
+
     /// A stream, of which each piece is a file.
     #[cfg(target_os = "macos")]
     async fn one_stream_goes_on(sandbox: &Sandbox, disk: &Disk) {
@@ -5058,7 +5131,9 @@ mod unplugged {
     #[ignore = "mounts disk images"]
     async fn a_disk_that_leaves_its_folder_costs_no_progress() {
         for system in ["APFS", "ExFAT"] {
-            for what in ["file", "locked", "paused", "stream", "items", "stopped"] {
+            for what in [
+                "file", "locked", "paused", "stream", "items", "finished", "stopped",
+            ] {
                 let sandbox = Sandbox::new(&format!("leaves-{system}-{what}"));
                 let at = sandbox.path("usb");
                 let disk = Disk::new(&sandbox, system, "48m", &at);
@@ -5081,6 +5156,7 @@ mod unplugged {
                     "paused" => a_paused_file_goes_on(&sandbox, &disk).await,
                     "stream" => one_stream_goes_on(&sandbox, &disk).await,
                     "items" => items_go_on(&sandbox, &at, open, pull_out, connect).await,
+                    "finished" => a_finished_item_is_waited_for(&sandbox, &disk).await,
                     _ => stopped_items_go_on(&sandbox, &at, pull_out, connect).await,
                 }
             }

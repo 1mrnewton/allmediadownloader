@@ -20,7 +20,7 @@ use allmedia_core::{
 use allmedia_engine::free_space;
 
 use crate::{
-    ffmpeg, paths,
+    dest, ffmpeg, paths,
     stop::Stop,
     ui::{self, Size},
 };
@@ -163,6 +163,17 @@ pub(crate) fn still_away(jobs: &[JobView], folder: &Path, record: &Path) -> Stop
             "The last run left a file in it that can't be used. Connect its disk first, and the \
              same command starts over there. To start over without it, delete {record}."
         ),
+        [
+            JobView {
+                state: JobState::Completed,
+                dest: Some(file),
+                ..
+            },
+        ] => format!(
+            "The finished file, {}, was in it. {COMES_BACK}, and run the same command again. To \
+             start over instead, delete {record}.",
+            file.display()
+        ),
         [job] => format!(
             "{} To start over instead, delete {record}.",
             was_in_it(job, None)
@@ -175,6 +186,31 @@ pub(crate) fn still_away(jobs: &[JobView], folder: &Path, record: &Path) -> Stop
     Stop::failed(format!("the {}", gone(folder))).with_next(next)
 }
 
+/// Whether a file that the last run has finished isn't where that put it.
+pub(crate) fn has_lost_file(jobs: &[JobView]) -> bool {
+    let is_lost = |job: &JobView| {
+        job.state == JobState::Completed && job.dest.as_deref().is_some_and(dest::is_gone)
+    };
+    jobs.iter().any(is_lost)
+}
+
+/// What to do when a file was complete, and isn't in the `folder` it was saved
+/// in any more.
+pub(crate) fn file_went_away(folder: &Path) -> String {
+    let shown = folder.display();
+    match folder.is_dir() {
+        true => format!(
+            "The same command downloads it again. If the folder {shown} was on a disk that is \
+             not connected now, connect that first."
+        ),
+        false => format!(
+            "The {} too. If it was on a disk, connect that again. If it was deleted, make it \
+             again, and the same command starts over.",
+            gone(folder)
+        ),
+    }
+}
+
 /// Why nothing can be done now, if there are finished ones among the `jobs` of
 /// the last run and `folder`, where their files are, isn't there. Only when it
 /// is does it show whether a file is gone and has to be downloaded again.
@@ -184,7 +220,7 @@ pub(crate) fn finished_away(jobs: &[JobView], folder: &Path) -> Option<Stop> {
         return None;
     }
     let why = format!("the folder {} isn't there", folder.display());
-    let next = "What the last run finished is in it. If the folder is on a disk that is not \
+    let next = "What the last run finished was in it. If the folder is on a disk that is not \
                 connected, connect that first. If it was deleted, make it again, and the same \
                 command starts over.";
     Some(Stop::failed(why).with_next(next))
@@ -614,6 +650,32 @@ mod tests {
         }
     }
 
+    /// Whether or not there is a folder by now.
+    #[test]
+    fn a_finished_file_that_went_away_is_not_promised() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            file_went_away(&here),
+            format!(
+                "The same command downloads it again. If the folder {} was on a disk that is \
+                 not connected now, connect that first.",
+                here.display()
+            )
+        );
+        assert_eq!(
+            file_went_away(Path::new("/no/such/folder")),
+            "The folder /no/such/folder is gone too. If it was on a disk, connect that again. If \
+             it was deleted, make it again, and the same command starts over."
+        );
+
+        let mut job = away_job(FailureKind::Disk);
+        assert!(!has_lost_file(&[job.clone()]), "it was not complete");
+        job.state = JobState::Completed;
+        assert!(has_lost_file(&[job.clone()]));
+        job.dest = Some(std::env::current_exe().unwrap());
+        assert!(!has_lost_file(&[job]));
+    }
+
     /// The words of the core for each of them.
     #[test]
     fn damaged_files_of_a_torrent_come_with_what_can_be_done_here() {
@@ -763,6 +825,12 @@ mod tests {
             ),
             (vec![useless.clone()], no_use),
             (vec![useless.clone(), begun], some),
+            (
+                vec![finished.clone()],
+                "The finished file, /no/such/folder/a.bin, was in it. Connect its disk again, or \
+                 put the folder back, and run the same command again. To start over instead, \
+                 delete /data/a.sqlite3.",
+            ),
             (vec![finished, useless.clone()], some),
             (vec![useless, elsewhere], no_use),
         ] {
