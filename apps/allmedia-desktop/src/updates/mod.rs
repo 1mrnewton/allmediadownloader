@@ -562,6 +562,8 @@ impl Keeper {
         }
         found.what = What::Ready { is_busy: true };
         self.leave_look();
+        // Also if that was a failure: this counts now.
+        self.last = Last::Nothing;
         self.tell(cx);
         let (core, updates) = (self.setup.core.clone(), self.updates.clone());
         let running = self.setup.running.clone();
@@ -604,9 +606,14 @@ impl Keeper {
 
     fn in_about(&self) -> Update {
         let version = || self.found.as_ref().map(|found| short(&found.version));
+        let is_ready = |found: &Found| matches!(found.what, What::Ready { .. });
+        let is_ready = self.found.as_ref().is_some_and(is_ready);
         match self.last {
             Last::Checking => Update::Checking,
-            Last::Failed => Update::Failed,
+            Last::Failed => Update::Failed {
+                // It needs nobody's answer.
+                ready: version().filter(|_| is_ready),
+            },
             Last::UpToDate(at) => Update::UpToDate {
                 checked: checked(at, (self.setup.now)()).into(),
             },

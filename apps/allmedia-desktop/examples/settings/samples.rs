@@ -187,7 +187,12 @@ pub(crate) const STATES: &[State] = &[
         };
     }),
     ("failed", |sample| {
-        sample.facts.update = Update::Failed;
+        sample.facts.update = Update::Failed { ready: None };
+    }),
+    ("failed and ready", |sample| {
+        sample.facts.update = Update::Failed {
+            ready: Some("0.2.0".into()),
+        };
     }),
     // Everything switched on, with the longest texts there are.
     ("full", |sample| {

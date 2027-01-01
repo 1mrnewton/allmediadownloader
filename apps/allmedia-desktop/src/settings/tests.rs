@@ -661,6 +661,12 @@ fn the_buttons_of_an_update_tell_the_owner(cx: &mut TestAppContext) {
             },
             SettingsEvent::Restart,
         ),
+        (
+            Update::Failed {
+                ready: Some(version()),
+            },
+            SettingsEvent::Restart,
+        ),
     ] {
         window.view.update(window.cx, |view, cx| {
             view.set_facts(Facts { update, ..facts() }, cx);

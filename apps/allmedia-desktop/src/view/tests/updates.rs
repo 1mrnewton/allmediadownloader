@@ -621,7 +621,8 @@ fn an_older_version_or_an_older_manifest_is_no_update(cx: &mut TestAppContext) {
     assert_eq!((app.banner(), app.asked(FILE)), (None, 0));
 }
 
-/// A look that fails takes nothing away that is there already.
+/// A look that fails takes nothing away that is there already, also from who has
+/// closed the banner.
 #[gpui::test]
 fn what_is_ready_stays_so_when_a_look_fails(cx: &mut TestAppContext) {
     let mut app = Updated::new("update-stays", true, cx);
@@ -633,6 +634,15 @@ fn what_is_ready_stays_so_when_a_look_fails(cx: &mut TestAppContext) {
     app.check_from_menu();
     app.until_says(FAILED);
     assert_eq!(app.banner(), is_newer(READY));
+
+    app.close_banner();
+    assert_eq!(app.banner(), None);
+    let ready = Some("1.1".into());
+    assert_eq!(app.in_about(), Update::Failed { ready });
+    app.desk.open_at(Row::Version).keys("tab enter");
+    app.until_log("quit");
+    let busy = app.in_about();
+    assert!(matches!(busy, Update::Ready { is_busy: true, .. }));
 }
 
 #[gpui::test]

@@ -182,8 +182,11 @@ pub(crate) enum Update {
         /// It is about to be installed.
         is_busy: bool,
     },
-    /// The look, or the download.
-    Failed,
+    /// The look, or the download. `ready` is a version that can be installed all
+    /// the same.
+    Failed {
+        ready: Option<SharedString>,
+    },
 }
 
 impl Update {
@@ -200,8 +203,19 @@ impl Update {
                 format!("Downloading version {version} · {percent}%")
             }
             Self::Ready { version, .. } => format!("Version {version} is ready."),
-            Self::Failed => "Couldn’t check for updates. Try again later.".to_owned(),
+            Self::Failed { .. } => "Couldn’t check for updates. Try again later.".to_owned(),
         })
+    }
+
+    /// What About says below that, as if it were the only thing.
+    pub(crate) fn below(&self) -> Option<Self> {
+        match self {
+            Self::Failed { ready } => ready.clone().map(|version| Self::Ready {
+                version,
+                is_busy: false,
+            }),
+            _ => None,
+        }
     }
 }
 

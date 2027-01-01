@@ -426,8 +426,7 @@ impl SettingsView {
                 .size(ButtonSize::Small)
                 .on_press(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
         };
-        let update = &self.facts.update;
-        let button = match update {
+        let button = |update: &Update, cx: &mut Context<Self>| match update {
             Update::Available { .. } => Some(small("Download", SettingsEvent::DownloadUpdate, cx)),
             Update::ByHand { .. } => Some(small(
                 "Open release page",
@@ -443,16 +442,21 @@ impl SettingsView {
             self.facts.update,
             Update::Checking | Update::Downloading { .. } | Update::Ready { is_busy: true, .. }
         );
-        let state = update.text().map(|state| {
-            div()
+        let mut state = |update: &Update| {
+            let text = update.text()?;
+            let line = div()
                 .flex()
                 .items_center()
                 .gap(px(SP_8))
+                .mt(px(SP_2))
                 .text(TEXT_SM)
                 .text_color(t.text_tertiary)
-                .child(state)
-                .children(button)
-        });
+                .child(text)
+                .children(button(update, cx));
+            Some(line)
+        };
+        let update = &self.facts.update;
+        let states = [state(update), update.below().as_ref().and_then(state)];
         let check = (self.facts.update != Update::BySystem).then(|| {
             div().flex().mt(px(SP_8)).child(
                 Button::new("check for updates", "Check for updates")
@@ -470,7 +474,7 @@ impl SettingsView {
                     .features(features_data())
                     .child(self.facts.version.clone()),
             )
-            .children(state.map(|state| state.mt(px(SP_2))))
+            .children(states.into_iter().flatten())
             .children(check)
     }
 }
