@@ -181,6 +181,60 @@ fn a_real_image_with_something_else_in_it_is_refused() {
     });
 }
 
+/// A disk of 5 MB where the folder of the app is, for as long as this lives.
+struct SmallDisk(PathBuf);
+
+impl SmallDisk {
+    fn new(mac: &Mac) -> Self {
+        let file = mac.0.join("small.dmg");
+        run(Command::new(tools::HDIUTIL)
+            .args(["create", "-quiet", "-size", "5m", "-fs", "HFS+"])
+            .args(["-volname", "Small"])
+            .arg(&file));
+        fs::remove_dir_all(mac.app()).unwrap();
+        let disk = Self(mac.0.join("apps"));
+        run(Command::new(tools::HDIUTIL)
+            .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
+            .args([&disk.0, &file]));
+        disk
+    }
+}
+
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        let mut detach = Command::new(tools::HDIUTIL);
+        let _ = detach.args(["detach", "-force"]).arg(&self.0).output();
+    }
+}
+
+#[test]
+fn a_disk_that_is_really_full_is_named_as_the_reason() {
+    let mac = RealMac::new("full", |mac| {
+        // Nothing that the disk could make smaller.
+        let mut big = vec![0; 8 << 20];
+        let mut random = File::open("/dev/urandom").unwrap();
+        io::Read::read_exact(&mut random, &mut big).unwrap();
+        fs::write(mac.theirs().join("Contents/Resources/big"), big).unwrap();
+        sign(&mac.theirs());
+    });
+    let _disk = SmallDisk::new(&mac.0);
+    make_app(&mac.0.app(), ID, "0.1.0", None);
+    sign(&mac.0.app());
+    let old = content(&mac.0.app());
+    let error = mac.install().unwrap_err();
+    assert!(
+        matches!(&error, InstallError::Files(Error::Folder { source, .. })
+            if source.kind() == io::ErrorKind::StorageFull),
+        "{error:?}"
+    );
+    assert!(content(&mac.0.app()) == old);
+    let apps = names(&mac.0.0.join("apps"));
+    assert!(
+        !apps.iter().any(|name| name.contains("update-")),
+        "{apps:?}"
+    );
+}
+
 #[test]
 fn what_is_no_image_is_refused_and_nothing_stays() {
     let mac = Mac::new("real-no-image");

@@ -36,6 +36,8 @@ struct StandIn {
     cut: Option<Cut>,
     /// The copy is damaged on its way out of the image.
     bad_copy: bool,
+    /// What `ditto` says when it fails in the middle.
+    no_copy: Option<&'static str>,
     /// The first try to detach fails.
     in_use: AtomicBool,
     /// The version of macOS.
@@ -106,6 +108,9 @@ impl Tools for StandIn {
                         end_here();
                     }
                 })?;
+                if let Some(said) = self.no_copy {
+                    return Self::said(1, said);
+                }
                 if self.bad_copy {
                     fs::write(last.join("Contents/signature"), "broken not set")?;
                 }
@@ -590,6 +595,30 @@ fn a_copy_that_was_damaged_on_the_way_is_not_used() {
     let error = mac.install(tools).0.unwrap_err();
     assert!(matches!(error, InstallError::BrokenSeal(_)), "{error:?}");
     mac.is_untouched();
+}
+
+/// Trying again helps with one of them only.
+#[test]
+fn a_full_disk_is_told_from_other_failures_of_the_copy() {
+    let fails = |name: &str, said| {
+        let mac = Mac::new(name);
+        let tools = StandIn {
+            no_copy: Some(said),
+            ..mac.tools()
+        };
+        let error = mac.install(tools).0.unwrap_err();
+        mac.is_untouched();
+        error
+    };
+    let full = "ditto: /x/Contents/a: No space left on device\nditto: /x: No such file\n";
+    let error = fails("full", full);
+    assert!(
+        matches!(&error, InstallError::Files(Error::Folder { source, .. })
+            if source.kind() == io::ErrorKind::StorageFull),
+        "{error:?}"
+    );
+    let error = fails("no-copy", "ditto: /x/Contents/a: Input/output error\n");
+    assert!(matches!(error, InstallError::Tool { .. }), "{error:?}");
 }
 
 #[test]

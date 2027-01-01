@@ -185,8 +185,7 @@ impl Install {
             let theirs = image.app()?;
             self.check(&theirs, &ours, team.as_deref())?;
             tools.reached(Step::Checked);
-            let args = [theirs.as_os_str(), new.as_os_str()];
-            tools::run(tools, tools::DITTO, &args)?;
+            tools::copy(tools, &theirs, &new)?;
             tools.reached(Step::Copied);
             drop(image);
             tools.reached(Step::Detached);
