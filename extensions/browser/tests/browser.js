@@ -14,7 +14,7 @@ const brands = (...names) => ({ userAgentData: { brands: names.map((brand) => ({
 export const NAVIGATORS = {
   chrome: brands("Not_A Brand", "Chromium", "Google Chrome"),
   edge: brands("Not_A Brand", "Chromium", "Microsoft Edge"),
-  firefox: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0" },
+  firefox: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0" },
 };
 
 /** What a browser calls a site, for the hosts of these tests. */

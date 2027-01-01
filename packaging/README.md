@@ -22,7 +22,7 @@ and not built yet.
 | `linux/icon/` | The icon: a drawing, five more for small sizes, and the PNGs made from them |
 | `windows/` | The installer for Windows. [Its README](windows/README.md) has a list of its own |
 | `check-systems.sh` | Checks the code for Windows and Linux on another system |
-| `extension.py` | Puts the browser extension into each of the packages |
+| `extension.py` | Puts the browser extension into each of the packages, and with `--zip` into the archives that are [handed in for signing](../extensions/browser/README.md#for-the-maintainer-signing) |
 | `test_extension.py` | Its tests: `python3 packaging/test_extension.py` |
 | `licences.py` | Writes the licences of everything in the shipped programs |
 | `test_licences.py` | Its tests: `python3 packaging/test_licences.py` |

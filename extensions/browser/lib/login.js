@@ -41,9 +41,21 @@ export async function loginOf(api, tab) {
 }
 
 /**
- * What the page itself is sent, which has the cookies of the domains above it,
- * and what its host and those below it have. The browser knows where a site
- * ends, and never gives a cookie of another one for these questions.
+ * Two questions, and what either finds:
+ *
+ * - `url`: what the browser would send to the page's very address. That has
+ *   the cookies which the hosts above it set for all below them, as
+ *   `.example.com` for `www.example.com`.
+ * - `domain`: what the page's host has for other paths, and what the hosts
+ *   below it have.
+ *
+ * Other hosts below the same parent are in neither: nothing of
+ * `api.example.com` for a page of `www.example.com`, and nothing of
+ * `b.github.io` for one of `a.github.io`.
+ *
+ * Nothing here knows where a site ends (the list of public suffixes), and
+ * `domain` goes by the name alone. So on a page of a host that strangers have
+ * their sites below, `github.io` itself, theirs are found too.
  */
 async function read(cookies, tab, site) {
   const storeId = await storeOf(cookies, tab);
