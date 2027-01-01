@@ -118,8 +118,8 @@ impl List {
         .detach();
     }
 
-    /// Lets no extension of it talk to the app any more. The browser counts as not set up then, until it is
-    /// heard again.
+    /// Lets no extension of it talk to the app any more. The browser counts as
+    /// not set up then, until it is heard again.
     pub(crate) fn disconnect(
         &mut self,
         browser: Browser,
