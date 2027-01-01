@@ -579,15 +579,16 @@ mod tests {
 
     use std::sync::Arc;
 
-    use allmedia_core::{FailureFacts, FailureKind, LeftOut, LeftOutReason};
+    use allmedia_core::{FailureFacts, FailureKind, JobState, LeftOut, LeftOutReason};
     use allmedia_extract::{
-        BoxFuture, ExtractError, Extraction, Extractor, PatchSet,
+        BoxFuture, ExtractError, Extraction, Extractor, PatchSet, Registry,
         util::{new_format, new_media},
     };
     use allmedia_net::NetConfig;
     use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
     use super::*;
+    use crate::failure;
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
@@ -1182,6 +1183,96 @@ site:        test
             let text = describe(&link, &found, kind.as_deref()).unwrap();
             assert!(text.ends_with(&end), "{text}");
             assert!(!text.contains("tok3n") && !text.contains("u:p"), "{text}");
+        }
+        core.shutdown().await.unwrap();
+    }
+
+    /// YouTube as `allmedia-extractors` has it, except that its pages come from
+    /// the server at this address.
+    struct YouTubeAt(String);
+
+    impl Extractor for YouTubeAt {
+        fn id(&self) -> &'static str {
+            allmedia_extractors::YouTube.id()
+        }
+
+        fn matches(&self, link: &Url) -> bool {
+            allmedia_extractors::YouTube.matches(link)
+        }
+
+        fn extract<'a>(
+            &'a self,
+            cx: &'a ExtractCx,
+            link: &'a Url,
+        ) -> BoxFuture<'a, std::result::Result<Extraction, ExtractError>> {
+            let mut patches = PatchSet::new();
+            let watch = format!("{}/watch", self.0);
+            patches.set(self.id(), "watch_url", watch.into());
+            let cx = cx.clone().with_patches(Arc::new(patches));
+            Box::pin(async move { allmedia_extractors::YouTube.extract(&cx, link).await })
+        }
+    }
+
+    /// What `amd info` and `amd get` say of a video that YouTube doesn't give:
+    /// only where a login would help is there a word of one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bot_check_is_not_told_as_a_missing_login() {
+        macro_rules! reply {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../crates/allmedia-extractors/tests/fixtures/youtube/",
+                    $name
+                ))
+            };
+        }
+        let refusals = [
+            (
+                "aaaaaaaaaa1",
+                reply!("sign-in-check.json"),
+                "the site refused: YouTube refused this request. \
+                 Downloads from YouTube don't work yet",
+            ),
+            (
+                "aaaaaaaaaa2",
+                reply!("age.json"),
+                "this media requires signing in",
+            ),
+            (
+                "aaaaaaaaaa3",
+                reply!("private.json"),
+                "what this link leads to is private, deleted or doesn't exist",
+            ),
+        ];
+        let pages = refusals.iter().map(|(id, reply, _)| {
+            let page = format!("<script>var ytInitialPlayerResponse = {reply};</script>");
+            Page::new(&format!("/watch?v={id}"), "text/html; charset=utf-8", page)
+        });
+        let base = serve_pages(pages.collect()).await;
+        let folder = paths::data().join("bot-check");
+        let mut config = CoreConfig::new(folder.clone());
+        config.extractors = Registry::new();
+        config.extractors.add(YouTubeAt(base));
+        let core = Core::spawn(config).await.unwrap();
+
+        for (id, _, why) in refusals {
+            let link = url(&format!("https://www.youtube.com/watch?v={id}"));
+            let net = Net::new(&Default::default()).unwrap();
+            let info = look_at(&core, net, &link, Vec::new()).await;
+            let info = Stop::from(info.unwrap_err());
+            assert_eq!(info, Stop::failed(why));
+
+            let job = core.add(AddRequest::new(link)).await.unwrap();
+            let (view, reason) = loop {
+                let jobs = core.list().await.unwrap();
+                let view = jobs.into_iter().find(|view| view.id == job).unwrap();
+                if let JobState::Failed { reason } = &view.state {
+                    let reason = reason.clone();
+                    break (view, reason);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            let get = failure::explain(&view, &reason, false, &folder, None);
+            assert_eq!(get.stop, Stop::failed(why));
         }
         core.shutdown().await.unwrap();
     }
