@@ -6,7 +6,7 @@ use allmedia_extract::{
     ExtractError, Selection, Selector,
     types::{Format, FormatKind, MediaInfo, Protocol},
 };
-use allmedia_media::Container;
+use allmedia_media::{AudioCodec, Container};
 use allmedia_net::Url;
 use allmedia_stream::{StreamError, dash::DashManifest};
 
@@ -613,8 +613,12 @@ pub(crate) fn is_whole_manifest(format: &Format) -> bool {
 }
 
 /// The container a stream is taken to come in until its playlist has been
-/// read. That of a DASH track is in its extension.
+/// read. That of a DASH track is in its extension, and MP3 mostly has none.
 pub(crate) fn hoped_for(format: &Format) -> Container {
+    let sound = format.acodec.as_deref().and_then(AudioCodec::parse);
+    if !format.kind.has_video() && sound == Some(AudioCodec::Mp3) {
+        return Container::Mp3;
+    }
     if format.protocol == Protocol::Dash && format.ext.trim().eq_ignore_ascii_case("webm") {
         Container::WebM
     } else {

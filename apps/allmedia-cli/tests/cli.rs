@@ -841,7 +841,7 @@ async fn ffmpeg_is_not_advised_where_it_would_not_help() {
     let sandbox = Sandbox::new("no-use-of-it");
     let refused = |format| {
         let args = ["get", &link, "-f", format];
-        let why = "error: this kind of stream can't be saved as a file yet\n";
+        let why = "error: E-AC-3 sound can't be saved as a file of its own yet\n";
         let ran = without_ffmpeg(&sandbox, &args).fails_with(why);
         assert!(!ran.err.contains("ffmpeg"), "{}", ran.err);
     };
@@ -867,6 +867,42 @@ async fn ffmpeg_is_not_advised_where_it_would_not_help() {
     let link = server.url_for("/v/sound.m3u8");
     let ran = without_ffmpeg(&sandbox, &["get", link.as_str()]).fails_with("E-AC-3");
     assert!(!ran.err.contains("ffmpeg"), "{}", ran.err);
+}
+
+/// Radio and podcasts: pieces of AAC or MP3, and nothing around them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_of_raw_sound_is_listed_and_saved_as_sound() {
+    let server = serve(ServerConfig::new(10)).await;
+    let sandbox = Sandbox::new("raw-sound");
+    let pieces = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/allmedia-core/tests/fixtures/sound");
+    for (ext, kind) in [("aac", "m4a"), ("mp3", "mp3")] {
+        let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n".to_owned();
+        for index in 0..3 {
+            let name = format!("{index}.{ext}");
+            let body = std::fs::read(pieces.join(&name)).unwrap();
+            server.add_body(&format!("/radio/{name}"), body, "\"piece\"");
+            list += &format!("#EXTINF:0.97,\n{name}\n");
+        }
+        let path = format!("/radio/{ext}.m3u8");
+        server.add_body(&path, (list + "#EXT-X-ENDLIST\n").into(), "\"list\"");
+        let link = server.url_for(&path);
+
+        let ran = without_ffmpeg(&sandbox, &["info", link.as_str()]).ok();
+        let row: Vec<&str> = (ran.out.lines())
+            .find_map(|line| line.strip_prefix("* "))
+            .map(|row| row.split_whitespace().collect())
+            .unwrap();
+        assert_eq!(row[1..4], [kind, "audio", "only"], "{}", ran.out);
+        without_ffmpeg(&sandbox, &["get", link.as_str()]).ok();
+        let bytes = std::fs::read(sandbox.path(&format!("out/{ext}.{kind}"))).unwrap();
+        let start: &[u8] = if kind == "m4a" {
+            b"ftyp"
+        } else {
+            &[0xFF, 0xFB]
+        };
+        assert!(bytes[..8].ends_with(start) || bytes.starts_with(start));
+    }
 }
 
 /// The same command does work when ffmpeg is there.

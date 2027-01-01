@@ -757,6 +757,9 @@ mod tests {
             (vec![vec![sound(vorbis, C::WebM)]], C::WebM),
             (vec![vec![sound(aac, C::Mp4)]], C::M4a),
             (vec![vec![sound(aac, C::Ts)]], C::M4a),
+            // Without any container.
+            (vec![vec![sound(aac, C::Aac)]], C::M4a),
+            (vec![vec![sound(AudioCodec::Mp3, C::Mp3)]], C::Mp3),
         ] {
             let parts: Vec<PartShape> = (parts.into_iter())
                 .map(|streams| PartShape {
