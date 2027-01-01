@@ -179,9 +179,11 @@ pub(super) const TAKEN: &str = "Another program has this entry, left as it is: "
 
 /// Why the native host did not do what `what` says.
 pub(crate) fn failure(failure: &Failure, what: Wanted, browser: Browser) -> SharedString {
-    let what = match what {
-        Wanted::Connect => "connect",
-        Wanted::Disconnect => "disconnect",
+    let (what, then) = match what {
+        Wanted::Connect => ("connect", " Try again."),
+        Wanted::Disconnect => ("disconnect", " Try again."),
+        // There is no button for it.
+        Wanted::Undo => ("undo the setup of", ""),
     };
     let browser = browser.name();
     match failure {
@@ -190,7 +192,7 @@ pub(crate) fn failure(failure: &Failure, what: Wanted, browser: Browser) -> Shar
         }
         Failure::Taken(entry) => format!("{TAKEN}{entry}").into(),
         Failure::Silent => {
-            format!("Couldn’t {what} {browser}: there was no answer in time. Try again.").into()
+            format!("Couldn’t {what} {browser}: there was no answer in time.{then}").into()
         }
         Failure::Failed => format!("Couldn’t {what} {browser}. Open the log for details.").into(),
     }
@@ -201,6 +203,8 @@ pub(crate) fn failure(failure: &Failure, what: Wanted, browser: Browser) -> Shar
 pub(crate) enum Wanted {
     Connect,
     Disconnect,
+    /// To put back what was there before a setup that was given up.
+    Undo,
 }
 
 #[cfg(test)]

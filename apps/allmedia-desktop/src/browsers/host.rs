@@ -27,8 +27,8 @@ const PROGRAM: &str = if cfg!(windows) {
 };
 /// How long it may take. It writes one small file.
 const LIMIT: Duration = Duration::from_secs(10);
-/// How long it may still take once nobody wants it any more. It is not stopped
-/// at once: in the middle of its work it would leave a part of a file.
+/// How long a setup may still take once nobody wants it any more. It is not
+/// stopped at once: in the middle of its work it would leave a part of a file.
 const LAST: Duration = Duration::from_secs(1);
 /// Its exit code when an entry of another program is in the way.
 const TAKEN: i32 = 3;
@@ -62,6 +62,28 @@ impl Stop {
     }
 }
 
+/// The extension that the entry of a browser let in, if it had one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Before(Option<String>);
+
+/// What has come of a setup.
+#[derive(Debug)]
+pub(crate) struct Installed {
+    pub(crate) done: Result<(), Failure>,
+    /// What [`Host::put_back`] takes to undo it. `None` if nothing was
+    /// changed.
+    pub(crate) before: Option<Before>,
+}
+
+impl Installed {
+    fn not(why: Failure) -> Self {
+        Self {
+            done: Err(why),
+            before: None,
+        }
+    }
+}
+
 /// How the native host is started.
 #[derive(Clone, Debug)]
 pub(crate) struct Host {
@@ -69,6 +91,7 @@ pub(crate) struct Host {
     /// Stands in for the user's home folder.
     root: Option<PathBuf>,
     limit: Duration,
+    last: Duration,
 }
 
 impl Host {
@@ -79,34 +102,57 @@ impl Host {
             program: programs.join(PROGRAM),
             root: root.map(Path::to_owned),
             limit: LIMIT,
+            last: LAST,
         }
     }
 
     /// Lets this extension of a browser start the native host. Takes as long
-    /// as the program does, or not much longer than until `stop`.
-    pub(crate) fn install(&self, browser: Browser, id: &str, stop: &Stop) -> Result<(), Failure> {
-        self.run("install", browser, &["--id", id], stop)
+    /// as the program does, or not much longer than until `stop`. What an
+    /// entry said before is read first, for it is written over.
+    pub(crate) fn install(&self, browser: Browser, id: &str, stop: &Stop) -> Installed {
+        let before = match self.run("installed", browser, &[], stop) {
+            Ok(said) => said.lines().next().map(str::to_owned),
+            Err(failure) => return Installed::not(failure),
+        };
+        if stop.is_raised() {
+            return Installed::not(Failure::Silent);
+        }
+        let done = self.run("install", browser, &["--id", id], stop);
+        // One that was silent may have done it all the same.
+        let may_be_there = matches!(done, Ok(_) | Err(Failure::Silent));
+        Installed {
+            done: done.map(drop),
+            before: may_be_there.then_some(Before(before)),
+        }
     }
 
-    /// Takes that back.
+    /// Undoes an `install`. Nobody waits for this one, but it has to be done:
+    /// it has all the time that it would have otherwise. An entry that is put
+    /// back names the program of this copy of the app, whichever it named.
+    pub(crate) fn put_back(&self, browser: Browser, before: &Before) -> Result<(), Failure> {
+        match &before.0 {
+            Some(id) => {
+                let done = self.run("install", browser, &["--id", id], &Stop::default());
+                done.map(drop)
+            }
+            None => self.uninstall(browser),
+        }
+    }
+
+    /// Lets no extension of a browser start the native host any more.
     pub(crate) fn uninstall(&self, browser: Browser) -> Result<(), Failure> {
-        self.run("uninstall", browser, &[], &Stop::default())
+        let done = self.run("uninstall", browser, &[], &Stop::default());
+        done.map(drop)
     }
 
-    /// The same for somebody who does not wait for it.
-    pub(crate) fn take_back(&self, browser: Browser) -> Result<(), Failure> {
-        let stop = Stop::default();
-        stop.raise();
-        self.run("uninstall", browser, &[], &stop)
-    }
-
+    /// What it has said, if it did it.
     fn run(
         &self,
         command: &str,
         browser: Browser,
         more: &[&str],
         stop: &Stop,
-    ) -> Result<(), Failure> {
+    ) -> Result<String, Failure> {
         let mut args: Vec<OsString> = vec![command.into(), "--browser".into()];
         args.push(browser.word().into());
         args.extend(more.iter().map(OsString::from));
@@ -115,7 +161,7 @@ impl Host {
         }
         let done = self.answer(&args, stop);
         match &done {
-            Ok(()) => info!(command, browser = browser.word(), "the native host did it"),
+            Ok(_) => info!(command, browser = browser.word(), "the native host did it"),
             Err(failure) => {
                 warn!(
                     command,
@@ -128,11 +174,11 @@ impl Host {
         done
     }
 
-    fn answer(&self, args: &[OsString], stop: &Stop) -> Result<(), Failure> {
+    fn answer(&self, args: &[OsString], stop: &Stop) -> Result<String, Failure> {
         if !self.program.is_file() {
             return Err(Failure::Missing);
         }
-        let output = match output(&self.program, args, self.limit, stop) {
+        let output = match output(&self.program, args, [self.limit, self.last], stop) {
             Ok(Some(output)) => output,
             Ok(None) => return Err(Failure::Silent),
             Err(e) => {
@@ -141,7 +187,7 @@ impl Host {
             }
         };
         if output.status.success() {
-            return Ok(());
+            return Ok(output.said);
         }
         let entry = output.said.lines().next().unwrap_or_default().trim();
         if output.status.code() == Some(TAKEN) && !entry.is_empty() {
@@ -159,11 +205,11 @@ struct Output {
 }
 
 /// Runs a program to its end. `None` if that takes longer than `limit`, or
-/// than [`LAST`] after `stop`: then it is stopped.
+/// than `last` after `stop`: then it is stopped.
 fn output(
     program: &Path,
     args: &[impl AsRef<OsStr>],
-    limit: Duration,
+    [limit, last]: [Duration; 2],
     stop: &Stop,
 ) -> io::Result<Option<Output>> {
     let mut until = Instant::now() + limit;
@@ -200,7 +246,7 @@ fn output(
         }
         if stop.is_raised() && !is_last {
             is_last = true;
-            until = until.min(Instant::now() + LAST);
+            until = until.min(Instant::now() + last);
         }
         if Instant::now() >= until {
             // It may end by itself just now.
@@ -237,13 +283,28 @@ pub(crate) mod tests {
         pub(crate) fn within(self, limit: Duration) -> Self {
             Self { limit, ..self }
         }
+
+        /// It has this long once nobody wants it any more.
+        pub(crate) fn and_then(self, last: Duration) -> Self {
+            Self { last, ..self }
+        }
     }
 
     /// Puts a stand-in for the native host in this folder: a script that
-    /// writes its arguments down, one on a line, and then does `then`.
+    /// writes its arguments down, one on a line, and then does `then`. Asked
+    /// who is let in, it says what is in the [`entry`], and no more.
     pub(crate) fn stand_in(programs: &Path, then: &str) {
         let program = programs.join(PROGRAM);
-        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$0.args\"\n{then}\n");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = installed ]; then\n\
+             printf '%s\\n' \"$@\" >\"$0.asked\"\n\
+             if [ -f \"$0.entry\" ]; then cat \"$0.entry\"; fi\n\
+             exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$@\" >\"$0.args\"\n\
+             {then}\n"
+        );
         // One that is just being started can't be written over.
         let new = program.with_extension("new");
         fs::write(&new, script).unwrap();
@@ -251,9 +312,23 @@ pub(crate) mod tests {
         fs::rename(&new, &program).unwrap();
     }
 
+    /// For a stand-in that does what the native host would: these write the
+    /// [`entry`], and take it away.
+    pub(crate) const WRITE_ENTRY: &str = r#"printf '%s\n' "$5" >"$0.entry""#;
+    pub(crate) const REMOVE_ENTRY: &str = r#"rm -f "$0.entry""#;
+
+    /// The extension that such a stand-in lets in now.
+    pub(crate) fn entry(programs: &Path) -> Option<String> {
+        written(programs, "entry").pop()
+    }
+
     /// What the stand-in was started with last.
     pub(crate) fn arguments(programs: &Path) -> Vec<String> {
-        let text = fs::read_to_string(programs.join(format!("{PROGRAM}.args")));
+        written(programs, "args")
+    }
+
+    fn written(programs: &Path, what: &str) -> Vec<String> {
+        let text = fs::read_to_string(programs.join(format!("{PROGRAM}.{what}")));
         text.unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -276,7 +351,13 @@ pub(crate) mod tests {
         stand_in(&programs, "exit 0");
         let host = Host::beside(&programs, None).within(testing::PATIENCE);
         for browser in Browser::ALL {
-            host.install(browser, ID, &Stop::default()).unwrap();
+            let installed = host.install(browser, ID, &Stop::default());
+            assert_eq!(
+                (installed.done, installed.before),
+                (Ok(()), Some(Before(None)))
+            );
+            let expected = ["installed", "--browser", browser.word()];
+            assert_eq!(written(&programs, "asked"), expected);
             let expected = ["install", "--browser", browser.word(), "--id", ID];
             assert_eq!(arguments(&programs), expected);
             host.uninstall(browser).unwrap();
@@ -297,8 +378,9 @@ pub(crate) mod tests {
         let (_folders, programs) = folders();
         let host = Host::beside(&programs, None).within(testing::PATIENCE);
         let fails = |host: &Host| {
-            host.install(Browser::Chrome, ID, &Stop::default())
-                .unwrap_err()
+            let installed = host.install(Browser::Chrome, ID, &Stop::default());
+            assert_eq!(installed.before, None);
+            installed.done.unwrap_err()
         };
         assert_eq!(fails(&host), Failure::Missing);
         for (then, failure) in [
@@ -324,7 +406,8 @@ pub(crate) mod tests {
             "i=0; while [ $i -lt 3000 ]; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; \
              i=$((i + 1)); done",
         );
-        host.install(Browser::Chrome, ID, &Stop::default()).unwrap();
+        let installed = host.install(Browser::Chrome, ID, &Stop::default());
+        installed.done.unwrap();
     }
 
     #[test]
@@ -344,33 +427,78 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn one_that_nobody_waits_for_any_more_is_soon_over() {
-        let (_folders, programs) = folders();
-        let limit = 2 * testing::PATIENCE;
-        let host = Host::beside(&programs, None).within(limit);
-        let start = Instant::now();
-        stand_in(&programs, "exec sleep 600");
-        let stop = Stop::default();
-        let raises = thread::spawn({
-            let (stop, programs) = (stop.clone(), programs.clone());
-            move || {
-                // It is at work.
-                while arguments(&programs).is_empty() && start.elapsed() < testing::PATIENCE {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                stop.raise();
-            }
-        });
-        let failure = host.install(Browser::Chrome, ID, &stop).unwrap_err();
-        raises.join().unwrap();
-        assert_eq!(failure, Failure::Silent);
-        assert_eq!(host.take_back(Browser::Chrome), Err(Failure::Silent));
-        assert!(start.elapsed() < limit);
+    const AT_WORK: &str = r#": >"$0.begun""#;
 
-        // What it has begun it may end: no half of a file is left.
-        stand_in(&programs, "sleep 0.05; echo done >\"$0.done\"");
-        host.install(Browser::Chrome, ID, &stop).unwrap();
-        assert!(programs.join(format!("{PROGRAM}.done")).is_file());
+    /// Raises `stop` when the stand-in says that it is at work ([`AT_WORK`]),
+    /// and then lets it go on.
+    fn give_up(programs: &Path, stop: &Stop) -> thread::JoinHandle<()> {
+        let (programs, stop) = (programs.to_owned(), stop.clone());
+        thread::spawn(move || {
+            let start = Instant::now();
+            let begun = programs.join(format!("{PROGRAM}.begun"));
+            while !begun.exists() && start.elapsed() < testing::PATIENCE {
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop.raise();
+            fs::write(programs.join(format!("{PROGRAM}.go")), "").unwrap();
+        })
+    }
+
+    /// The setup may not take long then, and what undoes it may: a native host
+    /// that is slow with the one is slow with the other.
+    #[test]
+    fn a_setup_that_was_given_up_is_undone_however_long_that_takes() {
+        const SHORT: Duration = Duration::from_millis(50);
+        for before in [None, Some("the-one-before")] {
+            let (_folders, programs) = folders();
+            let host = Host::beside(&programs, None).within(2 * testing::PATIENCE);
+            let host = host.and_then(SHORT);
+            if let Some(id) = before {
+                fs::write(programs.join(format!("{PROGRAM}.entry")), id).unwrap();
+            }
+            stand_in(
+                &programs,
+                &format!("{WRITE_ENTRY}; {AT_WORK}; exec sleep 600"),
+            );
+            let stop = Stop::default();
+            let raises = give_up(&programs, &stop);
+            let start = Instant::now();
+            let installed = host.install(Browser::Chrome, ID, &stop);
+            raises.join().unwrap();
+            assert!(start.elapsed() < 2 * testing::PATIENCE);
+            assert_eq!(installed.done, Err(Failure::Silent));
+            let was = installed.before.unwrap();
+            assert_eq!(was, Before(before.map(str::to_owned)));
+            assert_eq!(entry(&programs).as_deref(), Some(ID));
+
+            // Much longer than a setup would have had.
+            let slow = format!(
+                "sleep 0.5; if [ $1 = install ]; then {WRITE_ENTRY}; else {REMOVE_ENTRY}; fi"
+            );
+            stand_in(&programs, &slow);
+            host.put_back(Browser::Chrome, &was).unwrap();
+            assert_eq!(entry(&programs).as_deref(), before);
+        }
+    }
+
+    #[test]
+    fn what_a_setup_has_begun_it_may_end() {
+        let (_folders, programs) = folders();
+        let host = Host::beside(&programs, None).within(testing::PATIENCE);
+        let host = host.and_then(testing::PATIENCE);
+        let waits = "while [ ! -f \"$0.go\" ]; do sleep 0.01; done";
+        stand_in(&programs, &format!("{AT_WORK}; {waits}; {WRITE_ENTRY}"));
+        let stop = Stop::default();
+        let raises = give_up(&programs, &stop);
+        let installed = host.install(Browser::Chrome, ID, &stop);
+        raises.join().unwrap();
+        assert_eq!(installed.done, Ok(()));
+        assert_eq!(entry(&programs).as_deref(), Some(ID));
+
+        // One that was given up before it began does not begin.
+        stand_in(&programs, REMOVE_ENTRY);
+        let installed = host.install(Browser::Chrome, ID, &stop);
+        assert!(installed.done.is_err() && installed.before.is_none());
+        assert_eq!(entry(&programs).as_deref(), Some(ID));
     }
 }

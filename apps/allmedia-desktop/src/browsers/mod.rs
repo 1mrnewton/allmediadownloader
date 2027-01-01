@@ -34,7 +34,7 @@ pub(crate) use {
     folder::Folders,
     heard::{Browsers, Standing},
     host::{Failure, Host},
-    list::List,
+    list::{List, NotUndone},
     panel::Panel,
 };
 

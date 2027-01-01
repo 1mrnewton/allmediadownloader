@@ -23,7 +23,10 @@ use serde_json::{Value, json};
 
 use super::{
     folder::tests::put_extension,
-    host::tests::{arguments, stand_in},
+    host::{
+        Stop,
+        tests::{REMOVE_ENTRY, WRITE_ENTRY, arguments, entry, stand_in},
+    },
     *,
 };
 use crate::{
@@ -231,6 +234,17 @@ impl Stage<'_> {
 
     fn arguments(&self) -> Vec<String> {
         arguments(&programs(&self.folders))
+    }
+
+    /// The extension that the entry of the stand-in lets in.
+    fn entry(&self) -> Option<String> {
+        entry(&programs(&self.folders))
+    }
+
+    /// What the row says has gone wrong.
+    fn refusal(&mut self) -> Option<String> {
+        let refusal = (self.view).read_with(self.cx, |view, _| view.extension_refusal());
+        refusal.map(|why| why.to_string())
     }
 
     /// From here on the native host does this.
@@ -548,56 +562,126 @@ impl Stage<'_> {
     }
 }
 
-#[gpui::test]
-fn what_is_cancelled_at_work_is_taken_back(cx: &mut TestAppContext) {
-    let here = [Browser::Chrome, Browser::Firefox];
-    let mut stage = open("cancelled", &here, cx);
-    stage.click("set up Chrome");
+/// Presses Connect, and Cancel when the native host has done it and nobody has
+/// heard of that yet.
+fn cancel_at_work(stage: &mut Stage, id: &str) {
     let list = stage.list();
-    stage.type_in(ID);
+    stage.type_in(id);
     stage.keys_at_once(&["enter"]);
+    assert!(stage.is_connecting());
+    while stage.entry().as_deref() != Some(id) {
+        assert!(
+            stage.cx.executor().tick(),
+            "the native host was not started"
+        );
+    }
     assert!(stage.is_connecting());
     stage.keys_at_once(&["escape"]);
     assert!(stage.panel().is_none());
     stage.until_idle(&list);
+}
+
+/// A native host that does what it is asked to, and what undoes a setup only
+/// after much more time than a setup has left once it was given up.
+fn slow(setup: Setup) -> Setup {
+    let host = setup.host.and_then(Duration::from_millis(50));
+    Setup { host, ..setup }
+}
+
+const OTHER_ID: &str = "ponmlkjihgfedcbaponmlkjihgfedcba";
+
+#[gpui::test]
+fn what_is_cancelled_at_work_is_undone(cx: &mut TestAppContext) {
+    let here = [Browser::Chrome, Browser::Firefox];
+    let mut stage = open_with("cancelled", &here, Theme::dark(), slow, cx);
+    let undoes = format!("{REMOVE_ENTRY}; else {WRITE_ENTRY}");
+    stage.host_does(&format!(
+        "if [ $1 = uninstall ]; then sleep 0.5; {undoes}; fi"
+    ));
+    stage.click("set up Chrome");
+    cancel_at_work(&mut stage, ID);
     let root = stage.root();
     let root = root.to_str().unwrap();
     let back = ["uninstall", "--browser", "chrome", "--root", root];
     assert_eq!(stage.arguments(), back);
+    assert_eq!(stage.entry(), None);
     assert_eq!(stage.standing(), "Not set up");
+    assert_eq!(stage.refusal(), None);
 
     // It can be set up again, and is then.
     stage.click("set up Chrome");
+    let list = stage.list();
     stage.type_in(ID);
     stage.keys("enter");
     assert_eq!(stage.failure(), None);
-    assert_eq!(stage.arguments()[0], "install");
     stage.keys("escape");
     stage.until_idle(&list);
-    assert_eq!(stage.arguments()[0], "install");
+    assert_eq!(stage.entry().as_deref(), Some(ID));
 
-    // One that did not do it has left nothing to take back.
+    // One that did not do it has left nothing to undo.
     stage.host_does("exit 1");
     stage.click("set up Firefox");
-    stage.keys_at_once(&["enter", "escape"]);
+    stage.keys_at_once(&["enter"]);
+    while stage.arguments()[2] != "firefox" {
+        assert!(stage.cx.executor().tick());
+    }
+    stage.keys_at_once(&["escape"]);
     stage.until_idle(&list);
     assert_eq!(stage.arguments()[..3], ["install", "--browser", "firefox"]);
-    assert!(stage.panel().is_none());
+    assert!(stage.panel().is_none() && stage.refusal().is_none());
 }
 
-/// It has had its entry since it was heard, and still has one.
+/// Before the native host has begun there is nothing to undo.
 #[gpui::test]
-fn a_browser_that_was_heard_before_stays_set_up(cx: &mut TestAppContext) {
-    let mut stage = open("cancelled-again", &[Browser::Chrome], cx);
-    stage.hear(Browser::Chrome);
-    stage.ahead.set(31 * DAY);
-    stage.view.update(stage.cx, |_, cx| cx.notify());
+fn what_is_cancelled_at_once_does_not_begin(cx: &mut TestAppContext) {
+    let mut stage = open("cancelled-at-once", &[Browser::Chrome], cx);
     stage.click("set up Chrome");
     let list = stage.list();
     stage.type_in(ID);
     stage.keys_at_once(&["enter", "escape"]);
     stage.until_idle(&list);
-    assert_eq!(stage.arguments()[0], "install");
+    assert!(stage.panel().is_none() && stage.arguments().is_empty());
+}
+
+/// Whether it was heard, once or never, says nothing of that.
+#[gpui::test]
+fn an_entry_that_was_there_before_is_there_again(cx: &mut TestAppContext) {
+    let mut stage = open("cancelled-again", &[Browser::Chrome], cx);
+    stage.host_does(WRITE_ENTRY);
+    stage.click("set up Chrome");
+    stage.type_in(ID);
+    stage.keys("enter");
+    assert_eq!(stage.failure(), None);
+    stage.keys("enter");
+    assert_eq!(stage.standing(), "Not set up");
+
+    stage.click("set up Chrome");
+    cancel_at_work(&mut stage, OTHER_ID);
+    assert_eq!(stage.entry().as_deref(), Some(ID));
+
+    stage.hear(Browser::Chrome);
+    stage.ahead.set(31 * DAY);
+    stage.view.update(stage.cx, |_, cx| cx.notify());
+    stage.click("set up Chrome");
+    cancel_at_work(&mut stage, OTHER_ID);
+    assert_eq!(stage.entry().as_deref(), Some(ID));
+    assert_eq!(stage.refusal(), None);
+}
+
+#[gpui::test]
+fn what_could_not_be_undone_is_told(cx: &mut TestAppContext) {
+    let mut stage = open("not-undone", &[Browser::Chrome], cx);
+    stage.host_does(&format!(
+        "if [ $1 = uninstall ]; then exit 1; fi; {WRITE_ENTRY}"
+    ));
+    stage.click("set up Chrome");
+    cancel_at_work(&mut stage, ID);
+    let told = "Couldn’t undo the setup of Chrome. Open the log for details.";
+    stage.until("the reason", |stage| stage.refusal().is_some());
+    assert_eq!(stage.refusal().as_deref(), Some(told));
+    // It is gone with the next try.
+    stage.click("set up Chrome");
+    assert_eq!(stage.refusal(), None);
 }
 
 /// An error that comes or goes between the press and its end would take the
@@ -1014,6 +1098,32 @@ fn a_message_through_the_real_host_connects_the_browser(cx: &mut TestAppContext)
     stage.until("the end", |stage| stage.standing() == "Not set up");
     assert_eq!(manifests(&stage.root()), [""; 0].map(PathBuf::from));
     reception.close();
+}
+
+/// What is undone with the real one is the manifest as it was.
+#[test]
+fn the_real_host_gets_its_manifest_back() {
+    let folders = testing::Folders::new("real-undone");
+    let root = folders.0.data.join("computer");
+    let host = Host::beside(&real_programs(), Some(&root)).within(PATIENCE);
+    let of = |id: &str| {
+        let installed = host.install(Browser::Chrome, id, &Stop::default());
+        installed.done.unwrap();
+        installed.before.unwrap()
+    };
+    let written = || {
+        let places = manifests(&root).into_iter();
+        places.map(|it| fs::read(it).unwrap()).collect::<Vec<_>>()
+    };
+    let nothing = of(ID);
+    let first = written();
+    assert_eq!(first.len(), 1);
+    let before = of(OTHER_ID);
+    assert_ne!(written(), first);
+    host.put_back(Browser::Chrome, &before).unwrap();
+    assert_eq!(written(), first);
+    host.put_back(Browser::Chrome, &nothing).unwrap();
+    assert!(written().is_empty());
 }
 
 /// Another program has the place of the manifest already.

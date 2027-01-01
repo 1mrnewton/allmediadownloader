@@ -2,9 +2,12 @@
 //! and what is known of the extension in each. What the native host is asked
 //! to do goes through here as well.
 
-use gpui::{Context, Task, prelude::*};
+use gpui::{Context, EventEmitter, Task, prelude::*};
 
-use super::{Browser, Extension, Failure, Found, Setup, Standing, WithPath, host::Stop};
+use super::{
+    Browser, Extension, Failure, Found, Setup, Standing, WithPath,
+    host::{Before, Installed, Stop},
+};
 use crate::format::Day;
 
 pub(crate) struct List {
@@ -17,6 +20,15 @@ pub(crate) struct List {
     _looking: Task<()>,
     _listening: Task<()>,
 }
+
+/// A setup was given up, and could not be undone: the browser may have another
+/// entry now than before.
+pub(crate) struct NotUndone {
+    pub(crate) browser: Browser,
+    pub(crate) why: Failure,
+}
+
+impl EventEmitter<NotUndone> for List {}
 
 impl List {
     /// Looks for the browsers at once.
@@ -77,41 +89,36 @@ impl List {
     }
 
     /// Lets the extension with this ID talk to the app. Whoever raises `stop`
-    /// sees to it that it is taken back ([`Self::take_back`]).
+    /// sees to it that it is undone ([`Self::put_back`]).
     pub(super) fn connect(
         &mut self,
         browser: Browser,
         id: String,
         stop: Stop,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(), Failure>> {
+    ) -> Task<Installed> {
         let host = self.setup.host.clone();
         let done = cx.background_spawn(async move { host.install(browser, &id, &stop) });
         self.work(browser, done, cx)
     }
 
-    /// The user has changed their mind while the native host was at it, and
-    /// this has come of it. One that was silent may have done it all the same.
-    ///
-    /// A browser that was heard before has had its entry since then, and keeps
-    /// it: nobody has asked to disconnect that one.
-    pub(super) fn take_back(
-        &mut self,
-        browser: Browser,
-        done: &Result<(), Failure>,
-        cx: &mut Context<Self>,
-    ) {
-        let may_be_there = matches!(done, Ok(()) | Err(Failure::Silent));
-        if !may_be_there || self.standing(browser) != Standing::NotSetUp {
-            return;
-        }
+    /// The user has changed their mind while the native host was at it. The
+    /// browser gets the entry again that it had before, or none: an extension
+    /// that was set up once can still connect, heard or not.
+    pub(super) fn put_back(&mut self, browser: Browser, before: Before, cx: &mut Context<Self>) {
         let host = self.setup.host.clone();
-        // The log has why not.
-        let done = cx.background_spawn(async move { host.take_back(browser) });
-        self.work(browser, done, cx).detach();
+        let done = cx.background_spawn(async move { host.put_back(browser, &before) });
+        let done = self.work(browser, done, cx);
+        cx.spawn(async move |list, cx| {
+            if let Err(why) = done.await {
+                // Without a window nobody is told. The log has it.
+                let _ = list.update(cx, |_, cx| cx.emit(NotUndone { browser, why }));
+            }
+        })
+        .detach();
     }
 
-    /// Takes that back. The browser counts as not set up then, until it is
+    /// Lets no extension of it talk to the app any more. The browser counts as not set up then, until it is
     /// heard again.
     pub(crate) fn disconnect(
         &mut self,
@@ -129,12 +136,12 @@ impl List {
     }
 
     /// Knows of the work until it is done.
-    fn work(
+    fn work<T: 'static>(
         &mut self,
         browser: Browser,
-        done: Task<Result<(), Failure>>,
+        done: Task<T>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(), Failure>> {
+    ) -> Task<T> {
         self.working.push(browser);
         cx.notify();
         cx.spawn(async move |list, cx| {

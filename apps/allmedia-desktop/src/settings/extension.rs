@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     browsers::{
-        Browser, Found, List, Panel, Setup, Standing,
+        Browser, Found, List, NotUndone, Panel, Setup, Standing,
         words::{self, Wanted},
     },
     theme::{CONTROL_MD, SHEET_LABEL_W, SP_12, TEXT_MD, TextExt, Theme},
@@ -24,14 +24,20 @@ pub(super) struct ExtensionRow {
     /// The button of each line, whatever it says. So the focus stays on the
     /// line when that changes.
     buttons: [FocusHandle; Browser::ALL.len()],
-    _changes: Subscription,
+    _changes: [Subscription; 2],
 }
 
 impl ExtensionRow {
     pub(super) fn new(setup: Setup, cx: &mut Context<SettingsView>) -> Self {
         let list = cx.new(|cx| List::new(setup, cx));
         Self {
-            _changes: cx.observe(&list, |_, _, cx| cx.notify()),
+            _changes: [
+                cx.observe(&list, |_, _, cx| cx.notify()),
+                cx.subscribe(&list, |view, _, NotUndone { browser, why }, cx| {
+                    let why = words::failure(why, Wanted::Undo, *browser);
+                    view.set_refusal(Row::Extension, why, cx);
+                }),
+            ],
             list,
             buttons: Browser::ALL.map(|_| cx.focus_handle()),
         }
@@ -190,7 +196,7 @@ impl SettingsView {
         Browser::ALL.into_iter().find(has_focus)
     }
 
-    /// Why nothing was disconnected.
+    /// Why nothing was disconnected, or a setup not undone.
     #[cfg(all(test, unix))]
     pub(crate) fn extension_refusal(&self) -> Option<gpui::SharedString> {
         self.refusal(Row::Extension)

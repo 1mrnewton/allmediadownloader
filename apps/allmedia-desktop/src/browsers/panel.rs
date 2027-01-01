@@ -12,7 +12,7 @@ use gpui::{
 
 use super::{
     Browser, Extension, Failure, Found, List, Standing,
-    host::Stop,
+    host::{Installed, Stop},
     words::{self, Wanted},
 };
 use crate::{
@@ -186,11 +186,13 @@ impl Panel {
         let (browser, list, stop) = (self.browser, self.list.clone(), self.stop.clone());
         let done = list.update(cx, |list, cx| list.connect(browser, id, stop.clone(), cx));
         cx.spawn_in(window, async move |panel, cx| {
-            let done = done.await;
+            let Installed { done, before } = done.await;
             if stop.is_raised() {
-                // The window may be gone as well, which `cx` itself needs.
-                let app: &mut AsyncApp = cx;
-                let _ = list.update(app, |list, cx| list.take_back(browser, &done, cx));
+                if let Some(before) = before {
+                    // The window may be gone as well, which `cx` itself needs.
+                    let app: &mut AsyncApp = cx;
+                    let _ = list.update(app, |list, cx| list.put_back(browser, before, cx));
+                }
                 return;
             }
             // The panel may have gone with its window. What was asked for is
@@ -211,7 +213,8 @@ impl Panel {
         .detach();
     }
 
-    /// Leaves everything as it was, also while the native host is at work.
+    /// Leaves the entry of the browser as it was. While the native host is at
+    /// work, that ends soon, and what it has done is undone.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.stage == Stage::Connecting {
             self.stop.raise();
