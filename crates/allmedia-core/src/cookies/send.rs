@@ -27,7 +27,11 @@ use crate::{Failure, FailureKind};
 /// Which servers were asked in one run of a job, or in one look at a page, and
 /// which of them got cookies of the jar. Clones are the same.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Sent(Arc<Mutex<Asked>>);
+pub(crate) struct Sent {
+    asked: Arc<Mutex<Asked>>,
+    /// The jar they are from. `None` for a look of its own.
+    jar: Option<Arc<CookieJar>>,
+}
 
 #[derive(Debug, Default)]
 struct Asked {
@@ -70,8 +74,11 @@ impl Cookies {
     /// that begins with it. They are handed on with it: to the page, to what is
     /// found there, and to the links that are found when those have expired.
     pub(crate) fn with(&self, link: SourceRequest) -> (SourceRequest, Sent) {
-        let sent = Sent::default();
         let jar = self.now();
+        let sent = Sent {
+            jar: Some(jar.clone()),
+            ..Sent::default()
+        };
         if jar.is_empty() {
             // Nobody is asked, and the requests are as they always were.
             return (link, sent);
@@ -93,6 +100,14 @@ impl Cookies {
             HeaderMap::from_iter([(COOKIE, value)])
         });
         (link.each_hop(hop.then(&sent.watch())), sent)
+    }
+
+    /// Whether the user has changed nothing since work began that has `sent`
+    /// these. Its links go on with what the jar had then, also with what was
+    /// removed from it.
+    pub(crate) fn are_still(&self, sent: &Sent) -> bool {
+        // A change makes another jar of it.
+        (sent.jar.as_ref()).is_some_and(|jar| Arc::ptr_eq(jar, &self.now()))
     }
 }
 
@@ -161,7 +176,7 @@ impl Sent {
 
     fn asked(&self) -> MutexGuard<'_, Asked> {
         // Nothing that runs under this lock can leave a half behind.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The failure of a look at a page, with what it says about the saved

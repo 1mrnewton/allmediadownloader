@@ -10,8 +10,8 @@ mod support;
 use std::{path::Path, sync::Arc};
 
 use allmedia_core::{
-    AddRequest, Ask, Choice, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState,
-    JobView, QueueId,
+    AddRequest, Ask, Choice, CookiesFrom, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind,
+    JobId, JobState, JobView, QueueId,
 };
 use allmedia_extract::ExtractError;
 use allmedia_testkit::{Gate, Server, ServerConfig, serve};
@@ -392,6 +392,54 @@ async fn what_was_read_is_good_for_ten_minutes() {
     s.completes(old).await;
     s.completes(new).await;
     assert_eq!((s.looks("old"), s.looks("new")), (2, 1));
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cookies_that_were_removed_are_not_sent_when_the_download_begins() {
+    let s = Setup::new("reading-cookies").await;
+    let login = |value: &str| {
+        let json = format!(
+            r#"[{{"name":"sid","value":"{value}","domain":"127.0.0.1","hostOnly":true,
+                 "path":"/","secure":false,"httpOnly":true,"session":true}}]"#
+        );
+        CookiesFrom::Extension(json.into_bytes())
+    };
+    let sent = |path: &str, from: usize| -> Vec<Option<String>> {
+        let asked = s.server.state.requests_to(path).split_off(from);
+        let cookies = asked.iter().map(|r| r.header("cookie").map(str::to_owned));
+        cookies.collect()
+    };
+    let import = async |value| s.core.import_cookies(login(value), "127.0.0.1").await;
+    import("old").await.unwrap();
+    // A page with its video, and an ordinary file.
+    let of_page = s.read("a").await;
+    s.server.add_file("/file.zip", SIZE, "\"z\"");
+    let file = s.server.url_for("/file.zip");
+    let file = s.core.add(AddRequest::new(file)).await.unwrap();
+    s.was_read(file).await;
+    let paths = ["/page/a", "/a.mp4", "/file.zip"];
+    let before = paths.map(|path| {
+        let sent = sent(path, 0);
+        assert!(!sent.is_empty());
+        assert!(sent.iter().all(|c| c.as_deref() == Some("sid=old")));
+        sent.len()
+    });
+
+    assert_eq!(s.core.remove_cookies("127.0.0.1").await.unwrap(), 1);
+    s.core.start_now(of_page).await.unwrap();
+    s.completes(of_page).await;
+    for (path, before) in paths.iter().zip(before).take(2) {
+        let sent = sent(path, before);
+        assert!(!sent.is_empty() && sent.iter().all(Option::is_none));
+    }
+    // Others that were handed over in the meantime go with it instead.
+    import("new").await.unwrap();
+    s.make_room().await;
+    s.completes(file).await;
+    let sent = sent("/file.zip", before[2]);
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|c| c.as_deref() == Some("sid=new")));
     s.core.shutdown().await.unwrap();
 }
 

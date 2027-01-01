@@ -18,6 +18,8 @@
 //!   in a page are signed for a while only. Then the run that has the place
 //!   reads the page again, as it does for a job whose user has chosen, and for
 //!   one that was read before the app was started. That does not count here.
+//!   It does so too if the user has handed over cookies since, or removed some:
+//!   those of then are in every request that was found.
 //! - A torrent is not read: what its magnet link leads to is found by the
 //!   torrent's own run.
 
@@ -27,7 +29,7 @@ use tracing::debug;
 
 use super::{Actor, Entry, save::Part, timetable::sort};
 use crate::{
-    cookies::Sent,
+    cookies::{Cookies, Sent},
     list::Item,
     media::{Download, Media, Plan},
     naming::first_good,
@@ -75,9 +77,9 @@ pub(super) struct Kept {
 }
 
 impl Kept {
-    fn is_good(&self, now: i64) -> bool {
+    fn is_good(&self, now: i64, cookies: &Cookies) -> bool {
         // A clock that was set back says nothing about its age.
-        (0..=GOOD_FOR).contains(&(now - self.at))
+        (0..=GOOD_FOR).contains(&(now - self.at)) && cookies.are_still(&self.ready.sent)
     }
 }
 
@@ -167,7 +169,7 @@ impl Actor {
     pub(super) fn take_ready(&mut self, id: JobId) -> Option<Kept> {
         let now = self.config.clock.now();
         let kept = self.jobs.get_mut(&id)?.ready.take()?;
-        kept.is_good(now).then_some(kept)
+        kept.is_good(now, &self.cookies).then_some(kept)
     }
 
     /// A job has been read, and there is nothing to ask its user. It waits for
@@ -185,7 +187,8 @@ impl Actor {
         let at = self.config.clock.now();
         // With a list of thousands of items most of it is never used.
         for entry in self.jobs.values_mut() {
-            entry.ready.take_if(|kept| !kept.is_good(at));
+            let is_old = |kept: &mut Kept| !kept.is_good(at, &self.cookies);
+            entry.ready.take_if(is_old);
         }
         let Some(entry) = self.jobs.get_mut(&id) else {
             return;
