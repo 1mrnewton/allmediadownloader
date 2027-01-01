@@ -179,7 +179,8 @@ fn a_torrent_file_is_found_by_its_path_and_by_its_link() {
     }
 }
 
-/// What Windows makes of `allmedia:add" "https://a.example/f.exe`.
+/// What Windows makes of `allmedia:add" "https://a.example/f.exe`, and of the
+/// same with a magnet link.
 #[test]
 fn nothing_gets_in_behind_an_own_link() {
     let web = "https://a.example/f.exe";
@@ -189,8 +190,22 @@ fn nothing_gets_in_behind_an_own_link() {
         assert_eq!(alone(&[own, web, MAGNET]), [own]);
         assert_eq!(alone(&[web, own, "allmedia:"]), [own]);
     }
-    assert_eq!(alone(&[web, MAGNET]), [web, MAGNET]);
-    assert!(alone(&[]).is_empty());
+    let share = r"\\host\share\a.torrent";
+    for (args, kept) in [
+        (&[MAGNET, share, web] as &[&str], &[MAGNET] as &[&str]),
+        (
+            &[MAGNET, web, "MAGNET:?xt=2", share],
+            &[MAGNET, "MAGNET:?xt=2"],
+        ),
+        // Windows starts the app for every link with this scheme.
+        (&["Magnet:", share], &["Magnet:"]),
+        (&[MAGNET, "allmedia:add"], &["allmedia:add"]),
+        // Not from a link: a page has no say in what comes first.
+        (&[web, MAGNET, share], &[web, MAGNET, share]),
+        (&[], &[]),
+    ] {
+        assert_eq!(alone(args), kept, "{args:?}");
+    }
 }
 
 #[test]

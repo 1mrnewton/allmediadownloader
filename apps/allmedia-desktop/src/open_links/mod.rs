@@ -105,16 +105,24 @@ pub(crate) fn read(text: &str) -> Wish {
     }
 }
 
-/// Of a command line with one of our own links on it, only that link.
+/// Of a command line with one of our own links on it, only that link. Of one
+/// that begins with a magnet link, only the magnet links.
 ///
-/// Windows starts the program with the link between quotes. A page that writes
-/// a quote into one could end it there and put a link behind it that would be
-/// added at once, which our own links must never do.
+/// Windows starts the program with the link between quotes, for both kinds. A
+/// page that writes a quote into one could end it there and put something
+/// behind it: a link that would be added at once, which our own links must
+/// never do, or a file on another computer, which [`file_of`] has a reason not
+/// to ask for.
 pub(crate) fn alone_if_own(mut args: Vec<String>) -> Vec<String> {
-    match args.iter().position(|arg| after_scheme(arg, OWN).is_some()) {
-        Some(own) => vec![args.swap_remove(own)],
-        None => args,
+    if let Some(own) = args.iter().position(|arg| after_scheme(arg, OWN).is_some()) {
+        return vec![args.swap_remove(own)];
     }
+    // By the scheme alone, as Windows goes by that.
+    let is_magnet = |arg: &String| after_scheme(arg, "magnet").is_some();
+    if args.first().is_some_and(is_magnet) {
+        args.retain(is_magnet);
+    }
+    args
 }
 
 /// The text of a command line argument, as another process can use it too: the

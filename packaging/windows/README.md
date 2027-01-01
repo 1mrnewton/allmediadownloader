@@ -78,8 +78,8 @@ No program can do that for them.
 
 A link comes to the app on its command line, between quotes. A page can write a
 quote into its link and put something behind it. So with one of our own links
-the app takes no notice of anything else on the line
-(`apps/allmedia-desktop/src/open_links`).
+the app takes no notice of anything else on the line, and behind a magnet link
+it takes only other magnet links (`apps/allmedia-desktop/src/open_links`).
 
 ## Why WiX
 
