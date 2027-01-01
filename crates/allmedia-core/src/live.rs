@@ -20,7 +20,7 @@ use std::{
 
 use allmedia_engine::SourceRequest;
 use allmedia_extract::{ExtractCx, ExtractError, Extraction, Registry};
-use allmedia_net::{NetConfig, NetError, Url, shown};
+use allmedia_net::{Limiting, NetConfig, NetError, Url, shown};
 pub use allmedia_scripts::PublicKey;
 use tokio::{sync::watch, time::sleep};
 use tracing::info;
@@ -348,6 +348,12 @@ impl Sites {
     pub(crate) fn refuses(&self, url: &Url) -> Option<bool> {
         let current = self.0.current();
         current.registry.site_for(url).map(|site| site.refuses(url))
+    }
+
+    /// See [`crate::CoreHandle::limited`]. Pages are read with the client that
+    /// downloads, whose word this is.
+    pub(crate) fn limited(&self) -> Option<Limiting> {
+        self.0.current().cx.net().limited()
     }
 
     pub(crate) fn status(&self) -> LiveStatus {
