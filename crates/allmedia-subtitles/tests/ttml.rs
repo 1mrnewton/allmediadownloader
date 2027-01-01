@@ -16,6 +16,15 @@ fn body(body: &str) -> String {
     format!("{ROOT}><body>{body}</body></tt>")
 }
 
+/// A document that names everything with a prefix, and says who made it.
+fn prefixed(body: &str) -> String {
+    format!(
+        "<tt:tt xmlns:tt='http://www.w3.org/ns/ttml' xmlns:ttm='http://www.w3.org/ns/ttml#metadata'>\
+         <tt:head><tt:metadata><ttm:title>x</ttm:title></tt:metadata></tt:head>\
+         <tt:body>{body}</tt:body></tt:tt>"
+    )
+}
+
 #[test]
 fn times() {
     let cases: &[(&str, &str, &[&str], usize)] = &[
@@ -331,6 +340,11 @@ fn a_damaged_byte_anywhere_in_a_cue() {
             "<span begin='{b}s' end='{e}s'><!-- x --><![CDATA[line {n}]]></span> ",
             "</p>",
         ),
+        (
+            "<tt:div>",
+            "<tt:p begin='{b}s' end='{e}s'><tt:span>line</tt:span> {n}</tt:p>\n",
+            "</tt:div>",
+        ),
         // Each in a part of its own.
         (
             "",
@@ -339,7 +353,13 @@ fn a_damaged_byte_anywhere_in_a_cue() {
         ),
     ] {
         // Whether there is more to a cue than its paragraph.
-        let has_more = !(pattern.starts_with("<p ") && pattern.trim_end().ends_with("</p>"));
+        let is_paragraph = pattern.starts_with("<p ") || pattern.starts_with("<tt:p ");
+        let has_more = !(is_paragraph && pattern.trim_end().ends_with("p>"));
+        let around = if pattern.contains("<tt:") {
+            prefixed
+        } else {
+            body
+        };
         let written: Vec<String> = (0..10)
             .map(|number| {
                 pattern
@@ -349,7 +369,7 @@ fn a_damaged_byte_anywhere_in_a_cue() {
             })
             .collect();
         let read = |written: &[String]| {
-            read_ttml(&body(&format!("{open}{}{close}", written.concat()))).unwrap()
+            read_ttml(&around(&format!("{open}{}{close}", written.concat()))).unwrap()
         };
         let whole = read(&written);
         assert_eq!((whole.track.cues.len(), whole.left_out), (10, 0));
@@ -386,4 +406,98 @@ fn a_damaged_byte_anywhere_in_a_cue() {
             }
         }
     }
+}
+
+/// A hundred cues in a document like this, with one byte of it damaged. Gives
+/// the numbers of those that are read at their time, and how many are left out.
+fn hundred(cue: &str, around: fn(&str) -> String, from: &str, to: &str) -> (Vec<u64>, usize) {
+    let cues: String = (0..100)
+        .map(|number| {
+            cue.replace("{b}", &number.to_string())
+                .replace("{e}", &(number + 1).to_string())
+        })
+        .collect();
+    let text = around(&cues);
+    assert!(text.contains(from), "{from}");
+    let subtitles = read_ttml(&text.replacen(from, to, 1)).unwrap();
+    let cues = subtitles.track.cues.iter();
+    let read = cues.filter(|cue| {
+        cue.end == cue.start + 1000 && cue.text.words() == format!("line {}", cue.start / 1000)
+    });
+    let read = read.map(|cue| cue.start / 1000).collect();
+    (read, subtitles.left_out)
+}
+
+/// The root is `tt`, and so is what is left of `tt:p` and of `ttm:title`.
+#[test]
+fn a_name_that_is_cut_to_that_of_the_root() {
+    const CUE: &str = "<tt:p begin='{b}s' end='{e}s'>line {b}</tt:p>\n";
+    let plain = |cues: &str| {
+        let text = prefixed(cues);
+        let text = text.replace("<tt:", "<").replace("</tt:", "</");
+        text.replace("xmlns:tt=", "xmlns=")
+    };
+    let all: Vec<u64> = (0..100).collect();
+    let others: Vec<u64> = (0..100).filter(|number| *number != 40).collect();
+    for sign in [" ", "/", "\"", "'", "="] {
+        let (read, left_out) = hundred(
+            CUE,
+            prefixed,
+            "<tt:p begin='40s'",
+            &format!("<tt{sign}p begin='40s'"),
+        );
+        assert_eq!((&read, left_out), (&others, 1), "{sign}");
+    }
+    for sign in [" ", "/", "\"", "=", ">", "<", "\u{fffd}"] {
+        for end in [
+            format!("</tt{sign}:title>"),
+            format!("</tt{sign}title>"),
+            format!("</ttm{sign}title>"),
+        ] {
+            for around in [plain, prefixed] {
+                let (read, left_out) = hundred(CUE, around, "</ttm:title>", &end);
+                assert_eq!((&read, left_out), (&all, 0), "{end}");
+            }
+        }
+    }
+}
+
+/// The root does end when it is the last tag, whatever is still open.
+#[test]
+fn the_end_of_the_root_ends_the_last_cue() {
+    for (end, left_out) in [("</tt>\n", 0), ("</tt x>", 1), ("", 1)] {
+        let text = format!("<tt><p begin='1s' end='2s'>a</p><p begin='2s' end='3s'>b{end}");
+        let subtitles = read_ttml(&text).unwrap();
+        assert_eq!(subtitles.left_out, left_out, "{end}");
+        assert_eq!(subtitles.track.cues.len(), 2 - left_out, "{end}");
+    }
+}
+
+/// The next part begins when the one that did not end is over.
+#[test]
+fn a_timed_part_without_its_end() {
+    for cue in [
+        "<div begin='{b}s' end='{e}s'><p>line {b}</p></div>",
+        "<div begin='{b}s' dur='1s'><div><p>line {b}</p></div></div>",
+    ] {
+        for damage in ["</di\u{fffd}>", "</div", "<div>", "< /div>", ""] {
+            let from = "line 40</p></div>";
+            let to = format!("line 40</p>{damage}");
+            let (read, _) = hundred(cue, body, from, &to);
+            assert_eq!(read, (0..100).collect::<Vec<_>>(), "{cue} {damage}");
+        }
+    }
+    // One that is not over yet has the next inside it.
+    check(
+        &[(
+            "a part inside a part",
+            &body(
+                "<div begin='10s' end='20s'><div begin='5s' end='30s'><p>a</p></div>\
+                 <div begin='1s' end='2s'><p>b</p></div></div>",
+            ),
+            &["11000-12000 b", "15000-20000 a"],
+            0,
+        )],
+        read_ttml,
+    );
 }
