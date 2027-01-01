@@ -7,7 +7,7 @@ use crate::error::{At, Error, ErrorKind};
 use crate::model::{Look, Style, TextBuilder};
 use crate::scan::{References, decode, digits, take};
 use crate::sink::{Found, LATEST, Sink};
-use crate::xml::{Around, Tag, Token, Tokens, local};
+use crate::xml::{Around, Attributes, Tag, Token, Tokens, local};
 
 /// What a document is part of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,8 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
         cues: Vec::new(),
         prefix: "",
         in_stray_words: false,
+        has_lost_begin: false,
+        has_lost_end: false,
         has_aside_words: false,
         has_root_ended: false,
         line: 1,
@@ -46,6 +48,9 @@ pub(crate) fn read(text: &str, within: Within, sink: &mut Sink) -> Result<(), Er
             break;
         };
         reader.line = tokens.line();
+        if !matches!(token, Token::Start(_) | Token::End { is_clean: true, .. }) {
+            reader.look_for_lost_times(tokens.written());
+        }
         match token {
             Token::Start(tag) if !seen_root => {
                 if local(tag.name) != "tt" {
@@ -229,6 +234,11 @@ struct Reader<'a, 's> {
     prefix: &'a str,
     /// Whether words in no cue were counted since the last paragraph.
     in_stray_words: bool,
+    /// Whether something in no cue, since the last paragraph, says when it
+    /// begins. It was the tag of a paragraph, and is none any more.
+    has_lost_begin: bool,
+    /// The same for when it ends.
+    has_lost_end: bool,
     /// Whether the last element that is not for the screen had words.
     has_aside_words: bool,
     /// Whether the last tag was the end of the root, though others were open.
@@ -368,7 +378,7 @@ impl<'a> Reader<'a, '_> {
             self.close_to(last)?;
         }
         if kind == Kind::Paragraph {
-            self.in_stray_words = false;
+            self.forget_lost();
         }
 
         if name == "style"
@@ -410,7 +420,16 @@ impl<'a> Reader<'a, '_> {
             || ((name == "span" || kind == Kind::Unknown)
                 && kind.is_shown()
                 && wanted.is_timed()
-                && self.cues.last().is_some_and(|cue| !cue.is_timed));
+                && match self.cues.last() {
+                    Some(cue) => !cue.is_timed,
+                    None => name == "span" && !self.is_in_lost_cue(),
+                });
+        // The times of a span count from those of its paragraph. And a name that
+        // nobody knows, in a broken tag, has the rest of that tag behind it.
+        let has_lost_base = match self.cues.last() {
+            Some(cue) => kind == Kind::Unknown && cue.is_damaged,
+            None => self.has_lost_begin,
+        };
 
         // The name may have taken words with it.
         if kind == Kind::Unknown && !element.has_cue {
@@ -430,8 +449,12 @@ impl<'a> Reader<'a, '_> {
                 is_paragraph: kind == Kind::Paragraph,
                 begin: element.begin,
                 end: element.end,
-                // The stray byte may have been in the name of a time.
-                is_damaged: element.is_damaged || tag.has_stray_byte(),
+                // The stray byte may have been in the name of a time, and so
+                // may what is lost of a broken tag.
+                is_damaged: element.is_damaged
+                    || tag.is_broken
+                    || tag.has_stray_byte()
+                    || has_lost_base,
                 is_timed: wanted.end.or(wanted.duration).is_some(),
                 text: TextBuilder::default(),
                 length: 0,
@@ -441,6 +464,37 @@ impl<'a> Reader<'a, '_> {
         }
         self.open.push(element);
         Ok(())
+    }
+
+    /// Looks for times in what is no tag. In a cue they are words, or damage
+    /// of its own.
+    fn look_for_lost_times(&mut self, written: &str) {
+        if !self.cues.is_empty() {
+            return;
+        }
+        self.sink.step(written.len());
+        for (name, _) in Attributes::of(written) {
+            match local(name) {
+                "begin" => self.has_lost_begin = true,
+                "end" | "dur" => self.has_lost_end = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether what is next, in no cue, is part of a paragraph that says when
+    /// it ends but has lost its name. The times in one like that are those of
+    /// single words.
+    fn is_in_lost_cue(&self) -> bool {
+        let mut open = self.open.iter();
+        self.has_lost_end || open.any(|open| open.kind != Kind::Known && open.has_own_end)
+    }
+
+    /// A paragraph begins or ends. What was lost before is no part of the next.
+    fn forget_lost(&mut self) {
+        self.in_stray_words = false;
+        self.has_lost_begin = false;
+        self.has_lost_end = false;
     }
 
     /// An element with its times worked out from those around it.
@@ -456,11 +510,7 @@ impl<'a> Reader<'a, '_> {
         // like that are in the next one, or were never there.
         // And when a broken tag around cues had no times, those of the cues are
         // right without it.
-        let has_lost_times = match kind {
-            Kind::Unknown => false,
-            Kind::Paragraph => tag.is_broken,
-            _ => tag.has_lost_times(),
-        };
+        let has_lost_times = kind != Kind::Unknown && tag.has_lost_times();
         let mut is_damaged = has_lost_times || parent.is_some_and(|parent| parent.is_damaged);
         let mut time = |written: Option<&str>| {
             let time = self.clock.time(written?);
@@ -544,7 +594,7 @@ impl<'a> Reader<'a, '_> {
             self.lose_words_of_cue();
         }
         if local(name) == "p" {
-            self.in_stray_words = false;
+            self.forget_lost();
         }
         Ok(())
     }

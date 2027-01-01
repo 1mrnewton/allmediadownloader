@@ -56,9 +56,7 @@ pub(crate) fn local(name: &str) -> &str {
 
 impl<'a> Tag<'a> {
     pub(crate) fn attributes(&self) -> Attributes<'a> {
-        Attributes {
-            rest: self.attributes,
-        }
+        Attributes::of(self.attributes)
     }
 
     /// Whether it is broken and had something to say about times.
@@ -95,6 +93,13 @@ impl<'a> Tag<'a> {
 #[derive(Debug)]
 pub(crate) struct Attributes<'a> {
     rest: &'a str,
+}
+
+impl<'a> Attributes<'a> {
+    /// Those in any text, which may be what is left of a tag.
+    pub(crate) fn of(text: &'a str) -> Self {
+        Self { rest: text }
+    }
 }
 
 impl<'a> Iterator for Attributes<'a> {
@@ -176,6 +181,11 @@ impl<'a> Tokens<'a> {
         self.line += passed.iter().filter(|byte| **byte == b'\n').count();
         self.counted_to = self.token;
         self.line
+    }
+
+    /// The last token as it is written.
+    pub(crate) fn written(&self) -> &'a str {
+        &self.text[self.token..self.position]
     }
 
     /// Moves on by `length` bytes, or to the end.

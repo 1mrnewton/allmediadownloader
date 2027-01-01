@@ -4,7 +4,7 @@
 
 mod support;
 
-use allmedia_subtitles::{At, ErrorKind, read_ttml};
+use allmedia_subtitles::{At, Cue, ErrorKind, Subtitles, read_ttml};
 use support::check;
 
 /// What every document begins with.
@@ -286,157 +286,216 @@ fn one_broken_end_tag_of_a_hundred() {
     }
 }
 
+/// Ways to write cues: what is in front of all of them, one, and what is behind
+/// them.
+const PATTERNS: &[(&str, &str, &str)] = &[
+    (
+        "<div>",
+        "<p begin='{b}s' end='{e}s'>line {n}</p>\n",
+        "</div>",
+    ),
+    (
+        "",
+        "<p xml:id='c{n}' begin='{b}s' end='{e}s' region='r'>\
+         <span style='s'>line</span><br/><span>{n}</span></p>",
+        "",
+    ),
+    (
+        "<div>",
+        "<p><span begin='{b}s' end='{e}s'>line {n}</span></p>",
+        "</div>",
+    ),
+    (
+        "<div><div>",
+        "<p begin='{b}s' dur='1s'><metadata ttm:desc='x'/>line {n}</p>",
+        "</div></div>",
+    ),
+    // All of them in one paragraph.
+    (
+        "<p>",
+        "<span begin='{b}s' end='{e}s'>line {n}</span> ",
+        "</p>",
+    ),
+    (
+        "<div>",
+        "<p begin='{b}s' end='{e}s'><![CDATA[line {n}]]></p>\n",
+        "</div>",
+    ),
+    (
+        "<div>",
+        "<p begin='{b}s' end='{e}s'>line {n}<!-- x --></p>\n",
+        "</div>",
+    ),
+    (
+        "<div>",
+        "<p begin='{b}s' end='{e}s'><!-- x -->line <?x y?><![CDATA[{n}]]></p><!-- z -->\n",
+        "</div>",
+    ),
+    (
+        "<p>",
+        "<span begin='{b}s' end='{e}s'><!-- x --><![CDATA[line {n}]]></span> ",
+        "</p>",
+    ),
+    (
+        "<tt:div>",
+        "<tt:p begin='{b}s' end='{e}s'><tt:span>line</tt:span> {n}</tt:p>\n",
+        "</tt:div>",
+    ),
+    // Metadata and animation, in front of each cue and inside of it.
+    (
+        "<div>",
+        "<metadata><ttm:desc>x</ttm:desc></metadata>\
+         <p region='r' begin='{b}s' end='{e}s'>line {n}</p>\n",
+        "</div>",
+    ),
+    (
+        "<div><ttm:desc>x</ttm:desc>",
+        "<ttm:desc>x</ttm:desc><p begin='{b}s' end='{e}s'>line {n}</p>\
+         <set tts:color='red'/>\n",
+        "</div>",
+    ),
+    (
+        "<div>",
+        "<p begin='{b}s' end='{e}s'><metadata>x</metadata><set tts:color='red'/>line {n}</p>",
+        "</div>",
+    ),
+    (
+        "<tt:div>",
+        "<tt:metadata><ttm:desc>x</ttm:desc></tt:metadata>\
+         <tt:p begin='{b}s' end='{e}s'>line {n}</tt:p><tt:set tts:color='red'/>\n",
+        "</tt:div>",
+    ),
+    (
+        "<p>",
+        "<metadata>x</metadata><x:y></x:y><span begin='{b}s' end='{e}s'>line {n}</span> ",
+        "</p>",
+    ),
+    (
+        "",
+        "<div region='r' begin='{b}s' end='{e}s'><metadata>x</metadata><p>line {n}</p></div>\n",
+        "",
+    ),
+    // Each in a part of its own.
+    (
+        "",
+        "<div begin='{b}s' end='{e}s'><p>line {n}</p></div>\n",
+        "",
+    ),
+    // Several in each paragraph, and one that is whole, with times for its
+    // words.
+    (
+        "<div>",
+        "<p region='r'><span begin='{b}s' end='{b}.5s'>line {n}</span> \
+         <span begin='{b}.5s' end='{e}s'>and {n}</span></p>\n",
+        "</div>",
+    ),
+    (
+        "<div>",
+        "<p begin='{b}s' end='{e}s'><span begin='0s' end='1s'>line</span> <span>{n}</span></p>\n",
+        "</div>",
+    ),
+];
+
+/// What a byte is replaced by.
+const DAMAGE: [&str; 18] = [
+    "\u{fffd}", "", "x", " ", "<", ">", "/", "'", "\"", "&", "0", "?", "!", "-", "[", "]", "=", ":",
+];
+
+/// Ten cues, each in its own text.
+fn ten(pattern: &str) -> Vec<String> {
+    (0..10)
+        .map(|number| {
+            pattern
+                .replace("{b}", &(number + 10).to_string())
+                .replace("{e}", &(number + 11).to_string())
+                .replace("{n}", &number.to_string())
+        })
+        .collect()
+}
+
+/// Reads cues that are written like this, in the document that fits them.
+fn read_like(pattern: &str, cues: &str) -> Subtitles {
+    let text = if pattern.contains("<tt:") {
+        prefixed(cues)
+    } else {
+        body(cues)
+    };
+    read_ttml(&text).unwrap()
+}
+
 /// One byte of a cue's own markup is replaced, at every place and by all kinds
 /// of signs. The other cues are not touched by it, and the cue itself is there or
 /// counted.
 #[test]
 fn a_damaged_byte_anywhere_in_a_cue() {
     const DAMAGED: usize = 4;
-    for (open, pattern, close) in [
-        (
-            "<div>",
-            "<p begin='{b}s' end='{e}s'>line {n}</p>\n",
-            "</div>",
-        ),
-        (
-            "",
-            "<p xml:id='c{n}' begin='{b}s' end='{e}s' region='r'>\
-             <span style='s'>line</span><br/><span>{n}</span></p>",
-            "",
-        ),
-        (
-            "<div>",
-            "<p><span begin='{b}s' end='{e}s'>line {n}</span></p>",
-            "</div>",
-        ),
-        (
-            "<div><div>",
-            "<p begin='{b}s' dur='1s'><metadata ttm:desc='x'/>line {n}</p>",
-            "</div></div>",
-        ),
-        // All of them in one paragraph.
-        (
-            "<p>",
-            "<span begin='{b}s' end='{e}s'>line {n}</span> ",
-            "</p>",
-        ),
-        (
-            "<div>",
-            "<p begin='{b}s' end='{e}s'><![CDATA[line {n}]]></p>\n",
-            "</div>",
-        ),
-        (
-            "<div>",
-            "<p begin='{b}s' end='{e}s'>line {n}<!-- x --></p>\n",
-            "</div>",
-        ),
-        (
-            "<div>",
-            "<p begin='{b}s' end='{e}s'><!-- x -->line <?x y?><![CDATA[{n}]]></p><!-- z -->\n",
-            "</div>",
-        ),
-        (
-            "<p>",
-            "<span begin='{b}s' end='{e}s'><!-- x --><![CDATA[line {n}]]></span> ",
-            "</p>",
-        ),
-        (
-            "<tt:div>",
-            "<tt:p begin='{b}s' end='{e}s'><tt:span>line</tt:span> {n}</tt:p>\n",
-            "</tt:div>",
-        ),
-        // Metadata and animation, in front of each cue and inside of it.
-        (
-            "<div>",
-            "<metadata><ttm:desc>x</ttm:desc></metadata>\
-             <p region='r' begin='{b}s' end='{e}s'>line {n}</p>\n",
-            "</div>",
-        ),
-        (
-            "<div><ttm:desc>x</ttm:desc>",
-            "<ttm:desc>x</ttm:desc><p begin='{b}s' end='{e}s'>line {n}</p>\
-             <set tts:color='red'/>\n",
-            "</div>",
-        ),
-        (
-            "<div>",
-            "<p begin='{b}s' end='{e}s'><metadata>x</metadata><set tts:color='red'/>line {n}</p>",
-            "</div>",
-        ),
-        (
-            "<tt:div>",
-            "<tt:metadata><ttm:desc>x</ttm:desc></tt:metadata>\
-             <tt:p begin='{b}s' end='{e}s'>line {n}</tt:p><tt:set tts:color='red'/>\n",
-            "</tt:div>",
-        ),
-        (
-            "<p>",
-            "<metadata>x</metadata><x:y></x:y><span begin='{b}s' end='{e}s'>line {n}</span> ",
-            "</p>",
-        ),
-        (
-            "",
-            "<div region='r' begin='{b}s' end='{e}s'><metadata>x</metadata><p>line {n}</p></div>\n",
-            "",
-        ),
-        // Each in a part of its own.
-        (
-            "",
-            "<div begin='{b}s' end='{e}s'><p>line {n}</p></div>\n",
-            "",
-        ),
-    ] {
+    for (open, pattern, close) in PATTERNS {
         // Whether there is more to a cue than its paragraph.
-        let is_paragraph = pattern.starts_with("<p ") || pattern.starts_with("<tt:p ");
-        let has_more = !(is_paragraph && pattern.trim_end().ends_with("p>"));
-        let around = if pattern.contains("<tt:") {
-            prefixed
-        } else {
-            body
-        };
-        let written: Vec<String> = (0..10)
-            .map(|number| {
-                pattern
-                    .replace("{b}", &(number + 10).to_string())
-                    .replace("{e}", &(number + 11).to_string())
-                    .replace("{n}", &number.to_string())
-            })
-            .collect();
-        let read = |written: &[String]| {
-            read_ttml(&around(&format!("{open}{}{close}", written.concat()))).unwrap()
-        };
+        let is_paragraph = pattern.starts_with("<p begin") || pattern.starts_with("<tt:p ");
+        let has_word_times = pattern.contains("begin='0s'");
+        let has_more = has_word_times || !(is_paragraph && pattern.trim_end().ends_with("p>"));
+        let written = ten(pattern);
+        let read =
+            |written: &[String]| read_like(pattern, &format!("{open}{}{close}", written.concat()));
         let whole = read(&written);
-        assert_eq!((whole.track.cues.len(), whole.left_out), (10, 0));
-        let mut others = whole.track.cues;
-        let own = others.remove(DAMAGED);
+        // Two share their second, or one has it.
+        let count = if pattern.contains(".5s") { 20 } else { 10 };
+        assert_eq!((whole.track.cues.len(), whole.left_out), (count, 0));
+        let whole = whole.track.cues;
 
         let cue = &written[DAMAGED];
         for at in 0..cue.trim_end().len() {
-            for damage in [
-                "\u{fffd}", "", "x", " ", "<", ">", "/", "'", "\"", "&", "0", "?", "!", "-", "[",
-                "]", "=", ":",
-            ] {
+            for damage in DAMAGE {
                 let mut written = written.clone();
-                written[DAMAGED] = format!("{}{damage}{}", &cue[..at], &cue[at + 1..]);
+                written[DAMAGED].replace_range(at..=at, damage);
                 let what = &written[DAMAGED];
-                let mut damaged = read(&written);
-                let mut rest = std::mem::take(&mut damaged.track.cues);
-                rest.retain(|cue| others.contains(cue));
-                assert_eq!(rest, others, "{what}");
-                let left = read(&written).track.cues;
-                let left = left.iter().find(|cue| !others.contains(cue));
+                let damaged = read(&written);
+                let cues = damaged.track.cues;
+                let missing: Vec<&Cue> = whole.iter().filter(|cue| !cues.contains(cue)).collect();
+                assert!(missing.len() <= 1, "{what}: {missing:?}");
+                let changed = cues.iter().find(|cue| !whole.contains(cue));
                 // It is there, perhaps with other words, or it is counted.
                 // What is left of a tag can be words of no cue, or of a
                 // paragraph that has no time of its own. They count as well.
-                let wanted = usize::from(left.is_none());
+                let wanted = usize::from(!missing.is_empty() && changed.is_none());
                 let most = wanted + usize::from(has_more);
                 assert!((wanted..=most).contains(&damaged.left_out), "{what}");
+                let Some(own) = missing.first() else {
+                    continue;
+                };
+                assert_eq!(own.start / 1000, 10 + DAMAGED as u64, "{what}");
                 // A byte that is no UTF-8 is known for one, so it does not
                 // lead to a wrong time, but for one on an element around it.
                 let is_own = damage == "\u{fffd}" && !pattern.starts_with("<div");
-                if let Some(left) = left.filter(|_| is_own) {
-                    assert_eq!((left.start, left.end), (own.start, own.end), "{what}");
+                if let Some(changed) = changed.filter(|_| is_own) {
+                    let times = (changed.start, changed.end);
+                    assert_eq!(times, (own.start, own.end), "{what}");
                 }
+            }
+        }
+    }
+}
+
+/// The same for what is around all cues and has no times itself. None of them
+/// is touched by it.
+#[test]
+fn a_damaged_byte_anywhere_in_front_of_the_cues() {
+    let paragraph = (
+        "<p region='r'>",
+        "<span begin='{b}s' end='{e}s'>line {n}</span>",
+        "</p>",
+    );
+    for (open, pattern, close) in PATTERNS.iter().chain([&paragraph]) {
+        let cues = ten(pattern).concat() + close;
+        let whole = read_like(pattern, &format!("{open}{cues}")).track.cues;
+        for at in 0..open.len() {
+            for damage in DAMAGE {
+                let mut open = (*open).to_owned();
+                open.replace_range(at..=at, damage);
+                let damaged = read_like(pattern, &format!("{open}{cues}"));
+                assert_eq!(damaged.track.cues, whole, "{open}{pattern}");
+                // What is left of the tag can be words.
+                assert!(damaged.left_out <= 1, "{open}{pattern}");
             }
         }
     }
@@ -562,6 +621,50 @@ fn a_broken_tag_around_the_cues() {
     }
 }
 
+/// The spans with times are the cues, and not their paragraph. So they are there
+/// without it.
+#[test]
+fn a_broken_paragraph_around_the_cues() {
+    const CUE: &str = "<span begin='{b}s' end='{e}s'>line {b}</span> ";
+    let plain: fn(&str) -> String = |cues| body(&format!("<p>{cues}</p>"));
+    let styled: fn(&str) -> String = |cues| body(&format!("<p style='legend'>{cues}</p>"));
+    let all: Vec<u64> = (0..100).collect();
+    for (around, from, to) in [
+        (plain, "<p>", "<\u{fffd}p>"),
+        (plain, "<p>", "<\u{fffd}>"),
+        (plain, "<p>", "p>"),
+        (plain, "<p>", "<p"),
+        (styled, "<p style", "<p:style"),
+        (styled, "'legend'>", "'legend>"),
+        (styled, "'legend'>", "'legend'"),
+    ] {
+        let (read, left_out) = hundred(CUE, around, from, to);
+        assert_eq!(read, all, "{to}");
+        assert!(left_out <= 1, "{to}");
+    }
+
+    // With times that they count from, they cannot be read, and are counted.
+    let timed: fn(&str) -> String = |cues| body(&format!("<p begin='10s'>{cues}</p>"));
+    for (from, to, more) in [
+        ("<p begin", "\u{fffd}p begin", 1),
+        ("<p begin", "<! begin", 0),
+        ("'10s'>", "'10s>", 0),
+        ("'10s'>", "'10s'", 0),
+    ] {
+        assert_eq!(hundred(CUE, timed, from, to), (vec![], 100 + more), "{to}");
+    }
+
+    // When it says when it ends, the times in it are those of its words.
+    for damage in ["\u{fffd}p", "<\u{fffd}", "</", "<!", "<q", "<p:x"] {
+        let text = body(&format!(
+            "{damage} begin='1s' end='3s'><span begin='0s' end='1s'>a</span>\
+             <span begin='1s' end='2s'>b</span></p>\
+             <p><span begin='3s' end='4s'>c</span></p>"
+        ));
+        check(&[(damage, &text, &["3000-4000 c"], 1)], read_ttml);
+    }
+}
+
 /// Metadata and animation stand between the cues of good files. Without their
 /// end they take none of them.
 #[test]
@@ -674,6 +777,27 @@ fn damage_that_is_not_undone() {
                 "the name of a time around cues",
                 &body("<div b\u{fffd}gin='10s' end='20s'><p begin='1s' end='2s'>a</p></div>"),
                 &["1000-2000 a"],
+                0,
+            ),
+            (
+                "the name of a time around spans that are cues",
+                &body("<p b\u{fffd}gin='10s'><span begin='1s' end='2s'>a</span></p>"),
+                &["1000-2000 a"],
+                0,
+            ),
+            (
+                "the beginning of a part with times",
+                &body("\u{fffd}div begin='10s'><p begin='1s' end='2s'>a</p></div>"),
+                &["1000-2000 a"],
+                1,
+            ),
+            (
+                "the end of a span, when the next begins before it is over",
+                &body(
+                    "<p><span begin='1s' end='5s'>a\u{fffd}/span>\
+                     <span begin='2s' end='3s'>b</span></p>",
+                ),
+                &["1000-5000 a\u{fffd}/span>b"],
                 0,
             ),
             (
