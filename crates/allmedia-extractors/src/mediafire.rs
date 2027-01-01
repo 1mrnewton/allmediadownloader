@@ -378,7 +378,7 @@ fn plain_text(html: &str) -> Option<String> {
         // The rest of a tag, then text.
         text.push_str(part.split_once('>').map_or("", |(_, text)| text));
     }
-    let text: String = html::unescape(&text)
+    let text: String = html::unescape_text(&text)
         .chars()
         .filter(|c| c.is_whitespace() || !c.is_control())
         .collect();
@@ -619,6 +619,9 @@ mod tests {
         assert_eq!(read(BLOCKED), says("File Held & Reviewed"));
         assert_eq!(read(&BLOCKED.replace("errorFileBlocked", "x")), None);
         assert_eq!(read(""), None);
+        // It is text, and read as browsers read that.
+        let page = BLOCKED.replace("File Held &amp; Reviewed", "&copy2024 Held a&copy=b");
+        assert_eq!(read(&page), says("\u{a9}2024 Held a\u{a9}=b"));
 
         let page = |inside: &str| format!("<body class='errorFileBlocked'>{inside}</body>");
         for heading in [

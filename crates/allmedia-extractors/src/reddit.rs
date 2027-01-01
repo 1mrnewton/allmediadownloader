@@ -669,7 +669,9 @@ fn heading(page: &str) -> Option<String> {
     let open = page.find("<h1")?;
     let start = open + page[open..].find('>')? + 1;
     let end = start + page[start..].find("</h1")?;
-    let title = html::unescape(page[start..end].trim()).trim().to_owned();
+    let title = html::unescape_text(page[start..end].trim())
+        .trim()
+        .to_owned();
     (!title.is_empty()).then_some(title)
 }
 
@@ -1156,6 +1158,18 @@ mod tests {
             info.formats[1].url.as_str(),
             "https://v.redd.it/vid0example1/DASHPlaylist.mpd"
         );
+    }
+
+    #[test]
+    fn an_embedded_title_is_read_as_browsers_read_it() {
+        let page = EMBED_VIDEO.replace("Otter &amp; friends", "&copy2024 a=1&copy=2 &amp; friends");
+        assert_ne!(page, EMBED_VIDEO);
+        let info = media(embed(&page).expect("post"));
+        assert_eq!(info.title, "\u{a9}2024 a=1\u{a9}=2 & friends learn to swim");
+        // Its links stay whole.
+        let links = |info: &MediaInfo| info.formats.iter().map(|f| f.url.clone()).collect();
+        let as_before: Vec<Url> = links(&media(embed(EMBED_VIDEO).expect("post")));
+        assert_eq!(links(&info), as_before);
     }
 
     #[test]

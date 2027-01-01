@@ -187,7 +187,7 @@ fn text_of(page: &str, class: &str, end: &str) -> Option<String> {
             .map_or("", |close| &source[open + close + 1..]);
     }
     text.push_str(source);
-    let text = html::unescape(text.trim()).trim().to_owned();
+    let text = html::unescape_text(text.trim()).trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
 
@@ -526,6 +526,12 @@ mod tests {
              &export=download&confirm=t&uuid=00000000-0000-4000-8000-000000000001"
         );
         assert_eq!(name.as_deref(), Some("Field notes & maps.tar.gz"));
+
+        // The name is text, and read as browsers read that.
+        let page = CONFIRM.replace("Field notes &amp; maps", "Notes &copy2024 a&copy=b");
+        let (same, name) = read(&page, &PatchSet::new()).expect("confirmed link");
+        assert_eq!(name.as_deref(), Some("Notes \u{a9}2024 a\u{a9}=b.tar.gz"));
+        assert_eq!(same, link);
 
         // A renamed form can be fixed with a patch, without a rebuild.
         let renamed = CONFIRM.replace("download-form", "dl");
