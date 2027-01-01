@@ -797,7 +797,14 @@ mod tests {
         let page = url("https://plc.directory/did:plc:abc123");
         let answer = |status: StatusCode, did: &str| {
             let url = page.clone();
-            lookup_failed(ExtractError::Net(NetError::Status { status, url }), did)
+            lookup_failed(
+                ExtractError::Net(NetError::Status {
+                    status,
+                    url: Box::new(url),
+                    retry_after: None,
+                }),
+                did,
+            )
         };
         for did in [PLC, WEB] {
             assert!(matches!(

@@ -572,7 +572,8 @@ mod tests {
         let failed = |status, link: &str| {
             let error = allmedia_net::NetError::Status {
                 status,
-                url: url(link),
+                url: Box::new(url(link)),
+                retry_after: None,
             };
             refusal(ExtractError::Net(error))
         };

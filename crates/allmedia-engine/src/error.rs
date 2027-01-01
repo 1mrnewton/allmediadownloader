@@ -258,9 +258,14 @@ impl From<NetError> for EngineError {
 /// error ends up on screen and in logs, where a password has no business.
 fn nameless(e: NetError) -> NetError {
     match e {
-        NetError::Status { status, url } => NetError::Status {
+        NetError::Status {
             status,
-            url: without_login(&url),
+            url,
+            retry_after,
+        } => NetError::Status {
+            status,
+            url: Box::new(without_login(&url)),
+            retry_after,
         },
         NetError::NoHost(url) => NetError::NoHost(without_login(&url)),
         NetError::Transport(mut e) => {
@@ -337,7 +342,8 @@ mod tests {
 
         let refused = EngineError::from(NetError::Status {
             status,
-            url: url(from_server),
+            url: Box::new(url(from_server)),
+            retry_after: None,
         });
         // Still the same error to the code that reacts to it.
         assert!(matches!(&refused, EngineError::Net(e) if e.is_link_expired()));

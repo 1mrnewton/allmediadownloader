@@ -29,7 +29,10 @@ pub struct RetryPolicy {
     pub max_attempts: u32,
     /// Wait before the first retry; doubles each time.
     pub base_delay: Duration,
-    /// Upper bound for any single wait, including `Retry-After`.
+    /// Upper bound for any single wait. A server that asks for a longer one
+    /// with `Retry-After` is not asked again: coming back sooner is what it
+    /// asked not to do. The failure says how long it wants to be left alone
+    /// ([`NetError::retry_after`]).
     pub max_delay: Duration,
 }
 
@@ -106,13 +109,14 @@ impl RetryPolicy {
     }
 
     /// Wait before retry number `retry` (1 = first retry). Uses the server's
-    /// `Retry-After` (seconds or a date) when present, capped at `max_delay`.
-    pub fn delay(&self, retry: u32, headers: Option<&HeaderMap>) -> Duration {
+    /// `Retry-After` (seconds or a date) when present. `None` if that is more
+    /// than `max_delay`: then there is no retry.
+    pub fn delay(&self, retry: u32, headers: Option<&HeaderMap>) -> Option<Duration> {
         if let Some(wait) = headers.and_then(retry_after) {
-            return wait.min(self.max_delay);
+            return (wait <= self.max_delay).then_some(wait);
         }
         let factor = 2u32.saturating_pow(retry.saturating_sub(1));
-        self.base_delay.saturating_mul(factor).min(self.max_delay)
+        Some(self.base_delay.saturating_mul(factor).min(self.max_delay))
     }
 }
 
@@ -129,8 +133,9 @@ fn changes_nothing(method: &Method) -> bool {
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let text = |name| headers.get(name)?.to_str().ok().map(str::trim);
     let value = text(RETRY_AFTER)?;
-    if let Ok(seconds) = value.parse() {
-        return Some(Duration::from_secs(seconds));
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // More seconds than fit are still a wait, and not an unreadable one.
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
     }
     let until = parse_http_date(value)?;
     let now = text(DATE)
@@ -156,22 +161,32 @@ mod tests {
     #[test]
     fn backoff_doubles_and_caps() {
         let p = policy();
-        assert_eq!(p.delay(1, None), Duration::from_millis(100));
-        assert_eq!(p.delay(2, None), Duration::from_millis(200));
-        assert_eq!(p.delay(3, None), Duration::from_millis(400));
-        assert_eq!(p.delay(4, None), Duration::from_millis(800));
-        assert_eq!(p.delay(5, None), Duration::from_secs(1));
-        assert_eq!(p.delay(60, None), Duration::from_secs(1), "no overflow");
+        let wait = |retry| p.delay(retry, None).unwrap();
+        assert_eq!(wait(1), Duration::from_millis(100));
+        assert_eq!(wait(2), Duration::from_millis(200));
+        assert_eq!(wait(3), Duration::from_millis(400));
+        assert_eq!(wait(4), Duration::from_millis(800));
+        assert_eq!(wait(5), Duration::from_secs(1));
+        assert_eq!(wait(60), Duration::from_secs(1), "no overflow");
     }
 
     #[test]
-    fn retry_after_wins_but_is_capped() {
+    fn retry_after_wins_and_one_past_the_limit_means_no_retry() {
         let p = policy();
-        let mut h = HeaderMap::new();
-        h.insert(RETRY_AFTER, HeaderValue::from_static("0"));
-        assert_eq!(p.delay(3, Some(&h)), Duration::ZERO);
-        h.insert(RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(p.delay(1, Some(&h)), Duration::from_secs(1));
+        let wait = |asked| p.delay(3, Some(&headers(asked, None)));
+        assert_eq!(wait("0"), Some(Duration::ZERO));
+        assert_eq!(wait("1"), Some(Duration::from_secs(1)));
+        assert_eq!(wait("2"), None);
+        assert_eq!(wait("120"), None);
+    }
+
+    #[test]
+    fn more_seconds_than_can_be_counted_are_a_long_wait() {
+        for asked in ["18446744073709551615", "99999999999999999999999999"] {
+            let h = headers(asked, None);
+            assert_eq!(retry_after(&h), Some(Duration::from_secs(u64::MAX)));
+            assert_eq!(policy().delay(1, Some(&h)), None, "{asked}");
+        }
     }
 
     fn headers(retry_after: &'static str, date: Option<&'static str>) -> HeaderMap {
@@ -190,25 +205,27 @@ mod tests {
             Some("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
         assert_eq!(retry_after(&h), Some(Duration::from_secs(30)));
-        assert_eq!(policy().delay(1, Some(&h)), Duration::from_secs(1));
+        assert_eq!(policy().delay(1, Some(&h)), None);
     }
 
     #[test]
     fn retry_after_date_counts_from_now_without_a_date_header() {
         let h = headers("Fri, 31 Dec 9999 23:59:59 GMT", None);
         assert!(retry_after(&h).unwrap() > Duration::from_secs(1_000_000));
-        assert_eq!(policy().delay(1, Some(&h)), Duration::from_secs(1));
+        assert_eq!(policy().delay(1, Some(&h)), None);
 
         let past = headers("Wed, 21 Oct 2015 07:28:00 GMT", None);
         assert_eq!(retry_after(&past), Some(Duration::ZERO));
+        assert_eq!(policy().delay(3, Some(&past)), Some(Duration::ZERO));
     }
 
     #[test]
     fn unreadable_retry_after_falls_back_to_backoff() {
-        for value in ["soon", "-5", "1.5", ""] {
+        for value in ["soon", "-5", "+5", "1.5", ""] {
             let h = headers(value, None);
             assert_eq!(retry_after(&h), None, "{value:?}");
-            assert_eq!(policy().delay(2, Some(&h)), Duration::from_millis(200));
+            let backoff = Some(Duration::from_millis(200));
+            assert_eq!(policy().delay(2, Some(&h)), backoff);
         }
     }
 

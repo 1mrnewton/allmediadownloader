@@ -175,8 +175,12 @@ the end of a link.
 - Four tries in all by default, with waits of 0.5 s, 1 s and 2 s between them.
 - A proxy that wants another login (407) is not asked again, whatever the method.
   Its other failures are failed connections: the request never reached the site.
-- `Retry-After` replaces those waits, in seconds or as a date. No wait is longer
-  than `RetryPolicy::max_delay` (30 s by default).
+- `Retry-After` replaces those waits, in seconds or as a date. A server that asks
+  for more than `RetryPolicy::max_delay` (30 s by default) is not asked again:
+  the refusal is the answer, and `NetError::retry_after` says how long it wants to
+  be left alone.
+- `SendOptions::note_limits` tells whoever shows a download that a server has
+  turned it away, and when it is asked again.
 - A request with a streaming body is sent once, because it can't be copied.
 
 ## What it promises

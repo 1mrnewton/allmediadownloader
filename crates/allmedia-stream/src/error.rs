@@ -530,7 +530,8 @@ mod tests {
         let link = "https://me:hunter2@cdn.example/init.mp4?token=s3cr3t";
         let answer = NetError::Status {
             status: allmedia_net::StatusCode::FORBIDDEN,
-            url: link.parse().unwrap(),
+            url: Box::new(link.parse().unwrap()),
+            retry_after: None,
         };
         let error = StreamError::expired(Some(PieceId::Init), answer);
         assert!(error.is_expired());

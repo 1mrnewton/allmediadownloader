@@ -451,7 +451,8 @@ mod tests {
         let status = |code| {
             EngineError::Net(NetError::Status {
                 status: StatusCode::from_u16(code).expect("a status"),
-                url: Url::parse("https://cdn.example/v.mp4").expect("a url"),
+                url: Box::new(Url::parse("https://cdn.example/v.mp4").expect("a url")),
+                retry_after: None,
             })
         };
         assert!(is_transient(&status(503)));

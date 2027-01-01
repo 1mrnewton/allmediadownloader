@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
-use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url};
+use allmedia_net::{
+    LimitNotes, Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -294,7 +296,9 @@ async fn send_any_returns_refusals_with_headers_and_body() {
 
         let err = net.send_builder(net.get(url.clone())).await.unwrap_err();
         match err {
-            NetError::Status { status: s, url: u } => assert_eq!((s, u), (status, url)),
+            NetError::Status {
+                status: s, url: u, ..
+            } => assert_eq!((s, *u), (status, url)),
             other => panic!("got {other:?}"),
         }
     }
@@ -420,7 +424,7 @@ async fn post_is_not_repeated_after_a_redirect() {
 }
 
 #[tokio::test]
-async fn retry_after_date_is_honoured_and_capped() {
+async fn retry_after_date_is_sat_out() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
     // No backoff of its own, so any wait comes from the header.
@@ -438,11 +442,19 @@ async fn retry_after_date_is_honoured_and_capped() {
         ..NetConfig::default()
     })
     .unwrap();
-    let sending = tokio::spawn(async move { failure_or_text(&net, url).await });
+    let notes = LimitNotes::new();
+    let options = SendOptions::new().note_limits(&notes);
+    let sending = tokio::spawn(async move {
+        let request = net.get(url).build().unwrap();
+        net.send_with(request, &options).await.unwrap().text().await
+    });
 
     let mut refused = next_request(&listener).await;
+    assert_eq!(notes.now(), None);
+    // To the second the longest wait there is.
     let busy = b"HTTP/1.1 503 Service Unavailable\r\n\
-        Retry-After: Fri, 31 Dec 9999 23:59:59 GMT\r\n\
+        Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+        Retry-After: Wed, 21 Oct 2015 08:28:00 GMT\r\n\
         Content-Length: 0\r\nConnection: close\r\n\r\n";
     refused.write_all(busy).await.unwrap();
     refused.shutdown().await.unwrap();
@@ -456,11 +468,50 @@ async fn retry_after_date_is_honoured_and_capped() {
     tokio::time::sleep(cap - minute).await;
     tokio::time::resume();
     assert!(nobody_waits_at(&listener).await, "it came back too soon");
+    let noted = notes.now().unwrap();
+    assert_eq!(noted.host, "127.0.0.1");
+    assert_eq!(noted.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(noted.wait <= minute, "{:?}", noted.wait);
     tokio::time::pause();
     tokio::time::sleep(minute).await;
     tokio::time::resume();
     answer(next_request(&listener).await, "back").await;
-    assert_eq!(sending.await.unwrap(), "back");
+    assert_eq!(sending.await.unwrap().unwrap(), "back");
+    assert_eq!(notes.now(), None);
+}
+
+/// One that asks for more than the client sits out is left alone, and the
+/// failure says for how long.
+#[tokio::test]
+async fn a_long_retry_after_is_not_followed_by_another_request() {
+    for (headers, wait) in [
+        ("Retry-After: 3600\r\n", 3600),
+        ("Retry-After: 99999999999999999999999\r\n", u64::MAX),
+        (
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+             Retry-After: Wed, 21 Oct 2015 07:28:31 GMT\r\n",
+            31,
+        ),
+    ] {
+        let (url, stats) = serve(vec![Reply {
+            headers,
+            ..Reply::status("429 Too Many Requests")
+        }])
+        .await;
+        // With the waits that the app has.
+        let net = Net::new(&NetConfig::default()).unwrap();
+        let notes = LimitNotes::new();
+        let options = SendOptions::new().note_limits(&notes);
+
+        let request = net.get(url.clone()).build().unwrap();
+        let refused = net.send_with(request, &options).await.unwrap_err();
+        let wait = Duration::from_secs(wait);
+        assert!(!net.sits_out(wait));
+        assert_eq!(refused.status(), Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(refused.retry_after(), Some(wait));
+        assert!(notes.now().unwrap().wait > Duration::from_secs(20));
+        assert_eq!(stats.requests.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

@@ -1019,7 +1019,8 @@ mod tests {
     fn status(code: u16) -> NetError {
         NetError::Status {
             status: StatusCode::from_u16(code).unwrap(),
-            url: url(),
+            url: Box::new(url()),
+            retry_after: None,
         }
     }
 
@@ -1118,7 +1119,8 @@ mod tests {
                 to: link(),
                 error: ExtractError::Net(NetError::Status {
                     status: StatusCode::NOT_FOUND,
-                    url: link(),
+                    url: Box::new(link()),
+                    retry_after: None,
                 }),
             })),
         ] {

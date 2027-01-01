@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, io};
+use std::{error::Error, fmt, io, time::Duration};
 
 use reqwest::{
     StatusCode,
@@ -30,7 +30,15 @@ pub enum NetError {
     /// The server answered with a non-success status (after any retries).
     /// The engine reacts to some of these, e.g. 403/410 trigger a link refresh.
     /// `url` is the full link, so don't log it.
-    Status { status: StatusCode, url: Url },
+    Status {
+        status: StatusCode,
+        /// Boxed like the proxy's address below.
+        url: Box<Url>,
+        /// How long the server asked to wait before the next request
+        /// (`Retry-After`), whether or not the client did. Its own figure,
+        /// which can be anything.
+        retry_after: Option<Duration>,
+    },
     /// The proxy failed, not the site: that one was never reached.
     Proxy {
         failure: ProxyFailure,
@@ -149,6 +157,16 @@ impl NetError {
         }
     }
 
+    /// How long the server that answered with an error status asked to wait
+    /// before the next request. If that is more than the client sits out
+    /// ([`Net::sits_out`](crate::Net::sits_out)), it was not asked again.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Status { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     /// The link probably expired or lost its signature. Worth re-extracting
     /// rather than failing the job.
     pub fn is_link_expired(&self) -> bool {
@@ -172,7 +190,7 @@ impl fmt::Display for NetError {
                     (None, _) => write!(f, "{}", Shortened(e)),
                 }
             }
-            Self::Status { status, url } => {
+            Self::Status { status, url, .. } => {
                 write!(f, "server returned {status} for {}", ShortUrl(url))
             }
             Self::Proxy {
@@ -209,11 +227,18 @@ impl fmt::Debug for NetError {
             Self::Config(msg) => f.debug_tuple("Config").field(msg).finish(),
             Self::NoHost(url) => f.debug_tuple("NoHost").field(&ShortUrl(url)).finish(),
             Self::Transport(e) => f.debug_tuple("Transport").field(&Shortened(e)).finish(),
-            Self::Status { status, url } => f
-                .debug_struct("Status")
-                .field("status", status)
-                .field("url", &ShortUrl(url))
-                .finish(),
+            Self::Status {
+                status,
+                url,
+                retry_after,
+            } => {
+                let mut f = f.debug_struct("Status");
+                f.field("status", status).field("url", &ShortUrl(url));
+                if let Some(wait) = retry_after {
+                    f.field("retry_after", wait);
+                }
+                f.finish()
+            }
             Self::Proxy {
                 failure,
                 proxy,
@@ -512,7 +537,8 @@ mod tests {
             Url::parse("https://me:hunter2@cdn.example.com/v.mp4?Signature=s3cr3t#t=1").unwrap();
         let err = NetError::Status {
             status: StatusCode::FORBIDDEN,
-            url: url.clone(),
+            url: Box::new(url.clone()),
+            retry_after: None,
         };
         assert_eq!(
             err.to_string(),
@@ -591,7 +617,8 @@ mod tests {
             NetError::from(ours()),
             NetError::Status {
                 status: StatusCode::FORBIDDEN,
-                url: link.clone(),
+                url: Box::new(link.clone()),
+                retry_after: None,
             },
             NetError::Proxy {
                 failure: ProxyFailure::Refused,
@@ -615,7 +642,10 @@ mod tests {
     fn debug_output_has_no_query_or_login() {
         let status = NetError::Status {
             status: StatusCode::FORBIDDEN,
-            url: Url::parse("https://me:hunter2@cdn.example.com/v.mp4?Signature=s3cr3t").unwrap(),
+            url: Box::new(
+                Url::parse("https://me:hunter2@cdn.example.com/v.mp4?Signature=s3cr3t").unwrap(),
+            ),
+            retry_after: None,
         };
         assert_eq!(
             format!("{status:?}"),
