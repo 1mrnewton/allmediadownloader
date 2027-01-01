@@ -131,7 +131,9 @@ pub(super) fn stay_here(config: &mut CoreConfig) {
     config.torrents.port = Some(0);
     config.torrents.dht = Some(false);
     config.timetable = false;
-    config.progress_interval = Duration::from_millis(20);
+    // Often, and still much longer than a window takes to draw: a test sees the
+    // window only when there is nothing left to draw.
+    config.progress_interval = Duration::from_millis(200);
     config.save_interval = Duration::from_millis(50);
 }
 

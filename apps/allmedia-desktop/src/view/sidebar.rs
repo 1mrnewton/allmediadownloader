@@ -228,12 +228,16 @@ impl MainView {
                     )
                 } else {
                     item.text(TEXT_MD)
-                        .hover(move |s| s.bg(hover))
+                        .hover(move |s| s.bg(hover).text_color(primary))
                         .active(move |s| s.bg(pressed))
                 }
             })
             .child(ui::icon(glyph, glyph_color))
-            .child(one_line(label, (!selected).then_some(primary)))
+            .child(match item {
+                // People name these as they like.
+                NavItem::Category(_) => ui::cut_text("label", label, 1).flex_1(),
+                _ => our_label(label, (!selected).then_some(primary)),
+            })
             .children(
                 ui::count(count, count_color)
                     .map(|count| count.text(count_text).debug_selector(move || counted)),
@@ -273,31 +277,15 @@ fn glyph(item: NavItem, category: Option<&Category>, ink: Hsla, t: &Theme) -> (&
     }
 }
 
-/// The label of an item on one line: people name categories as they like. It
-/// has the colour `hover` while the pointer is on the item, and the whole name
-/// in a tooltip then if it was cut. Both looks are there, as in
-/// [`ui::hover_label`].
-fn one_line(label: SharedString, hover: Option<Hsla>) -> Div {
-    let text = |id| ui::cut_text(id, label.clone(), 1);
-    let place = div().relative().flex_1().min_w_0();
-    let Some(hover) = hover else {
-        return place.child(text("label"));
+/// A label that is a word of ours, which fits. It has the colour `hover` while
+/// the pointer is on the item. A name that may be cut is coloured while it is
+/// painted, and needs no second look for that.
+fn our_label(label: SharedString, hover: Option<Hsla>) -> Stateful<Div> {
+    let text = match hover {
+        Some(hover) => ui::hover_label(NAV_ITEM, label, |over| over.text_color(hover)),
+        None => div().child(label),
     };
-    place
-        .child(
-            div()
-                .group_hover(NAV_ITEM, |s| s.invisible())
-                .child(text("label")),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .invisible()
-                .group_hover(NAV_ITEM, |s| s.visible())
-                .text_color(hover)
-                .child(text("label under the pointer")),
-        )
+    text.id("label").flex_1()
 }
 
 /// The name above a group of items.
