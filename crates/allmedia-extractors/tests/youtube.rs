@@ -242,10 +242,13 @@ async fn refusals_become_their_errors() {
         refused("aaaaaaaaaa1").await,
         ExtractError::LoginRequired
     ));
-    assert!(matches!(
-        refused("aaaaaaaaaa2").await,
-        ExtractError::LoginRequired
-    ));
+    // A public video, which a login would not open.
+    let bot_check = refused("aaaaaaaaaa2").await;
+    assert!(matches!(bot_check, ExtractError::Refused(_)), "{bot_check}");
+    assert_eq!(
+        bot_check.to_string(),
+        "the site refused: YouTube refused this request. Downloads from YouTube don't work yet"
+    );
     assert!(matches!(
         refused("aaaaaaaaaa3").await,
         ExtractError::NotFound

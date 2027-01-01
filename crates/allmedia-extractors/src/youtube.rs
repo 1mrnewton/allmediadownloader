@@ -24,6 +24,9 @@ const PLAYER_MARKER: &str = "ytInitialPlayerResponse";
 /// Lists of videos are a later step.
 const LISTS: ExtractError = ExtractError::NotSupported("YouTube playlists and channels");
 
+/// What the user is told when the site takes the app for a robot.
+const BOT_CHECK: &str = "YouTube refused this request. Downloads from YouTube don't work yet";
+
 /// Videos on YouTube (youtube.com, youtu.be).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YouTube;
@@ -592,10 +595,13 @@ fn refusal(status: &Value) -> Result<(), ExtractError> {
     let age_check = positive(&status["desktopLegacyAgeGateReason"]).is_some()
         || matches!(state, "AGE_CHECK_REQUIRED" | "AGE_VERIFICATION_REQUIRED")
         || said("confirm your age");
-    // Its words ("Sign in to confirm you're not a bot") are not passed on:
-    // they would read as if there were a place to sign in here.
-    if age_check || said("not a bot") {
+    if age_check {
         return Err(ExtractError::LoginRequired);
+    }
+    // Its words ("Sign in to confirm you're not a bot") are not passed on. The
+    // video is public, and a login would change nothing.
+    if said("not a bot") {
+        return Err(ExtractError::Refused(BOT_CHECK.to_owned()));
     }
     if state == "OK" {
         return Ok(());
@@ -789,7 +795,7 @@ mod tests {
         assert!(matches!(refused(AGE), ExtractError::LoginRequired));
         assert!(matches!(
             refused(SIGN_IN_CHECK),
-            ExtractError::LoginRequired
+            ExtractError::Refused(why) if why == BOT_CHECK
         ));
         assert!(matches!(refused(PRIVATE), ExtractError::NotFound));
         assert!(matches!(refused(GONE), ExtractError::NotFound));
@@ -831,9 +837,17 @@ mod tests {
             assert!(matches!(
                 refused(json!({ "status": state,
                     "reason": "Sign in to confirm you\u{2019}re not a bot" })),
-                ExtractError::LoginRequired
+                ExtractError::Refused(why) if why == BOT_CHECK
             ));
         }
+        // With a mark of the age check it is that one.
+        assert!(matches!(
+            refused(
+                json!({ "status": "LOGIN_REQUIRED", "desktopLegacyAgeGateReason": 1,
+                "reason": "Sign in to confirm you\u{2019}re not a bot" })
+            ),
+            ExtractError::LoginRequired
+        ));
         // No age check: the mark is there and says no.
         let open = json!({ "status": "OK", "desktopLegacyAgeGateReason": 0 });
         assert!(refusal(&open).is_ok());
