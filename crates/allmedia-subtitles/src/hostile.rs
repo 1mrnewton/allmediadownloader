@@ -156,7 +156,6 @@ fn work_grows_with_the_length() {
 /// None of them may look for its end through all the others.
 #[test]
 fn five_megabytes_of_openings() {
-    const LENGTH: usize = 5 * MEGABYTE;
     let (_, read, _) = READERS[2];
     for opening in [
         "<!--",
@@ -167,15 +166,20 @@ fn five_megabytes_of_openings() {
         "<!-- x\n",
     ] {
         for beginning in ["<tt><body>", "<tt><body><p begin='0s' end='1s'>"] {
-            // At the end stands what closes the last one only.
-            let long = repeated(opening, LENGTH) + "-->]]>?>";
-            let short = repeated(opening, LENGTH / 2) + "-->]]>?>";
-            let one = steps(read, &format!("{beginning}{short}"));
-            let two = steps(read, &format!("{beginning}{long}"));
-            let what = format!("{beginning:?} and then {opening:?}: {one}, {two}");
-            assert!(two >= LENGTH / 4, "{what}");
-            assert!(two <= one * 21 / 10 + 100, "{what}");
-            assert!(two <= 4 * long.len(), "{what}");
+            let steps = |length: usize| {
+                // At the end stands what closes the last one only.
+                let text = format!("{beginning}{}-->]]>?>", repeated(opening, length));
+                (steps(read, &text), text.len())
+            };
+            // The short ones first: if each did look through all the others,
+            // the long one would take hours to say so.
+            for length in [64 * 1024, 5 * MEGABYTE] {
+                let ((one, _), (two, bytes)) = (steps(length / 2), steps(length));
+                let what = format!("{beginning:?} and then {opening:?}: {one}, {two} of {bytes}");
+                assert!(two >= length, "{what}");
+                assert!(two <= one * 21 / 10 + 100, "{what}");
+                assert!(two <= 4 * bytes, "{what}");
+            }
         }
     }
 }
