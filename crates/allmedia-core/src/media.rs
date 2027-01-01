@@ -234,6 +234,8 @@ pub(crate) struct Facts {
     /// `None` for a file a site shares, where there is nothing to choose,
     /// and for a media no format of which can be downloaded.
     pub(crate) format: Option<FormatPick>,
+    /// Of that format, or of the picture and the sound together.
+    pub(crate) size: Option<ExpectedSize>,
     /// The others on its page that could not be had. Their words have lost
     /// what is secret in a link: they are saved.
     pub(crate) left_out: Vec<LeftOut>,
@@ -253,8 +255,31 @@ impl Facts {
             thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
             duration_ms: info.duration_ms,
             format: None,
+            size: None,
             left_out,
         }
+    }
+}
+
+/// What the site says the size of a download will be
+/// ([`crate::JobDetails::expected_size`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExpectedSize {
+    pub bytes: u64,
+    /// Worked out from what the site says of the quality and the length.
+    pub is_estimate: bool,
+}
+
+impl ExpectedSize {
+    /// Of these formats together. `None` if nothing is known of one of them.
+    fn of(formats: &[&Format], duration_ms: Option<u64>) -> Option<Self> {
+        let sizes = formats.iter().map(|f| f.estimated_size(duration_ms));
+        let bytes = sizes.reduce(|sum, size| sum?.checked_add(size?))??;
+        Some(Self {
+            bytes,
+            is_estimate: formats.iter().any(|f| f.filesize.is_none()),
+        })
     }
 }
 
@@ -437,6 +462,7 @@ impl Media {
         let download = chosen.and_then(|chosen| {
             let pick = Offered::new(&info, kit, &playlists).same(&chosen)?;
             facts.format = Some(chosen);
+            facts.size = ExpectedSize::of(&pick.formats, info.duration_ms);
             Ok(download(&info, &pick, &playlists, link))
         });
         Looked {
@@ -954,6 +980,40 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn the_expected_size_is_that_of_all_formats_together() {
+        let format = |filesize, tbr_kbps| Format {
+            id: "1".into(),
+            kind: allmedia_extract::types::FormatKind::VideoOnly,
+            protocol: Protocol::Dash,
+            url: Url::parse("https://site.example/film.mpd").unwrap(),
+            track: None,
+            ext: "mp4".into(),
+            vcodec: None,
+            acodec: None,
+            width: None,
+            height: None,
+            fps: None,
+            tbr_kbps,
+            filesize,
+            language: None,
+            note: None,
+            http_headers: Default::default(),
+        };
+        let of = |formats: &[Format]| {
+            let size = ExpectedSize::of(&formats.iter().collect::<Vec<_>>(), Some(8000));
+            size.map(|size| (size.bytes, size.is_estimate))
+        };
+        let (known, worked_out) = (format(Some(5000), Some(9)), format(None, Some(3)));
+        assert_eq!(of(&[known.clone(), known.clone()]), Some((10_000, false)));
+        let one_is = [known.clone(), worked_out];
+        assert_eq!(of(&one_is), Some((8000, true)));
+        assert_eq!(of(&[known, format(None, None)]), None, "a part is no size");
+        let past_counting = format(Some(u64::MAX), None);
+        assert_eq!(of(&[past_counting.clone(), past_counting]), None);
+        assert_eq!(of(&[]), None);
+    }
 
     #[test]
     fn link_headers_join_a_request_to_the_links_origin() {

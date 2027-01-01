@@ -8,7 +8,7 @@ use std::{
 
 use allmedia_core::{JobProgress, JobState, JobView, LeftOut, LeftOutReason};
 
-use crate::log::bare_links;
+use crate::{log::bare_links, torrent};
 
 /// `1536` → `1.50 KB`. Written as in the window of the app: units of 1024,
 /// whole numbers under 1 KB and three significant digits from there up.
@@ -58,10 +58,14 @@ pub(crate) enum Size {
 }
 
 impl Size {
-    /// The size of `job`, which is not running, or at its start.
+    /// The size of `job`, which is not running, or at its start. What is made
+    /// of parts has no size then but the one that the page says.
     pub(crate) fn of(job: &JobView) -> Self {
         let is_guess = job.details.total_is_estimate && job.state != JobState::Completed;
-        Self::new(job.total, is_guess)
+        match (job.total, job.details.expected_size) {
+            (None, Some(size)) => Self::new(Some(size.bytes), size.is_estimate),
+            (total, _) => Self::new(total, is_guess),
+        }
     }
 
     /// There are ranges for what there is of a file, and none for a stream.
@@ -191,27 +195,33 @@ pub(crate) fn of_total(done: u64, total: Size) -> String {
     }
 }
 
-/// How far a download is, on one line.
-pub(crate) fn status(p: &JobProgress) -> String {
+/// How far a download is, on one line. The connections of a torrent are to
+/// others who have it.
+pub(crate) fn status(p: &JobProgress, is_torrent: bool) -> String {
     let eta = p
         .eta_secs
         .map_or(String::new(), |s| format!("  ETA {}", duration(s)));
-    format!(
-        "{}  {}/s  {} conn{eta}",
-        amount(p),
-        bytes(p.speed),
-        p.connections
-    )
+    let from = match is_torrent {
+        true => torrent::peers(p.connections),
+        false => format!("{} conn", p.connections),
+    };
+    let amount = amount(p, is_torrent);
+    format!("{amount}  {}/s  {from}{eta}", bytes(p.speed))
 }
 
 /// The part of [`status`] that is true also when nothing moves.
-pub(crate) fn amount(p: &JobProgress) -> String {
+pub(crate) fn amount(p: &JobProgress, is_torrent: bool) -> String {
     let percent = match p.total {
         None => "   ?  ".to_owned(),
         Some(0) => "100.0%".to_owned(),
         Some(t) => format!("{:5.1}%", (p.downloaded as f64 / t as f64).min(1.0) * 100.0),
     };
-    match Size::of_running(p) {
+    let size = match is_torrent {
+        // It has no ranges either, and its size is known all the same.
+        true => Size::new(p.total, false),
+        false => Size::of_running(p),
+    };
+    match size {
         Size::Unknown => format!("{percent}  {}", bytes(p.downloaded)),
         total => format!("{percent}  {} / {total}", bytes(p.downloaded)),
     }
@@ -398,8 +408,11 @@ mod tests {
             (progress(0, 0, None), "  0.0%  0 B / 4.00 KB"),
             (progress(4096, 0, None), "100.0%  4.00 KB / 4.00 KB"),
         ] {
-            assert_eq!(amount(&p), want);
+            assert_eq!(amount(&p, false), want);
         }
+        let p = progress(1024, 1, None);
+        let want = " 25.0%  1.00 KB / 4.00 KB  0 B/s  1 peer";
+        assert_eq!(status(&p, true), want);
         let mut job = JobView {
             id: allmedia_core::JobId::new(),
             url: String::new(),

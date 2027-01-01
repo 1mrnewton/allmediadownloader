@@ -21,8 +21,8 @@ use std::{
 
 use allmedia_net::{Net, NetConfig, ProxyFailure, RetryPolicy};
 use allmedia_stream::{
-    BoxFuture, Cancel, Decryptor, EncryptedPiece, FetchOptions, Fetched, Held, PieceError, PieceId,
-    ProgressFn, StreamError, StreamRequest, Url,
+    BoxFuture, Cancel, Connections, Decryptor, EncryptedPiece, FetchOptions, Fetched, Held,
+    PieceError, PieceId, ProgressFn, StreamError, StreamRequest, Url,
     aes::{Aes128, Aes128Error},
     fetch, holds, kept,
 };
@@ -1081,6 +1081,121 @@ async fn a_piece_that_was_stopped_while_its_key_was_on_the_way_is_not_asked_for_
     assert_plain(&fetched, &plain);
     assert_eq!(server.targets(), ["/v/index.m3u8", "/v/key.bin"]);
     assert_no_temporary_files(&folder);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The key of the second stretch is not there before all that is under the
+/// first one has come, also what follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pieces_under_a_key_that_is_there_go_on_while_another_is_waited_for() {
+    // As the app has it: as many pieces at a time as connections.
+    for most in [1, 4] {
+        let count = 1 + most + 3 * most;
+        let late = 1..1 + most;
+        let plain = segments(count);
+        let text = format!(
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key-a.bin\",IV={IV_TEXT}\n{}\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key-b.bin\",IV={IV_TEXT}\n{}\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key-a.bin\",IV={IV_TEXT}\n{}",
+            lines(0..late.start),
+            lines(late.clone()),
+            lines(late.end..count),
+        );
+        let mut files = vec![
+            ("/v/index.m3u8".to_owned(), media(0, &text)),
+            ("/v/key-a.bin".to_owned(), KEY.to_vec()),
+            ("/v/key-b.bin".to_owned(), OTHER_KEY.to_vec()),
+        ];
+        for (index, segment) in plain.iter().enumerate() {
+            let key = if late.contains(&index) {
+                OTHER_KEY
+            } else {
+                KEY
+            };
+            files.push((format!("/v/seg-{index}.ts"), encrypt(segment, key, IV)));
+        }
+        let gate = Arc::new(Notify::new());
+        let server = Server::start({
+            let gate = Arc::clone(&gate);
+            move |request| {
+                let reply = answer(&files, request);
+                match request.path() {
+                    "/v/key-b.bin" => reply.after(&gate),
+                    _ => reply,
+                }
+            }
+        })
+        .await;
+        let folder = support::folder(&format!("aes-late-{most}"));
+        let request = StreamRequest::new(server.url("/v/index.m3u8"));
+        let (done, mut there) = watch::channel(0);
+        let options = FetchOptions {
+            parallel: most,
+            connections: Some(Connections::new(most)),
+            progress: Some(ProgressFn::new(move |now| {
+                done.send_replace(now.pieces_done);
+            })),
+            ..options(Aes128::new(support::net(), &request).unwrap())
+        };
+        let net = support::net();
+        let (fetched, ()) = tokio::join!(fetch(&net, &request, &folder, &options), async {
+            let others = there.wait_for(|done| *done == count - most);
+            let others = tokio::time::timeout(Duration::from_secs(60), others).await;
+            others.expect("the others wait for the key").unwrap();
+            while server.hits("/v/key-b.bin") == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            gate.notify_one();
+        });
+        assert_plain(&fetched.unwrap(), &plain);
+        for index in 0..count {
+            assert_eq!(server.hits(&format!("/v/seg-{index}.ts")), 1);
+        }
+        for key in ["/v/key-a.bin", "/v/key-b.bin"] {
+            assert_eq!(server.hits(key), 1);
+        }
+        let seen = server.max_active();
+        assert!(
+            seen <= most + 1,
+            "{seen} at a time, {most} allowed and a key"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_that_change_with_every_piece_bring_no_more_than_as_many_requests_again() {
+    const COUNT: usize = 12;
+    let plain = segments(COUNT);
+    let key = |index: usize| [index as u8 + 1; 16];
+    let mut text = String::new();
+    for index in 0..COUNT {
+        text += &format!("#EXT-X-KEY:METHOD=AES-128,URI=\"key-{index}.bin\",IV={IV_TEXT}\n");
+        text += &lines(index..index + 1);
+    }
+    let mut files = vec![("/v/index.m3u8".to_owned(), media(0, &text))];
+    for (index, segment) in plain.iter().enumerate() {
+        files.push((format!("/v/key-{index}.bin"), key(index).to_vec()));
+        files.push((
+            format!("/v/seg-{index}.ts"),
+            encrypt(segment, key(index), IV),
+        ));
+    }
+    let server = Server::start(move |request| {
+        // Long enough for others to come beside it.
+        answer(&files, request).delay(Duration::from_millis(5))
+    })
+    .await;
+    let folder = support::folder("aes-each");
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let options = FetchOptions {
+        parallel: 2,
+        ..options(Aes128::new(support::net(), &request).unwrap())
+    };
+    let fetched = fetch(&support::net(), &request, &folder, &options).await;
+    assert_plain(&fetched.unwrap(), &plain);
+    let seen = server.max_active();
+    assert!(seen <= 4, "{seen} at a time, for 2 pieces and their keys");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

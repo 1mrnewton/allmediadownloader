@@ -301,6 +301,13 @@ pub(crate) fn tell_refused(refused: &Refused, cx: &mut App) {
     }
 }
 
+/// Shows the window with one of these links in its link field.
+pub(crate) fn offer_links(links: &[String], cx: &mut App) {
+    if let Some(window) = show(cx) {
+        let _ = window.update(cx, |view, window, cx| view.offer_links(links, window, cx));
+    }
+}
+
 /// Asks the user about the cookies that the browser extension handed over for
 /// the page of `site`, also while the window is closed.
 pub(crate) fn take_cookies(site: String, json: Vec<u8>, answer: Answer, cx: &mut App) {

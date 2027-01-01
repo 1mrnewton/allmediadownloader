@@ -12,7 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use allmedia_testkit::{Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged};
+use allmedia_testkit::{Gate, Page, Server, ServerConfig, serve, serve_pages, serve_pages_logged};
+
+#[path = "cli/torrents.rs"]
+mod torrents;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -469,14 +472,16 @@ async fn a_stream_link_with_headers_is_not_saved_as_the_video() {
     }
 }
 
-/// The DASH stream that allmedia-core keeps for its tests, on a server of its
-/// own, and a page with a link to its manifest: two pictures, 720 and 180
-/// high, and one sound.
+/// The folder with the DASH stream that allmedia-core keeps for its tests.
+fn film() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/allmedia-core/tests/fixtures/dash")
+}
+
+/// That stream on a server of its own, and a page with a link to its manifest:
+/// two pictures, 720 and 180 high, and one sound.
 async fn dash_page() -> (Server, String) {
     let server = serve(ServerConfig::new(10)).await;
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/allmedia-core/tests/fixtures/dash");
-    for entry in std::fs::read_dir(folder).unwrap() {
+    for entry in std::fs::read_dir(film()).unwrap() {
         let entry = entry.unwrap();
         let path = format!("/film/{}", entry.file_name().to_str().unwrap());
         let body = std::fs::read(entry.path()).unwrap();
@@ -491,6 +496,9 @@ async fn dash_page() -> (Server, String) {
 /// has sound. Both are read from the descriptions of its tracks.
 fn tracks_in(file: &Path) -> (Option<u16>, bool) {
     let bytes = std::fs::read(file).unwrap();
+    // The first box names kinds of files, and one of those is called `avc1`.
+    let first = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let bytes = &bytes[first as usize..];
     let find = |name: &[u8]| bytes.windows(4).position(|four| four == name);
     let height = find(b"avc1").map(|at| u16::from_be_bytes([bytes[at + 30], bytes[at + 31]]));
     (height, find(b"mp4a").is_some())
@@ -519,6 +527,401 @@ async fn a_dash_stream_becomes_one_file_in_the_quality_asked_for() {
         assert_eq!(sandbox.files(""), ["out/Bars.mp4"]);
         std::fs::remove_file(&file).unwrap();
     }
+}
+
+/// Changes the manifest of the stream on [`dash_page`].
+fn change_manifest(server: &Server, change: impl Fn(&str) -> String) {
+    let manifest = change(&std::fs::read_to_string(film().join("film.mpd")).unwrap());
+    let tag = format!("\"{}\"", manifest.len());
+    server.add_body("/film/film.mpd", manifest.into_bytes(), &tag);
+}
+
+/// The size is in the first line, before anything has been downloaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_and_its_sound_have_one_size_from_the_start() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("dash-size");
+    let file = sandbox.path("out/Bars.mp4");
+    // What the manifest says of the picture and of the sound.
+    let (picture, sound) = (r#"bandwidth="34000""#, r#"bandwidth="32000""#);
+    let is = |of: &'static str, bytes: u32| (of, format!("{of} FBContentLength=\"{bytes}\""));
+    let picture_is = is(picture, 3 << 20);
+    let sound_is = is(sound, 1 << 20);
+    for (known, size) in [
+        // Both by the 34 and the 32 kbit/s that two seconds have.
+        (vec![], "about 16.1 KB"),
+        (vec![&picture_is], "about 3.01 MB"),
+        (vec![&picture_is, &sound_is], "4.00 MB"),
+    ] {
+        change_manifest(&server, |manifest| {
+            let say = |text: String, (from, to): &&(&str, String)| text.replace(from, to);
+            known.iter().fold(manifest.to_owned(), say)
+        });
+        let ran = sandbox.run(&["get", &link]).ok();
+        let begin = format!("Downloading {} ({size})\n", file.display());
+        assert!(ran.err.contains(&begin), "{size}: {}", ran.err);
+        std::fs::remove_file(&file).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_says_which_item_of_a_page_is_which() {
+    let html = r#"<title>Concert</title>
+        <script type="application/ld+json">{"@type":"VideoObject","name":"Interview",
+          "contentUrl":"/a/talk.mp4?key=tok3n","duration":"PT1M30S"}</script>
+        <video src="/a/first%20act.mp4?key=tok3n"></video>
+        <audio src="/a/all.mp3?key=tok3n"></audio>"#;
+    let link = page(html.into()).await;
+    let sandbox = Sandbox::new("info-items");
+    let ran = sandbox.run(&["info", &link]).ok();
+    let rows = "
+  1  Interview    video  1:30
+  2  Concert (2)  video        first act.mp4
+  3  Concert (3)  sound        all.mp3
+";
+    assert!(ran.out.contains(rows), "{}", ran.out);
+    let all = [ran.out, ran.err, sandbox.log()].concat();
+    assert!(!all.contains("tok3n") && !all.contains('?'), "{all}");
+
+    // Alike in all but their links, which the page gives no names to.
+    let object = |file: &str| {
+        format!(
+            r#"{{"@type":"VideoObject","contentUrl":"/a/{file}?key=tok3n","duration":"PT1M30S"}}"#
+        )
+    };
+    let objects = ["a.mp4", "b.mp4", "c.mp3"].map(object).join(",");
+    let files = page(format!(
+        r#"<title>Lecture</title><script type="application/ld+json">[{objects}]</script>"#
+    ));
+    let (server, _) = dash_page().await;
+    let manifest = std::fs::read(film().join("film.mpd")).unwrap();
+    let links = ["intro", "outro"].map(|name| {
+        let path = &format!("/x/t/{name}.mpd?key=tok3n");
+        server.add_body(path, manifest.clone(), "\"film\"");
+        format!("<video src=\"{}\"></video>", server.url_for(path))
+    });
+    let streams = page(format!("<title>Lecture</title>{}", links.concat()));
+    for (link, rows) in [
+        (
+            files.await,
+            "
+  1  Lecture (1)  video  1:30  a.mp4
+  2  Lecture (2)  video  1:30  b.mp4
+  3  Lecture (3)  sound  1:30  c.mp3
+",
+        ),
+        (
+            streams.await,
+            "
+  1  Lecture (1)  video  0:02  about 16.1 KB  intro.mpd
+  2  Lecture (2)  video  0:02  about 16.1 KB  outro.mpd
+",
+        ),
+    ] {
+        let ran = sandbox.run(&["info", &link]).ok();
+        assert!(ran.out.contains(rows), "{}", ran.out);
+        assert!(!ran.out.contains("tok3n"), "{}", ran.out);
+    }
+}
+
+/// The codecs of the stream on [`dash_page`], its larger picture first, and
+/// some that only ffmpeg can put into a file.
+const CODECS: [&str; 3] = ["avc1.640032", "avc1.640015", "mp4a.40.2"];
+const ODD: [&str; 3] = ["mp4v.20.9", "mp4v.20.8", "opus"];
+
+/// What a command says about a download that needs ffmpeg, before the advice.
+const NEEDS_FFMPEG: &str =
+    "this format needs ffmpeg to become one file, and there is none here that can be used";
+
+/// Runs the command with no other ffmpeg than one in the folder `programs`,
+/// where there is none if the test doesn't put it there.
+fn without_ffmpeg(sandbox: &Sandbox, args: &[&str]) -> Ran {
+    let mut command = sandbox.command(args);
+    command.env("ALLMEDIA_FFMPEG_DIR", sandbox.path("programs"));
+    finish(command.spawn().unwrap())
+}
+
+/// The `-f` that the advice names, with the words behind it.
+fn named(text: &str) -> Option<(&str, &str)> {
+    let (_, way) = text.split_once("Without ffmpeg, -f ")?;
+    way.lines().next()?.split_once(' ')
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_format_that_needs_ffmpeg_is_refused_with_what_would_do() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("no-ffmpeg");
+    let pieces = || {
+        let asked = FILM.map(|name| server.state.requests_to(&format!("/film/{name}")).len());
+        asked.iter().sum::<usize>()
+    };
+    // Which of the three are odd, the `-f` of the command, the one that is
+    // named instead, and what comes of that: a picture so high, and sound.
+    let whole = "(180p mp4) works.";
+    let sound = "(audio m4a) gets the sound alone.";
+    for (odd, asked, instead, made) in [
+        // Nothing can be had.
+        (&[0, 1, 2][..], None, None, (None, false)),
+        (&[0, 1, 2], Some("dash-2"), None, (None, false)),
+        // The other picture can.
+        (
+            &[0],
+            Some("dash-0"),
+            Some(("dash-1+dash-2", whole)),
+            (Some(180), true),
+        ),
+        (
+            &[0],
+            Some("bv[height>200]+ba"),
+            Some(("dash-1+dash-2", whole)),
+            (Some(180), true),
+        ),
+        // The sound can, and its picture can't.
+        (&[0, 1], None, Some(("dash-2", sound)), (None, true)),
+    ] {
+        change_manifest(&server, |manifest| {
+            let say = |text: String, at: &usize| text.replace(CODECS[*at], ODD[*at]);
+            odd.iter().fold(manifest.to_owned(), say)
+        });
+        let before = pieces();
+        let mut args = vec!["get", &link];
+        args.extend(asked.iter().flat_map(|format| ["-f", format]));
+        let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+        assert!(
+            ran.err.contains(" and run the same command again."),
+            "{}",
+            ran.err
+        );
+        assert_eq!(named(&ran.err), instead, "{}", ran.err);
+        assert_eq!(ran.err.matches("-f ").count(), instead.iter().count());
+        assert!(!ran.err.contains("another format"), "{}", ran.err);
+        assert_eq!(pieces(), before, "nothing is downloaded for that");
+        assert_eq!(sandbox.files(""), [""; 0]);
+
+        if asked.is_none() {
+            // `info` says the same.
+            let info = without_ffmpeg(&sandbox, &["info", &link]).ok().out;
+            let begin = "\nThis format needs ffmpeg to become one file, ";
+            assert!(info.contains(begin), "{info}");
+            assert_eq!(named(&info), instead, "{info}");
+        }
+        let Some((format, _)) = instead else {
+            continue;
+        };
+        without_ffmpeg(&sandbox, &["get", &link, "-f", format]).ok();
+        let files = sandbox.files("");
+        let [file] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        assert_eq!(tracks_in(&sandbox.path(file)), made);
+        std::fs::remove_file(sandbox.path(file)).unwrap();
+    }
+
+    // As an item of a list it is told with the way to get it.
+    let args = ["get", &link, "--items", "1"];
+    let ran = without_ffmpeg(&sandbox, &args).fails_with("ffmpeg");
+    assert!(ran.err.contains(NEEDS_FFMPEG), "{}", ran.err);
+    assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
+}
+
+/// Adds a better sound with this codec to the stream on [`dash_page`]:
+/// `dash-3`.
+fn add_sound(server: &Server, codec: &str) {
+    change_manifest(server, |manifest| {
+        let from = manifest.rfind("<AdaptationSet").unwrap();
+        let to = manifest.find("</Period>").unwrap();
+        let other = manifest[from..to].replace(r#"id="2""#, r#"id="3""#);
+        assert!(other.contains(CODECS[2]), "{other}");
+        let other = other.replace(r#"bandwidth="32000""#, r#"bandwidth="96000""#);
+        assert!(other.contains("96000"), "{other}");
+        let other = other.replace(CODECS[2], codec);
+        format!("{}{other}{}", &manifest[..to], &manifest[to..])
+    });
+}
+
+/// Whoever asks for sound alone, in whatever words, is told of neither a film
+/// nor a silent picture.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("other-sound");
+    let refused = |format, instead| {
+        let args = ["get", &link, "-f", format];
+        let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+        assert_eq!(named(&ran.err), instead, "{format}: {}", ran.err);
+    };
+    add_sound(&server, ODD[2]);
+    for format in ["dash-3", "ba[tbr>50]"] {
+        refused(format, Some(("dash-2", "(audio m4a) works.")));
+    }
+    // The only sound, beside pictures that can be had.
+    change_manifest(&server, |manifest| manifest.replace(CODECS[2], ODD[2]));
+    for format in ["dash-2", "ba", "ba[tbr>20]"] {
+        refused(format, None);
+    }
+}
+
+/// That only ffmpeg can put this sound, MP3, into a file shows in the pieces,
+/// where the playlist does not say what is in them. The format that has just
+/// failed is not advised, nor another one that may be no better.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_known_of_a_format_is_not_promised() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/allmedia-media-cutlass/tests/fixtures/ts");
+    for (name, fixture) in [("odd", "mp3"), ("odd-2", "mp3"), ("plain", "plain-0")] {
+        let piece = std::fs::read(fixtures.join(format!("{fixture}.ts"))).unwrap();
+        server.add_body(&format!("/v/{name}.ts"), piece, "\"piece\"");
+        let list = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{name}.ts\n\
+             #EXT-X-ENDLIST\n"
+        );
+        server.add_body(&format!("/v/{name}.m3u8"), list.into_bytes(), "\"list\"");
+    }
+    let said = ",CODECS=\"avc1.42c00a,mp4a.40.2\"";
+    let master = |name: &str, qualities: [(&str, &str); 2]| {
+        let [(better, by_better), (other, by_other)] = qualities;
+        let text = format!(
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720{by_better}\n{better}.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360{by_other}\n{other}.m3u8\n"
+        );
+        server.add_body(&format!("/v/{name}.m3u8"), text.into_bytes(), "\"master\"");
+    };
+    master("silent", [("odd", ""), ("odd-2", "")]);
+    master("half", [("odd", ""), ("plain", said)]);
+    master("wrong", [("odd", said), ("plain", said)]);
+    let pieces = || {
+        let asked = ["odd", "odd-2", "plain"].map(|name| format!("/v/{name}.ts"));
+        let asked = asked.map(|path| server.state.requests_to(&path).len());
+        asked.iter().sum::<usize>()
+    };
+    for (index, (name, asked, instead)) in [
+        ("odd", None, None),
+        ("odd", Some("direct"), None),
+        ("silent", None, None),
+        ("silent", Some("hls-360p-300"), None),
+        ("half", None, Some(("hls-360p-300", "(360p mp4) works."))),
+        // It says of the one that failed what can't be so.
+        ("wrong", None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sandbox = Sandbox::new(&format!("not-known-{index}"));
+        let link = server.url_for(&format!("/v/{name}.m3u8")).to_string();
+        let mut args = vec!["get", &link];
+        args.extend(asked.iter().flat_map(|format| ["-f", format]));
+        let before = pieces();
+        // The second time goes on with what the first has left.
+        for _ in 0..2 {
+            let ran = without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+            assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
+            assert!(ran.err.contains("\nProgress kept ("), "{}", ran.err);
+            assert_eq!(named(&ran.err), instead, "{name}: {}", ran.err);
+            let named = ran.err.matches("-f ").count();
+            assert_eq!(named, instead.iter().count(), "{name}: {}", ran.err);
+            assert_eq!(pieces(), before + 1);
+        }
+        let Some((format, _)) = instead else {
+            continue;
+        };
+        without_ffmpeg(&sandbox, &["get", &link, "-f", format]).ok();
+        assert_eq!(sandbox.files("out"), ["half.mp4"]);
+        assert!(tracks_in(&sandbox.path("out/half.mp4")).1);
+    }
+}
+
+/// Nobody makes a file of this sound alone, so nobody is sent to get ffmpeg
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ffmpeg_is_not_advised_where_it_would_not_help() {
+    const DOLBY: &str = "ec-3";
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("no-use-of-it");
+    let refused = |format| {
+        let args = ["get", &link, "-f", format];
+        let why = "error: this kind of stream can't be saved as a file yet\n";
+        let ran = without_ffmpeg(&sandbox, &args).fails_with(why);
+        assert!(!ran.err.contains("ffmpeg"), "{}", ran.err);
+    };
+    add_sound(&server, DOLBY);
+    refused("dash-3");
+    // It is the only one, beside pictures that can be had and that can't.
+    change_manifest(&server, |manifest| manifest.replace(CODECS[2], DOLBY));
+    refused("ba");
+    change_manifest(&server, |manifest| {
+        let odd = [(CODECS[0], ODD[0]), (CODECS[1], ODD[1]), (CODECS[2], DOLBY)];
+        let say = |text: String, (from, to)| text.replace(from, to);
+        odd.into_iter().fold(manifest.to_owned(), say)
+    });
+    refused("ba");
+
+    // A stream that doesn't say it, so that it shows in the pieces.
+    let sound = "../../crates/allmedia-media-cutlass/tests/fixtures/ts/eac3-alone.ts";
+    let sound = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(sound)).unwrap();
+    server.add_body("/v/1.ts", sound, "\"piece\"");
+    let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n1.ts\n\
+        #EXT-X-ENDLIST\n";
+    server.add_body("/v/sound.m3u8", list.into(), "\"list\"");
+    let link = server.url_for("/v/sound.m3u8");
+    let ran = without_ffmpeg(&sandbox, &["get", link.as_str()]).fails_with("E-AC-3");
+    assert!(!ran.err.contains("ffmpeg"), "{}", ran.err);
+}
+
+/// The same command does work when ffmpeg is there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn what_needs_ffmpeg_can_be_had_with_it() {
+    let (server, link) = dash_page().await;
+    change_manifest(&server, |manifest| {
+        let odd = CODECS.iter().zip(ODD);
+        odd.fold(manifest.to_owned(), |text, (from, to)| {
+            text.replace(from, to)
+        })
+    });
+    let sandbox = Sandbox::new("with-ffmpeg");
+    for (format, made) in [
+        ("dash-0+dash-2", (Some(720), true)),
+        ("dash-1", (Some(180), false)),
+        ("dash-2", (None, true)),
+    ] {
+        let args = ["get", &link, "-f", format];
+        without_ffmpeg(&sandbox, &args).fails_with(NEEDS_FFMPEG);
+        sandbox.run(&args).ok();
+        let files = sandbox.files("");
+        let [file] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        assert_eq!(tracks_in(&sandbox.path(file)), made, "{format}: {file}");
+        std::fs::remove_file(sandbox.path(file)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ffmpeg_that_is_too_old_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (server, link) = dash_page().await;
+    change_manifest(&server, |manifest| {
+        let odd = CODECS.iter().zip(ODD);
+        odd.fold(manifest.to_owned(), |text, (from, to)| {
+            text.replace(from, to)
+        })
+    });
+    let sandbox = Sandbox::new("old-ffmpeg");
+    let program = sandbox.path("programs/ffmpeg");
+    std::fs::create_dir(sandbox.path("programs")).unwrap();
+    let says = "#!/bin/sh\necho 'ffmpeg version 2.8.1 Copyright (c) 2000-2015 the developers'\n";
+    std::fs::write(&program, says).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ran = without_ffmpeg(&sandbox, &["get", &link]).fails_with(NEEDS_FFMPEG);
+    let why = format!(
+        "\n{} can't be used: ffmpeg 2.8.1 is too old. Install it with ",
+        program.display()
+    );
+    assert!(ran.err.contains(&why), "{}", ran.err);
 }
 
 /// Runs `amd get` for the link of [`dash_page`] until everything but the last
@@ -588,26 +991,36 @@ const FILM: [&str; 11] = [
     "2-5.m4s",
 ];
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stream_has_no_more_connections_than_asked_for() {
-    let (server, link) = dash_page().await;
-    let sandbox = Sandbox::new("dash-connections");
-    let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
-    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
-    // What is asked for stands still at the server, so what it holds is what
-    // is open there.
-    for index in 0..gates.len() {
-        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
-        let last = gates.len() - index == 1;
+/// Lets a download through `gates`, one after the other, that is to have
+/// `most` connections. What it asks for stands still at the server, so what
+/// that holds is what is open there: always as much as there can be, and
+/// never more.
+async fn let_through(mut gates: Vec<Gate>, most: usize) {
+    while !gates.is_empty() {
         until("requests", || {
-            assert!(open() <= 2, "{}", open());
-            open() == 2 || last && open() == 1
+            let open = gates.iter().map(|gate| gate.held()).sum::<usize>();
+            assert!(open <= most, "{open}");
+            open == most.min(gates.len())
         })
         .await;
-        gates[index].open();
+        let held = gates.iter().position(|gate| gate.held() > 0);
+        gates.remove(held.unwrap()).open();
     }
-    finish(child).ok();
-    assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+}
+
+/// With one, the picture and the sound take turns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_has_no_more_connections_than_asked_for() {
+    for connections in ["1", "2", "3"] {
+        let (server, link) = dash_page().await;
+        let sandbox = Sandbox::new(&format!("dash-connections-{connections}"));
+        let gates = FILM.map(|name| server.hold(&format!("/film/{name}"), 0));
+        let args = ["get", &link, "-c", connections];
+        let child = sandbox.command(&args).spawn().unwrap();
+        let_through(gates.into(), connections.parse().unwrap()).await;
+        finish(child).ok();
+        assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(720), true));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -627,20 +1040,14 @@ async fn a_playlist_has_no_more_connections_than_asked_for() {
     server.add_body("/v/list.m3u8", list.into_bytes(), "\"list\"");
     let link = server.url_for("/v/list.m3u8").to_string();
 
-    let sandbox = Sandbox::new("hls-connections");
-    let gates: Vec<_> = paths.iter().map(|path| server.hold(path, 0)).collect();
-    let child = sandbox.command(&["get", &link, "-c", "2"]).spawn().unwrap();
-    for index in 0..gates.len() {
-        let open = || gates[index..].iter().map(|gate| gate.held()).sum::<usize>();
-        let last = gates.len() - index == 1;
-        until("requests", || {
-            assert!(open() <= 2, "{}", open());
-            open() == 2 || last && open() == 1
-        })
-        .await;
-        gates[index].open();
+    for connections in ["1", "2"] {
+        let sandbox = Sandbox::new(&format!("hls-connections-{connections}"));
+        let gates = paths.iter().map(|path| server.hold(path, 0)).collect();
+        let args = ["get", &link, "-c", connections];
+        let child = sandbox.command(&args).spawn().unwrap();
+        let_through(gates, connections.parse().unwrap()).await;
+        finish(child).ok();
     }
-    finish(child).ok();
 }
 
 /// A stream of so many pieces that each take up `size`, and its link. Most of
@@ -744,13 +1151,11 @@ async fn a_killed_download_that_is_protected_now_leaves_nothing() {
     kill_part_way(&server, &link, &sandbox).await;
     assert!(!sandbox.files("out").is_empty());
 
-    let folder = "../../crates/allmedia-core/tests/fixtures/dash/film.mpd";
-    let manifest =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(folder)).unwrap();
     let mark =
         r#"<ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>"#;
-    let manifest = manifest.replace("<Representation ", &format!("{mark}<Representation "));
-    server.add_body("/film/film.mpd", manifest.into_bytes(), "\"drm\"");
+    change_manifest(&server, |manifest| {
+        manifest.replace("<Representation ", &format!("{mark}<Representation "))
+    });
     let ran = sandbox.run(&["get", &link]).fails_with("DRM");
     assert!(!ran.err.contains("Progress kept"), "{}", ran.err);
     assert_eq!(sandbox.files("out"), [""; 0]);
@@ -2546,6 +2951,97 @@ mod interrupted {
         );
     }
 
+    /// Every file and folder at `path`, and who may do what with it.
+    fn rights(path: &Path, found: &mut Vec<(String, u32)>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // One of a run that is under way can be gone again.
+        let Ok(about) = std::fs::metadata(path) else {
+            return;
+        };
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        found.push((name, about.permissions().mode() & 0o777));
+        if about.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                rights(&entry.unwrap().path(), found);
+            }
+        }
+    }
+
+    /// Lets others read the only file whose name ends like this, as an older
+    /// version did.
+    fn open_to_others(sandbox: &Sandbox, end: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut files = sandbox.files("data");
+        files.retain(|file| file.ends_with(end));
+        let [file] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        let path = sandbox.path("data").join(file);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        path
+    }
+
+    /// Links can hold what gives access to somebody's account.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_its_owner_can_read_what_is_kept() {
+        #[track_caller]
+        fn assert_private(sandbox: &Sandbox, notes: &[&str]) {
+            let mut found = Vec::new();
+            rights(&sandbox.path("data"), &mut found);
+            for (name, mode) in &found {
+                let is_folder = ["data", "cli", "logs"].contains(&name.as_str());
+                let right = if is_folder { 0o700 } else { 0o600 };
+                assert_eq!(*mode, right, "{name} has {mode:o}");
+            }
+            for note in notes {
+                let is_there = found.iter().any(|(name, _)| name.ends_with(note));
+                assert!(is_there, "{note}: {found:?}");
+            }
+        }
+        let server = slow_server(8 * MIB).await;
+        let sandbox = Sandbox::new("private");
+        let link = server.url();
+        let args = ["get", link.as_str()];
+        stop_after(&sandbox, &server, &args, MIB).await.stopped();
+        assert_private(&sandbox, &[".sqlite3", ".sqlite3.options", "amd.log"]);
+
+        // What is set aside too.
+        open_to_others(&sandbox, ".options");
+        let database = open_to_others(&sandbox, ".sqlite3");
+        std::fs::write(&database, "no database").unwrap();
+        let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
+        let ran = stop_after(&sandbox, &server, &args, served + MIB).await;
+        let err = ran.stopped().err;
+        assert!(err.contains("is damaged"), "{err}");
+        let aside = ["damaged.sqlite3", "damaged.sqlite3.options"];
+        assert_private(&sandbox, &aside);
+
+        let (media, list, _) = five_clips(4 * MIB).await;
+        let gate = media.hold("/clip-2.mp4", MIB as u64);
+        let sandbox = Sandbox::new("private-items");
+        for run in 1..=2 {
+            let args = ["get", &list, "--items", "2-3", "-c", "1"];
+            let child = sandbox.command(&args).spawn().unwrap();
+            // Of a run that has saved nothing yet, nothing is kept.
+            gate.holds(run).await;
+            until("some of the clip on the disk", || {
+                let files = sandbox.files("out");
+                let part = files.iter().find(|file| file.ends_with(".amdpart"));
+                part.is_some_and(|part| {
+                    let part = std::fs::read(sandbox.path("out").join(part)).unwrap();
+                    part.iter().any(|byte| *byte != 0)
+                })
+            })
+            .await;
+            interrupt(&child);
+            finish(child).stopped();
+            assert_private(&sandbox, &[".sqlite3.items"]);
+            open_to_others(&sandbox, ".items");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn chosen_items_go_on_after_a_pause() {
         let (media, link, bodies) = five_clips(4 * MIB).await;
@@ -2569,12 +3065,29 @@ mod interrupted {
         let asked = |n| media.state.requests_to(&format!("/clip-{n}.mp4")).len();
         let before = [asked(2), asked(4)];
         assert_eq!(asked(5), 0);
+        assert!(!ran.err.contains("earlier run"), "{}", ran.err);
+
+        // With other items it is another download, and this one stays.
+        let left = sandbox.files("data");
+        let earlier = "An earlier run with --items 2,4-5 isn't finished. To go on with that \
+                       one, give the same items.\n";
+        let ran = sandbox.run(&["get", &link, "--items", "1"]).ok();
+        assert!(ran.err.starts_with(earlier), "{}", ran.err);
+        assert_saved(&ran.err, &bodies, &[1]);
+        let ran = sandbox.run(&["get", &link]).fails_with("5 items");
+        assert!(ran.err.starts_with(earlier), "{}", ran.err);
+        let elsewhere = sandbox.path("elsewhere");
+        let elsewhere = elsewhere.to_str().unwrap();
+        let ran = sandbox.run(&["get", &link, "--items", "1", "-d", elsewhere]);
+        assert!(!ran.ok().err.contains("earlier run"));
+        assert_eq!(sandbox.files("data"), left);
 
         gate.open();
         // Time for a word about it.
         media.set_chunk_delay("/clip-4.mp4", Duration::from_millis(20));
         let served = media.state.bytes_served_on("/clip-4.mp4");
         let ran = sandbox.run(&args).ok();
+        assert!(!ran.err.contains("earlier run"), "{}", ran.err);
         assert_saved(&ran.err, &bodies, &[2, 4, 5]);
         assert!(ran.err.contains("has saved 1 of 3 items."), "{}", ran.err);
         assert!(ran.err.contains(" saved by the last run)"), "{}", ran.err);
@@ -2582,7 +3095,7 @@ mod interrupted {
         assert!(asked(4) > before[1]);
         let rest = media.state.bytes_served_on("/clip-4.mp4") - served;
         assert!(rest < 4 * MIB as u64, "{rest} is all of it again");
-        assert_eq!(sandbox.files("out").len(), 3, "{:?}", sandbox.files("out"));
+        assert_eq!(sandbox.files("out").len(), 4, "{:?}", sandbox.files("out"));
         assert!(sandbox.files("data").is_empty());
     }
 
@@ -3064,13 +3577,29 @@ mod interrupted {
         assert!(!range_starts(&server, from).contains(&0));
     }
 
+    /// The SQLite database `good` as it would be without its tables: only the
+    /// first page is left, and the list of tables on it is empty.
+    fn without_tables(good: &[u8]) -> Vec<u8> {
+        let size = usize::from(u16::from_be_bytes([good[16], good[17]]));
+        let mut page = vec![0; size];
+        page[..100].copy_from_slice(&good[..100]);
+        page[28..32].copy_from_slice(&1_u32.to_be_bytes());
+        // No free pages, and no tree but the one on this page.
+        page[32..40].fill(0);
+        page[52..56].fill(0);
+        // A leaf of a table without a row. Its rows would start at the end.
+        page[100] = 13;
+        page[105..107].copy_from_slice(&good[16..18]);
+        page
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_damaged_record_is_set_aside_and_the_download_starts_over() {
         let server = slow_server(4 * MIB).await;
         let sandbox = Sandbox::new("damaged");
         let link = server.url();
         let args = ["get", link.as_str(), "-c", "2"];
-        for n in 1..=5 {
+        for n in 1..=6 {
             let served = server.state.bytes_served.load(Ordering::SeqCst) as usize;
             stop_after(&sandbox, &server, &args, served + 2 * MIB)
                 .await
@@ -3093,7 +3622,9 @@ mod interrupted {
                 // The version of the core's is too low. One that is too high
                 // can be right: `a_record_of_a_newer_version_is_named_and_stays`.
                 4 => damaged[63] = 0,
-                _ => damaged[63] = 1,
+                5 => damaged[63] = 1,
+                // A sound one of the right version, with nothing in it.
+                _ => damaged = without_tables(&damaged),
             }
             std::fs::write(&database, &damaged).unwrap();
             let aside = match n {

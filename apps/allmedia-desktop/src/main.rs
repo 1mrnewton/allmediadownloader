@@ -15,6 +15,7 @@ mod input;
 mod instance;
 mod log;
 mod notices;
+mod open_links;
 mod paths;
 mod quit;
 mod refused;
@@ -33,6 +34,7 @@ mod view;
 
 use std::{
     path::PathBuf,
+    process::ExitCode,
     rc::Rc,
     sync::Arc,
     thread,
@@ -54,6 +56,7 @@ use crate::{
     cookies::Cookies,
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
+    open_links::{Opened, options},
     paths::Paths,
     quit::{LastSave, QUIT_WAIT, Signal},
     startup::{Cause, Failure},
@@ -85,11 +88,14 @@ const LIST_WAIT: Duration = QUIT_WAIT.saturating_add(Duration::from_secs(1));
 /// The core has them in memory by then and answers at once.
 const SETTINGS_WAIT: Duration = Duration::from_secs(1);
 
-fn main() {
+fn main() -> ExitCode {
+    let to_open = match options::read(std::env::args_os().skip(1)) {
+        Ok(to_open) => to_open,
+        Err(answer) => return answer.give(),
+    };
     let paths = Paths::detect();
-    let links = instance::links(std::env::args_os().skip(1));
-    let Some(start) = Start::new(&paths, links) else {
-        return;
+    let Some(start) = Start::new(&paths, instance::links(to_open)) else {
+        return ExitCode::SUCCESS;
     };
     let app = Application::new().with_assets(assets::Assets);
     // A click on the icon in the Dock while there is no window.
@@ -98,11 +104,13 @@ fn main() {
             tray::show(cx);
         });
     });
+    let opened = open_links::listen(&app);
     app.run(move |cx: &mut App| {
         cx.set_global(title_bar::SystemLook::new());
         cx.set_global(clipboard::Clipboard::of_system());
-        start.open(&paths, cx);
+        start.open(opened, &paths, cx);
     });
+    ExitCode::SUCCESS
 }
 
 /// A start of the app, before there is a window.
@@ -164,7 +172,7 @@ impl Start {
     }
 
     /// Opens the window: the main one, or the one that says why there is none.
-    fn open(self, paths: &Paths, cx: &mut App) {
+    fn open(self, opened: Opened, paths: &Paths, cx: &mut App) {
         log::init(self.log_file, paths.data.clone(), cx);
         // Views read the theme from a global, so it exists before any
         // window does. Each window then sets it from its own appearance.
@@ -176,7 +184,7 @@ impl Start {
             Ok(started) => {
                 let running = started.serve(paths);
                 let last_save = running.last_save.clone();
-                open_main(running, paths, font, forced, cx);
+                open_main(running, opened, paths, font, forced, cx);
                 Some(last_save)
             }
             Err(failure) => {
@@ -319,10 +327,12 @@ fn main_window(bounds: Option<WindowBounds>, cx: &App) -> WindowOptions {
     }
 }
 
-/// Opens the main window, shows the icon in the tray, adds the links the app
-/// was started with, and does what other processes ask for.
+/// Opens the main window, shows the icon in the tray, does what other
+/// processes ask for, and opens the links the app was started with and those
+/// that come later.
 fn open_main(
     running: Running,
+    opened: Opened,
     paths: &Paths,
     font: &'static str,
     forced: ThemeChoice,
@@ -347,7 +357,7 @@ fn open_main(
 
     // Both windows show them, and either can change them.
     let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
-    let opened = cx.open_window(main_window(None, cx), {
+    let main = cx.open_window(main_window(None, cx), {
         let (core, cookies) = (core.clone(), cookies.clone());
         let downloads = paths.downloads.clone();
         move |window, cx| {
@@ -355,7 +365,7 @@ fn open_main(
             cx.new(|cx| MainView::new(core, font, downloads, cookies, window, cx))
         }
     });
-    let kept = opened.and_then(|window| {
+    let kept = main.and_then(|window| {
         let last_save = last_save.clone();
         let setup = tray::Setup {
             data: paths.data.clone(),
@@ -409,19 +419,7 @@ fn open_main(
     if let Some(tasks) = tasks {
         do_for_others(tasks, cx);
     }
-
-    // Links passed on the command line (or by "Open with") are added.
-    if !links.is_empty() {
-        cx.spawn(async move |cx| {
-            if let Some(refused) = instance::add_each(&core, links).await {
-                // Without the app there is nobody to tell.
-                let _ = view.update(cx, |view, cx| {
-                    view.opened_links_refused(&refused, cx);
-                });
-            }
-        })
-        .detach();
-    }
+    open_links::serve(links, opened, core, cx);
 }
 
 /// Has the window do what comes of the requests of other processes. It comes
@@ -444,6 +442,9 @@ fn do_for_others(mut tasks: UnboundedReceiver<WindowTask>, cx: &mut App) {
                 }
                 WindowTask::Tell(refused) => {
                     let _ = cx.update(|cx| tray::tell_refused(&refused, cx));
+                }
+                WindowTask::Offer(links) => {
+                    let _ = cx.update(|cx| tray::offer_links(&links, cx));
                 }
             }
         }

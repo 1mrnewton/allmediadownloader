@@ -77,6 +77,17 @@ pub struct TorrentConfig {
     /// How long a torrent has nobody to talk to before its facts say so
     /// ([`TorrentTrouble::NoPeers`]).
     pub no_peers_after: Duration,
+    /// Whether a torrent goes on sending once it is complete, for as long as
+    /// the user's limits say. The default. Without this it ends with its last
+    /// piece ([`SeedingEnd::Stopped`]); while it downloads it gives to others
+    /// all the same, or nobody would give it anything.
+    pub seeds: bool,
+    /// The folder for what is saved about torrents beside the database.
+    /// `None`: `torrents`, next to the database. What it holds of jobs that
+    /// are not in this database is deleted, so several cores with their
+    /// databases in one folder need one for each. A core without a database
+    /// keeps nothing there.
+    pub folder: Option<PathBuf>,
 }
 
 impl Default for TorrentConfig {
@@ -88,6 +99,8 @@ impl Default for TorrentConfig {
             bootstrap: WELL_KNOWN_BOOTSTRAP.map(str::to_owned).to_vec(),
             details_patience: Duration::from_secs(10 * 60),
             no_peers_after: Duration::from_secs(30),
+            seeds: true,
+            folder: None,
         }
     }
 }

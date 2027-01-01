@@ -25,6 +25,7 @@ mod hand_over;
 mod logins;
 mod notices;
 mod offers;
+mod opened;
 mod pictures;
 mod settings;
 mod torrent_rows;

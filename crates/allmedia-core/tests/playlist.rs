@@ -12,11 +12,12 @@ use std::{
 };
 
 use allmedia_core::{
-    AddRequest, Ask, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
+    AddRequest, Ask, Choice, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState,
+    JobView,
 };
 use allmedia_extract::{
     ExtractError, Extraction, Url,
-    types::{LeftOut, LeftOutReason},
+    types::{LeftOut, LeftOutReason, PlaylistEntry},
 };
 use allmedia_store::{JobRecord, Store};
 use allmedia_testkit::{Server, ServerConfig, serve};
@@ -152,6 +153,79 @@ async fn a_list_of_links_becomes_its_files_in_order() {
     let core = Core::spawn(cfg).await.unwrap();
     let again = core.list().await.unwrap();
     assert_eq!(again, jobs);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_are_called_what_the_list_calls_them_before_anybody_asks_for_them() {
+    const ITEMS: usize = 20;
+    let server = serve(ServerConfig::new(10)).await;
+    let paths: Vec<String> = (0..ITEMS).map(|n| format!("/get/{n}")).collect();
+    for path in &paths {
+        server.add_file(path, KIB, "\"item\"");
+    }
+    let links: Vec<Url> = paths.iter().map(|path| server.url_for(path)).collect();
+    let titled = move |url: &Url| {
+        let entry = |(n, link): (usize, &Url)| {
+            // As a stranger has written it.
+            PlaylistEntry::titled(link.clone(), Some(format!("Lesson {n}/{ITEMS}")))
+        };
+        list(url, None, links.iter().enumerate().map(entry).collect())
+    };
+    let site = Site::new(titled);
+    let (_dir, mut cfg, core) = start("list-titles", &site).await;
+    core.shutdown().await.unwrap();
+    drop(core);
+    cfg.max_active = Some(1);
+    let core = Core::spawn(cfg.clone()).await.unwrap();
+    let id = core
+        .add(AddRequest {
+            ask: Ask::Always,
+            ..AddRequest::new(format!("{}/watch/list", server.base))
+        })
+        .await
+        .unwrap();
+    wait_for(&core, id, "a choice", |j| j.details.awaiting_choice).await;
+    // Another download has the only slot, so none of the items gets one.
+    server.add_file("/other.bin", KIB, "\"other\"");
+    let gate = server.hold("/other.bin", 0);
+    let other = core
+        .add(AddRequest::new(server.url_for("/other.bin")))
+        .await
+        .unwrap();
+    gate.holds(1).await;
+    let choice = Choice::Items {
+        items: (0..ITEMS).collect(),
+        selector: None,
+    };
+    core.choose(id, choice).await.unwrap();
+
+    let titles: Vec<String> = (0..ITEMS).map(|n| format!("Lesson {n}_{ITEMS}")).collect();
+    let names = |jobs: &[JobView]| -> Vec<String> {
+        let items = jobs.iter().filter(|j| j.id != other);
+        items.map(|j| j.name.clone()).collect()
+    };
+    let asked = || -> usize {
+        let asked = paths
+            .iter()
+            .map(|path| server.state.requests_to(path).len());
+        asked.sum()
+    };
+    assert_eq!(names(&core.list().await.unwrap()), titles);
+    core.pause_all().await.unwrap();
+    core.shutdown().await.unwrap();
+    drop(core);
+    let core = Core::spawn(cfg).await.unwrap();
+    assert_eq!(names(&core.list().await.unwrap()), titles);
+    assert_eq!(asked(), 0);
+
+    // A file has the name its server gives it.
+    gate.open();
+    core.resume_all().await.unwrap();
+    let done = all_end(&core, ITEMS + 1).await;
+    let files: Vec<String> = (0..ITEMS).map(|n| n.to_string()).collect();
+    assert_eq!(names(&done), files);
+    assert!(done.iter().all(is(JobState::Completed)));
     core.shutdown().await.unwrap();
 }
 

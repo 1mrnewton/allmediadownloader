@@ -112,6 +112,49 @@ async fn two_files_of_a_magnet_link() {
     seeder.core.shutdown().await.unwrap();
 }
 
+/// As the command line has it, which ends with the download.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_that_seeds_nothing_is_done_with_the_last_piece() {
+    let dir = temp_dir("torrent-no-seeding");
+    let torrent = three("Album");
+    let seeder = Seeder::new(&dir, &torrent).await;
+    let mut config = torrent_config(&dir.join("other"));
+    let downloads = config.download_dir.clone();
+    let own = dir.join("own");
+    config.torrents.seeds = false;
+    config.torrents.folder = Some(own.clone());
+    let core = Core::spawn(config.clone()).await.unwrap();
+    let magnet = torrent.magnet(seeder.address);
+    let id = core.add(AddRequest::new(magnet)).await.unwrap();
+    completed(&core, id).await;
+    assert_eq!(torrent.found_in(&downloads), [0, 1, 2]);
+    let has_ended = |j: &allmedia_core::JobView| {
+        assert!(!facts(j).is_seeding(), "{j:?}");
+        facts(j).stage == TorrentStage::Idle && facts(j).peers == 0
+    };
+    let done = wait_for(&core, id, "its end", has_ended).await;
+    assert_eq!(facts(&done).seeding_end, Some(SeedingEnd::Stopped));
+    assert_eq!(facts(&done).uploaded, 0);
+
+    // What is kept of it is where it was told to be.
+    let kept = |end: &str| own.join(format!("{id}.{end}")).is_file();
+    assert!(kept("torrent") && kept("resume"));
+    assert!(!dir.join("other/torrents").exists());
+
+    // Nor does the next start send it.
+    core.shutdown().await.unwrap();
+    let core = Core::spawn(config).await.unwrap();
+    let again = job(&core, id).await;
+    assert_eq!(again.state, JobState::Completed);
+    assert_eq!(facts(&again).stage, TorrentStage::Idle);
+    assert!(matches!(
+        core.stop_seeding(id).await,
+        Err(CoreError::NotAllowed(_))
+    ));
+    core.shutdown().await.unwrap();
+    seeder.core.shutdown().await.unwrap();
+}
+
 fn problem(job: &allmedia_core::JobView) -> TorrentProblem {
     job.details.facts.torrent.unwrap()
 }

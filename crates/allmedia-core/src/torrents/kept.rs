@@ -74,9 +74,14 @@ enum Place {
 impl Kept {
     /// Beside this database.
     pub(crate) fn new(database: Option<&Path>) -> Self {
+        Self::within(database.map(|path| path.with_file_name(FOLDER)))
+    }
+
+    /// In this folder, or in memory.
+    pub(crate) fn within(folder: Option<PathBuf>) -> Self {
         Self {
-            place: Arc::new(match database {
-                Some(path) => Place::Folder(path.with_file_name(FOLDER)),
+            place: Arc::new(match folder {
+                Some(folder) => Place::Folder(folder),
                 None => Place::Memory(Mutex::default()),
             }),
             unsafe_notes: Arc::default(),

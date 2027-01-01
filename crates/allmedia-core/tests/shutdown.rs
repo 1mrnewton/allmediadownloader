@@ -1,14 +1,16 @@
-//! What `shutdown` answers when the last save does not work out.
+//! What `shutdown` answers when the last save does not work out, and that it
+//! waits for no slow disk.
 
 #![allow(clippy::unwrap_used)]
 
 mod support;
 
 use allmedia_core::{
-    AddRequest, Core, CoreConfig, CoreError, CoreHandle, FailureKind, JobId, JobState,
+    AddRequest, Core, CoreConfig, CoreError, CoreEvent, CoreHandle, FailureKind, JobId, JobState,
 };
-use allmedia_testkit::{Server, ServerConfig, serve};
-use support::*;
+use allmedia_engine::slow_disk::{self, Slow, SlowDisk};
+use allmedia_testkit::{Gate, Server, ServerConfig, serve};
+use support::{av::*, *};
 
 /// A database that takes new jobs and refuses every change to one, as on a
 /// disk that has run full, until [`make_room`]. It is the first version of
@@ -265,5 +267,133 @@ async fn calls_that_are_made_while_the_core_ends_all_end() {
             }
         }
         assert!(matches!(core.list().await, Err(CoreError::Shutdown)));
+    }
+}
+
+const MIB: usize = 1024 * KIB;
+
+/// A core with one download that stands still half-way, on a disk that is
+/// busy with what it got so far.
+struct OnSlowDisk {
+    cfg: CoreConfig,
+    server: Server,
+    core: CoreHandle,
+    id: JobId,
+    disk: SlowDisk,
+    gates: Vec<Gate>,
+    /// The one of the files that the server holds first.
+    body: std::sync::Arc<Vec<u8>>,
+    dir: TestDir,
+}
+
+impl OnSlowDisk {
+    /// Of one file, or of a video and its sound.
+    async fn new(name: &str, parts: usize) -> Self {
+        let server = serve(ServerConfig::new(KIB)).await;
+        let dir = temp_dir(name);
+        let mut cfg = config(&dir);
+        cfg.connections = Some(parts);
+        cfg.database = Some(dir.join("amd.sqlite3"));
+        cfg.resume_on_start = false;
+        let video = padded(fixture("h264.mp4"), 3 * MIB);
+        let body = server.add_body("/v.mp4", video, "\"v\"");
+        server.add_body("/a.m4a", padded(fixture("aac.m4a"), 3 * MIB), "\"a\"");
+        let formats = vec![
+            h264("v", 1080, server.url_for("/v.mp4")),
+            aac("a", server.url_for("/a.m4a")),
+        ];
+        let site = Site::new(move |url| page(url, "Sunset", formats.clone()));
+        cfg.extractors = site.registry();
+        let gates: Vec<_> = ["/v.mp4", "/a.m4a"][..parts]
+            .iter()
+            .map(|path| server.hold(path, MIB as u64))
+            .collect();
+
+        let disk = slow_disk::hold(Slow::Sync, dir.join("downloads"));
+        let core = Core::spawn(cfg.clone()).await.unwrap();
+        let link = match parts {
+            1 => server.url_for("/v.mp4"),
+            _ => server.url_for("/watch/1"),
+        };
+        let mut events = core.subscribe();
+        let id = core.add(AddRequest::new(link)).await.unwrap();
+        // What the server sends is written. The list has only what is on the
+        // disk for certain, which is nothing.
+        while !matches!(events.recv().await.unwrap(), CoreEvent::Progress(all)
+            if all[0].downloaded == (parts * MIB) as u64)
+        {}
+        disk.is_asked(parts).await;
+        Self {
+            cfg,
+            server,
+            core,
+            id,
+            disk,
+            gates,
+            body,
+            dir,
+        }
+    }
+
+    fn files(&self) -> Vec<String> {
+        files_in(&self.dir.join("downloads"))
+    }
+}
+
+/// The disk is busy until the core has stopped, and longer: so this ends only
+/// if the shutdown doesn't wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_does_not_wait_for_a_slow_disk() {
+    for parts in [1, 2] {
+        let s = OnSlowDisk::new(&format!("shutdown-slow-{parts}"), parts).await;
+        s.core.shutdown().await.unwrap();
+
+        // All that was received is known, though the disk has not said so.
+        let core = Core::spawn(s.cfg.clone()).await.unwrap();
+        let known = job(&core, s.id).await;
+        assert_eq!(known.downloaded, (parts * MIB) as u64, "{parts}");
+        let from = s.server.state.range_log.lock().unwrap().len();
+        for gate in &s.gates {
+            gate.open();
+        }
+        core.resume(s.id).await.unwrap();
+        drop(s.disk);
+        let done = wait_for(&core, s.id, "completion", is(JobState::Completed)).await;
+        let made = std::fs::read(done.dest.unwrap()).unwrap();
+        if parts == 1 {
+            assert!(made == *s.body);
+        } else {
+            assert_eq!(movie(&made), joined());
+        }
+        let ranges = ranges_since(&s.server, from);
+        let first = ranges.iter().map(|r| range_start(r)).filter(|at| *at > 0);
+        assert_eq!(first.min(), Some(MIB), "{ranges:?}");
+        core.shutdown().await.unwrap();
+        assert_eq!(files_in(&s.dir.join("downloads")).len(), 1);
+    }
+}
+
+/// Nothing of a download that is removed has to be on the disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_does_not_wait_for_a_slow_disk() {
+    for parts in [1, 2] {
+        for is_paused in [false, true] {
+            for quits in [false, true] {
+                let s = OnSlowDisk::new("removed-slow", parts).await;
+                assert_ne!(s.files(), [""; 0]);
+                if is_paused {
+                    s.core.pause(s.id).await.unwrap();
+                }
+                s.core.remove(s.id, true).await.unwrap();
+                if !quits {
+                    wait_until("nothing is left", || s.files().is_empty()).await;
+                }
+                s.core.shutdown().await.unwrap();
+                assert_eq!(s.files(), [""; 0], "{parts}, {is_paused}, {quits}");
+                let core = Core::spawn(s.cfg.clone()).await.unwrap();
+                assert!(core.list().await.unwrap().is_empty());
+                core.shutdown().await.unwrap();
+            }
+        }
     }
 }

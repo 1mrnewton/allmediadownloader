@@ -20,6 +20,8 @@ pub(crate) struct Shared {
     /// Raised when the parts are to stop: by a pause, and by a part that
     /// failed.
     halted: watch::Sender<bool>,
+    /// Raised when nothing of the parts is to be kept.
+    dropped: watch::Sender<bool>,
     /// Stops the media operation.
     cancel: CancelToken,
 }
@@ -126,6 +128,7 @@ impl Shared {
             }),
             paused: watch::Sender::new(false),
             halted: watch::Sender::new(false),
+            dropped: watch::Sender::new(false),
             cancel: CancelToken::new(),
         }
     }
@@ -139,6 +142,13 @@ impl Shared {
         self.paused.send_replace(true);
         self.halt();
         self.cancel.cancel();
+    }
+
+    /// Stops everything, also what a pause still waits for.
+    pub(crate) fn drop_all(&self) {
+        // Whoever stops for the pause must find out what it is for.
+        self.dropped.send_replace(true);
+        self.pause();
     }
 
     /// Stops the parts.
@@ -157,6 +167,11 @@ impl Shared {
     /// Waits until the parts are to stop.
     pub(crate) async fn halted(&self) {
         raised(self.halted.subscribe()).await;
+    }
+
+    /// Waits until nothing of the parts is to be kept.
+    pub(crate) async fn dropped(&self) {
+        raised(self.dropped.subscribe()).await;
     }
 
     pub(crate) fn cancel_token(&self) -> CancelToken {

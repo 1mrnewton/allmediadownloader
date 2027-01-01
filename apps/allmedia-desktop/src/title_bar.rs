@@ -76,6 +76,7 @@ pub(crate) mod tests {
         settings::{Change, ThemeChoice as Chosen},
     };
     use gpui::{Empty, TestAppContext, prelude::*};
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::{Start, paths::Paths, settings_window::follow_look, testing::Folders};
@@ -156,7 +157,7 @@ pub(crate) mod tests {
         cx.executor().allow_parking();
         let looks = cx.update(|cx| {
             let looks = take_notes(cx);
-            start.open(&paths, cx);
+            start.open(unbounded_channel().1, &paths, cx);
             looks
         });
         cx.run_until_parked();

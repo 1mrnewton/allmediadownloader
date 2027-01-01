@@ -126,7 +126,7 @@ fn tracker(peer: SocketAddr) -> String {
 }
 
 /// Torrents stay on this machine: no other address, and no DHT.
-fn stay_here(config: &mut CoreConfig) {
+pub(super) fn stay_here(config: &mut CoreConfig) {
     config.torrents.ip = Ipv4Addr::LOCALHOST.into();
     config.torrents.port = Some(0);
     config.torrents.dht = Some(false);

@@ -11,6 +11,7 @@ use std::{
 };
 
 use allmedia_log::crash::unseen;
+use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
 use crate::{
@@ -140,7 +141,7 @@ fn role() {
     cx.executor().allow_parking();
     cx.update(|cx| {
         cx.set_global(ReduceMotion(true));
-        start.open(&paths, cx);
+        start.open(unbounded_channel().1, &paths, cx);
     });
     cx.run_until_parked();
     let window = cx.windows().remove(0);

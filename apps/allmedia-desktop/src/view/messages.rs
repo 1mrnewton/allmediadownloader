@@ -38,6 +38,11 @@ impl MainView {
         self.show(ToastKind::Error, text.into(), cx);
     }
 
+    /// Says that something was not done, for a reason that is no fault.
+    pub(super) fn warn(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show(ToastKind::Warning, text.into(), cx);
+    }
+
     fn show(&mut self, kind: ToastKind, text: SharedString, cx: &mut Context<Self>) {
         self.toasts
             .update(cx, |toasts, cx| toasts.show(Toast::new(kind, text), cx));

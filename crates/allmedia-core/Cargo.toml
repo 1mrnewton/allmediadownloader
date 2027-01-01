@@ -63,6 +63,8 @@ allmedia-ipc = { path = "../allmedia-ipc" }
 allmedia-log = { path = "../allmedia-log" }
 # Signs the files of a test, with a key that is made for it.
 allmedia-signed = { path = "../allmedia-signed", features = ["sign"] }
+# With disks that are slow when a test wants them to be.
+allmedia-engine = { workspace = true, features = ["slow-disk"] }
 allmedia-testkit.workspace = true
 # SHA-256, to compare a downloaded Linux image with what its project says of it.
 ring.workspace = true

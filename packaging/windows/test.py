@@ -48,7 +48,7 @@ GUIDS = {
     "FirefoxLib": "0DD41902-6043-4D3C-BB9D-C4E4139404CD",
     "Licences": "AFA0DB3A-52AD-4CBA-8772-AA157310B1E7",
     "NativeHost": "D81CAA13-F69D-44B1-B79D-2D4A7B556ABD",
-    "OpensAmd": "62C3977D-E5CA-46B1-90A2-980502DF9978",
+    "OpensAllmedia": "62C3977D-E5CA-46B1-90A2-980502DF9978",
     "OpensMagnet": "4811AA91-502C-49D3-BE8C-42584208320D",
     "OpensTorrent": "791BDFB6-1D61-4EB9-8655-9FBEE13A9C30",
 }
@@ -283,11 +283,12 @@ def check_files(tree, names):
 
 def check_registry(values):
     """That nothing is taken from another program: the app writes to keys of
-    its own, and adds itself to the two lists that Windows has for that."""
+    its own, that of its own links among them, and adds itself to the two lists
+    that Windows has for that."""
     for value in values:
         key, name = value.get("Key"), value.get("Name")
         own = re.match(
-            r"Software\\(AllMediaDownloader|Classes\\AllMediaDownloader\.\w+)(\\|$)",
+            r"Software\\(AllMediaDownloader|Classes\\(AllMediaDownloader\.\w+|allmedia))(\\|$)",
             key,
         )
         listed = (key, name) in [
@@ -561,11 +562,32 @@ class Sources(unittest.TestCase):
         for text in self.full.values():
             self.assertNotRegex(text, r"\bAppDataFolder|RemoveFile\b|RemoveRegistry")
 
-    def test_the_parts_are_off(self):
-        self.assertEqual(re.findall(r"(?m)^\$Opens = '(.*)'$", script()), [""])
+    def test_the_parts_are_on(self):
+        (opens,) = re.findall(r"(?m)^\$Opens = '(.*)'$", script())
+        self.assertCountEqual(opens.split(), self.parts)
+        # The same on every system.
+        for path in ("macos/package.sh", "linux/package.sh"):
+            others = re.findall(
+                r"(?m)^OPENS=\$\{OPENS-(.*)\}$", sources.read(ROOT, "packaging", path)
+            )
+            self.assertEqual(others, [opens], path)
+
+    def test_without_them_nothing_of_them_is_left(self):
+        # package.ps1 leaves out this word, so the parts are none.
+        self.assertIn("$_ -ne 'none'", script())
+        self.assertNotIn("none", self.parts)
         self.assertEqual(list(self.plain), ["allmedia.wxs", "extension.wxs"])
-        for word in ("magnet:", "OpenWith", "RegisteredApplications", "Capabilities"):
+        for word in (
+            "magnet", "OpenWith", "RegisteredApplications", "Capabilities", "Classes",
+            "URL Protocol", ".torrent",
+        ):  # fmt: skip
             self.assertNotIn(word, self.plain["allmedia.wxs"])
+
+    def test_each_part_has_a_file_of_its_own(self):
+        files = {"allmedia.wxs", "extension.wxs", "capabilities.wxs"}
+        files |= {"opens-%s.wxs" % part for part in ("allmedia", "magnet", "torrent")}
+        self.assertEqual(set(self.full), files)
+        self.assertIn("<Package ", self.full["allmedia.wxs"])
 
     def test_a_part_that_is_on_is_in_the_installer(self):
         def values(opens):
@@ -588,7 +610,17 @@ class Sources(unittest.TestCase):
         icon = classes + "AllMediaDownloader.torrent\\DefaultIcon"
         for part, kind, name, more in [
             ("magnet", "Magnet link", "magnet", {}),
-            ("amd", "All Media Downloader link", "amd", {}),
+            (
+                "allmedia",
+                "All Media Downloader link",
+                "allmedia",
+                # The scheme itself, which is ours.
+                {
+                    (classes + "allmedia", None): "All Media Downloader link",
+                    (classes + "allmedia", "URL Protocol"): "",
+                    (classes + "allmedia\\shell\\open\\command", None): run,
+                },
+            ),
             (
                 "torrent",
                 "Torrent file",
@@ -635,7 +667,7 @@ class Sources(unittest.TestCase):
                 self.assertEqual(sources.read(folder, name), text)
 
     def test_a_part_that_is_not_there_stops_it(self):
-        with self.assertRaisesRegex(sources.Problem, "no part ftp, only amd, magnet"):
+        with self.assertRaisesRegex(sources.Problem, "no part ftp, only allmedia, magnet"):
             sources.sources(["magnet", "ftp"])
 
     def test_versions(self):
@@ -727,7 +759,7 @@ class Broken(unittest.TestCase):
         for name, guid in GUIDS.items():
             other = str(uuid.uuid4()).upper()
             self.refused("the GUID of %s has changed" % name, guid, other)
-        self.refused("not written down", 'Component Id="OpensAmd"', 'Component Id="Amd"')
+        self.refused("not written down", 'Component Id="OpensMagnet"', 'Component Id="Magnet"')
 
     def test_names_of_files(self):
         source = 'Source="%s"'

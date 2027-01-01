@@ -29,10 +29,10 @@ trap {
 $SignCommand = ''
 
 # What Windows may offer the app for: the names of files in opens\, with
-# spaces between them, here or in the environment as OPENS. Each one is a
-# promise, so it is added when the app keeps it: 'magnet torrent' with M6,
-# 'amd' with the app's own links.
-$Opens = ''
+# spaces between them, here or in the environment as OPENS. The user chooses
+# which app opens a link or a file; this only puts the app on the list. 'none'
+# keeps it off, because Windows has no variable with nothing in it.
+$Opens = 'magnet torrent allmedia'
 
 # Versions of WiX differ in what they take. README.md says why this one.
 $WixVersion = '7.0.1'
@@ -166,7 +166,7 @@ New-Item $stage -ItemType Directory -Force | Out-Null
 
 # Before the build, because these are quick and can say no.
 Write-Step 'The sources of the installer'
-$parts = @($Opens -split '\s+' | Where-Object { $_ })
+$parts = @($Opens -split '\s+' | Where-Object { $_ -and $_ -ne 'none' })
 $version = Invoke-Tool 'the sources of the installer could not be written; the line above says why' {
     python packaging\windows\sources.py $sources @parts
 }

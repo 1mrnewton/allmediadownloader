@@ -44,6 +44,13 @@ pub use version::Version;
 /// The backend's name, in a router and in errors.
 const NAME: &str = "ffmpeg";
 
+/// What the backend says to an operation where there is an ffmpeg with every
+/// encoder it uses. Who has none can tell by this whether one would help: the
+/// backend itself says no to everything then.
+pub fn would_support(spec: &OpSpec) -> Support {
+    support::supports(spec, &encoders::Encoders::all())
+}
+
 /// The backend. Make one with [`Discovery::run`], or with
 /// [`FfmpegBackend::find`] when this machine's usual places will do.
 #[derive(Debug, Clone)]
