@@ -50,25 +50,46 @@ def digests(folder):
 
 # A file that is named in a script, a page or a style sheet: text in quotes or
 # brackets that ends like one.
-NAMED = re.compile(r"""["'`(]([^"'`()\s]+\.(?:js|mjs|html|css|png|svg|json|woff2?|wasm))["'`)]""")
+NAMED = re.compile(
+    r"""["'`(]([^"'`()\s]+\.(?:m?js|html?|css|json|wasm|woff2?|png|svg|webp|gif|jpe?g|avif|ico))["'`)]"""
+)
+
+# What a page names, whatever it ends like: with quotes or without. Not an
+# address, nor a place in the page itself.
+LINKED = re.compile(
+    r"""(?i)[\s"'/](?:src|href)\s*=\s*(?:"\s*|'\s*)?(?!\w+:|//|\#)([^\s"'<>?\#]+)"""
+)
 
 # What no add-on may have: code from elsewhere, or text that becomes code.
 FORBIDDEN = {
-    "code from text": r"\beval\b|\bnew Function\b|\bset(?:Timeout|Interval)\(\s*[\"'`]",
-    "a script from elsewhere": r"""(?:\bfrom|\bimport\(?|\bimportScripts\(|\bsrc=|<link\b[^>]*\bhref=)"""
-    r"""\s*["'`](?:\w+:|//)""",
-    "a script in the page itself": r"<script(?![^>]*\bsrc=)",
+    "code from text": r"\beval\b|\bnew\s+Function\b|\bFunction\s*\("
+    r"|\bset(?:Timeout|Interval)\s*\(\s*[\"'`]",
+    "a script from elsewhere": r"""(?:\bfrom|\bimport\s*\(?|\bimportScripts\s*\([^)]*?|\bsrc\s*=)"""
+    r"""\s*["'`]\s*(?:\w+:|//)""",
 }
+
+# The same in a page, where quotes, capitals and spaces are as one likes.
+FORBIDDEN_IN_PAGES = {
+    "a script from elsewhere": r"""(?i)(?:[\s"'/]src|<link\b[^>]*[\s"'/]href)\s*=\s*["']?\s*(?:\w+:|//)""",
+    "a script in the page itself": r"""(?i)<script\b(?![^>]*[\s"'/]src\s*=)""",
+    "a script in an attribute": r"""(?i)<[a-z](?:"[^"]*"|'[^']*'|[^"'>])*(?<=[\s"'/])on\w+\s*=""",
+}
+
+# The keys of a manifest with words for people, and not with files.
+WORDS = {"name", "short_name", "description", "default_title", "author", "id"}
+VERSION = r"\d+(?:\.\d+)*(?:[ab]\d+)?"
 
 
 def of_manifest(value):
-    """Every value in a manifest that names a file."""
+    """Every value in a manifest that names a file, whatever it ends like. An
+    address, a pattern and a version are none."""
     if isinstance(value, dict):
-        value = list(value.values())
+        value = [inside for key, inside in value.items() if key not in WORDS]
     if isinstance(value, list):
         return [name for inside in value for name in of_manifest(inside)]
-    is_file = isinstance(value, str) and re.search(r"^[^*:]+\.(js|html|css|png|svg)$", value)
-    return [value] if is_file else []
+    if not isinstance(value, str) or re.fullmatch(VERSION, value):
+        return []
+    return [value] if re.fullmatch(r"[^*:]*[^*:/]\.\w+", value) else []
 
 
 def faults(files):
@@ -83,13 +104,15 @@ def faults(files):
             found.append("%s is of the workshop" % name)
         if not re.search(r"\.(js|html|css|png|svg)$", name) and name != "manifest.json":
             found.append("%s is no part of an add-on" % name)
-        if not name.endswith((".js", ".html", ".css")):
+        if not name.endswith((".js", ".html", ".css", ".svg")):
             continue
         text = data.decode("utf-8")
-        for what, pattern in FORBIDDEN.items():
+        is_page = name.endswith((".html", ".svg"))
+        rules = [*FORBIDDEN.items(), *(FORBIDDEN_IN_PAGES.items() if is_page else ())]
+        for what, pattern in rules:
             if re.search(pattern, text):
                 found.append("%s has %s" % (name, what))
-        for other in NAMED.findall(text):
+        for other in {*NAMED.findall(text), *(LINKED.findall(text) if is_page else ())}:
             named.append((name, posixpath.normpath(posixpath.join(posixpath.dirname(name), other))))
     found += ["%s names %s" % (by, name) for by, name in named if name not in files]
     return found
@@ -215,6 +238,87 @@ class Extension(unittest.TestCase):
         ]:
             with self.subTest(name=name, text=text):
                 self.assertNotEqual(faults({**good, name: text.encode()}), [])
+
+    def test_it_is_found_however_it_is_written(self):
+        good = of("firefox", extension.files())
+        text_as_code = "code from text"
+        elsewhere = "a script from elsewhere"
+        inside = "a script in the page itself"
+        attribute = "a script in an attribute"
+        for name, text, fault in [
+            ("lib/a.js", 'Function("run()")()', text_as_code),
+            ("lib/a.js", 'window.Function ("run()")', text_as_code),
+            ("lib/a.js", "new  Function(text)", text_as_code),
+            ("lib/a.js", "new Function", text_as_code),
+            ("lib/a.js", 'setTimeout ("run()", 1)', text_as_code),
+            ("lib/a.js", "setInterval\n(\n`run()`, 1)", text_as_code),
+            ("lib/a.js", 'importScripts("https://cdn.test/a.js")', elsewhere),
+            ("lib/a.js", 'importScripts ( "//cdn.test/a")', elsewhere),
+            ("lib/a.js", 'importScripts("../popup.js", "https://cdn.test/a")', elsewhere),
+            ("lib/a.js", 'await import ("https://cdn.test/a")', elsewhere),
+            ("lib/a.js", 'script.src = "https://cdn.test/a"', elsewhere),
+            ("a.html", "<script src=https://cdn.test/a.js></script>", elsewhere),
+            ("a.html", "<script src = //cdn.test/a></script>", elsewhere),
+            ("a.html", "<SCRIPT SRC='https://cdn.test/a'></SCRIPT>", elsewhere),
+            ("a.html", "<link rel=stylesheet href=https://cdn.test/a>", elsewhere),
+            ("a.html", "<SCRIPT >run()</SCRIPT>", inside),
+            ("a.html", "<script data-src=popup.js>run()</script>", inside),
+            ("a.html", '<body onload="run()">', attribute),
+            ("a.html", "<body onload=run()>", attribute),
+            ("a.html", "<img src='popup.js'onerror = 'run()'>", attribute),
+            ("a.html", '<a title="a > b"\n onClick="run()">', attribute),
+            ("icons/a.svg", '<svg onload="run()"></svg>', attribute),
+            ("a.html", "<script src=gone.js></script>", "a.html names gone.js"),
+            ("a.html", '<img src="gone.webp">', "a.html names gone.webp"),
+            ("a.html", "<img src=gone.webp>", "a.html names gone.webp"),
+            ("a.html", "<a href='gone'>", "a.html names gone"),
+            ("lib/a.js", 'image.src = "../gone.webp"', "lib/a.js names gone.webp"),
+        ]:
+            with self.subTest(name=name, text=text):
+                found = faults({**good, name: text.encode()})
+                expected = fault if " names " in fault else "%s has %s" % (name, fault)
+                self.assertIn(expected, found)
+
+    def test_what_only_looks_like_it_is_not_taken_for_it(self):
+        good = of("firefox", extension.files())
+        for name, text in [
+            ("lib/a.js", "const isFunction = (one) => one; isFunction(1); function (a) {}"),
+            ("lib/a.js", "setTimeout(run, 1); setTimeout (() => run(\"a\"), 1)"),
+            ("lib/a.js", 'import { open } from "../popup.js"; // from https://a.test/'),
+            ("lib/a.js", 'element.onclick = run; const only = "a"'),
+            ("a.html", "<script src=popup.js defer></script>"),
+            ("a.html", '<a title=" onclick=run() " href="#top">on = off</a>'),
+            ("a.html", '<a href="popup.html?a=1#b" data-online="1">one</a>'),
+        ]:
+            with self.subTest(name=name, text=text):
+                self.assertEqual(faults({**good, name: text.encode()}), [])
+
+    def test_a_manifest_names_files_of_any_kind(self):
+        good = of("firefox", extension.files())
+        manifest = json.loads(good["manifest.json"])
+
+        def found(**more):
+            return faults({**good, "manifest.json": json.dumps({**manifest, **more}).encode()})
+
+        for more in [
+            {"options_ui": {"page": "gone/options.htm"}},
+            {"web_accessible_resources": [{"resources": ["gone/a.webp"], "matches": ["<all_urls>"]}]},
+            {"declarative_net_request": {"rule_resources": [{"id": "a.b", "path": "gone/x.json"}]}},
+            {"devtools_page": "gone/with a space.xhtml"},
+            {"storage": {"managed_schema": "gone/7.js"}},
+        ]:
+            with self.subTest(more=more):
+                (name,) = of_manifest(more)
+                self.assertTrue(name.startswith("gone/"))
+                self.assertEqual(found(**more), ["manifest.json names %s" % name])
+        for more in [
+            {"version": "1.2.3.4", "version_name": "1.2b3", "minimum_chrome_version": "112.0"},
+            {"browser_specific_settings": {"gecko": {"id": "a@b.test", "strict_min_version": "140.0a1"}}},
+            {"web_accessible_resources": [{"resources": ["content/*.js"], "matches": ["*://*.a.test/*"]}]},
+            {"homepage_url": "https://a.test/b.html", "description": "Made with Node.js"},
+        ]:
+            with self.subTest(more=more):
+                self.assertEqual(found(**more), [])
 
     def test_firefox_gets_the_keys_it_asks_for(self):
         def manifest(**changes):
