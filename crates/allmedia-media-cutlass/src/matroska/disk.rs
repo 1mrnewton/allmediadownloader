@@ -18,10 +18,10 @@ use crate::job::Control;
 
 /// The last failure of the file system, shared with who asks for it.
 #[derive(Clone, Default)]
-pub(super) struct Fault(Arc<Mutex<Option<io::Error>>>);
+pub(crate) struct Fault(Arc<Mutex<Option<io::Error>>>);
 
 impl Fault {
-    pub(super) fn take(&self) -> Option<io::Error> {
+    pub(crate) fn take(&self) -> Option<io::Error> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
@@ -36,7 +36,7 @@ impl Fault {
 
 /// A file with something in front of it that is not in the file: the
 /// description of a stream before one of its pieces. The two read as one.
-pub(super) struct Stitched<'a> {
+pub(crate) struct Stitched<'a> {
     front: Vec<u8>,
     file: File,
     /// The size of both.
@@ -49,7 +49,7 @@ pub(super) struct Stitched<'a> {
 }
 
 impl<'a> Stitched<'a> {
-    pub(super) fn open(
+    pub(crate) fn open(
         front: Vec<u8>,
         path: &Path,
         control: &'a Control,
@@ -67,11 +67,11 @@ impl<'a> Stitched<'a> {
         })
     }
 
-    pub(super) fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.len
     }
 
-    pub(super) fn fault(&self) -> Fault {
+    pub(crate) fn fault(&self) -> Fault {
         self.fault.clone()
     }
 }
@@ -126,13 +126,13 @@ impl Seek for Stitched<'_> {
 }
 
 /// The output as the writer writes it.
-pub(super) struct Sink {
+pub(crate) struct Sink {
     file: BufWriter<File>,
     fault: Fault,
 }
 
 impl Sink {
-    pub(super) fn new(file: File, fault: Fault) -> Self {
+    pub(crate) fn new(file: File, fault: Fault) -> Self {
         Self {
             // A block is written in two or three goes; most are small.
             file: BufWriter::with_capacity(256 * 1024, file),
@@ -141,7 +141,7 @@ impl Sink {
     }
 
     /// Writes out what is buffered and gives the file back.
-    pub(super) fn into_file(self) -> io::Result<File> {
+    pub(crate) fn into_file(self) -> io::Result<File> {
         self.file
             .into_inner()
             .map_err(io::IntoInnerError::into_error)
@@ -164,7 +164,7 @@ impl Seek for Sink {
     }
 }
 
-pub(super) fn size(bytes: &[u8]) -> u64 {
+pub(crate) fn size(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 

@@ -27,8 +27,10 @@ use allmedia_media::{
     Container, MediaError, MediaOutput, Output, Progress, StreamDesc, StreamKind,
 };
 use cutlass_isobmff::{
-    Edit, Error, FileBrand, Gapless, IsoBmffMux, Mux as _, MuxOptions, Packet, StreamParams,
+    CodecId, Edit, Error, FileBrand, Gapless, IsoBmffMux, Mux as _, MuxOptions, Packet,
+    StreamParams,
 };
+use cutlass_ogg::packet_samples;
 
 use crate::{
     NAME,
@@ -39,7 +41,7 @@ use crate::{
     gapless,
     input::{self, Found, Input, Known, Opened, Samples, Step, Stop},
     job::Control,
-    language,
+    language, opus,
     tags::{Said, list},
     timing::{self, Cut, Span},
     ts::Place,
@@ -72,6 +74,11 @@ struct Track {
     edit_timescale: u32,
     /// The note that says so, if it is one.
     gapless: Option<Gapless>,
+    /// How much of its start is decoded and not heard, whatever its edits say.
+    /// Opus alone says so in its settings.
+    lead: i64,
+    /// How many samples the shortest packet of Opus has.
+    shortest: Option<u32>,
     look: Option<Look>,
     /// What the output is told about the track.
     wrote: StreamDesc,
@@ -91,6 +98,10 @@ struct Track {
 impl Track {
     fn new(found: Found, movie_timescale: u32) -> Self {
         let (edits, edit_timescale) = found.played(movie_timescale);
+        let lead = match found.params.codec {
+            CodecId::Opus => opus::pre_skip(&found.params.extradata).unwrap_or(0).into(),
+            _ => 0,
+        };
         Self {
             to: 0,
             timescale: found.params.timescale.get(),
@@ -98,6 +109,8 @@ impl Track {
             edits,
             edit_timescale,
             gapless: found.gapless,
+            lead,
+            shortest: None,
             look: found.look,
             wrote: found.wrote,
             first_decode: None,
@@ -151,6 +164,10 @@ impl Track {
     fn stamp(&mut self, mut packet: Packet) -> Packet {
         let offset = packet.pts.saturating_sub(packet.dts);
         packet.track_id = self.to;
+        if self.params.codec == CodecId::Opus {
+            let samples = packet_samples(&packet.payload).unwrap_or(1);
+            self.shortest = Some(self.shortest.map_or(samples, |least| least.min(samples)));
+        }
         packet.dts = self.clock;
         packet.pts = self.clock.saturating_add(offset);
         self.clock = self.clock.saturating_add(i64::from(packet.duration));
@@ -177,9 +194,24 @@ impl Track {
         let first_decode = self.first_decode?;
         (self.samples > 0).then_some(Span {
             first_decode,
-            first_shown: self.first_shown,
+            first_shown: self.first_shown.saturating_add(self.lead),
             last_shown_end: self.last_shown_end,
         })
+    }
+
+    /// What its samples need to be decoded right from a place in the middle, as
+    /// boxes for its table. `is_trimmed` is that its edit leaves out its start.
+    fn roll(&self, is_trimmed: bool) -> Option<Vec<u8>> {
+        let samples = u32::try_from(self.samples).unwrap_or(u32::MAX);
+        match self.shortest {
+            Some(shortest) => Some(gapless::roll(samples, opus::roll(shortest))),
+            // All other sound here is AAC, whose first samples are no part of
+            // it.
+            None if is_trimmed && self.wrote.kind() == StreamKind::Audio => {
+                Some(gapless::roll(samples, 1))
+            }
+            None => None,
+        }
     }
 }
 
@@ -419,14 +451,12 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             words = gapless::note(note);
             continue;
         }
+        let is_trimmed = cuts.iter().any(|cut| cut.media_time > Some(0));
+        if let Some(roll) = track.roll(is_trimmed) {
+            additions.push(Addition::Table(track.to, roll));
+        }
         if cuts.is_empty() {
             continue;
-        }
-        // All sound here is AAC, whose first samples are no part of it.
-        let is_sound = track.wrote.kind() == StreamKind::Audio;
-        if is_sound && cuts.iter().any(|cut| cut.media_time > Some(0)) {
-            let samples = u32::try_from(track.samples).unwrap_or(u32::MAX);
-            additions.push(Addition::Table(track.to, gapless::roll(samples)));
         }
         let edits = cuts
             .into_iter()
@@ -499,7 +529,7 @@ fn number(readings: &mut [Reading<'_>]) {
 #[cfg(test)]
 mod tests {
     use allmedia_media::VideoCodec;
-    use cutlass_isobmff::{CodecId, Timescale};
+    use cutlass_isobmff::Timescale;
 
     use super::*;
     use crate::heads::Head;

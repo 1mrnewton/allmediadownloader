@@ -230,6 +230,8 @@ pub(super) enum Start {
     Piece,
     /// An MP4 file, or a piece of one.
     Movie,
+    /// An Ogg file.
+    Ogg,
     Other,
 }
 
@@ -238,6 +240,8 @@ pub(super) fn kind(path: &Path) -> Result<Start, MediaError> {
     let head = first_bytes(path)?;
     Ok(if head.starts_with(&MAGIC) {
         Start::Whole
+    } else if head.starts_with(b"OggS") {
+        Start::Ogg
     } else if starts_an_element(&head) {
         Start::Piece
     } else if matches!(
@@ -361,12 +365,7 @@ pub(super) fn open<'a>(
         }
         let (codec, copied) = copyable(entry, stream.params()).map_err(unfit)?;
         if !names::may_hold(out, codec) {
-            let what = names::codec(codec);
-            return Err(unfit(format!(
-                "its {} is {what}, which {out} can't hold",
-                names::kind(kind)
-            ))
-            .into());
+            return Err(unfit(names::refused(out, codec)).into());
         }
         let raw = Children::new(&webm.entries)
             .flatten()

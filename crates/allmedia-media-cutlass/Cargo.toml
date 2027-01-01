@@ -1,6 +1,6 @@
 [package]
 name = "allmedia-media-cutlass"
-description = "A media backend for allmedia-media written on Cutlass's container crates: merge, remux, segment join and audio extraction for MP4, MPEG-TS, WebM and Matroska, and AAC to MP3, in pure Rust, with no external program."
+description = "A media backend for allmedia-media written on Cutlass's container crates: merge, remux, segment join and audio extraction for MP4, MPEG-TS, WebM, Matroska and Ogg, tags and covers in MP4, and AAC to MP3, in pure Rust, with no external program."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -57,6 +57,10 @@ cutlass-encode = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c52
 # Always the same commit as above.
 cutlass-container = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 cutlass-matroska = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
+
+# Ogg, which Opus comes and goes in on its own. It needs the two crates above
+# and nothing else. Always the same commit as above.
+cutlass-ogg = { git = "https://github.com/1mrnewton/cutlass", rev = "2be38c521417c8ac7b59197fe3bfc467929f6f02" }
 
 [lints]
 workspace = true

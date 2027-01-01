@@ -41,8 +41,11 @@ pub(super) fn maps(mapping: &[u8], number: u64) -> bool {
 }
 
 /// Whether a file of this kind may hold the codec and Cutlass writes it there.
-/// A video codec without a name is VP8.
+/// A video codec without a name is VP8. Into another kind of file goes Opus alone.
 pub(super) fn may_hold(out: Container, codec: Codec) -> bool {
+    if !matches!(out, Container::WebM | Container::Mkv) {
+        return codec == Codec::Audio(Some(AudioCodec::Opus));
+    }
     let in_webm = matches!(
         codec,
         Codec::Video(None | Some(VideoCodec::Vp9 | VideoCodec::Av1))
@@ -54,6 +57,20 @@ pub(super) fn may_hold(out: Container, codec: Codec) -> bool {
             | Codec::Audio(Some(AudioCodec::Aac))
     );
     in_webm || in_mkv && out == Container::Mkv
+}
+
+/// Why a track is not taken out of a file that [`may_hold`] says no to.
+pub(super) fn refused(out: Container, codec: Codec) -> String {
+    let kind = match codec {
+        Codec::Video(_) => StreamKind::Video,
+        Codec::Audio(_) => StreamKind::Audio,
+        Codec::Subtitle(_) => StreamKind::Subtitle,
+    };
+    let (kind, what) = (self::kind(kind), self::codec(codec));
+    match out {
+        Container::WebM | Container::Mkv => format!("its {kind} is {what}, which {out} can't hold"),
+        _ => format!("its {kind} is {what}, which can't be put into {out} yet"),
+    }
 }
 
 /// What a kind of stream is called in a sentence.
@@ -77,7 +94,7 @@ pub(super) fn codec(codec: Codec) -> String {
 ///
 /// The older one has three letters, and is all that WebM has. The newer has
 /// the whole tag. It is written where the first can't say it all.
-pub(super) fn language(tag: Option<&str>, out: Container) -> Vec<(u32, Vec<u8>)> {
+pub(crate) fn language(tag: Option<&str>, out: Container) -> Vec<(u32, Vec<u8>)> {
     let code = tag.and_then(language::code);
     let mut elements = vec![(ids::LANGUAGE, code.unwrap_or(*b"und").to_vec())];
     if let Some(tag) = tag

@@ -4,7 +4,7 @@
 //! given the tracks of an input and then its samples in the order they are
 //! stored, with word of every file they go on to. [`crate::mp4`] gives them
 //! from MP4 files and the pieces of a fragmented one, [`crate::ts`] from MPEG
-//! transport streams.
+//! transport streams, and [`crate::opus`] those of Opus from WebM and Ogg files.
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,7 @@ use crate::{
     gapless,
     heads::Head,
     job::Control,
-    mp4,
+    mp4, opus,
     tags::Said,
     timing::Cut,
     ts::{self, Place},
@@ -151,6 +151,9 @@ pub(crate) fn open<'a>(
     known: Known,
     watch: &'a Watch<'a>,
 ) -> Result<Opened<'a>, Stop> {
+    if opus::is_one(input) {
+        return opus::open(input, out, watch);
+    }
     let mut pieces = Pieces::open(&input.paths, watch)?;
     let path = pieces
         .first_path()

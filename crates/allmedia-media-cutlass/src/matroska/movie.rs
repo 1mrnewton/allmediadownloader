@@ -137,12 +137,7 @@ pub(super) fn open<'a>(
         let kind = found.wrote.kind();
         let codec = found.wrote.codec;
         if !names::may_hold(out, codec) {
-            let what = names::codec(codec);
-            return Err(unfit(format!(
-                "its {} is {what}, which {out} can't hold",
-                names::kind(kind)
-            ))
-            .into());
+            return Err(unfit(names::refused(out, codec)).into());
         }
         let incomplete = || {
             unfit(format!(

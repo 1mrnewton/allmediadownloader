@@ -3,7 +3,7 @@
 //!
 //! One job again with different inputs: a merge, a remux, the pieces of a
 //! stream, or the sound of a file. An input is a WebM or Matroska file
-//! ([`webm`]) or an MP4 ([`movie`]); which of them it is, its first bytes say.
+//! ([`webm`]), an MP4 ([`movie`]) or Opus in Ogg ([`crate::opus`]); which of them it is, its first bytes say.
 //! Each gives its blocks with the time they are shown at, and they are written
 //! in the order they have to be decoded in.
 //!
@@ -29,11 +29,11 @@
 //! heard at the end is in the last block (`DiscardPadding`). Both come from the
 //! input: from the same elements, or from an MP4's edit list.
 
-mod disk;
+pub(crate) mod disk;
 mod look;
 mod marks;
 mod movie;
-mod names;
+pub(crate) mod names;
 mod outline;
 mod room;
 mod support;
@@ -61,12 +61,13 @@ use crate::{
     files::{Pieces, Scratch, Watch},
     input::{Input, Known, Stop},
     job::Control,
+    opus,
     tags::{Said, elements},
     ts::Place,
 };
 
 /// Nanoseconds in a second: the unit of all times here.
-const NS: i64 = 1_000_000_000;
+pub(crate) const NS: i64 = 1_000_000_000;
 const CLOCK: Timescale = Timescale::new(1_000_000_000);
 
 /// The step the times of the output are rounded to.
@@ -85,26 +86,26 @@ const REORDERED: usize = 17;
 const LOOK_AHEAD: usize = 32 << 20;
 
 /// A piece of a track, as the output gets it.
-struct Block {
+pub(crate) struct Block {
     /// The place of its track in [`Opened::tracks`].
-    track: usize,
+    pub(crate) track: usize,
     /// When it is shown.
-    at: i64,
+    pub(crate) at: i64,
     /// When its turn is among those of all tracks: when it is decoded.
-    order: i64,
+    pub(crate) order: i64,
     /// `None` when nobody says.
-    lasts: Option<i64>,
-    key: bool,
-    additions: Vec<BlockAddition>,
-    bytes: Vec<u8>,
+    pub(crate) lasts: Option<i64>,
+    pub(crate) key: bool,
+    pub(crate) additions: Vec<BlockAddition>,
+    pub(crate) bytes: Vec<u8>,
     /// For the last block of a track: how many samples of it are not to be
     /// heard. It lasts as long as they do at least, or Cutlass takes the rest of
     /// them off the blocks before it.
-    padding: Option<u64>,
+    pub(crate) padding: Option<u64>,
 }
 
 /// The blocks of an input, one after the other.
-trait Blocks {
+pub(crate) trait Blocks {
     fn next(&mut self, control: &Control) -> Result<Option<Block>, Stop>;
 
     /// The size of all files of the input together.
@@ -127,20 +128,20 @@ trait Blocks {
 }
 
 /// A track of an input that goes into the output.
-struct Track {
-    params: StreamParams,
+pub(crate) struct Track {
+    pub(crate) params: StreamParams,
     /// What the output says about it in the end.
-    elements: Elements,
+    pub(crate) elements: Elements,
     /// Whether its blocks may be stored in another order than they are shown.
-    is_reordered: bool,
-    wrote: StreamDesc,
+    pub(crate) is_reordered: bool,
+    pub(crate) wrote: StreamDesc,
 }
 
-struct Opened<'a> {
-    blocks: Box<dyn Blocks + 'a>,
-    tracks: Vec<Track>,
+pub(crate) struct Opened<'a> {
+    pub(crate) blocks: Box<dyn Blocks + 'a>,
+    pub(crate) tracks: Vec<Track>,
     /// What the input says about itself.
-    said: Said,
+    pub(crate) said: Said,
 }
 
 fn starts_again(path: &Path) -> MediaError {
@@ -151,7 +152,7 @@ fn starts_again(path: &Path) -> MediaError {
     )
 }
 
-fn damaged_times(path: &Path) -> MediaError {
+pub(crate) fn damaged_times(path: &Path) -> MediaError {
     MediaError::unreadable(path, "it is damaged: a time in it is out of all bounds")
 }
 
@@ -179,6 +180,19 @@ pub(crate) fn run(job: &Job, control: &Control) -> Result<MediaOutput, MediaErro
     }
 }
 
+/// Opens an input whose sound goes into another kind of file than these.
+pub(crate) fn open_sound<'a>(
+    input: &Input,
+    out: Container,
+    watch: &'a Watch<'a>,
+) -> Result<Opened<'a>, Stop> {
+    let known = Known {
+        place: Place::Description,
+        late: true,
+    };
+    open(input, out, known, watch)
+}
+
 /// Opens an input by what is in it, whatever the operation says it is.
 fn open<'a>(
     input: &Input,
@@ -194,6 +208,7 @@ fn open<'a>(
             let reason = "its pieces are MP4, which can't be joined into this yet";
             Err(MediaError::unfit(path, reason, Vec::new()).into())
         }
+        webm::Start::Ogg => opus::open_ogg(input, out, watch),
         webm::Start::Piece => Err(MediaError::unreadable(
             path,
             "it is a piece of a stream, and the piece that describes the stream is missing",

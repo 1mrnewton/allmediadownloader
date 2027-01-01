@@ -104,6 +104,7 @@ mod job;
 mod language;
 mod matroska;
 mod mp4;
+mod opus;
 mod support;
 mod tags;
 mod timing;
@@ -186,6 +187,7 @@ impl MediaBackend for CutlassBackend {
             let job = job(op).ok_or_else(unknown)?;
             let run = match job.out.container {
                 Container::WebM | Container::Mkv => matroska::run,
+                Container::Ogg => opus::run,
                 _ => copy::run,
             };
             job::start(move |control| run(&job, control), progress, cancel)?.await
