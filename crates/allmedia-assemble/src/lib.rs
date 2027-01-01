@@ -23,8 +23,9 @@
 //! download. The media work itself is done by the backends of an
 //! [`allmedia_media::MediaRouter`]; this crate has none.
 //!
-//! The crate needs a tokio runtime. It keeps no global state and writes no
-//! log.
+//! The crate needs a tokio runtime. It keeps no global state. What is odd about
+//! the times in a stream, and is left as it is, it tells a log through
+//! [`tracing`].
 
 mod assembler;
 mod assembly;
@@ -32,6 +33,7 @@ mod dash;
 mod download;
 mod error;
 mod folder;
+mod hold;
 mod packed;
 mod pieces;
 mod plan;
@@ -40,6 +42,7 @@ mod record;
 mod room;
 mod same;
 mod shared;
+mod start;
 mod stream;
 mod throttle;
 mod timeline;
@@ -47,7 +50,7 @@ mod timeline;
 pub use assembler::{Assembler, AssemblyControl, AssemblyHandle, Outcome};
 pub use assembly::{Assembly, AssemblyOptions, Finish, Part, PartId, PartRole};
 pub use dash::{DashStream, DashTrack};
-pub use error::{AssembleError, PartError};
+pub use error::{AssembleError, PartError, SoundChange};
 pub use folder::{discard, placed};
 pub use progress::{Phase, Progress};
 pub use record::{ResumeRecord, recover};

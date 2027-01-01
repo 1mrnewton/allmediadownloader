@@ -23,6 +23,8 @@ allmedia-stream = { path = "../allmedia-stream", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+# Oddities of a stream that nobody has to be stopped for.
+tracing.workspace = true
 
 [dev-dependencies]
 # With disks that are slow when a test wants them to be.

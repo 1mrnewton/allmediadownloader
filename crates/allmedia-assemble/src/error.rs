@@ -71,6 +71,16 @@ pub enum AssembleError {
         /// The media backend's error.
         cause: Box<MediaError>,
     },
+    /// The parts are complete, and the sound of one is an MP3 that is not the
+    /// same from its start to its end. None of the backends that were asked
+    /// takes one like that, though there are tools that do. Starting again with
+    /// such a backend makes the file of the parts that are there.
+    Changes {
+        /// Which part it is.
+        part: PartId,
+        /// What is not the same.
+        change: SoundChange,
+    },
     /// The parts are complete, and nothing says for certain which sound goes
     /// with which picture: the stream has several periods, and the times in
     /// it don't go on from one to the next. Better no file than one that is
@@ -89,6 +99,42 @@ pub enum AssembleError {
     /// The task that ran the assembly panicked, or its runtime is gone. A
     /// part whose task panicked is [`PartError::Crashed`].
     Crashed(JoinError),
+}
+
+/// What an MP3 changes before its end, as the pieces of a stream can where an
+/// advert or another show begins. Displays as what the sound does, such as
+/// "changes from stereo to mono part-way".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SoundChange {
+    /// How many samples there are in a second.
+    Rate {
+        /// At the start.
+        from: u32,
+        /// At the first change.
+        to: u32,
+    },
+    /// How many channels there are.
+    Layout {
+        /// It goes from stereo to mono, and not the other way.
+        to_mono: bool,
+    },
+}
+
+impl fmt::Display for SoundChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let khz = |rate: u32| f64::from(rate) / 1000.0;
+        match *self {
+            Self::Rate { from, to } => write!(
+                f,
+                "changes its sampling rate from {} to {} kHz part-way",
+                khz(from),
+                khz(to)
+            ),
+            Self::Layout { to_mono: true } => f.write_str("changes from stereo to mono part-way"),
+            Self::Layout { to_mono: false } => f.write_str("changes from mono to stereo part-way"),
+        }
+    }
 }
 
 /// Why a part could not be downloaded.
@@ -122,7 +168,9 @@ impl AssembleError {
     /// The part the error is about, when it is about one.
     pub fn part(&self) -> Option<PartId> {
         match self {
-            Self::Part { part, .. } | Self::OutOfStep { part } => Some(*part),
+            Self::Part { part, .. } | Self::OutOfStep { part } | Self::Changes { part, .. } => {
+                Some(*part)
+            }
             Self::Finish { part, .. } => *part,
             _ => None,
         }
@@ -172,6 +220,11 @@ impl fmt::Display for AssembleError {
                     None => write!(f, "the parts could not be put together: {why}"),
                 }
             }
+            Self::Changes { part, change } => write!(
+                f,
+                "the {} {change}, and nothing that is installed can copy that",
+                part.role
+            ),
             Self::OutOfStep { .. } => f.write_str(
                 "this stream is made of several parts, and its picture and sound \
                  can't be kept together across them",

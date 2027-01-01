@@ -6,9 +6,11 @@
 //! go of an input before its output is complete. So the disk is asked for all
 //! of that, before the first piece and again when the estimate grows.
 //!
-//! Sound without a container is joined as well when it is alone. That counts if
-//! the names of the pieces or the manifest say that it is such sound. Where only
-//! the pieces themselves do, it is not known in time.
+//! Sound without a container is joined as well when it is alone. Beside a
+//! picture it is there once more: its pieces are put into one file, and that is
+//! made an M4A for the merge. This counts if the names of the pieces or the
+//! manifest say that it is such sound. Where only the pieces themselves do, it
+//! is not known in time.
 
 use std::{
     collections::HashSet,
@@ -17,10 +19,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use allmedia_media::Container;
 use allmedia_stream::{BoxFuture, NoRoom, Room};
 use tokio::sync::watch;
 
-use crate::{Assembly, assembly::absolute, folder::blocking, packed, shared::Shared};
+use crate::{Assembly, Part, assembly::absolute, folder::blocking, packed, shared::Shared};
 
 /// Left free on top of what is needed, as the engine does for a file.
 const RESERVE: u64 = 8 * 1024 * 1024;
@@ -30,8 +33,19 @@ const RESERVE: u64 = 8 * 1024 * 1024;
 pub(crate) struct Size {
     pub(crate) total: u64,
     pub(crate) there: u64,
-    /// Whether its pieces are put into one file before the result is made.
-    pub(crate) is_joined: bool,
+    /// How many files of its size are made of its pieces before the result is.
+    pub(crate) copies: u64,
+}
+
+/// See [`Size::copies`]. `home` is that of sound without a container, and
+/// `is_alone` says that there is no other part.
+pub(crate) fn copies(is_stream: bool, home: Option<Container>, is_alone: bool) -> u64 {
+    match (is_stream, home, is_alone) {
+        (false, ..) | (true, None, true) => 0,
+        // An MP3 is joined like any other stream.
+        (true, Some(Container::M4a), false) => 2,
+        (true, ..) => 1,
+    }
 }
 
 /// What is still to be written for parts of these sizes: beside the finished
@@ -42,7 +56,7 @@ pub(crate) fn to_write(parts: &[Size]) -> (u64, u64) {
         all.fold(0, u64::saturating_add)
     };
     let missing = sum(&|part| part.total.saturating_sub(part.there));
-    let joined = sum(&|part| if part.is_joined { part.total } else { 0 });
+    let joined = sum(&|part| part.total.saturating_mul(part.copies));
     (missing.saturating_add(joined), sum(&|part| part.total))
 }
 
@@ -52,8 +66,8 @@ pub(crate) struct Space {
     work: PathBuf,
     dest: PathBuf,
     shared: Arc<Shared>,
-    /// Whether the streams are joined into files of their own.
-    joins: bool,
+    /// See [`Size::copies`], for each part.
+    copies: Vec<u64>,
     /// Of each stream part, how large it said it is.
     said: Mutex<Vec<Option<u64>>>,
     /// See [`Space::expect`].
@@ -71,15 +85,13 @@ pub(crate) struct PartRoom {
 
 impl Space {
     pub(crate) fn new(assembly: &Assembly, shared: Arc<Shared>) -> Arc<Self> {
-        let joins = match assembly.parts.as_slice() {
-            [only] => packed::home(only.input()).is_some(),
-            _ => true,
-        };
+        let is_alone = assembly.parts.len() == 1;
+        let of_part = |part: &Part| copies(part.is_stream(), packed::home(part.input()), is_alone);
         Arc::new(Self {
             work: absolute(&assembly.work),
             dest: absolute(&assembly.dest),
             shared,
-            joins,
+            copies: assembly.parts.iter().map(of_part).collect(),
             said: Mutex::new(vec![None; assembly.parts.len()]),
             unheard: watch::Sender::default(),
             free: |path| allmedia_engine::free_space(path),
@@ -122,12 +134,12 @@ impl Space {
     fn sizes(&self) -> Vec<Size> {
         let said = self.said();
         let known = |(index, said): (usize, &Option<u64>)| {
-            let (total, there, is_stream) = self.shared.size(index);
+            let (total, there) = self.shared.size(index);
             Size {
                 // A part that has said nothing yet asks when it knows.
                 total: total.or(*said).unwrap_or(there).max(there),
                 there,
-                is_joined: is_stream && self.joins,
+                copies: self.copies[index],
             }
         };
         said.iter().enumerate().map(known).collect()
@@ -211,13 +223,13 @@ fn is_same_disk(one: &Path, other: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_media::{AudioCodec, Container, StreamDesc};
+    use allmedia_media::{AudioCodec, StreamDesc, VideoCodec};
     use allmedia_net::{Net, NetConfig, Url};
     use allmedia_stream::StreamRequest;
 
     use super::*;
     use crate::{
-        Finish, HlsStream, Part,
+        Finish, HlsStream,
         record::{PartRecord, Saved},
     };
 
@@ -227,13 +239,13 @@ mod tests {
         Size {
             total: total * MIB,
             there: there * MIB,
-            is_joined: false,
+            copies: 0,
         }
     }
 
     fn joined(total: u64, there: u64) -> Size {
         Size {
-            is_joined: true,
+            copies: 1,
             ..stream(total, there)
         }
     }
@@ -274,7 +286,10 @@ mod tests {
         for (from, needed) in [(Container::Mp3, 308), (Container::Mp4, 208)] {
             let sound = StreamDesc::audio(AudioCodec::Mp3).in_container(from);
             let part = Part::stream(stream.clone(), vec![sound]);
-            assert_eq!(packed::is_shape_of_it(&part.shape()), needed == 308);
+            assert_eq!(
+                packed::home_of_shape(&part.shape()).is_some(),
+                needed == 308
+            );
             let record = PartRecord {
                 shape: part.shape(),
                 saved: Saved::Nothing,
@@ -285,6 +300,37 @@ mod tests {
             let assembly = Assembly::new(vec![part], finish, home.join("a.mp3"), home.join("work"));
             let space = Space::new(&assembly, Arc::new(Shared::new(vec![(record, true)])));
             space.said()[0] = Some(100 * MIB);
+            let (work, result) = to_write(&space.sizes());
+            assert_eq!((work + result + RESERVE) / MIB, needed, "{from}");
+        }
+    }
+
+    /// The pieces of both, the sound as one raw file, both as MP4, the result.
+    #[test]
+    fn sound_without_a_container_is_there_twice_more_beside_a_picture() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/no-such-folder");
+        let request = StreamRequest::new(Url::parse("https://a.example/v.m3u8").expect("a url"));
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let stream = Arc::new(HlsStream::new(net, request));
+        let picture = StreamDesc::video(VideoCodec::H264).in_container(Container::Ts);
+        for (from, needed) in [(Container::Aac, 348), (Container::Mp4, 338)] {
+            let sound = StreamDesc::audio(AudioCodec::Aac).in_container(from);
+            let parts = vec![
+                Part::stream(stream.clone(), vec![picture.clone()]),
+                Part::stream(stream.clone(), vec![sound]),
+            ];
+            let sizes = [100, 10].map(|mib| mib * MIB);
+            let records = parts.iter().map(|part| PartRecord {
+                shape: part.shape(),
+                saved: Saved::Nothing,
+            });
+            let records = records.map(|record| (record, true)).collect();
+            let finish = Finish::Merge {
+                container: Container::Mp4,
+            };
+            let assembly = Assembly::new(parts, finish, home.join("a.mp4"), home.join("work"));
+            let space = Space::new(&assembly, Arc::new(Shared::new(records)));
+            *space.said() = sizes.map(Some).to_vec();
             let (work, result) = to_write(&space.sizes());
             assert_eq!((work + result + RESERVE) / MIB, needed, "{from}");
         }

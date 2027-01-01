@@ -62,7 +62,7 @@ const OVER: f64 = 2.5;
 
 /// The most a box may hold that is read as a whole. An index of a long file
 /// takes some megabytes.
-const MOST_HEAD: u64 = 64 * 1024 * 1024;
+pub(crate) const MOST_HEAD: u64 = 64 * 1024 * 1024;
 
 /// Why the parts were not laid out.
 #[derive(Debug)]
@@ -539,13 +539,13 @@ fn fragments(path: &Path, tracks: &mut HashMap<u32, Track>) -> io::Result<Vec<Fr
     Ok(found)
 }
 
-fn damaged() -> io::Error {
+pub(crate) fn damaged() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "its MP4 boxes make no sense")
 }
 
 /// The kind of the box that begins with `data`, the length of its header and
 /// of the whole box. `left` is how much there is from its start.
-fn header(data: &[u8], left: u64) -> Option<([u8; 4], u64, u64)> {
+pub(crate) fn header(data: &[u8], left: u64) -> Option<([u8; 4], u64, u64)> {
     let kind = data.get(4..8)?.try_into().ok()?;
     let (skip, length) = match number(data, 0, false)? {
         0 => (8, left),
@@ -556,7 +556,7 @@ fn header(data: &[u8], left: u64) -> Option<([u8; 4], u64, u64)> {
 }
 
 /// The number at a place, of 64 or 32 bits.
-fn number(data: &[u8], place: usize, is_wide: bool) -> Option<u64> {
+pub(crate) fn number(data: &[u8], place: usize, is_wide: bool) -> Option<u64> {
     let data = data.get(place..)?;
     Some(if is_wide {
         u64::from_be_bytes(*data.first_chunk()?)
@@ -565,15 +565,15 @@ fn number(data: &[u8], place: usize, is_wide: bool) -> Option<u64> {
     })
 }
 
-struct Inner<'a> {
-    kind: [u8; 4],
+pub(crate) struct Inner<'a> {
+    pub(crate) kind: [u8; 4],
     /// Where the content begins.
     at: usize,
-    content: &'a [u8],
+    pub(crate) content: &'a [u8],
 }
 
 /// The boxes in `data`.
-fn boxes(data: &[u8]) -> io::Result<Vec<Inner<'_>>> {
+pub(crate) fn boxes(data: &[u8]) -> io::Result<Vec<Inner<'_>>> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < data.len() {
@@ -629,7 +629,7 @@ fn read_tracks(moov: &[u8], tracks: &mut HashMap<u32, Track>) -> io::Result<()> 
 }
 
 /// The number that follows the version, the flags and two dates.
-fn after_dates(content: &[u8]) -> Option<u32> {
+pub(crate) fn after_dates(content: &[u8]) -> Option<u32> {
     let place = if *content.first()? == 1 { 20 } else { 12 };
     u32::try_from(number(content, place, false)?).ok()
 }
@@ -689,7 +689,7 @@ fn read_fragment(
 }
 
 /// How many ticks a sample of the fragment lasts, when its `tfhd` says.
-fn own_duration(tfhd: &[u8]) -> Option<u64> {
+pub(crate) fn own_duration(tfhd: &[u8]) -> Option<u64> {
     let flags = number(tfhd, 0, false)?;
     // After the track there may be the place of the data and the number of
     // the description.

@@ -1,17 +1,37 @@
 //! Streams of sound without a container: frames of AAC or MP3, and nothing
 //! else. Their pieces are put end to end here, as a media backend reads such
 //! sound from one file only, and that file is made an M4A or stays an MP3.
+//!
+//! Beside a picture that goes for AAC, the M4A of which a backend then merges.
+//! An MP3 beside one is left to a backend that takes its pieces, as an MP4 is
+//! no usual home for it.
+
+mod index;
+mod walk;
 
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write as _},
+    io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
-use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind};
+use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind, VideoCodec};
 use allmedia_stream::{Container as Found, Holds, PackedSegment};
+use tracing::warn;
 
-use crate::{AssembleError, PartId, PartRole, plan::Ready, record::STREAM};
+use self::walk::Walk;
+use crate::{
+    AssembleError, PartId, PartRole, SoundChange,
+    plan::Ready,
+    record::STREAM,
+    start::{self, Moment},
+};
+
+/// A gap or an overlap between two pieces is odd from here on: half a second.
+const ODD: i64 = 45_000;
+
+/// So much is copied at a time.
+const BLOCK: usize = 64 * 1024;
 
 /// The codec of sound that is in no container, if `container` says that, and
 /// what it is at home in.
@@ -33,14 +53,13 @@ pub(crate) fn home(input: &[StreamDesc]) -> Option<Container> {
 
 /// The same by the [shape](crate::Part::shape) of a part, which is all that a
 /// record has.
-pub(crate) fn is_shape_of_it(shape: &str) -> bool {
-    let sound = [
-        (AudioCodec::Aac, Container::Aac),
-        (AudioCodec::Mp3, Container::Mp3),
-    ];
-    let shapes = sound.map(|(codec, of)| StreamDesc::audio(codec).in_container(of));
-    let sound = shape.strip_prefix(STREAM).map(str::trim_start);
-    sound.is_some_and(|sound| shapes.iter().any(|one| one.to_string() == sound))
+pub(crate) fn home_of_shape(shape: &str) -> Option<Container> {
+    let sound = shape.strip_prefix(STREAM)?.trim_start();
+    let all = [Container::Aac, Container::Mp3].map(|raw| packed(Some(raw)).map(|is| (raw, is)));
+    all.into_iter().flatten().find_map(|(raw, (codec, home))| {
+        let one = StreamDesc::audio(codec).in_container(raw);
+        (one.to_string() == sound).then_some(home)
+    })
 }
 
 /// Puts the part right once its pieces turned out to be such sound: they tell
@@ -55,7 +74,16 @@ pub(crate) fn as_found(part: &mut Ready, guessed: bool) {
         if let Some(found) = pieces.container
             && home(input).is_some()
         {
-            input[0].container = Some(found);
+            if guessed {
+                // Then it may have a picture too, as nearly all have it. What
+                // is really there is what a backend finds.
+                let ordinary = StreamDesc::video(VideoCodec::H264);
+                input[0].codec = AudioCodec::Aac.into();
+                input.insert(0, ordinary);
+            }
+            for stream in input {
+                stream.container = Some(found);
+            }
         }
         return;
     };
@@ -72,24 +100,42 @@ pub(crate) fn as_found(part: &mut Ready, guessed: bool) {
     }
 }
 
+/// What joining the pieces told of the sound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Told {
+    /// When it starts.
+    pub(crate) start: Option<Moment>,
+    /// An MP3 that is not the same to its end.
+    pub(crate) change: Option<SoundChange>,
+}
+
 /// Makes one file of a part that is such sound. Other parts stay as they are.
-/// Blocks.
+/// `raw` is where it goes when it `is_alone` no more, but is made an M4A for a
+/// merge. Blocks.
 ///
 /// Every piece is looked at before, and one that is something else is the end:
 /// a backend gets to see the joined file only, where it is a stretch of damage
 /// at best, and it may well go unnoticed there.
-pub(crate) fn join(part: &mut Ready, id: PartId) -> Result<(), AssembleError> {
+pub(crate) fn join(
+    part: &mut Ready,
+    id: PartId,
+    is_alone: bool,
+    raw: PathBuf,
+) -> Result<Told, AssembleError> {
     let Ready::Stream {
         pieces,
         joined,
         input,
     } = part
     else {
-        return Ok(());
+        return Ok(Told::default());
     };
     let (Some(said), None) = (pieces_of(input), &pieces.init) else {
-        return Ok(());
+        return Ok(Told::default());
     };
+    if !is_alone && said != Found::Aac {
+        return Ok(Told::default());
+    }
     // Whatever it was taken for, its pieces are sound.
     let id = PartId {
         role: PartRole::Sound,
@@ -99,23 +145,44 @@ pub(crate) fn join(part: &mut Ready, id: PartId) -> Result<(), AssembleError> {
         part: Some(id),
         cause: Box::new(cause),
     };
-    let sound = look(&pieces.segments, said).map_err(unusable)?;
-    let path = match pieces.segments.as_slice() {
+    let segments = &pieces.segments;
+    let sound = look(segments, said).map_err(unusable)?;
+    let into = if is_alone { &*joined } else { &raw };
+    let (path, told) = match segments.as_slice() {
         // With all that it says of itself.
-        [only] => only.clone(),
+        [only] => {
+            let told = match said {
+                Found::Mp3 => {
+                    follow(segments, &sound, said, &mut io::sink())
+                        .map_err(|error| unusable(MediaError::input(only, &error)))?
+                        .0
+                }
+                _ => Told {
+                    start: sound[0].time.map(Moment::of),
+                    change: None,
+                },
+            };
+            (only.clone(), told)
+        }
         segments => {
-            lay_end_to_end(segments, &sound, joined).map_err(|error| {
-                let _ = std::fs::remove_file(&*joined);
-                AssembleError::io(joined, error)
+            let told = lay_end_to_end(segments, &sound, said, into).map_err(|error| {
+                let _ = std::fs::remove_file(into);
+                AssembleError::io(into, error)
             })?;
-            joined.clone()
+            (into.clone(), told)
         }
     };
-    *part = Ready::File {
-        path,
-        input: input.clone(),
+    let input = input.clone();
+    *part = if is_alone {
+        Ready::File { path, input }
+    } else {
+        Ready::Raw {
+            path,
+            joined: joined.clone(),
+            input,
+        }
     };
-    Ok(())
+    Ok(told)
 }
 
 /// Where the sound is in each of these pieces, all of which have to be `said`.
@@ -141,6 +208,7 @@ fn look(segments: &[PathBuf], said: Found) -> Result<Vec<PackedSegment>, MediaEr
                 return Err(refused(index, why));
             }
             Holds::Foreign(what) => return Err(refused(index, what.to_owned())),
+            Holds::CutInTag => return Err(refused(index, "cut off inside its tag".to_owned())),
             Holds::Protected => return Err(MediaError::protected(path, "SAMPLE-AES")),
             Holds::Nothing => {}
             _ => odd = odd.or(Some(index)),
@@ -177,12 +245,92 @@ fn name(found: Found) -> &'static str {
     }
 }
 
-fn lay_end_to_end(segments: &[PathBuf], sound: &[PackedSegment], into: &Path) -> io::Result<()> {
-    let mut out = File::create(into)?;
-    for (segment, PackedSegment { sound, .. }) in segments.iter().zip(sound) {
-        let mut segment = File::open(segment)?;
-        segment.seek(SeekFrom::Start(sound.start))?;
-        io::copy(&mut segment.take(sound.end - sound.start), &mut out)?;
+/// Writes the sound of these pieces into one file. An MP3 gets a frame in
+/// front that says how long all of it is.
+fn lay_end_to_end(
+    segments: &[PathBuf],
+    sound: &[PackedSegment],
+    kind: Found,
+    into: &Path,
+) -> io::Result<Told> {
+    let mut out = BufWriter::new(File::create(into)?);
+    let told = if kind == Found::Mp3 {
+        // What that frame has to say is only known at the end.
+        let (told, walk) = follow(segments, sound, kind, &mut io::sink())?;
+        if let Some(index) = index::frame(&walk) {
+            out.write_all(&index)?;
+        }
+        for (path, segment) in segments.iter().zip(sound) {
+            read_sound(path, segment, |some| out.write_all(some))?;
+        }
+        told
+    } else {
+        follow(segments, sound, kind, &mut out)?.0
+    };
+    out.flush()?;
+    Ok(told)
+}
+
+/// Goes through the sound of these pieces, and copies it to `out` on the way.
+fn follow(
+    segments: &[PathBuf],
+    sound: &[PackedSegment],
+    kind: Found,
+    out: &mut dyn Write,
+) -> io::Result<(Told, Walk)> {
+    let mut walk = Walk::new(kind);
+    let mut start: Option<Moment> = None;
+    // How far the last piece was from where the ones before it end, and how
+    // many were further from there, or nearer, than the one before.
+    let (mut off, mut odd) = (0, 0);
+    for (index, (path, segment)) in segments.iter().zip(sound).enumerate() {
+        if segment.sound.is_empty() {
+            continue;
+        }
+        if let Some(time) = segment.time.map(Moment::of) {
+            let first = time.earlier_by(walk.ticks());
+            let now = first.since(*start.get_or_insert(first));
+            if (now - off).abs() > ODD {
+                odd += 1;
+                if odd == 1 {
+                    let (piece, count) = (index + 1, segments.len());
+                    let seconds = start::seconds(now - off);
+                    warn!("the sound is {seconds:+.3} s off at piece {piece} of {count}");
+                }
+            }
+            off = now;
+        }
+        read_sound(path, segment, |some| {
+            walk.push(some);
+            out.write_all(some)
+        })?;
     }
-    out.flush()
+    // One line will do for a stream that is full of it.
+    if odd > 1 {
+        warn!("the sound is off at {odd} pieces in all");
+    }
+    walk.end();
+    // What an AAC changes is for a media backend to find.
+    let change = walk.change().filter(|_| kind == Found::Mp3);
+    Ok((Told { start, change }, walk))
+}
+
+/// Hands the sound in a piece to `take`, a block at a time.
+fn read_sound(
+    path: &Path,
+    segment: &PackedSegment,
+    mut take: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(segment.sound.start))?;
+    let mut rest = file.take(segment.sound.end - segment.sound.start);
+    let mut block = vec![0; BLOCK];
+    loop {
+        match rest.read(&mut block) {
+            Ok(0) => return Ok(()),
+            Ok(read) => take(&block[..read])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }

@@ -112,6 +112,20 @@ impl WorkFolder {
         joined(&self.path, index)
     }
 
+    /// Where a stream part of sound without a container is before that.
+    pub(crate) fn raw(&self, index: usize) -> PathBuf {
+        raw(&self.path, index)
+    }
+
+    /// Removes what was made of the first `parts` parts, and not what was
+    /// downloaded. Blocks.
+    pub(crate) fn remove_made(&self, parts: usize) {
+        for index in 0..parts {
+            let _ = fs::remove_file(self.joined(index));
+            let _ = fs::remove_file(self.raw(index));
+        }
+    }
+
     /// Removes everything but the claim on the folder. Blocks.
     pub(crate) fn clear(&self) -> Result<(), AssembleError> {
         self.clear_but(&[LOCK_FILE])
@@ -218,6 +232,10 @@ pub(crate) fn shapes(work: &Path) -> Option<Vec<String>> {
 
 pub(crate) fn joined(work: &Path, index: usize) -> PathBuf {
     work.join(format!("part-{index}.joined"))
+}
+
+pub(crate) fn raw(work: &Path, index: usize) -> PathBuf {
+    work.join(format!("part-{index}.raw"))
 }
 
 /// Takes the folder, or returns `None` when somebody has it.

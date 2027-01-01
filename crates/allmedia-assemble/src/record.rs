@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{
     folder, packed, pieces,
     progress::{PartProgress, end_to_end},
-    room::{Size, to_write},
+    room::{Size, copies, to_write},
 };
 
 /// The format of the record, and of the work folder it describes. Raised
@@ -141,15 +141,16 @@ impl ResumeRecord {
     /// there has to be room for as much. `None`: the size of one is not known.
     pub fn to_write(&self) -> Option<u64> {
         let all = self.parts.as_ref()?;
-        let is_joined = |shape: &str| {
-            shape.starts_with(STREAM) && (all.len() > 1 || packed::is_shape_of_it(shape))
+        let copies_of = |shape: &str| {
+            let home = packed::home_of_shape(shape);
+            copies(shape.starts_with(STREAM), home, all.len() == 1)
         };
         let parts = all.iter().zip(self.resting()?);
         let size = |(part, now): (&PartRecord, PartProgress)| {
             Some(Size {
                 total: now.total?,
                 there: now.downloaded,
-                is_joined: is_joined(&part.shape),
+                copies: copies_of(&part.shape),
             })
         };
         let sizes: Option<Vec<Size>> = parts.map(size).collect();

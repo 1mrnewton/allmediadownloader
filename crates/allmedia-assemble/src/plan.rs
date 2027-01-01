@@ -24,25 +24,37 @@ pub(crate) enum Ready {
         joined: PathBuf,
         input: Vec<StreamDesc>,
     },
+    /// Sound of AAC without a container on its way into a merge. Its pieces are
+    /// one file by now, which no backend merges as it is.
+    Raw {
+        path: PathBuf,
+        /// Where it goes when it is made an M4A for that.
+        joined: PathBuf,
+        input: Vec<StreamDesc>,
+    },
 }
 
 impl Ready {
     pub(crate) fn input(&self) -> &[StreamDesc] {
         match self {
-            Self::File { input, .. } | Self::Stream { input, .. } => input,
+            Self::File { input, .. } | Self::Stream { input, .. } | Self::Raw { input, .. } => {
+                input
+            }
         }
     }
 
     fn input_mut(&mut self) -> &mut Vec<StreamDesc> {
         match self {
-            Self::File { input, .. } | Self::Stream { input, .. } => input,
+            Self::File { input, .. } | Self::Stream { input, .. } | Self::Raw { input, .. } => {
+                input
+            }
         }
     }
 
     /// The pieces of a stream.
     pub(crate) fn pieces(&self) -> Option<&Pieces> {
         match self {
-            Self::File { .. } => None,
+            Self::File { .. } | Self::Raw { .. } => None,
             Self::Stream { pieces, .. } => Some(pieces),
         }
     }
@@ -51,6 +63,9 @@ impl Ready {
     pub(crate) fn has(&self, path: &Path) -> bool {
         match self {
             Self::File { path: file, .. } => file == path,
+            Self::Raw {
+                path: file, joined, ..
+            } => file == path || joined == path,
             Self::Stream { pieces, joined, .. } => {
                 let mut files = pieces.init.iter().chain(&pieces.segments);
                 joined == path || files.any(|file| file == path)
@@ -68,6 +83,8 @@ const FOR_VIDEO: [Container; 4] = [
     Container::Mkv,
     Container::Ts,
 ];
+/// Raw AAC is made this, which everything merges that takes AAC.
+const FOR_RAW: Container = Container::M4a;
 const FOR_SOUND: [Container; 7] = [
     Container::M4a,
     Container::WebM,
@@ -109,6 +126,11 @@ fn as_said(assembly: &Assembly) -> Vec<Ready> {
                     input: input.clone(),
                 }
             }
+            Part::Stream { input, .. } if packed::home(input) == Some(FOR_RAW) => Ready::Raw {
+                path: folder::raw(&assembly.work, index),
+                joined: folder::joined(&assembly.work, index),
+                input: input.clone(),
+            },
             Part::Stream { input, .. } => Ready::Stream {
                 pieces: Pieces::default(),
                 joined: folder::joined(&assembly.work, index),
@@ -129,12 +151,21 @@ pub(crate) fn containers(assembly: &Assembly) -> Vec<Container> {
 
 /// As [`containers`], for these parts: sound without a container gets the one
 /// it is at home in, if that is allowed, and not the one a picture would have
-/// been in.
+/// been in. And what was asked for as sound, and has a picture, gets one for
+/// pictures.
 pub(crate) fn containers_for(assembly: &Assembly, parts: &[Ready]) -> Vec<Container> {
     let mut all = containers(assembly);
     if let [only] = parts
         && let Some(home) = packed::home(only.input())
         && let Some(at) = all.iter().position(|container| *container == home)
+    {
+        all[..=at].rotate_right(1);
+    }
+    let has_picture = |part: &Ready| part.input().iter().any(|s| s.kind() == StreamKind::Video);
+    if let [only] = parts
+        && has_picture(only)
+        && !FOR_VIDEO.contains(&all[0])
+        && let Some(at) = all.iter().position(|other| FOR_VIDEO.contains(other))
     {
         all[..=at].rotate_right(1);
     }
@@ -342,18 +373,16 @@ fn operations(
     // A single part goes straight to its place.
     if let [part] = parts {
         let op = match part {
-            // Sound without a container has nothing that could be copied but
-            // the sound.
-            Ready::File { path, input } if packed::home(input).is_some() => MediaOp::ExtractAudio {
-                input: Input::new(path, input.clone()),
-                out,
-                convert: None,
-            },
+            Ready::File { path, input } if packed::home(input).is_some() => {
+                take_sound(path, input, out)
+            }
             Ready::File { path, input } => MediaOp::Remux {
                 input: Input::new(path, input.clone()),
                 out,
             },
             Ready::Stream { pieces, input, .. } => join(pieces, input, out),
+            // One that is alone is a file.
+            Ready::Raw { path, input, .. } => take_sound(path, input, out),
         };
         router.plan(&op.spec())?;
         return Ok(vec![op]);
@@ -417,13 +446,18 @@ fn combinations(choices: &[Vec<Container>]) -> impl Iterator<Item = Vec<Option<C
 /// The part as an input of the merge, a stream joined into `between`.
 fn merged((part, between): (&Ready, &Option<Container>)) -> Input {
     match (part, between) {
-        (Ready::Stream { joined, input, .. }, Some(between)) => {
+        (Ready::Stream { joined, input, .. } | Ready::Raw { joined, input, .. }, Some(between)) => {
             let input = input.iter().cloned();
             Input::new(joined, input.map(|s| s.in_container(*between)).collect())
         }
         (
             Ready::File { path: from, input }
             | Ready::Stream {
+                joined: from,
+                input,
+                ..
+            }
+            | Ready::Raw {
                 joined: from,
                 input,
                 ..
@@ -441,6 +475,11 @@ fn joined((part, between): (&Ready, &Option<Container>)) -> Option<MediaOp> {
             joined,
             input,
         } => Some(join(pieces, input, Output::new(joined, (*between)?))),
+        Ready::Raw {
+            path,
+            joined,
+            input,
+        } => Some(take_sound(path, input, Output::new(joined, (*between)?))),
         Ready::File { .. } => None,
     }
 }
@@ -452,13 +491,21 @@ fn joinable(
     part: &Ready,
     end: Container,
 ) -> Result<Vec<Container>, Unsupported> {
-    let Ready::Stream {
-        pieces,
-        joined,
-        input,
-    } = part
-    else {
-        return Ok(Vec::new());
+    let (pieces, joined, input) = match part {
+        Ready::Stream {
+            pieces,
+            joined,
+            input,
+        } => (pieces, joined, input),
+        Ready::Raw {
+            path,
+            joined,
+            input,
+        } => {
+            let op = take_sound(path, input, Output::new(joined, FOR_RAW));
+            return router.plan(&op.spec()).map(|_| vec![FOR_RAW]);
+        }
+        Ready::File { .. } => return Ok(Vec::new()),
     };
     let sound = !input.is_empty() && input.iter().all(|s| s.kind() == StreamKind::Audio);
     let wanted: Vec<Container> = if sound {
@@ -479,6 +526,15 @@ fn joinable(
     match refused {
         Some(no) if takes.is_empty() => Err(no),
         _ => Ok(takes),
+    }
+}
+
+/// Sound without a container has nothing that could be copied but the sound.
+fn take_sound(path: &Path, input: &[StreamDesc], out: Output) -> MediaOp {
+    MediaOp::ExtractAudio {
+        input: Input::new(path, input.to_vec()),
+        out,
+        convert: None,
     }
 }
 

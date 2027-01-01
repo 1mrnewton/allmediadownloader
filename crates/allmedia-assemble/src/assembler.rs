@@ -10,22 +10,24 @@ use std::{
 
 use allmedia_engine::Engine;
 use allmedia_media::{
-    Container, MediaError, MediaOp, MediaRouter, Progress as Done, StreamDesc, Unsupported,
+    Container, MediaError, MediaOp, MediaRouter, Output, Progress as Done, StreamDesc, Unsupported,
 };
 use allmedia_net::Net;
 use allmedia_stream::{Connections, StreamRequest};
 use tokio::task::{JoinHandle, JoinSet};
+use tracing::warn;
 
 use crate::{
-    AssembleError, Assembly, DashStream, HlsStream, Part, PartError, PartId, Progress,
+    AssembleError, Assembly, DashStream, HlsStream, Part, PartError, PartId, PartRole, Progress,
     ResumeRecord,
     download::Run,
     folder::{self, Note, WorkFolder, blocking},
-    packed, pieces,
+    hold, packed, pieces,
     plan::{self, Ready, Way},
     record::{PartRecord, Saved, on_disk},
     room::Space,
     shared::Shared,
+    start::{self, Delay},
     timeline::{self, Refused},
 };
 
@@ -485,7 +487,7 @@ async fn finish(
 
     // The note first: whatever is written beside the destination from here
     // on is found again after a crash.
-    let ready = files(&work, {
+    let prepared = files(&work, {
         let (run, note, work) = (Arc::clone(run), note.clone(), work.clone());
         let parts = assembly.parts.clone();
         let (guessed, is_alone) = (plan::is_guessed(assembly), assembly.parts.len() == 1);
@@ -494,22 +496,28 @@ async fn finish(
                 std::fs::create_dir_all(home).map_err(|error| AssembleError::io(home, error))?;
             }
             note.write(&work)?;
-            parts
-                .into_iter()
-                .enumerate()
-                .map(|(index, part)| {
-                    let id = PartId::of(index, &part);
-                    let mut part = ready(&run.folder, index, part)?;
-                    packed::as_found(&mut part, guessed);
-                    if is_alone {
-                        packed::join(&mut part, id)?;
-                    }
-                    Ok(part)
-                })
-                .collect::<Result<Vec<_>, _>>()
+            let (mut all, mut starts, mut change) = (Vec::new(), Vec::new(), None);
+            for (index, part) in parts.into_iter().enumerate() {
+                let id = PartId::of(index, &part);
+                let mut part = ready(&run.folder, index, part)?;
+                packed::as_found(&mut part, guessed);
+                let told = packed::join(&mut part, id, is_alone, run.folder.raw(index))?;
+                all.push(part);
+                starts.push(told.start);
+                change = change.or(told.change);
+            }
+            let delays = start::delays(&all, &starts);
+            Ok((all, delays, change))
         }
     })
-    .await?;
+    .await;
+    let (ready, delays, change) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            remove_made(run, assembly.parts.len()).await;
+            return Err(error);
+        }
+    };
 
     let is_timed = |part: &Ready| {
         part.pieces()
@@ -518,13 +526,25 @@ async fn finish(
     let ended = if ready.iter().any(is_timed) {
         match lay_out(run, assembly, ready).await {
             Ok((ready, done)) => {
-                put_together(run, router, assembly, ready, note.temporary(), done).await
+                let started = (done, delays.as_slice());
+                put_together(run, router, assembly, ready, note.temporary(), started).await
             }
             Err(error) => Err(error),
         }
     } else {
-        put_together(run, router, assembly, ready, note.temporary(), 0.0).await
+        let started = (0.0, delays.as_slice());
+        put_together(run, router, assembly, ready, note.temporary(), started).await
     };
+    let ended = ended.map_err(|error| match (change, error) {
+        // The backends that are there have no better word for it.
+        (Some(change), AssembleError::Finish { cause, .. }) if is_about_media(&cause) => {
+            // It is the only part, whatever it was taken for.
+            let (index, role) = (0, PartRole::Sound);
+            let part = PartId { index, role };
+            AssembleError::Changes { part, change }
+        }
+        (_, error) => error,
+    });
 
     let written = files(&work, {
         let (run, work) = (Arc::clone(run), work.clone());
@@ -548,9 +568,7 @@ async fn finish(
                 // note can't be put right, it is at the next start; why this
                 // one ended says more.
                 let _ = note.withdraw(&work);
-                for index in 0..count {
-                    let _ = std::fs::remove_file(run.folder.joined(index));
-                }
+                run.folder.remove_made(count);
             }
             placed
         }
@@ -568,6 +586,20 @@ async fn finish(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Removes what was made of the parts on the way to the result.
+async fn remove_made(run: &Arc<Run>, parts: usize) {
+    let run = Arc::clone(run);
+    let _ = blocking(move || run.folder.remove_made(parts)).await;
+}
+
+/// Whether an operation failed for what is in a part, and not for the disk.
+fn is_about_media(error: &MediaError) -> bool {
+    matches!(
+        error,
+        MediaError::InputUnfit { .. } | MediaError::InputUnreadable { .. }
+    )
 }
 
 /// The share of a finish that laying out takes: about as many bytes are
@@ -621,6 +653,10 @@ fn named_after(dest: PathBuf, asked: Container, made: Container) -> PathBuf {
     }
 }
 
+/// The share of the finish that is behind, and the files that have to start
+/// later than a backend makes them.
+type Started<'a> = (f32, &'a [Delay]);
+
 /// Has the backends make `out` of the parts. Returns the container it is in.
 ///
 /// What the parts hold was said by a site, or guessed, before a byte of them
@@ -629,15 +665,13 @@ fn named_after(dest: PathBuf, asked: Container, made: Container) -> PathBuf {
 /// first can't hold it. A backend that can't work with a part as it is makes
 /// room for the others. So does one that calls a part damaged, as some are
 /// stricter than others: the part is damaged when the last backend says so.
-///
-/// `done` is the share of the finish that is behind.
 async fn put_together(
     run: &Run,
     router: &MediaRouter,
     assembly: &Assembly,
     mut parts: Vec<Ready>,
     out: &Path,
-    done: f32,
+    started: Started<'_>,
 ) -> Result<Container, AssembleError> {
     let guessed = plan::is_guessed(assembly);
     let failed = |parts: &[Ready], cause: Box<MediaError>| {
@@ -647,10 +681,10 @@ async fn put_together(
             cause,
         }
     };
-    let all = plan::containers_for(assembly, &parts);
+    let mut all = plan::containers_for(assembly, &parts);
     let container = all[0];
     // As long as the parts are what they were to be, so is the result.
-    let mut containers = &all[..1];
+    let mut containers = all[..1].to_vec();
 
     let mut left = router.clone();
     let mut way = Way {
@@ -662,7 +696,7 @@ async fn put_together(
     let mut tried = vec![parts.clone()];
     let mut first = None;
     loop {
-        let (by, error) = match operate(run, &left, &way.ops, done).await {
+        let (by, error) = match operate(run, &left, &way.ops, started).await {
             Ok(made) if way.is_kept_in(&made) => return Ok(way.container),
             Ok(_) => {
                 // Better no file than one without its sound.
@@ -694,16 +728,17 @@ async fn put_together(
 
         if let Some(right) = right {
             tried.push(right.clone());
+            all = plan::containers_for(assembly, &right);
             let mut ways = plan::ways(&left, &right, out, &all);
             if let Some(best) = ways.pop_front() {
-                (parts, containers) = (right, &all);
+                (parts, containers) = (right, all.clone());
                 (way, more, first) = (best, ways, Some(why));
                 continue;
             }
         }
         let others = by.and_then(|by| without(&left, by));
         let again = others.and_then(|others| {
-            let mut ways = plan::ways(&others, &parts, out, containers);
+            let mut ways = plan::ways(&others, &parts, out, &containers);
             Some((others, ways.pop_front()?, ways))
         });
         let Some(again) = again else {
@@ -767,14 +802,14 @@ fn ready(folder: &WorkFolder, index: usize, part: Part) -> Result<Ready, Assembl
 }
 
 /// Carries the operations out, one after the other, as what is left of the
-/// finish when `done` of it is behind. Returns the streams that
+/// finish. A file that has to start later is made to do so. Returns the streams that
 /// the last of them wrote. An error comes with the name of the backend that
 /// had it.
 async fn operate(
     run: &Run,
     router: &MediaRouter,
     ops: &[MediaOp],
-    done: f32,
+    (done, delays): Started<'_>,
 ) -> Result<Vec<StreamDesc>, (Option<&'static str>, Box<MediaError>)> {
     let count = ops.len() as f32;
     let overall = |share: f32| Some(done + (1.0 - done) * share);
@@ -794,7 +829,29 @@ async fn operate(
             .await
             .map_err(|error| (by, Box::new(error)))?;
         made = output.streams;
+        hold_back(op.out(), delays)
+            .await
+            .map_err(|error| (by, Box::new(error)))?;
         run.shared.finishing(overall((before + 1.0) / count));
     }
     Ok(made)
+}
+
+/// Holds back the file that an operation wrote, if it is one that has to start
+/// later. The merge keeps to that.
+async fn hold_back(out: &Output, delays: &[Delay]) -> Result<(), MediaError> {
+    let Some(delay) = delays.iter().find(|delay| delay.path == out.path).cloned() else {
+        return Ok(());
+    };
+    let seconds = start::seconds(delay.ticks);
+    if !matches!(out.container, Container::Mp4 | Container::M4a) {
+        warn!(
+            "a part starts {seconds:.3} s too early, as {} has no delay",
+            out.container
+        );
+        return Ok(());
+    }
+    let path = delay.path.clone();
+    let held = blocking(move || hold::hold_back(&delay.path, delay.ticks)).await;
+    held.flatten().map_err(|error| MediaError::io(path, error))
 }
