@@ -550,3 +550,76 @@ fn a_title_goes_from_an_mp4_into_an_mkv() {
     let expected = [("TITLE", "Zoë 東京"), ("ARTIST", "someone")];
     assert_eq!(words, expected.map(|(a, b)| (a.into(), b.into())));
 }
+
+mod ffmpeg {
+    use std::process::Command;
+
+    use super::*;
+    use support::ffmpeg::program;
+
+    /// What a program writes, which finds no error. It warns of every cover that
+    /// it has no time scale, of those in ffmpeg's own files as well.
+    fn said(name: &str, args: &[&str], path: &Path) -> String {
+        let output = Command::new(program(name))
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("run it");
+        let words = String::from_utf8_lossy(&output.stderr);
+        assert!(words.is_empty(), "{}: {words}", path.display());
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn ffprobe_reads_the_words_and_the_cover_and_ffmpeg_the_media() {
+        let dir = support::scratch("tags-ffprobe");
+        for (name, before) in layouts() {
+            for (cover, codec) in [("cover.jpg", "mjpeg"), ("cover.png", "png")] {
+                let output = tagged(&dir, name, &before, all(), Some(fixture(cover)));
+                let path = output.expect("tagged").path;
+                let words = said(
+                    "ffprobe",
+                    &["-show_entries", "format_tags", "-of", "default=nw=1"],
+                    &path,
+                );
+                let tags = all();
+                let comment = Some("two\nlines: عربي".to_owned());
+                for (key, value) in [
+                    ("title", tags.title),
+                    ("artist", tags.artist),
+                    ("album", tags.album),
+                    ("date", tags.date),
+                    ("comment", comment),
+                ] {
+                    let line = format!("TAG:{key}={}\n", value.expect("a value"));
+                    assert!(words.contains(&line), "{name}: no {line:?} in {words}");
+                }
+                let pictures = said(
+                    "ffprobe",
+                    &[
+                        "-show_entries",
+                        "stream=codec_name:stream_disposition=attached_pic",
+                        "-of",
+                        "csv=p=0",
+                    ],
+                    &path,
+                );
+                let pictures: Vec<_> = pictures
+                    .lines()
+                    .filter(|line| line.ends_with(",1"))
+                    .collect();
+                assert_eq!(pictures, [format!("{codec},1")], "{name}");
+
+                // Every stream but the cover, decoded, is the same as before.
+                let media = ["-map", "0:a", "-map", "0:V?", "-f", "streamhash", "-"];
+                assert_eq!(
+                    said("ffmpeg", &media, &path),
+                    said("ffmpeg", &media, &dir.join(name)),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
