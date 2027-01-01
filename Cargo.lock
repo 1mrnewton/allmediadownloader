@@ -506,6 +506,7 @@ dependencies = [
 name = "allmedia-update"
 version = "0.1.0"
 dependencies = [
+ "allmedia-files",
  "allmedia-net",
  "allmedia-signed",
  "allmedia-testkit",

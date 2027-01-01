@@ -3,13 +3,13 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    fs::{self, File, TryLockError},
+    io,
     path::{Path, PathBuf},
-    process,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) use allmedia_files::private::for_owner_only;
+use allmedia_files::{private::make_folder, replace, small};
 use allmedia_signed::{KeyId, MAX_LEN, PublicKey};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -21,8 +21,6 @@ const MAX_NOTE: usize = 64 * 1024;
 
 /// How the names of all downloads begin.
 const DOWNLOAD: &str = "update-";
-/// How the names of files end that are being written.
-const NEW: &str = ".new";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Folder(PathBuf);
@@ -128,19 +126,19 @@ impl Folder {
 
     /// The signed manifest, not checked in any way. `None` if there is none.
     pub(crate) fn read_manifest(&self) -> Result<Option<Vec<u8>>, Error> {
-        // One byte more than allowed is enough to have it refused.
-        read(&self.manifest(), MAX_LEN + 1)
+        let path = self.manifest();
+        small::read(&path, MAX_LEN).map_err(failed(&path))
     }
 
     pub(crate) fn write_manifest(&self, bytes: &[u8]) -> Result<(), Error> {
-        self.write(&self.manifest(), bytes)
+        write(&self.manifest(), bytes)
     }
 
     /// An empty one if there is none, or none that can be read. The signed
     /// manifest has a serial number of its own, so little is lost with it.
     pub(crate) fn read_note(&self) -> Note {
         let path = self.note();
-        match read(&path, MAX_NOTE) {
+        match small::read(&path, MAX_NOTE).map_err(failed(&path)) {
             Ok(None) => Note::default(),
             Ok(Some(json)) => serde_json::from_slice(&json).unwrap_or_else(|e| {
                 warn!(path = %path.display(), error = %e, "the note on updates is damaged");
@@ -156,28 +154,7 @@ impl Folder {
     pub(crate) fn write_note(&self, note: &Note) -> Result<(), Error> {
         let path = self.note();
         let json = serde_json::to_vec(note).map_err(|e| failed(&path)(e.into()))?;
-        self.write(&path, &json)
-    }
-
-    /// Puts a file in place whole or not at all.
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        // A name of its own even where the system has no locks.
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let new = with_end(path, &format!(".{}-{count}{NEW}", process::id()));
-        let write = || {
-            let mut options = File::options();
-            options.write(true).create(true).truncate(true);
-            let mut file = for_owner_only(&mut options).open(&new)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&new, path)
-        };
-        write().map_err(|e| {
-            let _ = fs::remove_file(&new);
-            failed(path)(e)
-        })
+        write(&path, &json)
     }
 
     /// Where the whole file goes.
@@ -213,7 +190,7 @@ impl Folder {
         for entry in fs::read_dir(&self.0).map_err(failed(&self.0))? {
             let path = entry.map_err(failed(&self.0))?.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let ours = name.starts_with(DOWNLOAD) || name.ends_with(NEW);
+            let ours = name.starts_with(DOWNLOAD) || name.ends_with(replace::UNFINISHED);
             if ours && !keep.contains(&path) {
                 remove(&path)?;
             }
@@ -222,27 +199,9 @@ impl Folder {
     }
 }
 
-/// Makes `folder` if there is none. On Unix nobody but its owner can look into
-/// it, as with the rest of the app's data; on Windows it has the rights of the
-/// user's profile. The folders above it are made as the system makes them.
-fn make_folder(folder: &Path) -> io::Result<()> {
-    if let Some(above) = folder.parent() {
-        fs::create_dir_all(above)?;
-    }
-    let builder = &mut DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    match builder.create(folder) {
-        Err(_) if folder.is_dir() => Ok(()),
-        made => made,
-    }
-}
-
-/// Whatever these options make, only its owner can read and write.
-pub(crate) fn for_owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
-    options
+/// Puts a file in place whole or not at all.
+fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    replace::write(path, bytes).map_err(failed(path))
 }
 
 /// Whether the file at `path` is the one `package` describes. `None` if there
@@ -265,10 +224,7 @@ pub(crate) fn is_intact(path: &Path, package: &Package) -> Result<Option<bool>, 
 
 /// Deletes a file, if it is there.
 pub(crate) fn remove(path: &Path) -> Result<(), Error> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(failed(path)(e)),
-        _ => Ok(()),
-    }
+    replace::remove(path).map_err(failed(path))
 }
 
 pub(crate) fn failed(path: &Path) -> impl Fn(io::Error) -> Error {
@@ -288,20 +244,6 @@ fn with_end(path: &Path, end: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(end);
     name.into()
-}
-
-/// The first `limit` bytes of a file.
-fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Error> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(failed(path)(e)),
-    };
-    let mut bytes = Vec::new();
-    match file.take(limit as u64).read_to_end(&mut bytes) {
-        Ok(_) => Ok(Some(bytes)),
-        Err(e) => Err(failed(path)(e)),
-    }
 }
 
 #[cfg(test)]
@@ -335,5 +277,18 @@ mod tests {
             let part = Path::new("f").join(name + ".part");
             assert_eq!(Folder::part(&path), part);
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_folder_is_not_followed() {
+        let temp =
+            std::env::temp_dir().join(format!("allmedia-update-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let (other, link) = (temp.join("other"), temp.join("updates"));
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let made = Folder::new(link).create();
+        fs::remove_dir_all(&temp).unwrap();
+        assert!(matches!(made, Err(Error::Folder { .. })), "{made:?}");
     }
 }

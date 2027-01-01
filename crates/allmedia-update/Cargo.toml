@@ -10,6 +10,8 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+# Files that are replaced whole, for their owner only.
+allmedia-files = { path = "../allmedia-files", version = "0.1.0" }
 allmedia-net.workspace = true
 # The envelope and its signature. By path, as in allmedia-patches.
 allmedia-signed = { path = "../allmedia-signed", version = "0.1.0" }

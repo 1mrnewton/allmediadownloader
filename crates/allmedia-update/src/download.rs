@@ -1,11 +1,12 @@
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     pin::{Pin, pin},
     sync::{Arc, Mutex, PoisonError},
 };
 
+use allmedia_files::replace;
 use allmedia_net::{
     NetResponse, StatusCode, Url,
     header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE},
@@ -332,7 +333,8 @@ impl PartFile {
         }
         file.sync_all().map_err(failed(&path))?;
         drop(file);
-        fs::rename(&path, download).map_err(failed(download))?;
+        // A virus scanner may be looking at the new program right now.
+        replace::rename(&path, download).map_err(failed(download))?;
         drop(hold);
         Ok(())
     }
