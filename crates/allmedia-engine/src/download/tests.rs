@@ -1,13 +1,21 @@
 //! Whole downloads, where a test needs to hold something inside of them. The
 //! others are in the crate's `tests` folder.
 
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use allmedia_net::Net;
 use allmedia_testkit::ServerConfig;
 
-use super::{DownloadRequest, Engine, Outcome};
-use crate::{UrlSource, file::PartFile};
+use super::{DownloadControl, DownloadRequest, Engine, Outcome, ResumeState};
+use crate::{
+    UrlSource,
+    file::{PartFile, meanwhile},
+};
 
 /// Pauses a download whose first sync is still not done, and does
 /// `meanwhile` with its partial file. Returns what the state said when
@@ -192,4 +200,69 @@ async fn a_slow_disk_costs_nothing_and_one_that_fails_what_it_had_not_taken() {
     // It is not even waited for.
     let (could_leave, end, _) = away;
     assert_eq!((could_leave, end), (None, 0));
+}
+
+/// Somebody else's file is at the partial path, so the download makes one
+/// beside it. That is complete and its name is taken, a numbered one because
+/// there is a file at the other, when the download is cancelled and the name
+/// is lost again: a folder has it now.
+#[tokio::test]
+async fn a_cancel_in_the_moment_of_the_naming_leaves_no_empty_partial_file() {
+    // How long the file is, and whether another empty one has taken the place
+    // of the partial file by then.
+    let cases = [(0, false), (0, true), (100 << 10, false)];
+    for (n, (len, is_replaced)) in cases.into_iter().enumerate() {
+        if is_replaced && cfg!(not(unix)) {
+            continue; // told by its length and times only
+        }
+        let name = format!("allmedia-engine-naming-{n}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let users = ["out.bin", "out.bin.part", "out.bin (1).part"];
+        for name in users {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let beside = dir.join("out.bin (2).part");
+
+        let control = Arc::new(OnceLock::<DownloadControl>::new());
+        let (is_named, part) = (control.clone(), beside.clone());
+        meanwhile::to(beside.clone(), move |name| {
+            is_named.wait().cancel();
+            std::fs::remove_file(name).unwrap();
+            std::fs::create_dir(name).unwrap();
+            if is_replaced {
+                // Written under another name, as the first one is still open.
+                let new = part.with_extension("new");
+                std::fs::write(&new, "").unwrap();
+                std::fs::rename(new, &part).unwrap();
+            }
+        });
+        let server = allmedia_testkit::serve(ServerConfig::new(len)).await;
+        let source = Arc::new(UrlSource::new(server.url()));
+        let mut request = DownloadRequest::new(source, dir.join("out.bin"));
+        request.resume = Some(ResumeState {
+            total: 1000,
+            as_sent: true,
+            ..ResumeState::default()
+        });
+        let net = Net::new(&allmedia_net::NetConfig::default()).unwrap();
+        let handle = Engine::new(net).start(request);
+        control.set(handle.control()).unwrap();
+        let ended = handle.wait().await.unwrap();
+
+        assert_eq!(ended, Outcome::Paused(None), "{n}");
+        assert!(
+            dir.join("out (1).bin").is_dir(),
+            "{n}: it came to the naming"
+        );
+        for name in users {
+            let there = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(there, name, "{n}");
+        }
+        // Only an empty one is deleted, and only if it is the download's.
+        let left = std::fs::read(&beside).ok();
+        let stays = (is_replaced || len > 0).then(|| server.body.to_vec());
+        assert!(left == stays, "{n}: {:?}", left.map(|left| left.len()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

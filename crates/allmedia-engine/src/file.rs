@@ -250,13 +250,21 @@ impl PartFile {
     /// ([`numbered`]). [`sync`](Self::sync) comes first: this does not do it.
     ///
     /// Fails with [`PartFileGone`] if the file is no longer where it was
-    /// opened.
-    pub(crate) async fn finish(self, dest: PathBuf, replace: bool) -> Result<PathBuf, EngineError> {
+    /// opened. When it can't be given a name, one with data in it stays where
+    /// it is, and so does an empty one, unless it `is_beside` the path that the
+    /// download was given: nobody else knows of that one.
+    pub(crate) async fn finish(
+        self,
+        dest: PathBuf,
+        replace: bool,
+        is_beside: bool,
+    ) -> Result<PathBuf, EngineError> {
         tokio::task::spawn_blocking(move || {
             if matches!(self.is_in_place(false), Ok(false)) {
                 return Err(PartFileGone::error(&self.path).into());
             }
             let Self { file, path } = self;
+            let ours = file.metadata();
             // Locked until it has its name, or another download could take
             // the complete file for its own to begin in.
             let placed = place(&path, dest.clone(), replace);
@@ -267,10 +275,34 @@ impl PartFile {
                 Err(e) if !is_missing(&e) => place(&path, dest, replace),
                 placed => placed,
             };
+            if let (Err(_), true, Ok(ours)) = (&placed, is_beside, ours) {
+                delete_again_if_empty(&path, &ours);
+            }
             Ok(placed.map_err(|e| gone_or(e, &path))?)
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+/// Deletes the partial file at `path`, which was closed a moment ago, if
+/// nothing is in it. `ours` is what the system said of it while it was open.
+/// If anything speaks for another file, it stays: one that somebody has
+/// locked, has written to or has made since. Blocks.
+fn delete_again_if_empty(path: &Path, ours: &Metadata) {
+    // Locked from here on, so that nobody begins to write to it.
+    let Ok(Some(file)) = PartFile::open_existing(path) else {
+        return;
+    };
+    let is_ours = || {
+        // Its number alone can be that of a file that was deleted.
+        let there = file.file.metadata()?;
+        let is_as_old =
+            there.modified()? == ours.modified()? && there.created().ok() == ours.created().ok();
+        Ok::<_, io::Error>(is_as_old && is_same(&file.file, ours, false)?)
+    };
+    if matches!(is_ours(), Ok(true)) {
+        let _ = file.delete_if_empty();
     }
 }
 
@@ -454,6 +486,8 @@ fn place(part: &Path, dest: PathBuf, replace: bool) -> io::Result<PathBuf> {
         return Ok(dest);
     }
     let name = take_name(&dest)?;
+    #[cfg(test)]
+    meanwhile::happen(part, &name);
     if let Err(e) = std::fs::rename(part, &name) {
         remove_if_empty(&name);
         return Err(e);
@@ -589,6 +623,38 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> 
     Ok(())
 }
 
+/// What a test has happen in the instant between the two steps of [`place`].
+#[cfg(test)]
+pub(crate) mod meanwhile {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, PoisonError},
+    };
+
+    type Happens = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    /// By the partial file. Each test has a folder of its own.
+    static ALL: Mutex<Vec<(PathBuf, Happens)>> = Mutex::new(Vec::new());
+
+    /// Each time the file at `part` is about to get its name, `happens` is
+    /// done first. It is given the name, which is taken by then.
+    pub(crate) fn to(part: PathBuf, happens: impl Fn(&Path) + Send + Sync + 'static) {
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push((part, Arc::new(happens)));
+    }
+
+    pub(super) fn happen(part: &Path, name: &Path) {
+        let happens = {
+            let all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+            let of_part = all.iter().find(|(path, _)| path == part);
+            of_part.map(|(_, happens)| happens.clone())
+        };
+        if let Some(happens) = happens {
+            happens(name);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -640,6 +706,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(!left, "the empty file is gone again");
+    }
+
+    #[tokio::test]
+    async fn without_a_name_only_an_empty_file_that_nobody_else_knows_of_goes() {
+        let name = format!("allmedia-engine-nameless-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let part = dir.join("a.part");
+        for (data, is_beside, stays) in [
+            ("", true, false),
+            ("", false, true),
+            ("data", true, true),
+            ("data", false, true),
+        ] {
+            let file = PartFile::open(&part).unwrap();
+            write_all_at(&file.file, data.as_bytes(), 0).unwrap();
+            let nowhere = dir.join("missing").join("a.bin");
+            let named = file.finish(nowhere, false, is_beside).await;
+            assert!(matches!(named, Err(EngineError::Io(_))), "{named:?}");
+            let left = std::fs::read_to_string(&part).ok();
+            assert_eq!(left.as_deref(), stays.then_some(data), "{is_beside}");
+            let _ = std::fs::remove_file(&part);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

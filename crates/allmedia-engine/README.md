@@ -159,7 +159,8 @@ let _ = std::fs::remove_file(part_path);
   it deletes itself, once it has begun to write there. One that an earlier run
   has made (`ResumeState::partial`) can still be there if the cancel came before
   that. Delete that one too if you have such a state and `ResumeState::is_in`
-  says that the file is the download's.
+  says that the file is the download's. One that was complete when the cancel
+  came, and then couldn't be given its name, stays too, unless it is empty.
 - What the system is in the middle of can't be called back, be it a write, a
   sync, or a look at the file as the download begins. The system has the file
   open until it is done. On macOS and Linux that doesn't keep a file or folder on

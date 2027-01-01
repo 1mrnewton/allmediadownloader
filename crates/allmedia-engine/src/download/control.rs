@@ -135,7 +135,8 @@ impl DownloadControl {
     /// the caller's to delete. A partial file that the download had to make
     /// beside that one it deletes itself, once it has begun to write there. One
     /// that an earlier run has made ([`ResumeState::partial`]) can still be
-    /// there after a cancel that came before that.
+    /// there after a cancel that came before that. So can one that is complete
+    /// but couldn't be given its name, unless it is empty.
     ///
     /// One thing can't be called back: what the system is in the middle of, be
     /// it a write, a sync, or a look at the file as the download begins. It has

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[cfg(doc)]
 use super::DownloadOptions;
 use super::DownloadRequest;
+#[cfg(doc)]
+use super::partial::Partial;
 use crate::{EngineError, Packing, file::PartFile, room};
 
 /// Gives the complete `file`, which is synced, its name, and returns that.
@@ -22,7 +24,9 @@ pub(super) async fn finish(
     }
     // Not every system moves an open file.
     *held = None;
-    let named = file.finish(dest, replace).await;
+    // See [`Partial::beside`].
+    let is_beside = part_path != request.part_path();
+    let named = file.finish(dest, replace, is_beside).await;
     named.map_err(|e| match e {
         // Also a new name takes a little space.
         EngineError::Io(e) => room::write_error(e, &part_path, 0),
