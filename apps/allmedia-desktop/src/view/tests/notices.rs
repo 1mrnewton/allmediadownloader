@@ -15,7 +15,10 @@ use allmedia_core::{
 use allmedia_notify::{Note, Unavailable};
 use allmedia_testkit::Gate;
 use gpui::App;
-use tokio::sync::{mpsc::unbounded_channel, oneshot};
+use tokio::{
+    runtime,
+    sync::{mpsc::unbounded_channel, oneshot},
+};
 
 use super::{
     settings::{config, start},
@@ -857,19 +860,28 @@ fn what_the_user_has_go_on_is_an_answer_at_once(cx: &mut TestAppContext) {
     }
 }
 
+/// The links go to a core that never answers, as one that is busy for long. So
+/// nobody waits for its word, neither on this link nor on the one before.
 #[gpui::test]
 fn a_link_that_the_system_opens_is_an_answer_at_once(cx: &mut TestAppContext) {
     let (mut screen, system) = ended("end-opened", WhenAllDone::Sleep, cx);
     let (opens, opened) = unbounded_channel();
-    let core = screen.core();
-    screen.app(|cx| open_links::serve(Vec::new(), opened, core, cx));
+    // It runs only while this thread waits for it.
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let config = CoreConfig::new(&screen.folders.0.downloads);
+    let silent = runtime.block_on(Core::spawn(config)).unwrap();
+    screen.app(|cx| open_links::serve(Vec::new(), opened, silent, cx));
     screen.passes(SECOND * 58);
     // Who only looks has not answered.
     opens.send(vec!["allmedia:".to_owned()]).unwrap();
     screen.passes(SECOND);
     assert_eq!(screen.asks_about_the_end(), Some(sleep("1 second")));
-    // The core refuses this one, and says nothing to everybody else.
-    opens.send(vec!["http://".to_owned()]).unwrap();
+    opens
+        .send(vec!["https://files.test/a.zip".to_owned()])
+        .unwrap();
     screen.cx.run_until_parked();
     assert_eq!(screen.asks_about_the_end(), None);
     screen.passes(SECOND * 2);

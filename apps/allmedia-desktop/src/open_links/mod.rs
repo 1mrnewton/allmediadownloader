@@ -50,11 +50,12 @@ pub(crate) fn listen(app: &Application) -> Opened {
 
 /// Does what the app was started with asks for, and then what the system hands
 /// to it: once each, in turn.
+///
+/// What the system hands over shows the window at once, and stops a countdown:
+/// the core can still be busy with what came before.
 pub(crate) fn serve(started_with: Vec<Link>, mut opened: Opened, core: CoreHandle, cx: &App) {
+    let (queue, mut in_turn) = unbounded_channel();
     cx.spawn(async move |cx| {
-        if !started_with.is_empty() {
-            open(&core, started_with, cx).await;
-        }
         while let Some(texts) = opened.recv().await {
             // Whoever opens something wants to see what comes of it.
             let _ = cx.update(|cx| {
@@ -63,6 +64,17 @@ pub(crate) fn serve(started_with: Vec<Link>, mut opened: Opened, core: CoreHandl
                 }
                 tray::show(cx);
             });
+            if queue.send(texts).is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        if !started_with.is_empty() {
+            open(&core, started_with, cx).await;
+        }
+        while let Some(texts) = in_turn.recv().await {
             open(&core, texts.into_iter().map(Link::new).collect(), cx).await;
         }
     })
