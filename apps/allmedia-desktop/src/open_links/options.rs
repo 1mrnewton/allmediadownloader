@@ -31,6 +31,11 @@ To download in the terminal, use `amd`.
 /// it was downloaded.
 const FROM_MACOS: &str = "-psn_";
 
+/// The version before starts the new one with this and the number of its
+/// process. It is normally gone before anything here is read. Where that did
+/// not work the app goes on with it, and an update must not end in an error.
+const FROM_UPDATER: &str = "--after-update=";
+
 /// What an option is answered with. The app does not start then.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -51,7 +56,7 @@ pub(crate) fn read(args: impl IntoIterator<Item = OsString>) -> Result<Vec<OsStr
             "-V" | "--version" => return Err(Answer::Version),
             // From here on nothing is an option.
             "--" => to_open.extend(args.by_ref()),
-            _ if text.starts_with(FROM_MACOS) => {}
+            _ if text.starts_with(FROM_MACOS) || text.starts_with(FROM_UPDATER) => {}
             _ if text.starts_with('-') => return Err(Answer::Unknown(name_of(&text))),
             _ => to_open.push(arg),
         }
@@ -136,6 +141,10 @@ mod tests {
             // From the system.
             (&["-psn_0_12345"], opened(&[])),
             (&["-psn_0_12345", "--help"], Err(Answer::Help)),
+            // From the version before.
+            (&["--after-update=17"], opened(&[])),
+            (&["--after-update=17", "a.torrent"], opened(&["a.torrent"])),
+            (&["--after-update"], unknown("--after-update")),
             // A file with a strange name.
             (
                 &["--", "-x.torrent", "--help", "--"],
