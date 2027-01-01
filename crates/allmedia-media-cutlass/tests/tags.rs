@@ -158,6 +158,21 @@ fn what_a_file_has_already_stays() {
 }
 
 #[test]
+fn a_title_in_a_second_list_is_replaced_as_well() {
+    let dir = support::scratch("tags-second");
+    let of = |title| listed(&item(b"\xA9nam", title));
+    let before = with(&bytes("av.mp4"), &[of("old one"), of("old two")].concat());
+    for before in [front(&before, None, false), before] {
+        let output = tagged(&dir, "in.mp4", &before, titled("new"), None).expect("tagged");
+        assert!(support::mentions(&output.path, &item(b"\xA9nam", "new")));
+        for old in [&b"old one"[..], b"old two"] {
+            assert!(!support::mentions(&output.path, old));
+        }
+        assert_eq!(read(&output.path), read(&dir.join("in.mp4")));
+    }
+}
+
+#[test]
 fn a_second_run_replaces_and_does_not_double() {
     let dir = support::scratch("tags-twice");
     for (name, before) in layouts() {

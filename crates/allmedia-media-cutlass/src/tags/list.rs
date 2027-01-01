@@ -46,91 +46,141 @@ pub(crate) enum Trouble {
     OtherKind,
 }
 
-/// What the file says about itself. Whatever can't be read says nothing.
+/// What the file says about itself. Whatever can't be read says nothing. Where a
+/// file has its words in several places, the first that has one says it.
 pub(crate) fn read(movie: &[u8]) -> Said {
     let mut said = Said::default();
-    let Some(data) = first(movie, b"udta") else {
-        return said;
-    };
-    let meta = first(data, b"meta").and_then(Meta::of);
-    for item in meta.iter().flat_map(|meta| meta.items.iter()) {
-        if item.kind == *COVER {
-            let mut covers = values(item).filter_map(|(_, bytes)| Cover::of(bytes));
-            said.cover = said.cover.or_else(|| covers.next());
+    for data in every(movie, b"udta") {
+        for meta in every(data, b"meta").filter_map(Meta::of) {
+            listed(&meta, &mut said);
         }
-        for (name, field) in NAMES.into_iter().zip(fields_mut(&mut said.text)) {
-            if item.kind == *name && field.is_none() {
-                *field = values(item).find_map(|(kind, bytes)| match kind {
-                    0 | TEXT => found(bytes),
-                    WIDE_TEXT => found_wide(bytes),
-                    _ => None,
-                });
-            }
-        }
-    }
-    for part in Boxes::of(data).map_while(Result::ok) {
-        for (name, field) in NAMES.into_iter().zip(fields_mut(&mut said.text)) {
-            if part.kind == *name && field.is_none() {
-                *field = quick_text(part.contents).and_then(found);
+        for part in Boxes::of(data).map_while(Result::ok) {
+            for (name, field) in NAMES.into_iter().zip(fields_mut(&mut said.text)) {
+                if part.kind == *name && field.is_none() {
+                    *field = quick_text(part.contents).and_then(found);
+                }
             }
         }
     }
     said
 }
 
+/// Adds what a list says to what is known.
+fn listed(meta: &Meta<'_>, said: &mut Said) {
+    for item in &meta.items {
+        if item.kind == *COVER && said.cover.is_none() {
+            said.cover = values(item).find_map(|(_, bytes)| Cover::of(bytes));
+        }
+        for (name, field) in NAMES.into_iter().zip(fields_mut(&mut said.text)) {
+            if item.kind == *name && field.is_none() {
+                *field = text(item);
+            }
+        }
+    }
+}
+
+/// The text of an item.
+fn text(item: &Part<'_>) -> Option<String> {
+    values(item).find_map(|(kind, bytes)| match kind {
+        0 | TEXT => found(bytes),
+        WIDE_TEXT => found_wide(bytes),
+        _ => None,
+    })
+}
+
 /// The contents of a `moov` with this in its list. What is set takes the place
 /// of what the file had under the same name, and text that is empty only takes
 /// it away. A list that is broken makes way for a new one. Free space among the
 /// words goes: whoever writes the file knows where it is needed.
+///
+/// A file should have one `udta` and one list, and some have more. The new words
+/// go into the first list, and the old ones are taken out of all of them, or
+/// players would still show those.
 pub(crate) fn change(movie: &[u8], said: &Said) -> Result<Vec<u8>, Trouble> {
     let mut out = Vec::with_capacity(movie.len() + 1024);
     if said.is_empty() {
         out.extend(movie);
         return Ok(out);
     }
-    let mut is_written = false;
+    let all = || {
+        let parts = Boxes::of(movie).map_while(Result::ok);
+        parts.filter(|part| part.kind == *b"udta")
+    };
+    let home = all().find(|part| first(part.contents, b"meta").is_some());
+    let home = home.or_else(|| all().next()).map(|part| part.at);
     for part in Boxes::of(movie) {
         let part = part.map_err(|Broken| Trouble::Damaged)?;
-        if part.kind == *b"udta" && !is_written {
-            out.extend(boxed(b"udta", &data(part.contents, said)?));
-            is_written = true;
+        if part.kind == *b"udta" {
+            let is_home = home == Some(part.at);
+            out.extend(boxed(b"udta", &data(part.contents, said, is_home)?));
         } else {
             part.put(&mut out);
         }
     }
-    if !is_written {
-        out.extend(boxed(b"udta", &data(b"", said)?));
+    if home.is_none() {
+        out.extend(boxed(b"udta", &data(b"", said, true)?));
     }
     Ok(out)
 }
 
-/// The contents of a `udta` with this in its list.
-fn data(old: &[u8], said: &Said) -> Result<Vec<u8>, Trouble> {
+/// The contents of a `udta` without what is replaced, and with this in its list
+/// if that is where it goes.
+fn data(old: &[u8], said: &Said, is_home: bool) -> Result<Vec<u8>, Trouble> {
     let mut out = Vec::new();
-    let mut meta = None;
+    let mut is_written = !is_home;
     for part in Boxes::of(old).map_while(Result::ok) {
         match &part.kind {
-            b"meta" if meta.is_none() => meta = Some(part.contents),
+            b"meta" => {
+                out.extend(boxed(b"meta", &meta(part.contents, said, !is_written)?));
+                is_written = true;
+            }
             b"free" | b"skip" => {}
             kind if is_replaced(kind, said) => {}
             _ => part.put(&mut out),
         }
     }
-    let old = match meta {
-        Some(old) if is_other_kind(old) => return Err(Trouble::OtherKind),
-        old => old.and_then(Meta::of),
-    };
+    if !is_written {
+        out.extend(boxed(b"meta", &meta(b"", said, true)?));
+    }
+    Ok(out)
+}
+
+/// The same for the contents of a `meta`, which has the list in it. One that the
+/// new words don't go into never gets longer: a hostile file can have millions.
+fn meta(old: &[u8], said: &Said, is_home: bool) -> Result<Vec<u8>, Trouble> {
+    if is_other_kind(old) {
+        return Err(Trouble::OtherKind);
+    }
     let Meta {
         head,
         others,
         items,
-    } = old.unwrap_or(NONE);
+    } = Meta::of(old).unwrap_or(NONE);
     let mut list = Vec::new();
     for item in items {
         if !is_replaced(&item.kind, said) {
             item.put(&mut list);
         }
     }
+    if is_home {
+        put(&mut list, said);
+    }
+    let mut meta = head.to_vec();
+    // It comes first, and says what the rest is.
+    if is_home && !others.iter().any(|part| part.kind == *b"hdlr") {
+        meta.extend(boxed(b"hdlr", KIND));
+    }
+    for part in others {
+        part.put(&mut meta);
+    }
+    if is_home || !list.is_empty() {
+        meta.extend(boxed(b"ilst", &list));
+    }
+    Ok(meta)
+}
+
+/// Puts the items that say this behind others.
+fn put(list: &mut Vec<u8>, said: &Said) {
     for (name, text) in NAMES.into_iter().zip(fields(&said.text)) {
         if let Some(text) = text.filter(|text| !text.is_empty()) {
             list.extend(boxed(name, &value(TEXT, text.as_bytes())));
@@ -143,17 +193,6 @@ fn data(old: &[u8], said: &Said) -> Result<Vec<u8>, Trouble> {
         };
         list.extend(boxed(COVER, &value(kind, &cover.bytes)));
     }
-    let mut meta = head.to_vec();
-    // It comes first, and says what the rest is.
-    if !others.iter().any(|part| part.kind == *b"hdlr") {
-        meta.extend(boxed(b"hdlr", KIND));
-    }
-    for part in others {
-        part.put(&mut meta);
-    }
-    meta.extend(boxed(b"ilst", &list));
-    out.extend(boxed(b"meta", &meta));
-    Ok(out)
 }
 
 fn is_replaced(name: &[u8; 4], said: &Said) -> bool {
@@ -247,9 +286,15 @@ fn is_other_kind(contents: &[u8]) -> bool {
 
 /// The contents of the first box of this kind.
 fn first<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut parts = Boxes::of(bytes).map_while(Result::ok);
+    every(bytes, kind).next()
+}
+
+/// The contents of every box of this kind, up to where the bytes are broken.
+fn every<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+    let kind = *kind;
+    let parts = Boxes::of(bytes).map_while(Result::ok);
     parts
-        .find(|part| part.kind == *kind)
+        .filter(move |part| part.kind == kind)
         .map(|part| part.contents)
 }
 
@@ -372,6 +417,42 @@ mod tests {
         // The rest of the movie is where it was.
         let kinds: Vec<_> = Boxes::of(&out).flatten().map(|part| part.kind).collect();
         assert_eq!(kinds, [*b"mvhd", *b"udta", *b"trak"]);
+    }
+
+    #[test]
+    fn old_words_are_taken_out_wherever_they_are() {
+        let list = |words: &[(&[u8; 4], &str)]| {
+            let items = words.iter().map(|(name, text)| item(name, text));
+            listed(&items.collect::<Vec<_>>().concat())
+        };
+        let (title, encoder, artist) = (b"\xA9nam", b"\xA9too", b"\xA9ART");
+        let bare = boxed(title, b"\0\x03\x55\xC4old");
+        let cases = [
+            // Two lists in one `udta`, and another `udta` with a list.
+            [
+                [
+                    list(&[(title, "old"), (encoder, "1")]),
+                    list(&[(title, "old"), (encoder, "2")]),
+                ]
+                .concat(),
+                [list(&[(artist, "someone"), (title, "old")]), bare.clone()].concat(),
+            ],
+            // The first `udta` has no list.
+            [bare, list(&[(artist, "someone"), (title, "old")])],
+        ];
+        for (case, encoders) in cases.into_iter().zip([2, 0]) {
+            let old = case.map(|data| movie(&data)).concat();
+            assert_eq!(read(&old).text.title.as_deref(), Some("old"));
+            let out = change(&old, &titled("new")).expect("changed");
+            let count = |what: &[u8]| out.windows(what.len()).filter(|some| *some == what).count();
+            assert_eq!((count(title), count(b"old")), (1, 0));
+            assert_eq!((count(encoder), count(artist)), (encoders, 1));
+            let mut expected = titled("new");
+            expected.text.artist = Some("someone".into());
+            assert_eq!(read(&out), expected);
+            // A second time finds it in the same place.
+            assert_eq!(change(&out, &titled("new")).as_ref(), Ok(&out));
+        }
     }
 
     #[test]

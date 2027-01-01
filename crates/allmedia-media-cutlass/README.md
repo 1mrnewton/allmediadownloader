@@ -596,7 +596,8 @@ artist, album, date and comment, and a cover:
 
 **In a finished file** everything else stays: other items of the list, the note
 for gapless playing, every byte of the media. A second time replaces and does not
-double. A field that is set to nothing is taken away. The old words in the last
+double. A field that is set to nothing is taken away. In a file with several lists
+the old words go from all of them, and the new ones into the first. The old words in the last
 128 bytes of an MP3 (ID3v1) move into its tag where that has none of their kind.
 The new file is written beside the old one and takes its place at the end, like
 every output.
