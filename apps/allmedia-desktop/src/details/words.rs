@@ -10,6 +10,10 @@ pub(super) const NO_SPEED: &str = "No speed recorded yet.";
 pub(super) const NO_PEERS: &str = "No peers connected.";
 pub(super) const NO_TRACKERS: &str =
     "This torrent has no trackers. Peers are found through the DHT.";
+pub(super) const NO_TRACKERS_AND_NO_DHT: &str =
+    "This torrent has no trackers, and the DHT is off. Peers can still connect to this app.";
+pub(super) const ONLY_TRACKERS: &str = "Private torrent: its peers come from its trackers only.";
+pub(super) const NO_DETAILS: &str = "It isn’t known yet what is in this torrent.";
 pub(super) const NO_LOG: &str = "Nothing logged.";
 
 /// In place of a value that is not known, or that there is none of.

@@ -8,8 +8,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Settings, category_folder,
-    settings::{Category, Change, Field as Setting, Limit, read_command},
+    Settings, TakenPort, category_folder,
+    settings::{Category, Change, Field as Setting, Limit, RatioLimit, TimeLimit, read_command},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
@@ -28,7 +28,10 @@ use super::{
     parts::ReturnHeld,
     reveal::Reveal,
     schedule::Schedule,
-    values::{CONNECTIONS, ChangeId, DOWNLOADS_AT_ONCE, Numbers, Row, SPEED, Then, Wishes},
+    values::{
+        CONNECTIONS, ChangeId, DOWNLOADS_AT_ONCE, Numbers, PORTS, RATIO, Row, SEED_MINUTES, SPEED,
+        Then, UPLOAD_SLOTS, Wishes, another_port,
+    },
     words::{Choices, LANGUAGES},
 };
 use crate::{
@@ -76,8 +79,7 @@ struct Section {
 }
 
 /// The sections in their order. One more is one more entry here, and what
-/// draws its rows in `rows.rs`. Still to come is Torrents, after Browser: see
-/// `waiting.rs`.
+/// draws its rows in `rows.rs`.
 const SECTIONS: &[Section] = &[
     Section {
         name: "General",
@@ -115,6 +117,15 @@ const SECTIONS: &[Section] = &[
         groups: &[&[Row::Extension], &[Row::Cookies]],
     },
     Section {
+        name: "Torrents",
+        icon: "torrent",
+        groups: &[
+            &[Row::TorrentPort],
+            &[Row::SeedRatio, Row::SeedTime, Row::UploadSlots],
+            &[Row::FindPeers],
+        ],
+    },
+    Section {
         name: "Schedule",
         icon: "schedule",
         groups: &[&[Row::Scheduled, Row::Times]],
@@ -140,6 +151,8 @@ pub(crate) struct Facts {
     pub(crate) version: SharedString,
     pub(crate) update: Update,
     pub(crate) ffmpeg: Ffmpeg,
+    /// The port of the settings that torrents could not have in this run.
+    pub(crate) taken_port: Option<TakenPort>,
 }
 
 /// What is known of a newer version (§5.23).
@@ -289,26 +302,63 @@ pub(crate) struct SettingsView {
     pub(super) reveal: Reveal,
 }
 
-fn limit_of(settings: &Settings, row: Row) -> Option<Limit> {
+/// Whether the number of a row counts, if a checkbox says so.
+fn is_on(settings: &Settings, row: Row) -> Option<bool> {
     match row {
-        Row::LimitDownload => Some(settings.limit_download),
-        Row::LimitUpload => Some(settings.limit_upload),
+        Row::LimitDownload => Some(settings.limit_download.on),
+        Row::LimitUpload => Some(settings.limit_upload.on),
+        Row::SeedRatio => Some(settings.seed_ratio.on),
+        Row::SeedTime => Some(settings.seed_time.on),
         _ => None,
     }
 }
 
-/// The number of a row that has one, and which numbers it takes.
-fn number_of(settings: &Settings, row: Row) -> Option<(Numbers, u32)> {
-    match row {
-        Row::DownloadsAtOnce => Some((DOWNLOADS_AT_ONCE, settings.downloads_at_once)),
-        Row::Connections => Some((CONNECTIONS, settings.connections)),
-        row => limit_of(settings, row).map(|limit| (SPEED, limit.kbs)),
-    }
+/// The change that has the number of such a row count, or not.
+fn switched(settings: &Settings, row: Row, on: bool) -> Option<Change> {
+    Some(match row {
+        Row::LimitDownload => Change::LimitDownload(Limit {
+            on,
+            ..settings.limit_download
+        }),
+        Row::LimitUpload => Change::LimitUpload(Limit {
+            on,
+            ..settings.limit_upload
+        }),
+        Row::SeedRatio => Change::SeedRatio(RatioLimit {
+            on,
+            ..settings.seed_ratio
+        }),
+        Row::SeedTime => Change::SeedTime(TimeLimit {
+            on,
+            ..settings.seed_time
+        }),
+        _ => return None,
+    })
+}
+
+/// Which numbers a row takes, if it has one, and the number itself. Only the
+/// port can be without one, until the first torrent.
+fn number_of(settings: &Settings, row: Row) -> Option<(Numbers, Option<u32>)> {
+    let (numbers, number) = match row {
+        Row::DownloadsAtOnce => (DOWNLOADS_AT_ONCE, settings.downloads_at_once),
+        Row::Connections => (CONNECTIONS, settings.connections),
+        Row::LimitDownload => (SPEED, settings.limit_download.kbs),
+        Row::LimitUpload => (SPEED, settings.limit_upload.kbs),
+        Row::TorrentPort => return Some((PORTS, settings.torrent_port.map(u32::from))),
+        Row::SeedRatio => (RATIO, settings.seed_ratio.tenths),
+        Row::SeedTime => (SEED_MINUTES, settings.seed_time.minutes),
+        Row::UploadSlots => (UPLOAD_SLOTS, settings.upload_slots),
+        _ => return None,
+    };
+    Some((numbers, Some(number)))
 }
 
 /// What the field of a row says, if it has one.
 fn text_of(settings: &Settings, row: Row) -> Option<String> {
-    let number = number_of(settings, row).map(|(_, number)| number.to_string());
+    let number = number_of(settings, row).map(|(numbers, number)| match number {
+        Some(number) => numbers.shown(number),
+        None => String::new(),
+    });
     number.or_else(|| (row == Row::ThenRun).then(|| settings.then_run.clone()))
 }
 
@@ -551,7 +601,7 @@ impl SettingsView {
 
     /// As [`Self::sync`], but what the user is typing stays.
     fn sync_behind(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
-        let is_on = self.limit(row).is_none_or(|limit| limit.on);
+        let is_on = self.is_on(row) != Some(false);
         if let (Some(text), Some(field)) = (self.field_text(row), self.fields.get(&row))
             && is_on
             && field.update(cx, |field, cx| field.settle_behind(&text, window, cx))
@@ -588,6 +638,10 @@ impl SettingsView {
                 "",
             ),
             (Row::LimitUpload, "upload limit", number(Some("KB/s")), ""),
+            (Row::TorrentPort, "port", number(None), "Any"),
+            (Row::SeedRatio, "ratio", number(None), ""),
+            (Row::SeedTime, "seed time", number(Some("min")), ""),
+            (Row::UploadSlots, "upload slots", number(None), ""),
         ] {
             let field = cx.new(|cx| Field::new(name, look, placeholder, "", window, cx));
             cx.subscribe_in(
@@ -625,15 +679,44 @@ impl SettingsView {
         let (Some(text), Some(field)) = (self.field_text(row), self.fields.get(&row)) else {
             return;
         };
-        let disabled = self.limit(row).is_some_and(|limit| !limit.on);
+        let disabled = self.is_on(row) == Some(false);
         field.update(cx, |field, cx| {
             field.set_text(&text, window, cx);
             field.set_disabled(disabled, cx);
         });
     }
 
-    fn limit(&self, row: Row) -> Option<Limit> {
-        limit_of(&self.values, row)
+    /// Whether the number of a row counts, if a checkbox says so.
+    pub(super) fn is_on(&self, row: Row) -> Option<bool> {
+        is_on(&self.values, row)
+    }
+
+    /// The checkbox of such a row was pressed.
+    pub(super) fn switch(
+        &mut self,
+        row: Row,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What is still being typed is the number to go on with.
+        self.read_field(row, window, cx);
+        if let Some(change) = switched(&self.wanted(), row, on) {
+            self.change(change, cx);
+        }
+    }
+
+    /// Another port for torrents than the one of now, and than one that could
+    /// not be had.
+    pub(super) fn pick_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = self.facts.taken_port.map(|taken| taken.wanted);
+        let not: Vec<_> = self
+            .wanted()
+            .torrent_port
+            .into_iter()
+            .chain(taken)
+            .collect();
+        self.change_number(Row::TorrentPort, another_port(&not).into(), window, cx);
     }
 
     fn change_number(
@@ -655,6 +738,17 @@ impl SettingsView {
                 kbs: number,
                 ..wanted.limit_upload
             }),
+            // Its field takes no other numbers.
+            Row::TorrentPort => Change::TorrentPort(number.try_into().ok()),
+            Row::SeedRatio => Change::SeedRatio(RatioLimit {
+                tenths: number,
+                ..wanted.seed_ratio
+            }),
+            Row::SeedTime => Change::SeedTime(TimeLimit {
+                minutes: number,
+                ..wanted.seed_time
+            }),
+            Row::UploadSlots => Change::UploadSlots(number),
             _ => return,
         };
         self.change(change, cx);
@@ -697,7 +791,8 @@ impl SettingsView {
     ) {
         if let Some((numbers, number)) = number_of(&self.wanted(), row) {
             let typed = numbers.read(self.fields[&row].read(cx).text(cx));
-            let to = numbers.step(typed.unwrap_or(number), up, big);
+            let from = typed.ok().or(number).unwrap_or(numbers.least);
+            let to = numbers.step(from, up, big);
             self.change_number(row, to, window, cx);
         }
     }

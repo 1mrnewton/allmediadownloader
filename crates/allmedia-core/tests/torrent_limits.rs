@@ -177,7 +177,11 @@ async fn an_upload_limit_is_for_one_torrent() {
     let other = core.add(AddRequest::new(other)).await.unwrap();
     completed(&core, other).await;
     assert_held(&core, one).await;
+    // A list says so without asking for more.
+    let told = async || facts(&job(&seeder.core, seeder.id).await).limits;
+    assert_eq!(told().await, upload(LEAST));
     set(TorrentLimits::default()).await.unwrap();
+    assert_eq!(told().await, TorrentLimits::default());
     completed(&core, one).await;
     core.shutdown().await.unwrap();
     seeder.core.shutdown().await.unwrap();

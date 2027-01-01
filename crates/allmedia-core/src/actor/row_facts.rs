@@ -43,7 +43,7 @@ impl Actor {
         self.watch_network(now).await;
     }
 
-    fn tell_conditions(&mut self, change: impl FnOnce(&mut Conditions)) {
+    pub(super) fn tell_conditions(&mut self, change: impl FnOnce(&mut Conditions)) {
         let mut conditions = Conditions::clone(&self.row_facts.conditions);
         change(&mut conditions);
         if conditions != *self.row_facts.conditions {

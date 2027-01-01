@@ -48,6 +48,7 @@ impl MainView {
         self.asking.is_some()
             || self.crashed.is_some()
             || self.linking.is_some()
+            || self.limiting.is_some()
             || self.choosing.is_open()
             || self.asks_for_cookies(cx)
             || notices::dialog(cx).is_some()
@@ -80,14 +81,16 @@ impl MainView {
             asking,
             crashed,
             linking,
+            limiting,
+            asking_pieces,
             logins,
             dragged,
             toasts,
+            pane,
             // Done above.
             choosing: _,
-            // These hear from the next window: see `enter_window`.
+            // This hears from the next window: see `enter_window`.
             _window: _,
-            pane: _,
 
             // It is the app's, and goes on without a window.
             core: _,
@@ -110,7 +113,6 @@ impl MainView {
             _subscriptions: _,
             // What it asks goes on too, and the answer needs no window.
             adding: _,
-            asking_pieces: _,
             pick_path: _,
             picking: _,
             pick_files: _,
@@ -147,7 +149,12 @@ impl MainView {
         *asking = None;
         *crashed = None;
         *linking = None;
+        *limiting = None;
+        // It can be waiting for a frame of this window.
+        *asking_pieces = None;
         logins.leave_window(cx);
+        // The rest of the pane hears from the next window, as it is.
+        pane.lists.leave();
         // Files that hang over the window are let go somewhere else. gpui
         // would hand them to the next window, in place of those that are
         // dragged over that.

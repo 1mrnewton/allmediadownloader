@@ -1,6 +1,6 @@
 //! The bundled font registers with the system's own text system, under its
 //! family name and in its three weights, and has the OpenType features that
-//! the theme asks for.
+//! the theme asks for. Messages with a name in them fit their two lines in it.
 //!
 //! This is not a unit test because it cannot be one: gpui builds its
 //! platform, and with it the real text system, on the main thread only, and
@@ -11,18 +11,24 @@
 //!
 //! Run on macOS. On Windows and Linux it has not been run.
 
-// The app is a binary without a library, so the two modules under test are
-// taken from its sources. Their own unit tests are not built here, which
+// The app is a binary without a library, so the modules under test are taken
+// from its sources. Their own unit tests are not built here, which
 // leaves the helpers of those tests unused.
 #[allow(dead_code, unused_imports)]
 #[path = "../src/fonts.rs"]
 mod fonts;
 #[allow(dead_code, unused_imports)]
+#[path = "../src/format.rs"]
+mod format;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/theme.rs"]
 mod theme;
+#[path = "../src/view/ticks.rs"]
+mod ticks;
 
 use std::sync::Arc;
 
+use allmedia_core::{CoreError, DiskProblem, Failure, FailureFacts, FailureKind, TorrentProblem};
 use gpui::{Application, Font, FontFeatures, FontWeight, LineFragment, TextSystem, font, px};
 
 fn main() {
@@ -30,6 +36,7 @@ fn main() {
     if std::env::args().any(|arg| arg == "--list") {
         println!("the_system_registers_the_bundled_font: test");
         println!("hyphens_are_narrow_and_figures_stand_in_columns: test");
+        println!("messages_about_a_tick_fit_in_two_lines: test");
         return;
     }
 
@@ -77,6 +84,89 @@ fn main() {
 
     hyphens_are_narrow_and_figures_stand_in_columns(&text);
     println!("test hyphens_are_narrow_and_figures_stand_in_columns ... ok");
+
+    messages_about_a_tick_fit_in_two_lines(&text);
+    println!("test messages_about_a_tick_fit_in_two_lines ... ok");
+}
+
+fn messages_about_a_tick_fit_in_two_lines(text: &Arc<TextSystem>) {
+    use theme::{BORDER, CONTROL_SM, ICON, SP_8, SP_12, TEXT_MD, TOAST_MAX_LINES, TOAST_W};
+    // Beside the icon and the button that closes the message.
+    let room = TOAST_W - 2. * (BORDER + SP_12) - ICON - CONTROL_SM - 2. * SP_8;
+    let ui = Font {
+        features: theme::features_ui(),
+        ..font(theme::FONT_UI)
+    };
+    let mut wrapper = text.line_wrapper(ui, px(TEXT_MD.size));
+    let mut lines = |said: &str| {
+        let line = [LineFragment::text(said)];
+        wrapper.wrap_line(&line, px(room)).count() + 1
+    };
+
+    let failed = |torrent, disk| {
+        let mut facts = FailureFacts::default();
+        (facts.torrent, facts.disk) = (torrent, disk);
+        CoreError::Failed(Failure {
+            kind: FailureKind::Other,
+            message: String::new(),
+            facts,
+        })
+    };
+    let changed = failed(Some(TorrentProblem::DataDamaged), None);
+    let in_the_way = failed(None, Some(DiskProblem::Other));
+    let not_now = CoreError::NotAllowed("");
+    for (path, name) in [
+        ("b.bin", "b.bin"),
+        (
+            "ubuntu-26.10-desktop-amd64.iso",
+            "ubuntu-26.10-desktop-amd64.iso",
+        ),
+        (
+            "Season 1/Big.Buck.Bunny.S01E01.1080p.WEB-DL.H.264.mkv",
+            "Big.Buck.Bunny.S01E01.1080p.WEB…",
+        ),
+        (
+            "ONE MORE FOLDER/THE FILM WITH A LONG NAME AND A YEAR 2026.MKV",
+            "THE FILM WITH A LONG NAME AND A…",
+        ),
+    ] {
+        let refused = |why, on| ticks::not_ticked(why, path, on).expect("words of its own");
+        let about_it = [
+            ticks::stays(path),
+            refused(&changed, true),
+            refused(&changed, false),
+            refused(&in_the_way, true),
+        ];
+        for said in about_it {
+            assert!(said.contains(&format!("“{name}”")), "{said}");
+            assert!(lines(&said) <= TOAST_MAX_LINES, "{said}");
+        }
+        assert!(lines(&refused(&not_now, true)) <= TOAST_MAX_LINES);
+        // To leave a file out nothing has to be moved.
+        assert_eq!(ticks::not_ticked(&in_the_way, path, false), None);
+    }
+    assert!(lines(ticks::LAST_FILE) <= TOAST_MAX_LINES);
+
+    // Of a name in the widest letters only the end of the message is lost:
+    // what has to be read stands before it.
+    let wide = "W".repeat(200);
+    for (said, first) in [
+        (
+            ticks::stays(&wide),
+            "What there is stays on disk. To go on, tick",
+        ),
+        (
+            ticks::not_ticked(&changed, &wide, true).expect("words of its own"),
+            "Files have changed on disk. Still left out:",
+        ),
+        (
+            ticks::not_ticked(&in_the_way, &wide, true).expect("words of its own"),
+            "Something is in its place. Move it, then tick",
+        ),
+    ] {
+        assert!(said.starts_with(first), "{said}");
+        assert_eq!(lines(first), 1, "{first}");
+    }
 }
 
 fn hyphens_are_narrow_and_figures_stand_in_columns(text: &Arc<TextSystem>) {
@@ -116,6 +206,13 @@ fn hyphens_are_narrow_and_figures_stand_in_columns(text: &Arc<TextSystem>) {
     assert_eq!(hashes[0].len(), hashes[1].len());
     assert!(same(first, second), "{first} {second}");
     let [first, second] = hashes.map(|hash| width(hash, data));
+    assert!(first > second + 1., "{first} {second}");
+    // And so are the addresses of two peers.
+    let peers = ["203.0.118.94:51413", "111.1.111.11:11111"];
+    let [first, second] = peers.map(|peer| width(peer, columns));
+    assert_eq!(peers[0].len(), peers[1].len());
+    assert!(same(first, second), "{first} {second}");
+    let [first, second] = peers.map(|peer| width(peer, data));
     assert!(first > second + 1., "{first} {second}");
 
     // The slashed zero is as wide as the other one, so the width says nothing

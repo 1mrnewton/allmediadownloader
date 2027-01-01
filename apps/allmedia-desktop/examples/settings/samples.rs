@@ -3,8 +3,8 @@
 use std::{env, fs, path::PathBuf};
 
 use allmedia_core::{
-    CookiesFrom, Settings,
-    settings::{Category, Change, Days, Limit, SPEED, Slot, Time},
+    CookiesFrom, Settings, TakenPort,
+    settings::{Category, Change, Days, Limit, SEED_MINUTES, SPEED, Slot, Time, TimeLimit},
 };
 
 use crate::browsers::{self, Browsers, Folders, Host, Machine, Setup};
@@ -28,6 +28,7 @@ impl Sample {
                 version: env!("CARGO_PKG_VERSION").into(),
                 update: Update::NotChecked,
                 ffmpeg: found("/opt/homebrew/bin/ffmpeg"),
+                taken_port: None,
             },
             hidden: Vec::new(),
             sites: &[],
@@ -201,6 +202,11 @@ pub(crate) const STATES: &[State] = &[
         for change in [
             Change::LimitDownload(limit(*SPEED.end())),
             Change::LimitUpload(limit(256)),
+            Change::TorrentPort(Some(51413)),
+            Change::SeedTime(TimeLimit {
+                on: true,
+                minutes: *SEED_MINUTES.end(),
+            }),
             Change::Scheduled(true),
             Change::Times(times()),
             Change::SaveTo(Some(folder.into())),
@@ -209,6 +215,9 @@ pub(crate) const STATES: &[State] = &[
         ] {
             sample.set(change);
         }
+        let mut taken = TakenPort::default();
+        (taken.wanted, taken.used, taken.is_in_use) = (51413, 51987, true);
+        sample.facts.taken_port = Some(taken);
         sample.sites = &[
             "archive.example",
             "expired.example",

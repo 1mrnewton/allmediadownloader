@@ -4,12 +4,12 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, Context, Div, IntoElement, KeyDownEvent, SharedString, Stateful, Window, div,
-    prelude::*, px, uniform_list,
+    AnyElement, Context, Div, FontFeatures, IntoElement, KeyDownEvent, SharedString, Stateful,
+    Window, div, prelude::*, px, uniform_list,
 };
 
 use super::{
-    DetailsEvent, DetailsPane, Download, File, Peer, Tracker, TrackerStatus,
+    DetailsEvent, DetailsPane, Download, File, Peer, Torrent, Tracker, TrackerStatus,
     parts::nothing,
     words::{self, NO_VALUE},
 };
@@ -19,9 +19,10 @@ use crate::{
         BORDER, CHECKBOX, COMPACT_BAR_W, COMPACT_PERCENT_W, FILE_COL_SIZE, FeaturesExt,
         PEER_COL_CLIENT, PEER_COL_PROGRESS, PEER_COL_SPEED, R_SM, Ring, SP_6, SP_8, SP_12, SP_16,
         TABLE_HEADER_H, TABLE_ROW_H, TEXT_MD, TEXT_SM, TRACKER_COL_NEXT, TRACKER_COL_PEERS,
-        TRACKER_COL_STATUS, TextExt, Theme, features_data, features_name, focus_ring,
+        TRACKER_COL_STATUS, TextExt, Theme, features_columns, features_data, features_name,
+        focus_ring,
     },
-    ui::{BarFill, cut_text, mark, segment_bar, shows_ring},
+    ui::{BarFill, TooltipExt, cut_text, mark, segment_bar, shows_ring},
 };
 
 /// Draws the row at this place, if the download has one there.
@@ -41,6 +42,10 @@ impl DetailsPane {
     // ---- files ------------------------------------------------------------------
 
     pub(super) fn render_files(&self, files: &[File], t: &Theme, cx: &Context<Self>) -> AnyElement {
+        if files.is_empty() {
+            // Which ones is being asked for.
+            return div().into_any_element();
+        }
         let header = header(t)
             .child(div().flex_1().pl(px(CHECKBOX + SP_8)).child("Name"))
             .child(right(FILE_COL_SIZE).child("Size"))
@@ -95,7 +100,7 @@ impl DetailsPane {
                     .min_w_0()
                     .items_center()
                     .gap(px(SP_8))
-                    .child(tick_box(file.ticked, t))
+                    .child(tick_box(file.ticked, self.last_ticked == Some(ix), t))
                     .child(
                         cut_text("name", file.name.clone(), 1)
                             .flex_1()
@@ -119,7 +124,10 @@ impl DetailsPane {
                     )
                     .child(right(COMPACT_PERCENT_W).child(words::percent(file.done, file.size))),
             )
-            .when(has_ring, |row| row.child(focus_ring(Ring::Inside, 0., cx)));
+            .when(has_ring, |row| {
+                let ring = focus_ring(Ring::Inside, 0., cx);
+                row.child(ring.debug_selector(|| "ring file".into()))
+            });
         Some(row.into_any_element())
     }
 
@@ -206,7 +214,7 @@ impl DetailsPane {
         let peer = download.torrent.as_ref()?.peers.get(ix)?;
         let client = peer.client.clone().unwrap_or_else(|| NO_VALUE.into());
         let row = row(ix, t)
-            .child(address(peer.address.clone(), t))
+            .child(address(peer.address.clone(), features_columns(), t))
             .when(!self.is_narrow(), |row| {
                 row.child(cell(PEER_COL_CLIENT).child(cut_text("client", client, 1)))
             })
@@ -220,25 +228,38 @@ impl DetailsPane {
 
     pub(super) fn render_trackers(
         &self,
-        trackers: &[Tracker],
-        dht_peers: Option<usize>,
+        torrent: &Torrent,
         t: &Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if trackers.is_empty() {
-            return nothing(words::NO_TRACKERS, t).into_any_element();
+        if torrent.trackers.is_empty() && !torrent.is_private {
+            let words = match torrent.dht {
+                Some(_) => words::NO_TRACKERS,
+                None => words::NO_TRACKERS_AND_NO_DHT,
+            };
+            return nothing(words, t).into_any_element();
         }
         let header = header(t)
             .child(div().flex_1().child("Address"))
             .child(cell(TRACKER_COL_STATUS).child("Status"))
             .child(right(TRACKER_COL_PEERS).child("Peers"))
             .child(right(TRACKER_COL_NEXT).child("Next check"));
-        // The DHT comes last.
-        let rows = trackers.len() + usize::from(dht_peers.is_some());
-        self.table(header, rows, Self::tracker_row, cx)
-            .into_any_element()
+        let others = [
+            torrent.dht.is_some(),
+            torrent.exchange.is_some(),
+            torrent.is_private,
+        ];
+        let others = others.into_iter().filter(|is_there| *is_there).count();
+        self.table(
+            header,
+            torrent.trackers.len() + others,
+            Self::tracker_row,
+            cx,
+        )
+        .into_any_element()
     }
 
+    /// The trackers come first, then what finds peers without one.
     fn tracker_row(
         &self,
         ix: usize,
@@ -249,36 +270,36 @@ impl DetailsPane {
     ) -> Option<AnyElement> {
         let torrent = download.torrent.as_ref()?;
         let Some(tracker) = torrent.trackers.get(ix) else {
-            let peers = torrent.dht_peers?;
-            let row = row(ix, t)
-                .child(div().flex_1().text_color(t.text_primary).child("DHT"))
-                .child(cell(TRACKER_COL_STATUS))
-                .child(right(TRACKER_COL_PEERS).child(format::count(peers)))
-                .child(right(TRACKER_COL_NEXT));
-            return Some(row.into_any_element());
+            let named = |name: &'static str| {
+                div()
+                    .flex_1()
+                    .text_color(t.text_primary)
+                    .debug_selector(move || name.into())
+                    .child(name)
+            };
+            let dht = torrent
+                .dht
+                .as_ref()
+                .map(|dht| tracker_line(ix, named("DHT").into_any_element(), dht, t));
+            let exchange = torrent.exchange.map(|peers| {
+                row(ix, t)
+                    .child(named("Peer exchange"))
+                    .child(cell(TRACKER_COL_STATUS))
+                    .child(right(TRACKER_COL_PEERS).child(format::count(peers)))
+                    .child(right(TRACKER_COL_NEXT))
+            });
+            let private = torrent.is_private.then(|| {
+                row(ix, t)
+                    .debug_selector(|| "only trackers".into())
+                    .child(words::ONLY_TRACKERS)
+            });
+            let mut others = [dht, exchange, private].into_iter().flatten();
+            return others
+                .nth(ix - torrent.trackers.len())
+                .map(|row| row.into_any_element());
         };
-        let sign = match tracker.status {
-            Some(TrackerStatus::NotAnswering) => Some(mark("mark-warning", t.state_warning)),
-            Some(TrackerStatus::Refused) => Some(mark("mark-failed", t.state_failed)),
-            Some(TrackerStatus::Working) | None => None,
-        };
-        let status = tracker.status.map_or(NO_VALUE, words::tracker_status);
-        let or_none = |value: Option<String>| value.unwrap_or_else(|| NO_VALUE.to_owned());
-        let row = row(ix, t)
-            .child(address(tracker.address.clone(), t))
-            .child(
-                cell(TRACKER_COL_STATUS)
-                    .flex()
-                    .items_center()
-                    .gap(px(SP_6))
-                    .children(sign)
-                    .child(status),
-            )
-            .child(right(TRACKER_COL_PEERS).child(or_none(tracker.peers.map(format::count))))
-            .child(
-                right(TRACKER_COL_NEXT).child(or_none(tracker.next_check.map(words::next_check))),
-            );
-        Some(row.into_any_element())
+        let name = address(tracker.address.clone(), features_data(), t);
+        Some(tracker_line(ix, name.into_any_element(), tracker, t).into_any_element())
     }
 
     // ---- what they share --------------------------------------------------------
@@ -351,6 +372,35 @@ fn row(ix: usize, t: &Theme) -> Stateful<Div> {
         )
 }
 
+/// What one that is asked for peers has answered. Why it is of no use is in
+/// its tooltip.
+fn tracker_line(ix: usize, name: AnyElement, tracker: &Tracker, t: &Theme) -> Stateful<Div> {
+    let sign = match tracker.status {
+        Some(TrackerStatus::NotAnswering) => Some(mark("mark-warning", t.state_warning)),
+        Some(TrackerStatus::Refused) => Some(mark("mark-failed", t.state_failed)),
+        Some(TrackerStatus::Working) | None => None,
+    };
+    let status = tracker.status.map_or(NO_VALUE, words::tracker_status);
+    let or_none = |value: Option<String>| value.unwrap_or_else(|| NO_VALUE.to_owned());
+    let message = tracker.message.clone();
+    row(ix, t)
+        .child(name)
+        .child(
+            cell(TRACKER_COL_STATUS)
+                .id("status")
+                .flex()
+                .items_center()
+                .gap(px(SP_6))
+                .children(sign)
+                .child(status)
+                .when_some(message, |cell, message| {
+                    cell.tip_in(features_name(), message)
+                }),
+        )
+        .child(right(TRACKER_COL_PEERS).child(or_none(tracker.peers.map(format::count))))
+        .child(right(TRACKER_COL_NEXT).child(or_none(tracker.next_check.map(words::next_check))))
+}
+
 fn cell(width: f32) -> Div {
     div().flex_none().w(px(width)).whitespace_nowrap()
 }
@@ -359,15 +409,18 @@ fn right(width: f32) -> Div {
     cell(width).flex().justify_end()
 }
 
-fn address(address: SharedString, t: &Theme) -> impl IntoElement + use<> {
+/// Peers stand one below the other, so the figures of one do under those of
+/// the other. The name of a tracker is a link like any other.
+fn address(address: SharedString, features: FontFeatures, t: &Theme) -> impl IntoElement + use<> {
     cut_text("address", address, 1)
         .flex_1()
-        .features(features_data())
+        .features(features)
         .text_color(t.text_primary)
 }
 
-/// The box of a checkbox. The row is what is pressed, so it is only drawn.
-fn tick_box(ticked: bool, t: &Theme) -> Div {
+/// The box of a checkbox. The row is what is pressed, so it is only drawn. One
+/// that has to stay ticked looks like one that is switched off.
+fn tick_box(ticked: bool, has_to_stay: bool, t: &Theme) -> Div {
     let strong = t.border_strong;
     div()
         .flex()
@@ -377,17 +430,18 @@ fn tick_box(ticked: bool, t: &Theme) -> Div {
         .size(px(CHECKBOX))
         .rounded(px(R_SM))
         .border(px(BORDER))
-        .map(|square| {
-            if ticked {
-                square
-                    .bg(t.accent)
-                    .border_color(t.accent)
-                    .child(mark("mark-done", t.text_on_accent))
-            } else {
-                square
-                    .bg(t.bg_field)
-                    .border_color(t.border_control)
-                    .group_hover(FILE_ROW, move |square| square.border_color(strong))
-            }
+        .map(|square| match (ticked, has_to_stay) {
+            (true, false) => square
+                .bg(t.accent)
+                .border_color(t.accent)
+                .child(mark("mark-done", t.text_on_accent)),
+            (true, true) => square
+                .bg(t.bg_field)
+                .border_color(t.border_hairline)
+                .child(mark("mark-done", t.text_disabled)),
+            (false, _) => square
+                .bg(t.bg_field)
+                .border_color(t.border_control)
+                .group_hover(FILE_ROW, move |square| square.border_color(strong)),
         })
 }

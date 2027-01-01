@@ -1,7 +1,7 @@
 //! The pane as a person uses it: with keys and a mouse, in a window that is
 //! never on screen.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     Bounds, Entity, FocusHandle, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseMoveEvent,
@@ -200,7 +200,7 @@ fn torrent(files: usize) -> Download {
     };
     Download {
         id: 2,
-        files: (0..files).map(file).collect(),
+        files: Arc::new((0..files).map(file).collect()),
         torrent: Some(Torrent::default()),
         ..plain()
     }
@@ -445,7 +445,7 @@ fn space_ticks_the_file_the_ring_is_on(cx: &mut TestAppContext) {
     // The pane shows what it is given: nothing has changed yet.
     pane.keys("space");
     assert_eq!(pane.events(), [tick(1, true)]);
-    pane.edit(|download| download.files[1].ticked = true);
+    pane.edit(|download| Arc::make_mut(&mut download.files)[1].ticked = true);
     pane.keys("space");
     assert_eq!(pane.events(), [tick(1, false)]);
     // The last row is the end.
@@ -488,6 +488,70 @@ fn a_click_anywhere_on_a_row_ticks_its_file(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_only_ticked_file_is_known_as_that(cx: &mut TestAppContext) {
+    let mut pane = open(one(torrent(3)), cx);
+    pane.click("tab Files");
+    assert_eq!(pane.read(|pane| pane.last_ticked), None);
+    pane.edit(|download| Arc::make_mut(&mut download.files)[0].ticked = false);
+    assert_eq!(pane.read(|pane| pane.last_ticked), Some(2));
+    // The owner says why it stays.
+    pane.click("file 2");
+    assert_eq!(
+        pane.events(),
+        [
+            DetailsEvent::TabChanged(Tab::Files),
+            DetailsEvent::TickFile { file: 2, on: false }
+        ]
+    );
+    pane.edit(|download| Arc::make_mut(&mut download.files)[1].ticked = true);
+    assert_eq!(pane.read(|pane| pane.last_ticked), None);
+}
+
+#[gpui::test]
+fn what_finds_peers_has_a_line_after_the_trackers(cx: &mut TestAppContext) {
+    let tracker = Tracker {
+        address: "udp://tracker.test:80".into(),
+        status: Some(TrackerStatus::Refused),
+        message: Some("no".into()),
+        ..Tracker::default()
+    };
+    let with = |change: fn(&mut Torrent)| {
+        let mut lists = Torrent {
+            trackers: vec![tracker.clone()],
+            dht: Some(Tracker::default()),
+            exchange: Some(3),
+            ..Torrent::default()
+        };
+        change(&mut lists);
+        one(Download {
+            torrent: Some(lists),
+            ..torrent(1)
+        })
+    };
+    // Each in a window of its own: gpui keeps the places of what is gone.
+    for (details, dht, exchange, private) in [
+        (with(|_| {}), true, true, false),
+        (with(|it| it.dht = None), false, true, false),
+        (with(|it| it.trackers.clear()), false, false, false),
+        (with(|it| it.told = Told::NotYet), false, false, false),
+        (with(|it| it.told = Told::NoDetails), false, false, false),
+        (
+            with(|it| (it.dht, it.exchange, it.is_private) = (None, None, true)),
+            false,
+            false,
+            true,
+        ),
+    ] {
+        let mut pane = open(details, cx);
+        pane.click("tab Trackers");
+        pane.cx.run_until_parked();
+        assert_eq!(pane.was_drawn("DHT"), dht);
+        assert_eq!(pane.was_drawn("Peer exchange"), exchange);
+        assert_eq!(pane.was_drawn("only trackers"), private);
+    }
+}
+
+#[gpui::test]
 fn the_ring_stays_in_view_among_thousands_of_files(cx: &mut TestAppContext) {
     let mut pane = open(one(torrent(5000)), cx);
     pane.click("tab Files");
@@ -518,7 +582,7 @@ fn the_ring_stays_in_view_among_thousands_of_files(cx: &mut TestAppContext) {
     assert!(first.top() > pane.bounds("tab Files").bottom());
     // With fewer files the ring is on one that is there.
     pane.keys("end");
-    pane.edit(|download| download.files.truncate(2));
+    pane.edit(|download| Arc::make_mut(&mut download.files).truncate(2));
     pane.events();
     pane.keys("space");
     let tick = DetailsEvent::TickFile { file: 1, on: true };

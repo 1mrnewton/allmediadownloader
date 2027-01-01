@@ -19,12 +19,9 @@ mod view;
 mod words;
 
 pub(crate) use {
-    data::{Details, DiskRange, Download, LogLine, Several, Speeds, State},
-    view::{DetailsEvent, DetailsPane},
-};
-// The window has no torrents yet. The tests and the example draw one.
-#[allow(unused_imports)]
-pub(crate) use {
-    data::{File, Peer, Torrent, Tracker, TrackerStatus},
-    view::Tab,
+    data::{
+        Details, DiskRange, Download, File, LogLine, Peer, Several, Speeds, State, Told, Torrent,
+        Tracker, TrackerStatus,
+    },
+    view::{DetailsEvent, DetailsPane, Tab},
 };

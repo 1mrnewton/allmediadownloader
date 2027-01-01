@@ -13,7 +13,7 @@
 //! `ALLMEDIA_THEME=dark` or `light` sets the theme. `ALLMEDIA_WINDOW=min`
 //! opens the smallest window, and `900x600` one of that size.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use gpui::{
     App, Application, Context, Entity, FocusHandle, Keystroke, Render, SharedString,
@@ -258,7 +258,7 @@ impl Owner {
                 pane.edit(
                     |details| {
                         if let Details::One(download) = details {
-                            download.files[file].ticked = on;
+                            Arc::make_mut(&mut download.files)[file].ticked = on;
                         }
                     },
                     cx,

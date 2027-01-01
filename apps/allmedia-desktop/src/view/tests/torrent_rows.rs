@@ -36,7 +36,7 @@ impl Screen<'_> {
         id
     }
 
-    fn facts(&mut self, id: JobId) -> Vec<String> {
+    pub(super) fn facts(&mut self, id: JobId) -> Vec<String> {
         self.read(|view| view.list.get(id).unwrap().facts())
     }
 
@@ -111,7 +111,7 @@ fn every_state(screen: &mut Screen) -> Vec<(JobId, &'static str, &'static str, &
         facts.seeding_end = Some(SeedingEnd::Ratio);
         (facts.has, facts.uploaded) = (100, 200);
     });
-    add(id, name, "Done", "ratio 2.00");
+    add(id, name, "Done", "ratio 2.00 ratio limit reached");
     let running = rows.iter().filter(|(_, _, word, _)| *word == "Downloading");
     let progress = running.map(|(id, ..)| JobProgress {
         id: *id,

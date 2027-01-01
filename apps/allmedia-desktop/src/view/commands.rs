@@ -233,10 +233,17 @@ impl MainView {
         let mut entries = Vec::new();
         let toggle = self.list.toggle_command(ids);
         for mut group in groups(toggle) {
+            let group_is_torrents = group.contains(&Command::InOrder);
             group.retain(|&command| self.list.allows(command, ids));
-            if !entries.is_empty() && !group.is_empty() {
+            // What only torrents have begins with their limits.
+            let limits = match group_is_torrents {
+                true => self.limit_entries(ids, cx),
+                false => Vec::new(),
+            };
+            if !entries.is_empty() && !(group.is_empty() && limits.is_empty()) {
                 entries.push(MenuEntry::Separator);
             }
+            entries.extend(limits);
             for command in group {
                 let label = self.list.label(command, ids);
                 let (main, of) = (cx.weak_entity(), ids.to_vec());

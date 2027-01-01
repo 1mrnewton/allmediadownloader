@@ -6,8 +6,8 @@ use std::{cell::RefCell, collections::HashMap, fs, rc::Rc, sync::Arc};
 use allmedia_core::{
     GoesTo, Settings,
     settings::{
-        AskQuality, Change, Field, Limit, OnClose, Quality, Slot, ThemeChoice as Theming, Time,
-        WhenAllDone, WhenDone,
+        AskQuality, Change, Field, Limit, OnClose, Quality, RatioLimit, Slot,
+        ThemeChoice as Theming, Time, TimeLimit, WhenAllDone, WhenDone,
     },
 };
 use gpui::{KeyUpEvent, Keystroke, Task, WindowAppearance};
@@ -45,8 +45,8 @@ type Held = Rc<RefCell<HashMap<PathBuf, oneshot::Receiver<()>>>>;
 
 /// The settings window.
 pub(super) struct Pane {
-    view: Entity<SettingsView>,
-    cx: VisualTestContext,
+    pub(super) view: Entity<SettingsView>,
+    pub(super) cx: VisualTestContext,
 }
 
 /// The settings are kept, and no ffmpeg of this machine is found.
@@ -177,7 +177,7 @@ impl Desk<'_> {
     }
 
     /// The window at the section of a row, with the nav focused.
-    fn open_at(&mut self, row: Row) -> Pane {
+    pub(super) fn open_at(&mut self, row: Row) -> Pane {
         self.screen
             .cx
             .update(|_, cx| settings_window::open(Some(row), cx));
@@ -316,9 +316,14 @@ impl Pane {
             | Row::WhenDone
             | Row::WhenAllDone
             | Row::ThenRun => "nav Downloads",
-            Row::LimitDownload => "nav Speed",
+            Row::LimitDownload | Row::LimitUpload => "nav Speed",
             Row::AskQuality | Row::DefaultQuality | Row::Ffmpeg => "nav Media",
             Row::Extension | Row::Cookies => "nav Browser",
+            Row::TorrentPort
+            | Row::SeedRatio
+            | Row::SeedTime
+            | Row::UploadSlots
+            | Row::FindPeers => "nav Torrents",
             Row::Scheduled | Row::Times => "nav Schedule",
             Row::Categories => "nav Categories",
             _ => "nav About",
@@ -544,6 +549,7 @@ fn every_row_is_on_the_list_of_what_waits_or_does_something(cx: &mut TestAppCont
             "Speed",
             "Media",
             "Browser",
+            "Torrents",
             "Schedule",
             "Categories",
             "About"
@@ -863,15 +869,54 @@ impl Desk<'_> {
                 assert!(pane.cx.debug_bounds("page").is_some());
                 pane.keys("escape");
             }
-            Row::Density
-            | Row::LimitUpload
-            | Row::Subtitles
-            | Row::TorrentPort
-            | Row::SeedRatio
-            | Row::SeedTime
-            | Row::UploadSlots
-            | Row::FindPeers
-            | Row::CheckUpdates => {
+            Row::LimitUpload => {
+                // The other limit has its number by now.
+                pane.keys("tab tab tab space");
+                self.until_set("a limit", |now| now.limit_upload.on);
+                pane.keys("tab 9 6 enter");
+                let limit = Limit { on: true, kbs: 96 };
+                self.until_set("the limit", |now| now.limit_upload == limit);
+            }
+            // What comes of the next five is tried with torrents: see
+            // `torrents/limits.rs` and the tests of the core.
+            Row::TorrentPort => {
+                pane.keys("tab");
+                pane.write("51413");
+                pane.keys("enter");
+                self.until_set("the port", |now| now.torrent_port == Some(51413));
+                pane.keys("tab enter");
+                let is_other = |now: &Settings| now.torrent_port.is_some_and(|it| it != 51413);
+                self.until_set("another port", is_other);
+            }
+            Row::SeedRatio => {
+                pane.keys("tab tab tab tab");
+                pane.write("2.5");
+                pane.keys("enter");
+                let limit = RatioLimit {
+                    on: true,
+                    tenths: 25,
+                };
+                self.until_set("the ratio", |now| now.seed_ratio == limit);
+            }
+            Row::SeedTime => {
+                pane.keys("tab tab tab tab tab space");
+                self.until_set("a time", |now| now.seed_time.on);
+                pane.keys("tab 9 0 enter");
+                let limit = TimeLimit {
+                    on: true,
+                    minutes: 90,
+                };
+                self.until_set("the time", |now| now.seed_time == limit);
+            }
+            Row::UploadSlots => {
+                pane.keys("tab tab tab tab tab tab tab 7 enter");
+                self.until_set("the slots", |now| now.upload_slots == 7);
+            }
+            Row::FindPeers => {
+                pane.keys("tab tab tab tab tab tab tab tab space");
+                self.until_set("trackers only", |now| !now.find_peers);
+            }
+            Row::Density | Row::Subtitles | Row::CheckUpdates => {
                 panic!("{row:?} is shown now: say here what it does")
             }
         }
@@ -944,10 +989,12 @@ fn tab_goes_round_each_section_as_it_is_in_the_app(cx: &mut TestAppContext) {
         for (row, stops) in [
             (Row::Theme, 6),
             (Row::SaveTo, 7),
-            (Row::LimitDownload, 2),
+            (Row::LimitDownload, 3),
             (Row::Ffmpeg, 6),
             // One browser, and no cookies.
             (Row::Extension, 3),
+            // There is a ratio, and no time.
+            (Row::TorrentPort, 8),
             // While it is off, its table is.
             (Row::Scheduled, 2),
             // The list, the menu of each row and the button.

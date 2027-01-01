@@ -301,7 +301,7 @@ pub use preferences::selector_for;
 use queues::QueueCommand;
 pub use queues::{MAX_QUEUE_NAME, MAX_QUEUES, Queue, QueueChange, QueueProblem};
 pub use ranges::JobRange;
-pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
+pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, TakenPort, Watch};
 use source::raised;
 pub use timetable::{Clock, SystemClock, category_folder};
 use tokio::{

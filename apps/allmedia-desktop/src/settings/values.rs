@@ -87,11 +87,13 @@ impl Row {
 
 /// The numbers a field takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Numbers {
-    pub(super) least: u32,
-    pub(super) most: u32,
+pub(crate) struct Numbers {
+    pub(crate) least: u32,
+    pub(crate) most: u32,
     /// What Up and Down add and take away.
-    pub(super) step: u32,
+    pub(crate) step: u32,
+    /// They are tenths, and are written with one digit after the point.
+    in_tenths: bool,
 }
 
 /// With Shift, Up and Down make this many steps.
@@ -101,7 +103,19 @@ pub(super) const DOWNLOADS_AT_ONCE: Numbers = Numbers::of(settings::DOWNLOADS_AT
 pub(super) const CONNECTIONS: Numbers = Numbers::of(settings::CONNECTIONS, 1);
 /// A speed in KB/s. The most is as long a number as its field has room for in
 /// the smallest window.
-pub(super) const SPEED: Numbers = Numbers::of(settings::SPEED, 64);
+pub(crate) const SPEED: Numbers = Numbers::of(settings::SPEED, 64);
+pub(super) const PORTS: Numbers = Numbers {
+    least: *settings::PORTS.start() as u32,
+    most: *settings::PORTS.end() as u32,
+    step: 1,
+    in_tenths: false,
+};
+pub(crate) const RATIO: Numbers = Numbers {
+    in_tenths: true,
+    ..Numbers::of(settings::RATIO, 1)
+};
+pub(crate) const SEED_MINUTES: Numbers = Numbers::of(settings::SEED_MINUTES, 1);
+pub(super) const UPLOAD_SLOTS: Numbers = Numbers::of(settings::UPLOAD_SLOTS, 1);
 
 impl Numbers {
     const fn of(range: RangeInclusive<u32>, step: u32) -> Self {
@@ -109,25 +123,45 @@ impl Numbers {
             least: *range.start(),
             most: *range.end(),
             step,
+            in_tenths: false,
         }
     }
 
     /// Reads what was typed. The error is for the user.
-    pub(super) fn read(self, text: &str) -> Result<u32, String> {
-        whole_number(text)
+    pub(crate) fn read(self, text: &str) -> Result<u32, String> {
+        let number = match self.in_tenths {
+            true => tenths(text),
+            false => whole_number(text),
+        };
+        number
             .filter(|number| (self.least..=self.most).contains(number))
-            .ok_or_else(|| {
-                let shown = |number: u32| crate::format::count(number as usize);
-                format!(
-                    "Enter a number from {} to {}.",
-                    shown(self.least),
-                    shown(self.most)
-                )
+            .ok_or_else(|| match self.in_tenths {
+                true => format!(
+                    "Enter a number from {} to {}, with one digit after the point.",
+                    self.shown(self.least),
+                    self.shown(self.most)
+                ),
+                false => {
+                    let shown = |number: u32| crate::format::count(number as usize);
+                    format!(
+                        "Enter a number from {} to {}.",
+                        shown(self.least),
+                        shown(self.most)
+                    )
+                }
             })
     }
 
+    /// The number as its field has it.
+    pub(crate) fn shown(self, number: u32) -> String {
+        match self.in_tenths {
+            true => format!("{}.{}", number / 10, number % 10),
+            false => number.to_string(),
+        }
+    }
+
     /// The number one step on from this one, or ten. It stops at the ends.
-    pub(super) fn step(self, from: u32, up: bool, big: bool) -> u32 {
+    pub(crate) fn step(self, from: u32, up: bool, big: bool) -> u32 {
         let by = if big { self.step * BIG_STEP } else { self.step };
         let to = if up {
             from.saturating_add(by)
@@ -157,6 +191,32 @@ fn whole_number(text: &str) -> Option<u32> {
     let fits = is_digits(&digits) && !first.is_empty() && (!grouped || first.len() <= 3);
     // A number that is too long for the type is too large for any field.
     fits.then(|| digits.parse().unwrap_or(u32::MAX))
+}
+
+/// A number with at most one digit after the point, in tenths. A comma will do
+/// too: no ratio is so long that it would stand between thousands.
+fn tenths(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let (whole, part) = text.split_once(['.', ',']).unwrap_or((text, "0"));
+    let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !is_digits(whole) || part.len() != 1 || !is_digits(part) {
+        return None;
+    }
+    let whole = whole.parse().unwrap_or(u32::MAX);
+    Some(u32::saturating_mul(whole, 10).saturating_add(part.parse().ok()?))
+}
+
+/// A port at random that is none of these. Another program can have it: that
+/// shows when it is used.
+pub(super) fn another_port(not: &[u16]) -> u16 {
+    // The standard library's hasher is seeded by the system's random numbers.
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new().hash_one(0_u8);
+    let ports = settings::PORTS;
+    let count = u64::from(ports.end() - ports.start()) + 1;
+    let from = ports.start() + (random % count) as u16;
+    let mut all = (from..=*ports.end()).chain(ports);
+    all.find(|port| !not.contains(port)).unwrap_or(from)
 }
 
 // ---- changes that wait for an answer ----------------------------------------------
@@ -267,6 +327,53 @@ mod tests {
     }
 
     #[test]
+    fn a_ratio_is_read_and_written_in_tenths() {
+        let read = |text| RATIO.read(text).ok();
+        for (text, tenths) in [
+            ("1", 10),
+            ("1.0", 10),
+            (" 0.5 ", 5),
+            ("2,5", 25),
+            ("100", 1000),
+        ] {
+            assert_eq!(read(text), Some(tenths), "{text}");
+        }
+        for text in [
+            "",
+            "0",
+            "0.0",
+            "100.1",
+            ".5",
+            "1.",
+            "1.25",
+            "1.5.0",
+            "-1",
+            "a",
+            "9999999999",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
+        assert_eq!(
+            RATIO.read("0").unwrap_err(),
+            "Enter a number from 0.1 to 100.0, with one digit after the point."
+        );
+        for tenths in [1, 10, 15, 1000] {
+            assert_eq!(RATIO.read(&RATIO.shown(tenths)), Ok(tenths));
+        }
+        assert_eq!(RATIO.shown(RATIO.step(10, true, false)), "1.1");
+        assert_eq!(RATIO.shown(RATIO.step(10, true, true)), "2.0");
+    }
+
+    #[test]
+    fn another_port_is_another_one() {
+        let ports: Vec<u16> = (0..50).map(|_| another_port(&[])).collect();
+        assert!(ports.iter().all(|port| settings::PORTS.contains(port)));
+        assert!(ports.iter().any(|port| *port != ports[0]));
+        let all_but_one: Vec<u16> = settings::PORTS.filter(|port| *port != 2000).collect();
+        assert_eq!(another_port(&all_but_one), 2000);
+    }
+
+    #[test]
     fn a_step_stops_at_the_ends() {
         assert_eq!(CONNECTIONS.step(8, true, false), 9);
         assert_eq!(CONNECTIONS.step(8, false, false), 7);
@@ -287,6 +394,10 @@ mod tests {
         assert!(is_ok(CONNECTIONS, values.connections));
         assert!(is_ok(SPEED, values.limit_download.kbs));
         assert!(is_ok(SPEED, values.limit_upload.kbs));
+        assert!(is_ok(SEED_MINUTES, values.seed_time.minutes));
+        assert!(is_ok(UPLOAD_SLOTS, values.upload_slots));
+        let ratio = values.seed_ratio.tenths;
+        assert_eq!(RATIO.read(&RATIO.shown(ratio)), Ok(ratio));
     }
 
     #[test]

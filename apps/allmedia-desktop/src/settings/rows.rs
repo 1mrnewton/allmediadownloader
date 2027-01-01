@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use allmedia_core::settings::{Change, Limit};
+use allmedia_core::settings::Change;
 use gpui::{AnyElement, App, Context, Div, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use super::{
@@ -33,6 +33,8 @@ struct FormRow {
     line: f32,
     control: AnyElement,
     error: Option<SharedString>,
+    /// Something that is so at the moment, and is no error.
+    fact: Option<SharedString>,
     help: Option<SharedString>,
 }
 
@@ -43,6 +45,7 @@ impl FormRow {
             line: CONTROL_MD,
             control: control.into_any_element(),
             error: None,
+            fact: None,
             help: None,
         }
     }
@@ -76,6 +79,7 @@ impl FormRow {
         let notes = div()
             .max_w(px(SETTINGS_HELP_W))
             .children(self.error.map(|error| note(error, t.state_failed)))
+            .children(self.fact.map(|fact| note(fact, t.state_warning)))
             .children(self.help.map(|help| note(help, t.text_tertiary)));
         div()
             .flex()
@@ -218,26 +222,12 @@ impl SettingsView {
                     .child(self.field(row).clone()),
             )
             .help("Runs after each download, with the file’s path as the last argument."),
-            Row::LimitDownload => self
-                .limit_row(
-                    row,
-                    "Limit download speed",
-                    values.limit_download,
-                    Change::LimitDownload,
-                    cx,
-                )
-                .help(
-                    "Applies to all downloads together. The meter in the main window shows the \
+            Row::LimitDownload => self.switched_row(row, "Limit download speed", cx).help(
+                "Applies to all downloads together. The meter in the main window shows the \
                      same limit.",
-                ),
+            ),
             Row::LimitUpload => self
-                .limit_row(
-                    row,
-                    "Limit upload speed",
-                    values.limit_upload,
-                    Change::LimitUpload,
-                    cx,
-                )
+                .switched_row(row, "Limit upload speed", cx)
                 .help("For torrents."),
             Row::AskQuality => FormRow::new("Ask for quality", self.select(row).clone())
                 .help("With Never, videos start at once at the default quality."),
@@ -280,12 +270,28 @@ impl SettingsView {
             Row::Extension => FormRow::new("Extension", self.browsers(t, cx)),
             // Drawn by themselves.
             Row::Scheduled | Row::Times | Row::Categories | Row::Cookies => FormRow::new("", div()),
-            // In no section yet: see `waiting.rs`.
-            Row::TorrentPort
-            | Row::SeedRatio
-            | Row::SeedTime
-            | Row::UploadSlots
-            | Row::FindPeers => FormRow::new("", div()),
+            Row::TorrentPort => FormRow {
+                fact: self.port_fact(),
+                ..FormRow::new("Port", self.port(cx))
+            }
+            .help(
+                "Other peers connect to this port. It may have to be opened in the router. \
+                 Another one counts from the next start of the app.",
+            ),
+            Row::SeedRatio => self
+                .switched_row(row, "Stop seeding at ratio", cx)
+                .help("A ratio of 1.0 means as much was uploaded as downloaded."),
+            Row::SeedTime => self.switched_row(row, "Stop seeding after", cx),
+            Row::UploadSlots => FormRow::new("Upload slots", self.field(row).clone())
+                .help("How many peers are sent data at the same time."),
+            // Peers that are connected tell of others also without this.
+            Row::FindPeers => FormRow::checkbox(self.checkbox(
+                "Find peers without a tracker",
+                values.find_peers,
+                Change::FindPeers,
+                cx,
+            ))
+            .help("Uses the DHT. A change counts from the next start of the app."),
         };
         drawn.error(self.error(row, cx))
     }
@@ -305,7 +311,11 @@ impl SettingsView {
             | Row::Connections
             | Row::ThenRun
             | Row::LimitDownload
-            | Row::LimitUpload => self.field(row).read(cx).error().cloned(),
+            | Row::LimitUpload
+            | Row::TorrentPort
+            | Row::SeedRatio
+            | Row::SeedTime
+            | Row::UploadSlots => self.field(row).read(cx).error().cloned(),
             Row::Ffmpeg => {
                 let problem = || self.facts.ffmpeg.problem.clone();
                 self.refusal(row).or_else(problem)
@@ -342,27 +352,11 @@ impl SettingsView {
     }
 
     /// A checkbox that switches a number on, with its field in the same line.
-    fn limit_row(
-        &self,
-        row: Row,
-        label: &'static str,
-        limit: Limit,
-        change: fn(Limit) -> Change,
-        cx: &mut Context<Self>,
-    ) -> FormRow {
-        let value = move |view: &Self| match row {
-            Row::LimitUpload => view.wanted().limit_upload,
-            _ => view.wanted().limit_download,
-        };
-        let checkbox = Checkbox::new(label, label, limit.on).on_change(cx.listener(
+    fn switched_row(&self, row: Row, label: &'static str, cx: &mut Context<Self>) -> FormRow {
+        let on = self.is_on(row).unwrap_or_default();
+        let checkbox = Checkbox::new(label, label, on).on_change(cx.listener(
             move |view, on: &bool, window, cx| {
-                // What is still being typed is the number to go on with.
-                view.read_field(row, window, cx);
-                let limit = Limit {
-                    on: *on,
-                    ..value(view)
-                };
-                view.change(change(limit), cx);
+                view.switch(row, *on, window, cx);
             },
         ));
         FormRow::new(
@@ -375,6 +369,35 @@ impl SettingsView {
                 .child(div().flex_none().child(checkbox))
                 .child(self.field(row).clone()),
         )
+    }
+
+    /// The field for the port, and a button for who has no wish but another.
+    fn port(&self, cx: &mut Context<Self>) -> Div {
+        let pick = Button::new("pick another", "Pick another")
+            .kind(ButtonKind::Quiet)
+            .size(ButtonSize::Small)
+            .on_press(cx.listener(|view, _, window, cx| view.pick_port(window, cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SP_8))
+            .child(self.field(Row::TorrentPort).clone())
+            .child(pick)
+    }
+
+    /// Said for as long as the port in the field is the one that could not be
+    /// had.
+    pub(crate) fn port_fact(&self) -> Option<SharedString> {
+        let taken = self.facts.taken_port?;
+        if self.values.torrent_port != Some(taken.wanted) {
+            return None;
+        }
+        let why = match taken.is_in_use {
+            true => "is in use",
+            false => "can’t be used",
+        };
+        let (wanted, used) = (taken.wanted, taken.used);
+        Some(format!("Port {wanted} {why}. This run uses {used}.").into())
     }
 
     fn choose(

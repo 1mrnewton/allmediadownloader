@@ -1,7 +1,7 @@
 //! What the pane shows, as plain data. Its owner fills it in; everything has
 //! a value that says "not known".
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 use gpui::SharedString;
 
@@ -30,7 +30,7 @@ impl Details {
             .into_iter()
             .filter(|tab| match tab {
                 Tab::Overview | Tab::Speed | Tab::Log => true,
-                Tab::Files => !download.files.is_empty(),
+                Tab::Files => !download.files.is_empty() || download.awaits_files,
                 Tab::Peers | Tab::Trackers => download.torrent.is_some(),
             })
             .collect()
@@ -100,7 +100,9 @@ pub(crate) struct Download {
     pub(crate) speeds: Speeds,
     /// Of a torrent or a media with several files. A download of one file has
     /// none, and no tab for them.
-    pub(crate) files: Vec<File>,
+    pub(crate) files: Arc<Vec<File>>,
+    /// It has files, and which ones is still to be said.
+    pub(crate) awaits_files: bool,
     /// What only a torrent has.
     pub(crate) torrent: Option<Torrent>,
     /// The oldest line first. Lines have different heights, so all of them are
@@ -229,12 +231,28 @@ pub(crate) struct File {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Torrent {
+    /// Whether the rest of this is known.
+    pub(crate) told: Told,
     /// The connected ones.
     pub(crate) peers: Vec<Peer>,
     pub(crate) trackers: Vec<Tracker>,
-    /// How many peers were found without a tracker. `None` when the DHT is
-    /// not asked for this torrent.
-    pub(crate) dht_peers: Option<usize>,
+    /// What the DHT says. `None` when it is not asked for this torrent.
+    pub(crate) dht: Option<Tracker>,
+    /// How many of the connected peers were named by another one. `None` when
+    /// they don't do that for this torrent.
+    pub(crate) exchange: Option<usize>,
+    /// Its peers may only be found by its trackers.
+    pub(crate) is_private: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Told {
+    #[default]
+    All,
+    /// It is being asked for. Until then nothing is said of it.
+    NotYet,
+    /// Nobody knows yet what is in the torrent.
+    NoDetails,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -252,12 +270,13 @@ pub(crate) struct Tracker {
     pub(crate) address: SharedString,
     /// `None` before its first answer.
     pub(crate) status: Option<TrackerStatus>,
+    /// Why it is of no use, in its own words or those of the system.
+    pub(crate) message: Option<SharedString>,
     pub(crate) peers: Option<usize>,
     /// In seconds.
     pub(crate) next_check: Option<u64>,
 }
 
-#[allow(dead_code)] // The window has no torrents yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrackerStatus {
     Working,
@@ -285,11 +304,14 @@ mod tests {
             change(&mut download);
             Details::One(Box::new(download)).tabs()
         };
-        let file = || vec![File::default()];
+        let file = || Arc::new(vec![File::default()]);
         assert_eq!(tabs(|_| {}), [Overview, Speed, Log]);
         // A torrent whose files are not known yet has none to show.
         let bare = tabs(|download| download.torrent = Some(Torrent::default()));
         assert_eq!(bare, [Overview, Speed, Peers, Trackers, Log]);
+        // They have their place from the start.
+        let asked = tabs(|download| download.awaits_files = true);
+        assert_eq!(asked, [Overview, Speed, Files, Log]);
         assert_eq!(Details::Nothing.tabs(), [Overview]);
         assert_eq!(Details::Several(Several::default()).tabs(), [Overview]);
 

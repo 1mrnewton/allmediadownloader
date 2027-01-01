@@ -11,7 +11,7 @@ use std::{
 
 use allmedia_core::{
     CoreEvent, DiskProblem, FailureFacts, FailureKind, JobId, JobProgress, JobRange, JobState,
-    JobView, Settings, TorrentFacts, TorrentStage, TorrentTrouble,
+    JobView, SeedingEnd, Settings, TorrentFacts, TorrentStage, TorrentTrouble,
 };
 
 use super::{
@@ -376,8 +376,14 @@ impl Row {
             },
             State::Seeding => vec![ratio(), peers("no peers")],
             State::Done | State::Paused if self.is_done() => {
-                let sent = torrent.uploaded > 0;
-                sent.then(ratio).into_iter().collect()
+                let sent = (torrent.uploaded > 0).then(ratio);
+                // It stopped by itself, for what the user has set.
+                let ended = match torrent.seeding_end {
+                    Some(SeedingEnd::Ratio) => Some("ratio limit reached".to_owned()),
+                    Some(SeedingEnd::Time) => Some("time limit reached".to_owned()),
+                    _ => None,
+                };
+                sent.into_iter().chain(ended).collect()
             }
             _ => return None,
         })

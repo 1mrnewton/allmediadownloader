@@ -45,7 +45,9 @@ use super::{
     place::{self, Mending, Past, Place, Refusal},
     record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs, Told},
 };
-use crate::{CoreError, Failure, FailureKind, failure::CRASHED, source::raised, task::Internal};
+use crate::{
+    CoreError, Failure, FailureKind, TakenPort, failure::CRASHED, source::raised, task::Internal,
+};
 
 /// How often the task looks how things are.
 const LOOK: Duration = Duration::from_secs(1);
@@ -78,6 +80,8 @@ pub(crate) enum Event {
     Gone(JobId),
     /// This port was chosen, and is to be kept.
     Port(u16),
+    /// The one of the settings could not be had.
+    PortTaken(TakenPort),
     Run {
         id: JobId,
         /// Of an earlier run it is no news any more.

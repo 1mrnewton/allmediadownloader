@@ -17,6 +17,10 @@ use gpui::{FileDropEvent, Point};
 use super::{super::model::State, choosing::Site, *};
 use crate::{theme::ThemeChoice, torrents::TorrentSheet};
 
+mod limits;
+mod port;
+mod tabs;
+
 const KIB: usize = 1024;
 const PIECE: usize = 32 * KIB;
 /// With rows or without. A sheet covers it.
@@ -1016,5 +1020,20 @@ fn the_pieces_of_a_torrent_are_not_asked_for_without_a_window(cx: &mut TestAppCo
     screen.close();
     assert!(!asks(&mut screen));
     screen.show_again();
+    assert!(asks(&mut screen));
+    // A question that waits for a window to be seen goes with that window.
+    screen.until("the last answer", |view| view.asking_pieces.is_none());
+    screen.view.update(screen.cx, |view, cx| {
+        view.pane.lists.sight.hide(true);
+        view.ask_for_pieces(cx);
+    });
+    screen.a_while();
+    assert!(screen.read(|view| view.asking_pieces.is_some()));
+    screen.close();
+    assert!(screen.read(|view| view.asking_pieces.is_none()));
+    screen.show_again();
+    screen
+        .view
+        .update(screen.cx, |view, _| view.pane.lists.sight.hide(false));
     assert!(asks(&mut screen));
 }

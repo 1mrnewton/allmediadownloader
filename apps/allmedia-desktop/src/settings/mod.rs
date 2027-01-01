@@ -30,7 +30,7 @@ mod words;
 pub(crate) use {
     ffmpeg::Ffmpeg,
     parts::note,
-    values::{ChangeId, Row},
+    values::{ChangeId, Numbers, RATIO, Row, SEED_MINUTES, SPEED},
     view::{
         Facts, Options, PathKind, PickPath, SettingsEvent, SettingsView, save_to, system_picker,
         window_options,

@@ -9,7 +9,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, relative,
 };
 
-use super::Details;
+use super::{Details, Told, parts::nothing, words};
 use crate::{
     theme::{
         BORDER, CONTROL_SM, DETAILS_BREAK_FACTS, DETAILS_H, DETAILS_MIN_H, DETAILS_TAB_BAR_H,
@@ -123,6 +123,9 @@ pub(crate) struct DetailsPane {
     pub(super) files_focus: FocusHandle,
     /// The file that Space ticks.
     pub(super) file_row: usize,
+    /// The only file that is ticked. It stays so: a download of no file is
+    /// none.
+    pub(super) last_ticked: Option<usize>,
 
     area: ScrollHandle,
     pub(super) area_bar: Entity<Scrollbar>,
@@ -193,6 +196,7 @@ impl DetailsPane {
             link_button,
             files_focus,
             file_row: 0,
+            last_ticked: None,
             area_bar: cx.new(|_| Scrollbar::new(area.clone())),
             area,
             list_bar: cx.new(|_| Scrollbar::new(rows)),
@@ -250,8 +254,10 @@ impl DetailsPane {
             // New lines are read as they come.
             self.area.scroll_to_bottom();
         }
-        let files = self.details.download().map_or(0, |it| it.files.len());
-        self.file_row = self.file_row.min(files.saturating_sub(1));
+        let files = self.details.download().map_or(&[][..], |it| &it.files);
+        let mut ticked = (0..files.len()).filter(|&ix| files[ix].ticked);
+        self.last_ticked = ticked.next().filter(|_| ticked.next().is_none());
+        self.file_row = self.file_row.min(files.len().saturating_sub(1));
         if let (true, Some((_, before)), Some((_, now))) = (is_same, before, now)
             && !before.is_complete()
             && now.is_complete()
@@ -481,14 +487,22 @@ impl DetailsPane {
         let Some(download) = self.details.download() else {
             return self.render_overview(t, cx);
         };
-        match (self.tab(), &download.torrent) {
+        let tab = self.tab();
+        if matches!(tab, Tab::Peers | Tab::Trackers)
+            && let Some(torrent) = &download.torrent
+        {
+            match torrent.told {
+                Told::All => {}
+                Told::NotYet => return div().into_any_element(),
+                Told::NoDetails => return nothing(words::NO_DETAILS, t).into_any_element(),
+            }
+        }
+        match (tab, &download.torrent) {
             (Tab::Speed, _) => self.render_speed(&download.speeds, t, cx),
             (Tab::Files, _) => self.render_files(&download.files, t, cx),
             (Tab::Log, _) => self.render_log(&download.log, t, cx),
             (Tab::Peers, Some(torrent)) => self.render_peers(&torrent.peers, t, cx),
-            (Tab::Trackers, Some(torrent)) => {
-                self.render_trackers(&torrent.trackers, torrent.dht_peers, t, cx)
-            }
+            (Tab::Trackers, Some(torrent)) => self.render_trackers(torrent, t, cx),
             (Tab::Overview | Tab::Peers | Tab::Trackers, _) => self.render_overview(t, cx),
         }
     }
