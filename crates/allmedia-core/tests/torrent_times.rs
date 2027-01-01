@@ -68,9 +68,17 @@ async fn a_torrent_sends_only_within_the_times() {
     let dir = temp_dir("times-seed");
     let torrent = Torrent::new("Sent", &[("a", 900_001), ("b", 1_100_000)], &[]);
     let clock = Fed::new(MIDNIGHT + 12 * HOUR, |_| 0);
-    let seeder = Seeder::with(&dir, &torrent, |config| keeps_to(&clock, config)).await;
+    let mut config = torrent_config(&dir.join("seeder"));
+    keeps_to(&clock, &mut config);
+    torrent.save(&config.download_dir);
+    let core = Core::spawn(config).await.unwrap();
+    // From before there is anything to hear: what is told late is no news
+    // that comes twice.
+    let mut events = core.subscribe();
+    let seeder = Seeder::on(core, &torrent).await;
+    let told = ends(&mut events);
+    assert!(is_the_end_of(seeder.id, &told), "{told:?}");
     set_times(&seeder.core).await;
-    let mut events = seeder.core.subscribe();
     let mut config = torrent_config(&dir.join("other"));
     config.speed_limit = Some(300 * 1024);
     let taker = Core::spawn(config).await.unwrap();
@@ -108,7 +116,7 @@ async fn a_torrent_sends_only_within_the_times() {
     wait_for(&seeder.core, seeder.id, "the next time", sends).await;
     taker.resume(taken).await.unwrap();
     completed(&taker, taken).await;
-    // It was complete long ago.
+    // It was complete long ago, and that was told once.
     assert_eq!(ends(&mut events), []);
     taker.shutdown().await.unwrap();
     seeder.core.shutdown().await.unwrap();

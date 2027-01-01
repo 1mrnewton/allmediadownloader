@@ -206,7 +206,14 @@ impl Seeder {
         let mut config = torrent_config(&dir.join("seeder"));
         change(&mut config);
         torrent.save(&config.download_dir);
-        let core = Core::spawn(config).await.unwrap();
+        Self::on(Core::spawn(config).await.unwrap(), torrent).await
+    }
+
+    /// On a core that has the files of the torrent in its folder and was not
+    /// told of it yet. The download has ended when this comes back, and that
+    /// was told: a torrent can be seen to send a moment before its job is
+    /// complete.
+    pub(crate) async fn on(core: CoreHandle, torrent: &Torrent) -> Self {
         // It gives all of it as often as a test asks.
         let never = RatioLimit {
             on: false,
@@ -217,7 +224,8 @@ impl Seeder {
             .add(AddRequest::torrent(torrent.bytes()))
             .await
             .unwrap();
-        wait_for(&core, id, "the seeder", |j| facts(j).is_seeding()).await;
+        let sends = |j: &JobView| j.state == JobState::Completed && facts(j).is_seeding();
+        wait_for(&core, id, "the seeder", sends).await;
         let address = core.torrent(id).await.unwrap().listens_at.unwrap();
         assert!(address.ip().is_loopback());
         Self { core, id, address }
