@@ -833,6 +833,40 @@ async fn another_sound_is_named_for_one_that_needs_ffmpeg() {
     }
 }
 
+/// The core would join each picture with the best sound, and the page doesn't
+/// say what that one is. That it is AC-3 shows in its pieces. So the other
+/// picture is named with the sound of which more is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_is_named_with_the_sound_that_is_sure() {
+    let (server, link) = dash_page().await;
+    let sandbox = Sandbox::new("sure-sound");
+    change_manifest(&server, |manifest| {
+        let from = manifest.rfind("<AdaptationSet").unwrap();
+        let to = manifest.find("</Period>").unwrap();
+        let other = manifest[from..to].replace(r#"id="2""#, r#"id="3""#);
+        let other = other.replace(r#"bandwidth="32000""#, r#"bandwidth="96000""#);
+        let other = other.replace(&format!(r#" codecs="{}""#, CODECS[2]), "");
+        assert!(!other.contains("codecs"), "{other}");
+        format!("{}{other}{}", &manifest[..to], &manifest[to..])
+    });
+    let mut init = std::fs::read(film().join("init-2.m4s")).unwrap();
+    let at = init.windows(4).position(|four| four == b"mp4a").unwrap();
+    init[at..at + 4].copy_from_slice(b"ac-3");
+    server.add_body("/film/init-3.m4s", init, "\"piece\"");
+    for n in 1..=5 {
+        let piece = std::fs::read(film().join(format!("2-{n}.m4s"))).unwrap();
+        server.add_body(&format!("/film/3-{n}.m4s"), piece, "\"piece\"");
+    }
+
+    let ran = without_ffmpeg(&sandbox, &["get", &link]).fails_with(NEEDS_FFMPEG);
+    let instead = Some(("dash-1+dash-2", "(180p mp4) works."));
+    assert_eq!(named(&ran.err), instead, "{}", ran.err);
+    // What is wrong with the first one is not on the page.
+    assert!(ran.err.contains("\nInstall it with "), "{}", ran.err);
+    without_ffmpeg(&sandbox, &["get", &link, "-f", "dash-1+dash-2"]).ok();
+    assert_eq!(tracks_in(&sandbox.path("out/Bars.mp4")), (Some(180), true));
+}
+
 /// That only ffmpeg can put this sound, MP3, into a file shows in the pieces,
 /// where the playlist does not say what is in them. The format that has just
 /// failed is not advised, nor another one that may be no better.
