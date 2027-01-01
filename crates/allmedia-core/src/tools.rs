@@ -446,12 +446,17 @@ const OPUS_ALONE: &[Container] = &[Container::WebM, Container::Ogg, Container::M
 
 /// The containers to try for these parts, the one to have first.
 ///
-/// What they hold decides, and never which backend is there: what is said of a
+/// What they hold decides, and not which backend is there: what is said of a
 /// format before it is chosen ([`ext_of`]), what the offer says and what comes
-/// out are all from here, and the same on a computer with ffmpeg and on one
-/// without. The codecs that were made for WebM stay in it, and everything else
-/// is MP4, which plays everywhere. The ones behind the first are for what no
-/// backend here can write there.
+/// out are all from here. The codecs that were made for WebM stay in it, and
+/// everything else is MP4, which plays everywhere.
+///
+/// The ones behind the first are for what no backend here can write there. So
+/// the kind is the same on a computer with ffmpeg and on one without, with one
+/// exception: a part that comes in a WebM, where the result has to be MP4, as
+/// VP9 with AAC or H.264 with Opus. The Rust backend puts nothing of a WebM into
+/// an MP4. So it is MP4 with ffmpeg, which plays in more places, and MKV without,
+/// which is better than nothing.
 fn wanted(parts: &[PartShape]) -> &'static [Container] {
     use Container as C;
     let all = || parts.iter().flat_map(|part| &part.streams);
@@ -465,11 +470,13 @@ fn wanted(parts: &[PartShape]) -> &'static [Container] {
         });
         let mut streams = all();
         return match (streams.next(), streams.next()) {
-            // AV1 is at home in both. Alone it stays in the one it comes in:
-            // the pieces of an MP4 are made a WebM by ffmpeg only.
+            // AV1 is at home in both, and here the container of the pieces has
+            // a say beside the codec: alone it stays in the one it comes in.
+            // WebM first would be MP4 again on a computer without ffmpeg, as
+            // nothing else makes a WebM of the pieces of an MP4.
             (Some(only), None)
                 if only.video_codec() == Some(VideoCodec::Av1)
-                    && only.container != Some(C::WebM) =>
+                    && !matches!(only.container, Some(C::WebM | C::Mkv)) =>
             {
                 &[C::Mp4, C::WebM, C::Mkv]
             }
@@ -777,6 +784,41 @@ mod tests {
                 let got = kit.container_for(&parts).ok();
                 assert_eq!(got, Some(container), "{parts:?}");
             }
+        }
+    }
+
+    /// The exception: see [`wanted`].
+    #[test]
+    fn what_has_to_leave_its_webm_is_mp4_with_ffmpeg_and_mkv_without() {
+        use Container as C;
+        let (with, without) = (Kit::of_test(true), Kit::of_test(false));
+        let picture = |codec: VideoCodec, of| StreamDesc::video(codec).in_container(of);
+        let sound = |codec: AudioCodec, of| StreamDesc::audio(codec).in_container(of);
+        for streams in [
+            [
+                picture(VideoCodec::Vp9, C::WebM),
+                sound(AudioCodec::Aac, C::M4a),
+            ],
+            [
+                picture(VideoCodec::Av1, C::WebM),
+                sound(AudioCodec::Aac, C::M4a),
+            ],
+            [
+                picture(VideoCodec::H264, C::Mp4),
+                sound(AudioCodec::Opus, C::WebM),
+            ],
+            [
+                picture(VideoCodec::Hevc, C::Ts),
+                sound(AudioCodec::Vorbis, C::WebM),
+            ],
+        ] {
+            let parts = streams.map(|stream| PartShape {
+                is_stream: true,
+                ..part(&[stream])
+            });
+            assert_eq!(with.container_for(&parts).ok(), Some(C::Mp4), "{parts:?}");
+            let alone = without.container_for(&parts).ok();
+            assert_eq!(alone, Some(C::Mkv), "{parts:?}");
         }
     }
 
