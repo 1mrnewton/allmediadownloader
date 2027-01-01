@@ -5,7 +5,10 @@ use gpui::{Div, Hsla, SharedString, div, prelude::*, px};
 
 use crate::{
     format,
-    theme::{BORDER, R_SM, SP_6, STATE_DOT, TAG_H, TEXT_SM, TEXT_XS, TextExt, Theme},
+    theme::{
+        BORDER, FeaturesExt, R_SM, SP_6, STATE_DOT, TAG_H, TEXT_SM, TEXT_XS, TextExt, Theme,
+        features_name,
+    },
 };
 
 /// What a tag says about the thing it stands beside.
@@ -33,6 +36,8 @@ pub(crate) fn tag(kind: TagKind, text: impl Into<SharedString>, t: &Theme) -> Di
         .px(px(SP_6))
         .rounded(px(R_SM))
         .text(TEXT_XS)
+        // For the hyphen of "DRM-protected" (§3.2).
+        .features(features_name())
         .whitespace_nowrap()
         .child(text.into());
     match kind {
@@ -64,4 +69,19 @@ pub(crate) fn state_dot(color: Hsla) -> Div {
         .size(px(STATE_DOT))
         .rounded_full()
         .bg(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hyphen_in_a_tag_is_no_wider_than_a_hyphen() {
+        let t = Theme::dark();
+        for kind in [TagKind::Warning, TagKind::Danger] {
+            let mut tag = tag(kind, "DRM-protected", &t);
+            let style = tag.text_style().clone().expect("a text style");
+            assert_eq!(style.font_features, Some(features_name()), "{kind:?}");
+        }
+    }
 }

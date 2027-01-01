@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use allmedia_core::{JobId, JobRange};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Hsla, Modifiers, MouseButton, MouseDownEvent,
-    Pixels, Point, Window, canvas, div, prelude::*, px,
+    Pixels, Point, Stateful, Window, canvas, div, prelude::*, px,
 };
 
 use super::{
@@ -432,16 +432,7 @@ impl MainView {
         // The facts have a tooltip when they are cut. A failure always has
         // one, on all of the line: also where only a hint of it stands there.
         let facts = match row.hint(&around).map(Said::Text).or(failure) {
-            Some(Said::Text(text)) => Some(
-                div()
-                    .id("failure")
-                    .debug_selector(|| format!("hint {text}"))
-                    .one_line()
-                    .child(format!("{SEPARATOR}{text}")),
-            ),
-            Some(Said::Folder(said)) => {
-                Some(div().id("failure").child(said.line("hint", SEPARATOR)))
-            }
+            Some(said) => Some(said_line(said)),
             None => Some(row.facts().join(SEPARATOR))
                 .filter(|facts| !facts.is_empty())
                 .map(|facts| {
@@ -482,8 +473,23 @@ impl MainView {
                             .child(state.word()),
                     )
                     .children(facts)
-                    .when_some(whole, |line, whole| line.tip(whole)),
+                    .when_some(whole, |line, whole| {
+                        line.tip_in(theme::features_name(), whole)
+                    }),
             )
+    }
+}
+
+/// What is said of a failure, after the state. It can name a file or a folder,
+/// and "DRM-protected" has a hyphen as well (§3.2).
+fn said_line(said: Said) -> Stateful<Div> {
+    let line = div().id("failure").features(theme::features_name());
+    match said {
+        Said::Text(text) => line
+            .debug_selector(|| format!("hint {text}"))
+            .one_line()
+            .child(format!("{SEPARATOR}{text}")),
+        Said::Folder(said) => line.child(said.line("hint", SEPARATOR)),
     }
 }
 
@@ -831,11 +837,15 @@ fn tone_color(tone: Tone, t: &Theme) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use allmedia_core::{CoreEvent, JobDetails, JobState, JobView};
+    use allmedia_core::{CoreEvent, FailureFacts, FailureKind, JobDetails, JobState, JobView};
     use gpui::point;
 
     use super::{
-        super::model::{Downloads, Filter},
+        super::{
+            failures::{self, Place},
+            model::{Downloads, Filter},
+            needs::Room,
+        },
         *,
     };
 
@@ -851,6 +861,24 @@ mod tests {
             created_at: 0,
             details: JobDetails::default(),
         })
+    }
+
+    #[test]
+    fn the_hyphens_in_a_failure_are_no_wider_than_hyphens() {
+        let facts = FailureFacts::default();
+        let room = Room::told(&facts);
+        let place = Place {
+            folder: "~/a-b/c-d",
+            is_kept: false,
+            room: &room,
+        };
+        for (kind, is_folder) in [(FailureKind::Drm, false), (FailureKind::Disk, true)] {
+            let said = failures::failure(Some(kind), &facts, "", None, place, None);
+            assert_eq!(matches!(said, Said::Folder(_)), is_folder);
+            let mut line = said_line(said);
+            let style = line.text_style().clone().expect("a text style");
+            assert_eq!(style.font_features, Some(theme::features_name()));
+        }
     }
 
     /// A press at the end of a row, where Remove and Retry are.

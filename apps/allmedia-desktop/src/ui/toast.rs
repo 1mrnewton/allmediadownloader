@@ -23,9 +23,9 @@ use super::{
     tooltip::cut_text,
 };
 use crate::theme::{
-    BORDER, MS_TOAST, MS_TOAST_ACTION, MS_TOAST_IN, MS_TOAST_OUT, PANEL_RISE, R_LG, ReduceMotion,
-    SP_8, SP_12, SP_16, STATUS_BAR_H, TEXT_MD, TOAST_MAX_LINES, TOAST_W, TOASTS_MAX, TextExt,
-    Theme,
+    BORDER, FeaturesExt, MS_TOAST, MS_TOAST_ACTION, MS_TOAST_IN, MS_TOAST_OUT, PANEL_RISE, R_LG,
+    ReduceMotion, SP_8, SP_12, SP_16, STATUS_BAR_H, TEXT_MD, TOAST_MAX_LINES, TOAST_W, TOASTS_MAX,
+    TextExt, Theme, features_name,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +473,8 @@ pub(crate) fn toast_card(
             cut_text("text", text, TOAST_MAX_LINES)
                 .flex_1()
                 .text(TEXT_MD)
+                // Many name a file or a host.
+                .features(features_name())
                 .text_color(t.text_primary),
         )
         .children(action.map(|action| {

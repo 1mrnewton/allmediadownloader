@@ -2,7 +2,8 @@
 //! the main column under the toolbar.
 
 use gpui::{
-    App, ClickEvent, ElementId, Hsla, IntoElement, SharedString, Window, div, prelude::*, px,
+    App, ClickEvent, ElementId, FontFeatures, Hsla, IntoElement, SharedString, Window, div,
+    prelude::*, px,
 };
 
 use super::{
@@ -12,7 +13,9 @@ use super::{
     icon,
     tooltip::cut_text,
 };
-use crate::theme::{BANNER_H, BORDER, SP_8, SP_16, TEXT_MD, TextExt, Theme};
+use crate::theme::{
+    BANNER_H, BORDER, FeaturesExt, SP_8, SP_16, TEXT_MD, TextExt, Theme, features_name, features_ui,
+};
 
 /// What a banner is about. Of several, the first in this order shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,6 +31,15 @@ impl BannerKind {
             Self::Error => "failed",
             Self::Warning => "warning",
             Self::Info => "info",
+        }
+    }
+
+    /// How its text is set (§3.2). An error names a folder, and an offer a link
+    /// or a file. A warning has a figure that changes while it is read.
+    fn features(self) -> FontFeatures {
+        match self {
+            Self::Error | Self::Info => features_name(),
+            Self::Warning => features_ui(),
         }
     }
 
@@ -122,6 +134,7 @@ impl RenderOnce for Banner {
                 }
                 .flex_1()
                 .text(TEXT_MD)
+                .features(self.kind.features())
                 .text_color(t.text_primary),
             )
             .children(self.buttons)

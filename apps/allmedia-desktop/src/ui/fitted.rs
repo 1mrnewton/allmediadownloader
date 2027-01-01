@@ -13,7 +13,7 @@ use gpui::{
 use super::tooltip::TooltipExt;
 use crate::{
     format, paths,
-    theme::{TEXT_FIT_SLACK, features_data, features_ui},
+    theme::{TEXT_FIT_SLACK, features_data},
 };
 
 /// Says whether a line fits.
@@ -64,7 +64,8 @@ pub(crate) fn path_line(id: &'static str, path: &Path) -> Fitted {
 }
 
 /// A sentence with a path in it, which is given as it is shown. The path alone
-/// is shortened, as in [`path_line`], and set like one (§3.2).
+/// is shortened, as in [`path_line`], and set like one (§3.2). The words around it
+/// are set as the place they are in says.
 ///
 /// `ends` is what can stand after the path, the longest first. A shorter one is
 /// taken where the longer leaves no room for the last part of the path.
@@ -167,9 +168,9 @@ fn shape(text: SharedString, around: (usize, usize), window: &Window) -> ShapedL
     } else {
         let path = text.len() - before - after;
         vec![
-            run(before, features_ui()),
+            run(before, style.font_features.clone()),
             run(path, features_data()),
-            run(after, features_ui()),
+            run(after, style.font_features.clone()),
         ]
     };
     let size = style.font_size.to_pixels(window.rem_size());

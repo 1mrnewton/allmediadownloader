@@ -24,7 +24,9 @@ use super::{
 };
 use crate::{
     clipboard::Shown,
-    theme::{COL_ACTIONS_W, COL_RATE_W, ROW_HINT_MAX_CHARS, SP_4, SP_16, WINDOW_MIN},
+    theme::{
+        COL_ACTIONS_W, COL_RATE_W, ROW_HINT_MAX_CHARS, SP_4, SP_16, WINDOW_MIN, features_name,
+    },
 };
 
 /// Where something with this name is on the screen.
@@ -529,4 +531,38 @@ fn a_file_that_is_not_the_downloaded_one_is_left_and_told_of(cx: &mut TestAppCon
     for file in &files[..3] {
         assert_eq!(std::fs::read_to_string(file).unwrap(), "somebody else’s");
     }
+}
+
+/// A tooltip is set like the text that it stands for (§3.2), which is how the
+/// two are told apart here.
+#[gpui::test]
+fn a_folder_with_hyphens_is_set_like_a_name_in_the_banner(cx: &mut TestAppContext) {
+    let mut screen = open("facts-hyphens", cx);
+    let as_name: &'static str = format!("tip in {:?}", features_name()).leak();
+    screen.view.update(screen.cx, |view, cx| {
+        view.set_blocked(Some(Path::new("/a-b/c-d/e-f/g-h/downloads-of-today")));
+        cx.notify();
+    });
+    screen.cx.run_until_parked();
+    let banner = screen.place("banner");
+    // On its text, which is shortened.
+    let on_text = point(banner.left() + px(SP_16 * 4.), banner.center().y);
+    screen
+        .cx
+        .simulate_mouse_move(on_text, None, Modifiers::default());
+    screen.cx.executor().advance_clock(Duration::from_secs(1));
+    screen.cx.run_until_parked();
+    assert!(screen.has_drawn(as_name), "the banner");
+}
+
+#[gpui::test]
+fn the_tooltip_of_a_failure_has_narrow_hyphens(cx: &mut TestAppContext) {
+    let mut screen = open("facts-drm", cx);
+    screen.show_stopped("film", failed(), with_failure(FailureKind::Drm));
+    let as_name: &'static str = format!("tip in {:?}", features_name()).leak();
+    assert!(!screen.has_drawn(as_name));
+    screen.point_at("hint This video is DRM-protected and can’t be downloaded.");
+    screen.cx.executor().advance_clock(Duration::from_secs(1));
+    screen.cx.run_until_parked();
+    assert!(screen.has_drawn(as_name));
 }
