@@ -516,9 +516,13 @@ async fn a_stream_of_raw_sound_is_sound_and_needs_no_ffmpeg() {
         if kind == "m4a" {
             assert_eq!(movie(&bytes).sound, [frames], "{folder}");
         } else {
-            // One file, and not three behind each other.
-            let has = |words: &[u8]| bytes.windows(words.len()).any(|here| here == words);
-            assert!(!has(b"ID3") && !has(b"Info"), "{folder}");
+            // One file, which says once how long it is, and not three behind
+            // each other.
+            let count = |words: &[u8]| {
+                let all = bytes.windows(words.len());
+                all.filter(|here| *here == words).count()
+            };
+            assert_eq!((count(b"ID3"), count(b"Info")), (0, 1), "{folder}");
             assert!(bytes.len() > pieces.concat().len() * 9 / 10, "{folder}");
         }
         if let Some((streams, seconds)) = probed(&file) {

@@ -14,7 +14,7 @@ use std::{
 use allmedia_core::{
     AddRequest, Core, CoreConfig, CoreEvent, CoreHandle, FailureKind, JobId, JobState, JobView,
 };
-use allmedia_extract::{ExtractError, types::Format};
+use allmedia_extract::{ExtractError, Url, types::Format};
 use allmedia_media::{AudioCodec, MediaError};
 use allmedia_store::{JobRecord, ProgressUpdate, Store};
 use allmedia_testkit::{Gate as Hold, Page, Server, ServerConfig, serve, serve_pages_logged};
@@ -1336,4 +1336,465 @@ async fn a_job_saved_before_there_were_parts_finishes() {
     );
     assert_eq!(files_in(&downloads), ["Sunset.mp4"]);
     core.shutdown().await.unwrap();
+}
+
+/// A file of `fixtures/sound`.
+fn sound_file(name: &str) -> Vec<u8> {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sound");
+    std::fs::read(folder.join(name)).unwrap()
+}
+
+/// The clock of a transport stream: so many ticks a second, and so many until
+/// it starts anew.
+const TICKS: u64 = 90_000;
+const ROUND: u64 = 1 << 33;
+
+/// How many ticks a frame of the AAC in `beside/` plays.
+const FRAME: u64 = 1920;
+
+/// The tag in front of a piece of sound that says when it plays.
+fn with_time(ticks: u64, piece: &[u8]) -> Vec<u8> {
+    const OWNER: &[u8] = b"com.apple.streaming.transportStreamTimestamp\0";
+    let (head, frame) = (b"ID3\x04\0\0\0\0\0\x3f", b"PRIV\0\0\0\x35\0\0");
+    [&head[..], frame, OWNER, &ticks.to_be_bytes(), piece].concat()
+}
+
+/// The frames of raw AAC, by the lengths in their headers.
+fn aac_frames(mut raw: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    while let [0xff, _, _, high, middle, low, ..] = raw {
+        let len = (high & 3, *middle, low >> 5);
+        let len = usize::from(len.0) << 11 | usize::from(len.1) << 3 | usize::from(len.2);
+        let (frame, rest) = raw.split_at(len);
+        frames.push(frame);
+        raw = rest;
+    }
+    assert!(raw.is_empty());
+    frames
+}
+
+/// The sound of `beside/` in three pieces that begin with the frame `first` of
+/// it, which plays at `start`, and the frame with the click.
+fn pieces_with_a_click(first: usize, start: u64) -> ([Vec<u8>; 3], usize) {
+    let all = ["0", "1", "2"].map(|name| sound_file(&format!("beside/{name}.aac")));
+    let all = all.concat();
+    let frames = &aac_frames(&all)[first..];
+    let click = (0..frames.len()).max_by_key(|at| frames[*at].len());
+    let third = frames.len() / 3;
+    let pieces = [0, 1, 2].map(|n| {
+        let end = if n == 2 {
+            frames.len()
+        } else {
+            (n + 1) * third
+        };
+        let time = (start + (n * third) as u64 * FRAME) % ROUND;
+        with_time(time, &frames[n * third..end].concat())
+    });
+    (pieces, click.unwrap())
+}
+
+/// Serves a picture of `beside/` and this sound as the two renditions of a
+/// stream, and gives the link of their list.
+fn serve_beside(server: &Server, folder: &str, picture: &str, sound: &[Vec<u8>]) -> Url {
+    let (ext, map) = match picture {
+        "mp4" => ("h264-%.m4s", "#EXT-X-MAP:URI=\"init.mp4\"\n"),
+        "wraps" => ("wraps-%.ts", ""),
+        _ => ("h264-%.ts", ""),
+    };
+    let list = |map: &str, names: Vec<String>| {
+        let head = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n";
+        let rows = names.iter().map(|name| format!("#EXTINF:1,\n{name}\n"));
+        format!("{head}{map}{}#EXT-X-ENDLIST\n", rows.collect::<String>())
+    };
+    let pictures: Vec<_> = (0..3).map(|n| ext.replace('%', &n.to_string())).collect();
+    for name in pictures.iter().map(String::as_str).chain(["init.mp4"]) {
+        let body = sound_file(&format!("beside/{name}"));
+        server.add_body(&format!("{folder}/{name}"), body, "\"v\"");
+    }
+    let sounds: Vec<_> = (0..sound.len()).map(|n| format!("{n}.aac")).collect();
+    for (name, body) in sounds.iter().zip(sound) {
+        server.add_body(&format!("{folder}/{name}"), body.clone(), "\"a\"");
+    }
+    let master = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"one\",DEFAULT=YES,URI=\"sound.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=90000,RESOLUTION=64x64,AUDIO=\"a\",\
+        CODECS=\"avc1.64000a,mp4a.40.2\"\npicture.m3u8\n";
+    for (name, text) in [
+        ("master", master.to_owned()),
+        ("picture", list(map, pictures)),
+        ("sound", list("", sounds)),
+    ] {
+        server.add_body(&format!("{folder}/{name}.m3u8"), text.into(), "\"l\"");
+    }
+    server.url_for(&format!("{folder}/master.m3u8"))
+}
+
+/// What is inside the boxes of this kind.
+fn inside<'a>(mut data: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+    let mut found = Vec::new();
+    while !data.is_empty() {
+        let size = match u32::from_be_bytes(*data.first_chunk().unwrap()) {
+            1 => u64::from_be_bytes(*data[8..].first_chunk().unwrap()),
+            size => size.into(),
+        };
+        let (whole, rest) = data.split_at(usize::try_from(size).unwrap());
+        if whole[4..8] == *kind {
+            found.push(&whole[8..]);
+        }
+        data = rest;
+    }
+    found
+}
+
+/// When the flash of the picture is shown in a finished file, and when the
+/// frame with the click begins, in seconds. All edit lists count, as they do for
+/// a player.
+fn flash_and_click(file: &[u8], click: usize) -> (f64, f64) {
+    use cutlass_isobmff::{Demux as _, IsoBmff, SliceSource};
+
+    let number = |data: &[u8], at: usize| u32::from_be_bytes(*data[at..].first_chunk().unwrap());
+    let moov = inside(file, b"moov")[0];
+    let movie = f64::from(number(inside(moov, b"mvhd")[0], 12));
+    let mut source = SliceSource::new(file);
+    let mut reader = IsoBmff::open(&mut source).unwrap();
+    let mut packets: Vec<Vec<(f64, bool)>> = vec![Vec::new(); reader.streams().len()];
+    let ids: Vec<_> = (reader.streams().iter())
+        .map(|stream| stream.params.track_id)
+        .collect();
+    while let Some(packet) = reader.read_packet(&mut source).unwrap() {
+        let track = ids.iter().position(|id| *id == packet.track_id).unwrap();
+        let time = packet.pts as f64 / f64::from(packet.timescale.0);
+        packets[track].push((time, packet.keyframe));
+    }
+    let mut found = (None, None);
+    for (trak, packets) in inside(moov, b"trak").into_iter().zip(packets) {
+        let media = inside(trak, b"mdia")[0];
+        let scale = f64::from(number(inside(media, b"mdhd")[0], 12));
+        let list = inside(trak, b"edts");
+        let list = list.first().map(|edts| inside(edts, b"elst")[0]);
+        let mut moved = 0.0;
+        if let Some(list) = list {
+            assert_eq!(list[0], 0, "times of 32 bits");
+            for entry in list[8..].chunks_exact(12) {
+                let (lasts, from) = (number(entry, 0), number(entry, 4) as i32);
+                if from >= 0 {
+                    moved -= f64::from(from) / scale;
+                    break;
+                }
+                moved += f64::from(lasts) / movie;
+            }
+        }
+        if inside(media, b"hdlr")[0][8..12] == *b"vide" {
+            let mut keys = packets.iter().filter(|(_, is_key)| *is_key);
+            found.0 = keys.nth(1).map(|(time, _)| time + moved);
+        } else {
+            found.1 = Some(packets[click].0 + moved);
+        }
+    }
+    (found.0.unwrap(), found.1.unwrap())
+}
+
+/// Sites that have the sound beside the picture, as HLS allows: frames of AAC
+/// with a tag in front that says when they play.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_and_raw_sound_beside_it_stay_together_without_ffmpeg() {
+    let s = Setup::new("parts-beside", |cfg| {
+        cfg.extractors = CoreConfig::new("").extractors;
+    })
+    .await;
+    // When the first picture is shown.
+    for (picture, start) in [
+        ("ts", 1_026_000),
+        ("wraps", ROUND - 28_592),
+        ("mp4", 900_000),
+    ] {
+        // From the start, a little before it as an encoder does, and half a
+        // second later. Once the clock starts anew between the two.
+        for (first, lead) in [(0, 0), (0, FRAME), (24, 0), (24, 700)] {
+            let begins = (start + first as u64 * FRAME - lead) % ROUND;
+            let (pieces, click) = pieces_with_a_click(first, begins);
+            let folder = format!("/{picture}-{first}-{lead}");
+            let link = serve_beside(&s.server, &folder, picture, &pieces);
+            let id = s.core.add(AddRequest::new(link)).await.unwrap();
+            let done = s.completes(id).await;
+            assert_eq!(done.name, "master.mp4", "{folder}");
+            assert_eq!(s.files(), ["master.mp4"], "{folder}");
+            let bytes = std::fs::read(done.dest.unwrap()).unwrap();
+            let all = movie(&bytes);
+            let frames = pieces.iter().map(|piece| aac_frames(&piece[73..]).len());
+            assert_eq!(all.video, [75], "{folder}");
+            assert_eq!(all.sound, [frames.sum::<usize>()], "{folder}");
+
+            let (flash, heard) = flash_and_click(&bytes, click);
+            // In the stream the flash is a second after the first picture.
+            let late = (first + click) as f64 * FRAME as f64 - lead as f64 - TICKS as f64;
+            let apart = heard - flash - late / TICKS as f64;
+            assert!(apart.abs() < 0.001, "{folder}: {apart} s off");
+            s.core.remove(id, true).await.unwrap();
+        }
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+/// Serves pieces under these names, and their playlist, which says no more of
+/// them.
+fn serve_pieces(server: &Server, folder: &str, ext: &str, pieces: &[Vec<u8>]) -> Url {
+    let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n".to_owned();
+    for (n, piece) in pieces.iter().enumerate() {
+        server.add_body(&format!("{folder}/{n}.{ext}"), piece.clone(), "\"s\"");
+        list += &format!("#EXTINF:1,\n{n}.{ext}\n");
+    }
+    let path = format!("{folder}/index.m3u8");
+    server.add_body(&path, (list + "#EXT-X-ENDLIST\n").into(), "\"l\"");
+    server.url_for(&path)
+}
+
+/// Where the frames of an MP3 of MPEG-2 at 22.05 kHz are.
+fn frames_of_mp3(file: &[u8]) -> Vec<usize> {
+    const KBPS: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let (mut at, mut all) = (0, Vec::new());
+    while let Some([0xFF, 0xF3, third, _]) = file.get(at..at + 4) {
+        all.push(at);
+        at += 72_000 * KBPS[usize::from(third >> 4)] / 22_050 + usize::from(third >> 1 & 1);
+    }
+    assert_eq!(at, file.len());
+    all
+}
+
+/// The length of a file as ffprobe sees it, if it is installed.
+fn seconds_by_ffprobe(file: &std::path::Path) -> Option<f64> {
+    let ran = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-of", "csv=p=0"])
+        .args(["-show_entries", "format=duration"])
+        .arg(file)
+        .output()
+        .ok()?;
+    Some(
+        String::from_utf8(ran.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    )
+}
+
+/// Ten seconds of silence and ten of noise: by the bitrate of the start it
+/// would be half a minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_mp3_says_how_long_all_of_it_is() {
+    let s = Setup::new("parts-vbr", |_| {}).await;
+    let pieces = [0, 1, 2, 3, 4].map(|n| sound_file(&format!("vbr/{n}.mp3")));
+    // The first piece says how long it is itself, and that must not stay.
+    let has = |bytes: &[u8]| {
+        let all = bytes.windows(4);
+        all.filter(|here| [b"Xing", b"Info"].contains(&(*here).try_into().unwrap()))
+            .count()
+    };
+    assert_eq!(has(&pieces[0]), 1);
+    let link = serve_pieces(&s.server, "/vbr", "mp3", &pieces);
+    let id = s.core.add(AddRequest::new(link)).await.unwrap();
+    let done = s.completes(id).await;
+    let file = done.dest.unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(has(&bytes), 1);
+
+    let places = frames_of_mp3(&bytes);
+    let number = |at: usize| u32::from_be_bytes(*bytes[at..].first_chunk().unwrap()) as usize;
+    // Behind the header and nine bytes of side information.
+    assert_eq!(&bytes[13..17], b"Xing");
+    let (has, frames, size) = (number(17), number(21), number(25));
+    assert_eq!((has, frames, size), (7, places.len() - 1, bytes.len()));
+    let seconds = frames as f64 * 576.0 / 22_050.0;
+    assert!((19.9..20.3).contains(&seconds), "{seconds}");
+    if let Some(seen) = seconds_by_ffprobe(&file) {
+        assert!((seen - seconds).abs() < 0.1, "{seen}");
+    }
+    // Where each hundredth of the time begins, as a part of 256.
+    for (part, place) in bytes[29..129].iter().enumerate() {
+        let frame = places[1 + part * frames / 100];
+        let said = usize::from(*place) * size / 256;
+        assert!(said <= frame && frame - said <= size / 256 + 1, "{part}");
+    }
+    s.core.shutdown().await.unwrap();
+}
+
+/// A stream that goes over from one show to the next.
+fn from_stereo_to_mono() -> [Vec<u8>; 3] {
+    ["stereo", "1", "2"].map(|name| sound_file(&format!("{name}.mp3")))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mp3_that_changes_part_way_is_named_and_saved_with_ffmpeg() {
+    let mut s = Setup::new("parts-change", gated(&Gate::default())).await;
+    let rate = [
+        sound_file("0.mp3"),
+        sound_file("vbr/0.mp3"),
+        sound_file("1.mp3"),
+    ];
+    let whole = vec![from_stereo_to_mono().concat()];
+    let mut last = None;
+    for (folder, pieces, what) in [
+        (
+            "/rate",
+            &rate[..],
+            "its sampling rate from 44.1 to 22.05 kHz",
+        ),
+        // One piece can do so too.
+        ("/whole", &whole, "from stereo to mono"),
+        ("/layout", &from_stereo_to_mono(), "from stereo to mono"),
+    ] {
+        let link = serve_pieces(&s.server, folder, "mp3", pieces);
+        let id = s.core.add(AddRequest::new(link)).await.unwrap();
+        let why = expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
+        let wanted = format!(
+            "the sound changes {what} part-way. ffmpeg can save it: install ffmpeg, or pick \
+             another format"
+        );
+        assert_eq!(why, wanted, "{folder}");
+        if let Some(before) = last.replace(id) {
+            s.core.remove(before, true).await.unwrap();
+        }
+    }
+    // The user does so, and nothing is downloaded a second time.
+    let id = last.unwrap();
+    let tape = Tape::default();
+    s.cfg.media = Some(tape.behind_cutlass());
+    s.restart().await;
+    s.core.resume(id).await.unwrap();
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "index.mp3");
+    assert_eq!(tape.done(), ["extract audio from MP3 (MP3) into MP3"]);
+    assert_eq!(s.requests_to("/layout/1.mp3"), 1);
+    // A frame in front could not speak for both, and there is none.
+    let bytes = std::fs::read(done.dest.unwrap()).unwrap();
+    assert!(!bytes.windows(4).any(|at| at == b"Info" || at == b"Xing"));
+    s.core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn an_mp3_that_changes_part_way_is_saved_with_the_real_ffmpeg() {
+    let s = Setup::new("parts-change-real", |cfg| cfg.media = None).await;
+    let link = serve_pieces(&s.server, "/layout", "mp3", &from_stereo_to_mono());
+    let id = s.core.add(AddRequest::new(link)).await.unwrap();
+    let done = s.completes(id).await;
+    let file = done.dest.unwrap();
+    assert_eq!(done.name, "index.mp3");
+    assert_eq!(codecs(&file), ["mp3"]);
+    let seconds = seconds_by_ffprobe(&file).unwrap();
+    assert!((2.85..3.05).contains(&seconds), "{seconds}");
+    s.core.shutdown().await.unwrap();
+}
+
+/// Only the names of the pieces say that they are sound, and they are wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn pieces_that_are_named_as_sound_keep_their_picture() {
+    let s = Setup::new("parts-misnamed", |_| {}).await;
+    let ts = [0, 1, 2].map(|n| fixture(&format!("ts/h264-{n}.ts")));
+    let origin = movie(&fixture("ts/h264.mp4"));
+    for ext in ["aac", "mp3"] {
+        let link = serve_pieces(&s.server, &format!("/{ext}"), ext, &ts);
+        let id = s.core.add(AddRequest::new(link)).await.unwrap();
+        let done = s.is_all_there_is(id, &origin).await;
+        assert_eq!(done.name, "index.mp4", "{ext}");
+        s.core.remove(id, true).await.unwrap();
+    }
+    // Where the playlist says that it is sound, that is no guess.
+    let link = s.server.url_for("/aac/index.m3u8");
+    s.offer(vec![Format {
+        protocol: allmedia_extract::types::Protocol::Hls,
+        ..aac("sound", link)
+    }]);
+    let id = s.add().await;
+    let done = s.completes(id).await;
+    assert_eq!(done.name, "Sunset.m4a");
+    let made = movie(&std::fs::read(done.dest.unwrap()).unwrap());
+    assert_eq!((made.video, made.sound), (vec![], origin.sound));
+    s.core.shutdown().await.unwrap();
+}
+
+/// Pieces come from strangers. Whatever is wrong with one is said, and nothing
+/// of it is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_piece_of_the_sound_beside_a_picture_is_named() {
+    let s = Setup::new("parts-beside-broken", |cfg| {
+        cfg.extractors = CoreConfig::new("").extractors;
+    })
+    .await;
+    let (good, click) = pieces_with_a_click(0, 1_026_000);
+    let with = |index: usize, piece: Vec<u8>| {
+        let mut pieces = good.to_vec();
+        pieces[index] = piece;
+        pieces
+    };
+    // A tag that says it is 256 MB long.
+    let mut huge = good[1].clone();
+    huge[6..10].fill(0x7F);
+    let empty = || with_time(0, b"");
+    for (case, pieces, why) in [
+        (
+            "huge",
+            with(1, huge.clone()),
+            "piece 2 of 3 is cut off inside its tag",
+        ),
+        (
+            "huge-first",
+            with(0, huge),
+            "piece 1 of 3 is cut off inside its tag",
+        ),
+        (
+            "cut",
+            with(2, good[2][..40].to_vec()),
+            "piece 3 of 3 is cut off inside its tag",
+        ),
+        (
+            "mp3",
+            with(1, sound_file("1.mp3")),
+            "piece 2 of 3 is MP3, and the ones before it are raw AAC",
+        ),
+        (
+            "page",
+            with(1, b"<!DOCTYPE html><p>No such file</p>".to_vec()),
+            "piece 2 of 3 is a web page, not media",
+        ),
+        (
+            "zeros",
+            with(1, vec![0; 3000]),
+            "piece 2 of 3 is not raw AAC",
+        ),
+        ("empty", vec![empty(), empty()], "there is no sound in it"),
+    ] {
+        let folder = format!("/{case}");
+        let link = serve_beside(&s.server, &folder, "ts", &pieces);
+        let id = s.core.add(AddRequest::new(link)).await.unwrap();
+        let said = expect_failure(&s.core, id, FailureKind::Server).await;
+        assert_eq!(said, format!("the sound can't be used: {why}"), "{case}");
+        s.core.remove(id, true).await.unwrap();
+        assert_eq!(s.files(), [""; 0], "{case}");
+    }
+    // These do no harm: no time, one that no clock has, a time that is far
+    // away, a piece without sound, and one that ends in the middle of a frame.
+    let raw = |n: usize| good[n][73..].to_vec();
+    let cut = good[2][..good[2].len() - 5].to_vec();
+    for (case, pieces, frames) in [
+        ("untimed", vec![raw(0), raw(1), raw(2)], 140),
+        ("timeless", with(0, with_time(u64::MAX, &raw(0))), 140),
+        ("far", with(0, with_time(1 << 32, &raw(0))), 140),
+        ("nothing", with(1, empty()), 94),
+        ("unfinished", with(2, cut), 139),
+    ] {
+        let link = serve_beside(&s.server, &format!("/{case}"), "ts", &pieces);
+        let id = s.core.add(AddRequest::new(link)).await.unwrap();
+        let done = s.completes(id).await;
+        let bytes = std::fs::read(done.dest.unwrap()).unwrap();
+        let made = movie(&bytes);
+        assert_eq!((made.video, made.sound), (vec![75], vec![frames]), "{case}");
+        if case == "untimed" {
+            // With nothing to go by both start together.
+            let (flash, heard) = flash_and_click(&bytes, click);
+            assert!((heard - flash - 0.0027).abs() < 0.001, "{heard} {flash}");
+        }
+        s.core.remove(id, true).await.unwrap();
+    }
+    s.core.shutdown().await.unwrap();
 }
