@@ -162,7 +162,7 @@ impl Install {
     fn make_room(&self, folder: &Path, app: &Path) -> Result<(), Error> {
         image::tidy(&*self.tools, folder)?;
         if let Err(e) = place::tidy(&*self.tools, app) {
-            warn!(error = %e, "what an update left over can't be deleted");
+            warn!(error = ?e, "what an update left over can't be deleted");
         }
         Ok(())
     }

@@ -47,6 +47,9 @@ pub enum Error {
     Folder { path: PathBuf, source: io::Error },
 }
 
+/// [`Error::Busy`] and [`Error::Folder`] also stop an install, and are sentences
+/// to be shown as they are, as those of [`InstallError`](crate::InstallError).
+/// The others are about a check or a download, and for a log.
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -67,9 +70,18 @@ impl fmt::Display for Error {
             }
             Self::WrongHash => f.write_str("the update is not the file that was published"),
             Self::Replaced => f.write_str("this update is no longer the one that is offered"),
-            Self::Busy => f.write_str("something else is at work on the downloaded update"),
+            Self::Busy => f.write_str(
+                "The update is being downloaded or installed already. Try again in a moment.",
+            ),
             Self::Cancelled => f.write_str("the download of the update was stopped"),
-            Self::Folder { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Folder { source, .. } if source.kind() == io::ErrorKind::StorageFull => {
+                f.write_str("Not enough space for the update. Free up some space, then try again.")
+            }
+            Self::Folder { path, .. } => write!(
+                f,
+                "Couldn’t read or write {}. Check its disk and who may change it, then try again.",
+                path.display()
+            ),
         }
     }
 }

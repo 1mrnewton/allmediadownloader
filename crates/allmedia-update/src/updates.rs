@@ -358,7 +358,7 @@ impl Inner {
         let bytes = match self.folder.read_manifest() {
             Ok(bytes) => bytes?,
             Err(e) => {
-                warn!(error = %e, "the kept update manifest can't be read");
+                warn!(error = ?e, "the kept update manifest can't be read");
                 return None;
             }
         };

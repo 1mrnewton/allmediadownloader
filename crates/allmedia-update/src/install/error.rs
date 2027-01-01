@@ -1,4 +1,7 @@
-use std::{error, fmt, io, path::PathBuf};
+use std::{
+    error, fmt, io,
+    path::{Display, Path, PathBuf},
+};
 
 use crate::{Error, OsVersion, System, Version};
 
@@ -90,26 +93,38 @@ pub enum InstallError {
     Files(Error),
 }
 
+/// Sentences for people, to be shown as they are: what happened, and what to
+/// do if there is something. What a program or the system said is not in them.
+/// It is in the fields, and `{:?}` has it for a log.
 impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PackageManager => {
-                f.write_str("the package manager that installed this app updates it")
+                f.write_str("A package manager installed this app. Update it there.")
             }
-            Self::NotInstalled(path) => write!(f, "{} is not an installed app", path.display()),
+            Self::NotInstalled(path) => write!(
+                f,
+                "This app runs from {}, where updates can’t replace it. {BY_HAND}",
+                path.display()
+            ),
             Self::WrongSystem(Some(system)) => {
-                write!(f, "the update is not a file that installs on {system}")
+                write!(f, "The update isn’t for this system ({system}). {BY_HAND}")
             }
-            Self::WrongSystem(None) => f.write_str("there are no updates for this system"),
-            Self::NotWritable(path) => write!(f, "no right to change {}", path.display()),
+            Self::WrongSystem(None) => f.write_str("There are no updates for this system."),
+            Self::NotWritable(path) => write!(
+                f,
+                "Can’t change {}. Move the app to a folder you can write to, open it there, \
+                 then try again.",
+                path.display()
+            ),
             Self::NotOurs(path) => write!(
                 f,
-                "{} is a link or belongs to another user, and is not replaced",
+                "{} is a link or belongs to another user, so it wasn’t replaced. {BY_HAND}",
                 path.display()
             ),
             Self::Gone { app, old: None } => write!(
                 f,
-                "the app is no longer at {}. Open it from where it is now",
+                "The app is no longer at {}. Open it from where it is now, then try again.",
                 app.display()
             ),
             Self::Gone {
@@ -117,63 +132,105 @@ impl fmt::Display for InstallError {
                 old: Some(old),
             } => write!(
                 f,
-                "the app is no longer at {}. There is a copy at {}",
+                "The app is no longer at {}, but there is a copy at {}. Rename the copy to {}, \
+                 then try again.",
                 app.display(),
-                old.display()
+                old.display(),
+                name_of(app)
             ),
-            Self::Changed => f.write_str("the downloaded update has changed or is gone"),
-            Self::NotNewer { found, running } => {
-                write!(f, "the update is version {found}, and {running} is running")
-            }
+            Self::Changed => f.write_str(
+                "The downloaded update has changed or is gone. Check for updates to get it again.",
+            ),
+            Self::NotNewer { found, running } => write!(
+                f,
+                "The update is version {found}, and version {running} is running already."
+            ),
             Self::NewerInstalled { found, installed } => write!(
                 f,
-                "the update is version {found}, and the newer {installed} is installed already"
+                "Version {installed} is installed already, and is newer than the update \
+                 ({found}). Restart the app to use it."
             ),
-            Self::OtherVersion { found, expected } => {
-                write!(f, "the update is version {found} and should be {expected}")
-            }
-            Self::NoApp => f.write_str("there is no app in the update"),
-            Self::SeveralApps => f.write_str("there is more than one app in the update"),
-            Self::OtherApp(id) => write!(f, "the update is another app, {id}"),
-            Self::Unreadable(path) => {
-                write!(f, "{} does not say which app it is", path.display())
-            }
-            Self::BrokenSeal(said) => write!(f, "the signature of the app is not valid: {said}"),
-            Self::OtherTeam => f.write_str("the update is not signed by the makers of this app"),
+            Self::OtherVersion { found, expected } => write!(
+                f,
+                "The update is version {found} instead of {expected}, so it wasn’t installed. \
+                 {LATER}"
+            ),
+            Self::NoApp => write!(f, "There is no app in the update. {LATER}"),
+            Self::SeveralApps => write!(f, "There is more than one app in the update. {LATER}"),
+            Self::OtherApp(id) => write!(
+                f,
+                "The update is for another app ({id}), so it wasn’t installed. {LATER}"
+            ),
+            Self::Unreadable(path) => write!(
+                f,
+                "Couldn’t read which app or version is at {}. {BY_HAND}",
+                path.display()
+            ),
+            Self::BrokenSeal(_) => write!(
+                f,
+                "The update doesn’t fit its signature, so it wasn’t installed. {LATER}"
+            ),
+            Self::OtherTeam => write!(
+                f,
+                "The update isn’t signed by the makers of this app, so it wasn’t installed. \
+                 {LATER}"
+            ),
             Self::NeedsOs {
                 min,
                 this: Some(this),
-            } => write!(f, "the update needs macOS {min}, and this is macOS {this}"),
-            Self::NeedsOs { min, this: None } => write!(
-                f,
-                "the update needs macOS {min}, and which version this is can't be told"
-            ),
-            Self::Tool { program, said } => write!(f, "{} failed: {said}", program.display()),
-            Self::NotPutBack {
-                app, old, source, ..
             } => write!(
                 f,
-                "the app is no longer at {}. It is whole at {}, and could not be put back: {source}",
+                "The update needs macOS {min}, and this Mac has macOS {this}. Update macOS first."
+            ),
+            Self::NeedsOs { min, this: None } => write!(
+                f,
+                "The update needs macOS {min}, and the version of this Mac can’t be told. \
+                 {BY_HAND}"
+            ),
+            Self::Tool { program, .. } => write!(
+                f,
+                "The update couldn’t be installed, because {} failed. Try again.",
+                name_of(program)
+            ),
+            Self::NotPutBack { app, old, .. } => write!(
+                f,
+                "The update failed, and the app couldn’t be put back at {}. It is whole at {}: \
+                 rename that to {}.",
                 app.display(),
-                old.display()
+                old.display(),
+                name_of(app)
             ),
             Self::PlaceTaken {
                 app, is_app: true, ..
             } => write!(
                 f,
-                "another app was put at {} during the update, and is left there",
+                "Another app was put at {} during the update, and was left there. Quit this \
+                 one, then open that one.",
                 app.display()
             ),
             Self::PlaceTaken { app, old, .. } => write!(
                 f,
-                "something else was put at {} during the update, and is left there. \
-                 The app is whole at {}",
+                "Something else was put at {} during the update, and was left there. Move it \
+                 away, then rename {} to {}.",
                 app.display(),
-                old.display()
+                old.display(),
+                name_of(app)
             ),
             Self::Files(e) => e.fmt(f),
         }
     }
+}
+
+/// What to do if this copy of the app can't replace itself.
+const BY_HAND: &str = "Install the new version by hand.";
+
+/// What to do if the update is not as it should be. Only its makers can put
+/// that right.
+const LATER: &str = "Check for updates again later.";
+
+/// The last part of a path.
+fn name_of(path: &Path) -> Display<'_> {
+    Path::new(path.file_name().unwrap_or(path.as_os_str())).display()
 }
 
 impl error::Error for InstallError {
@@ -189,5 +246,112 @@ impl error::Error for InstallError {
 impl From<Error> for InstallError {
     fn from(e: Error) -> Self {
         Self::Files(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rules for messages in the design of the app.
+    #[test]
+    fn what_people_read_is_in_whole_sentences() {
+        let path = || PathBuf::from("/Apps/All.app");
+        let old = || PathBuf::from("/Apps/.All.app.update-old");
+        let version = |text: &str| text.parse::<Version>().unwrap();
+        let os = |text: &str| text.parse::<OsVersion>().unwrap();
+        let raw = || "errno 42".to_owned();
+        let files = |kind| {
+            InstallError::Files(Error::Folder {
+                path: path(),
+                source: io::Error::new(kind, raw()),
+            })
+        };
+        let all = [
+            InstallError::PackageManager,
+            InstallError::NotInstalled(path()),
+            InstallError::WrongSystem(Some(System::MacosAarch64)),
+            InstallError::WrongSystem(None),
+            InstallError::NotWritable(path()),
+            InstallError::NotOurs(path()),
+            InstallError::Gone {
+                app: path(),
+                old: None,
+            },
+            InstallError::Gone {
+                app: path(),
+                old: Some(old()),
+            },
+            InstallError::Changed,
+            InstallError::NotNewer {
+                found: version("0.1.0"),
+                running: version("0.2.0"),
+            },
+            InstallError::NewerInstalled {
+                found: version("0.1.0"),
+                installed: version("0.2.0"),
+            },
+            InstallError::OtherVersion {
+                found: version("0.3.0"),
+                expected: version("0.2.0"),
+            },
+            InstallError::NoApp,
+            InstallError::SeveralApps,
+            InstallError::OtherApp("example.other".into()),
+            InstallError::Unreadable(path()),
+            InstallError::BrokenSeal(raw()),
+            InstallError::OtherTeam,
+            InstallError::NeedsOs {
+                min: os("28"),
+                this: Some(os("27.0.1")),
+            },
+            InstallError::NeedsOs {
+                min: os("28"),
+                this: None,
+            },
+            InstallError::Tool {
+                program: "/usr/bin/hdiutil".into(),
+                said: raw(),
+            },
+            InstallError::NotPutBack {
+                app: path(),
+                old: old(),
+                new: "/Apps/.All.app.update-new".into(),
+                source: io::Error::other(raw()),
+            },
+            InstallError::PlaceTaken {
+                app: path(),
+                old: old(),
+                is_app: true,
+            },
+            InstallError::PlaceTaken {
+                app: path(),
+                old: old(),
+                is_app: false,
+            },
+            InstallError::Files(Error::Busy),
+            files(io::ErrorKind::StorageFull),
+            files(io::ErrorKind::PermissionDenied),
+        ];
+        for error in all {
+            let said = error.to_string();
+            assert!(said.starts_with(|c: char| c.is_uppercase() || c == '/'));
+            assert!(said.ends_with('.') && !said.contains("  "), "{said}");
+            // One that says what happened, and one that says what to do.
+            assert!(said.matches(". ").count() <= 1, "{said}");
+            for word in ["valid", "unexpected", "wrong", "errno", "'"] {
+                assert!(!said.to_lowercase().contains(word), "{said}");
+            }
+            // For the log nothing of it is lost.
+            let all = format!("{error:?}");
+            let has_raw = matches!(
+                error,
+                InstallError::BrokenSeal(_)
+                    | InstallError::Tool { .. }
+                    | InstallError::NotPutBack { .. }
+                    | InstallError::Files(Error::Folder { .. })
+            );
+            assert_eq!(all.contains("errno 42"), has_raw, "{all}");
+        }
     }
 }
