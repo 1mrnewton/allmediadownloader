@@ -4,10 +4,11 @@
 //!
 //! `players` finds the media elements of a page, `stated` reads what they say
 //! of their files, `videos` decides which links are of the same video, `ids`
-//! what each is known by, and `page` puts names and formats to them. The
-//! requests are made here, and in `looks` those that ask whether a file is
-//! there.
+//! what each is known by, and `page` puts names and formats to them. `embed`
+//! keeps what it leaves out for the page that its player is on. The requests
+//! are made here, and in `looks` those that ask whether a file is there.
 
+mod embed;
 mod ids;
 mod looks;
 mod page;
@@ -29,6 +30,7 @@ use crate::{
     },
 };
 
+pub use embed::Embed;
 use looks::Looks;
 use page::Video;
 pub use page::from_page;

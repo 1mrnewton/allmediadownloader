@@ -9,7 +9,9 @@ use tracing::debug;
 use url::Url;
 
 use super::{
-    ID, ids, media,
+    ID,
+    embed::{Embed, Missing},
+    ids, media,
     players::{self, Player},
     stated::Quality,
     videos::{self, About, Address, Found, Link, Source},
@@ -55,6 +57,8 @@ pub(super) struct Video {
     number: usize,
     /// What it is known by, on its own or among others. See [`ids`].
     id: String,
+    /// The file that the id is made of.
+    file: Option<Url>,
     about: About,
     /// A page that shows it, for when there are no formats.
     embed: Option<Url>,
@@ -155,11 +159,13 @@ pub(super) fn read(url: &Url, html: &str) -> (Page, Vec<Video>) {
     let videos = (1..)
         .zip(found.into_iter().zip(ids))
         .map(|(number, (mut found, id))| {
+            let file = found.own_file().cloned();
             let is_protected = found.leave_out_clips();
             let (formats, embed, about) = found.into_formats();
             Video {
                 number,
                 id,
+                file,
                 about,
                 embed,
                 formats,
@@ -385,11 +391,13 @@ impl Page {
     /// says why one is not in it, unless it is no video at all.
     ///
     /// One that is left alone is no playlist of one: nobody would be asked for
-    /// its quality. It says itself what became of the others. A page of
-    /// another site that stands for the only video can't.
+    /// its quality. It says itself what became of the others. Where a page of
+    /// another site stands for it, that is told there: see [`Embed`].
     pub(super) fn describe(&self, videos: Vec<Video>) -> Result<Extraction, ExtractError> {
         let mut entries = Vec::new();
-        let mut left_out = Vec::new();
+        let mut missing = Vec::new();
+        // How many are missing in front of the last entry.
+        let mut place = 0;
         let mut refusal = None;
         let titles = self.titles(&videos);
         let standing = match videos.as_slice() {
@@ -400,20 +408,26 @@ impl Page {
         let main = main_one(&videos);
         for (i, (mut video, title)) in videos.into_iter().zip(titles).enumerate() {
             if !video.formats.is_empty() {
+                place = missing.len();
                 let info = self.media(video, title, standing, main == Some(i));
                 entries.push(PlaylistEntry::Media(Box::new(info)));
             } else if let Some(error) = video.refusal.take() {
                 if !matches!(error, ExtractError::NoMedia(_)) {
-                    let index = entries.len() + left_out.len();
+                    let index = entries.len() + missing.len();
                     let (reason, message) = ((&error).into(), error.to_string());
-                    left_out.push(LeftOut::new(video.id, index, reason, message));
+                    missing.push(Missing {
+                        item: LeftOut::new(video.id, index, reason, message),
+                        file: video.file,
+                    });
                 }
                 keep_worse(&mut refusal, error);
             } else if let Some(url) = video.embed {
                 // Whichever extractor knows that site takes it.
+                place = missing.len();
                 entries.push(PlaylistEntry::link(url));
             }
         }
+        let left_out = |missing: Vec<Missing>| missing.into_iter().map(|one| one.item).collect();
         if entries.len() > 1 {
             return Ok(Extraction::Playlist(Playlist {
                 extractor: ID.to_owned(),
@@ -421,15 +435,21 @@ impl Page {
                 title: Some(self.title()),
                 webpage_url: self.address.url.clone(),
                 entries,
-                left_out,
+                left_out: left_out(missing),
             }));
         }
         match entries.pop() {
             Some(PlaylistEntry::Media(mut info)) => {
-                info.left_out = left_out;
+                info.left_out = left_out(missing);
                 Ok(Extraction::Media(info))
             }
-            Some(PlaylistEntry::Url { url, .. }) => Ok(Extraction::Redirect(url)),
+            Some(PlaylistEntry::Url { url, .. }) if missing.is_empty() => {
+                Ok(Extraction::Redirect(url))
+            }
+            Some(PlaylistEntry::Url { url, .. }) => {
+                let embed = Embed::new(url, missing, place);
+                Ok(Extraction::Embed(Box::new(embed)))
+            }
             None => Err(match refusal {
                 None | Some(ExtractError::NoMedia(_)) => {
                     ExtractError::NoMedia(self.address.url.clone())

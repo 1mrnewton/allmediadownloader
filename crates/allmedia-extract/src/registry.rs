@@ -4,7 +4,7 @@ use allmedia_net::shown;
 use tracing::debug;
 use url::Url;
 
-use crate::{ExtractCx, ExtractError, Extraction, Extractor};
+use crate::{Embed, ExtractCx, ExtractError, Extraction, Extractor};
 
 /// How many times one link may be handed between extractors.
 const MAX_REDIRECTS: usize = 5;
@@ -86,7 +86,10 @@ impl Registry {
             .collect()
     }
 
-    /// Extracts `url`, following [`Extraction::Redirect`]s to other extractors.
+    /// Extracts `url`, following [`Extraction::Redirect`]s to other extractors,
+    /// and [`Extraction::Embed`]s: what was left out on the way is told with
+    /// what is found in the end. If that is nothing, and one of those left out
+    /// is protected, that is the reason.
     ///
     /// Where the last of them has no answer, the error names `url` and not
     /// only the address it led to: see [`ExtractError::Elsewhere`].
@@ -97,22 +100,41 @@ impl Registry {
         };
         let mut current = url.clone();
         let mut seen = vec![current.clone()];
+        let mut embed: Option<Embed> = None;
         for _ in 0..=MAX_REDIRECTS {
             let extractor = self
                 .find(&current)
                 .ok_or_else(|| explain(ExtractError::Unsupported(current.clone()), &current))?;
             debug!(extractor = extractor.id(), url = %shown(&current), "extracting");
             let answer = extractor.extract(cx, &current).await;
-            match answer.map_err(|error| explain(error, &current))? {
-                Extraction::Redirect(next) => {
-                    if seen.contains(&next) {
-                        return Err(ExtractError::RedirectLoop(next));
-                    }
-                    seen.push(next.clone());
-                    current = next;
+            let next = match answer {
+                Ok(Extraction::Redirect(next)) => next,
+                Ok(Extraction::Embed(inner)) => {
+                    let next = inner.url().clone();
+                    embed = Some(match embed.take() {
+                        Some(outer) => inner.inside(outer),
+                        None => *inner,
+                    });
+                    next
                 }
-                done => return Ok(done),
+                Ok(mut done) => {
+                    if let Some(embed) = embed {
+                        embed.tell(&mut done);
+                    }
+                    return Ok(done);
+                }
+                Err(ExtractError::NoMedia(_))
+                    if embed.as_ref().is_some_and(Embed::has_protected) =>
+                {
+                    return Err(ExtractError::Drm);
+                }
+                Err(error) => return Err(explain(error, &current)),
+            };
+            if seen.contains(&next) {
+                return Err(ExtractError::RedirectLoop(next));
             }
+            seen.push(next.clone());
+            current = next;
         }
         Err(ExtractError::RedirectLoop(current))
     }

@@ -33,7 +33,7 @@ pub use cx::{DEFAULT_PAGE_LIMIT, ExtractCx, PatchSet};
 pub use drm::PROTECTED_SERVICES;
 pub use error::{Elsewhere, ExtractError};
 pub use extractor::{BoxFuture, Extraction, Extractor, host_matches};
-pub use generic::{Generic, from_page};
+pub use generic::{Embed, Generic, from_page};
 pub use registry::Registry;
 pub use select::{DEFAULT_SELECTOR, Preset, Selection, Selector, SelectorError};
 
