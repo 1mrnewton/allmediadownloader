@@ -252,3 +252,49 @@ fn the_dialog_goes_with_its_window(cx: &mut TestAppContext) {
     assert!(screen.read(|view| view.limit_dialog().is_none()));
     assert_eq!(screen.limits(id), TorrentLimits::default());
 }
+
+#[gpui::test]
+fn the_dialog_speaks_of_one_torrent_or_of_several(cx: &mut TestAppContext) {
+    let (mut screen, _site) = open_torrents("torrent-limits-words", cx);
+    let one = screen.seeds(&Torrent::three("one"), "one");
+    let two = screen.seeds(&Torrent::three("two"), "two");
+    for (ids, kind, title, explained) in [
+        (
+            &[one][..],
+            Kind::Ratio,
+            "Stop seeding “one” by itself",
+            "It stops when it has uploaded",
+        ),
+        (
+            &[one, two],
+            Kind::Ratio,
+            "Stop seeding 2 torrents by themselves",
+            "Each stops when it has uploaded",
+        ),
+        (
+            &[one, two],
+            Kind::Time,
+            "Stop seeding 2 torrents by themselves",
+            "Each stops when it has been seeding",
+        ),
+        (
+            &[one, two],
+            Kind::Upload,
+            "Limit the upload of 2 torrents",
+            "The limit in Settings counts as well",
+        ),
+    ] {
+        screen.view.update_in(screen.cx, |view, window, cx| {
+            view.ask_for_limit(ids, kind, window, cx);
+        });
+        let dialog = screen.read(MainView::limit_dialog).expect("a dialog");
+        dialog.read_with(screen.cx, |dialog, _| {
+            let said = dialog.says();
+            assert_eq!(said.0, title);
+            assert!(said.1.starts_with(explained), "{}", said.1);
+        });
+        screen.cx.run_until_parked();
+        screen.keys("escape");
+        screen.until_no_dialog();
+    }
+}

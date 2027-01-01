@@ -69,25 +69,38 @@ impl Kind {
     }
 
     /// The title of the dialog, about this torrent or so many.
-    fn title(self, about: &str) -> String {
+    fn title(self, about: &str, are_several: bool) -> String {
+        let alone = if are_several {
+            "by themselves"
+        } else {
+            "by itself"
+        };
         match self {
             Self::Download => format!("Limit the download of {about}"),
             Self::Upload => format!("Limit the upload of {about}"),
-            Self::Ratio | Self::Time => format!("Stop seeding {about} by itself"),
+            Self::Ratio | Self::Time => format!("Stop seeding {about} {alone}"),
         }
     }
 
-    fn explained(self) -> &'static str {
-        match self {
-            Self::Download | Self::Upload => {
+    fn explained(self, are_several: bool) -> &'static str {
+        match (self, are_several) {
+            (Self::Download | Self::Upload, _) => {
                 "The limit in Settings counts as well: the lower of the two holds."
             }
-            Self::Ratio => {
+            (Self::Ratio, false) => {
                 "It stops when it has uploaded this many times what it has downloaded. This takes \
                  the place of what Settings says."
             }
-            Self::Time => {
+            (Self::Ratio, true) => {
+                "Each stops when it has uploaded this many times what it has downloaded. This \
+                 takes the place of what Settings says."
+            }
+            (Self::Time, false) => {
                 "It stops when it has been seeding for this long. This takes the place of what \
+                 Settings says."
+            }
+            (Self::Time, true) => {
+                "Each stops when it has been seeding for this long. This takes the place of what \
                  Settings says."
             }
         }
@@ -334,6 +347,7 @@ impl MainView {
         let Some((first, own)) = limits.first() else {
             return;
         };
+        let are_several = limits.len() > 1;
         let about = match (&limits[..], self.list.get(*first)) {
             ([_], Some(row)) => format!("“{}”", row.name()),
             _ => format!("{} torrents", format::count(limits.len())),
@@ -356,7 +370,8 @@ impl MainView {
                 }
             })
         });
-        let dialog = cx.new(|cx| LimitDialog::open(kind, &about, number, set, window, cx));
+        let dialog =
+            cx.new(|cx| LimitDialog::open(kind, &about, are_several, number, set, window, cx));
         let closed = cx.subscribe(&dialog, |this, _, _: &DismissEvent, cx| {
             this.limiting = None;
             cx.notify();
@@ -385,6 +400,7 @@ type Set = Box<dyn Fn(u32, &mut Context<LimitDialog>) -> Task<Result<(), CoreErr
 pub(super) struct LimitDialog {
     kind: Kind,
     title: String,
+    explained: &'static str,
     number: Entity<Field>,
     set: Set,
     setting: Option<Task<()>>,
@@ -401,6 +417,7 @@ impl LimitDialog {
     fn open(
         kind: Kind,
         about: &str,
+        are_several: bool,
         number: u32,
         set: Set,
         window: &mut Window,
@@ -426,7 +443,8 @@ impl LimitDialog {
         );
         Self {
             kind,
-            title: kind.title(about),
+            title: kind.title(about, are_several),
+            explained: kind.explained(are_several),
             overlay: Overlay::open(&number.focus_handle(cx), window, cx),
             number,
             set,
@@ -435,6 +453,11 @@ impl LimitDialog {
             action: cx.focus_handle(),
             _heard: heard,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn says(&self) -> (&str, &'static str) {
+        (&self.title, self.explained)
     }
 
     #[cfg(test)]
@@ -580,7 +603,7 @@ impl Render for LimitDialog {
                     .mt(px(SP_8))
                     .text(TEXT_MD)
                     .text_color(t.text_secondary)
-                    .child(whole_text(self.kind.explained())),
+                    .child(whole_text(self.explained)),
             )
             .child(div().flex().mt(px(SP_16)).child(self.number.clone()))
             .children(error.map(|error| note(whole_text(error), t.state_failed)))
