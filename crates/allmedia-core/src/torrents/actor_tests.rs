@@ -489,6 +489,30 @@ async fn the_next_start_deletes_the_folders_of_a_removal_that_was_cut_off() {
     }
 }
 
+/// The user has moved a folder of the torrent and linked to where it is now.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_folder_behind_a_link_stays() {
+    for all in [false, true] {
+        let torrent = torrent(&[("x/y/a", 40_000), ("z/b", 30_000)]);
+        let mut stage = Stage::of("folders-linked", torrent, Registry::new()).await;
+        stage.actor.pause(stage.id).await.unwrap();
+        stage.end(End::Stopped).await;
+        let dest = stage.config.download_dir.join("Test");
+        let elsewhere = stage.dir.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("y")).unwrap();
+        std::fs::create_dir_all(dest.join("z")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dest.join("x")).unwrap();
+        let entry = stage.actor.jobs.get_mut(&stage.id).unwrap();
+        entry.rec.dest = Some(dest.clone());
+        entry.rec.filename = Some("Test".into());
+        stage.actor.remove(stage.id, all).await.unwrap();
+        until_gone(&mut stage.actor, stage.id).await;
+        assert!(elsewhere.join("y").exists(), "{all}");
+        assert!(dest.join("x").is_symlink() && !dest.join("z").exists());
+    }
+}
+
 /// The torrent had found its files in the folders of somebody else. Which ones
 /// those were is known after a restart too.
 #[tokio::test]

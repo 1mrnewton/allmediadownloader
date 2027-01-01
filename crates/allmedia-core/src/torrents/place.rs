@@ -860,6 +860,8 @@ impl Removal {
     /// run another time, and nobody notes that a folder was made for a file
     /// that never came, or that somebody has deleted.
     ///
+    /// No folder goes that is behind a link: the torrent has made none.
+    ///
     /// What somebody else has put there stays, and so do the folders it is
     /// in, also if it has taken the place of a file of the torrent's or was
     /// written into one. And unless all is to go, so does every file that was
@@ -941,8 +943,10 @@ impl Removal {
         // The deepest first.
         folders.sort_by_key(|folder| std::cmp::Reverse(depth(folder)));
         for folder in folders {
-            // One that is not empty stays.
-            let _ = fs::remove_dir(root.join(folder));
+            if !is_behind_link(root, &folder) {
+                // One that is not empty stays.
+                let _ = fs::remove_dir(root.join(folder));
+            }
         }
         if self.is_apart {
             let _ = fs::remove_dir(root);
@@ -980,6 +984,17 @@ impl Removal {
 fn depth(path: &Path) -> usize {
     let is_name = |part: &Component<'_>| matches!(part, Component::Normal(_));
     path.components().filter(is_name).count()
+}
+
+/// Whether this folder in `root`, or one of those it is in there, is a link
+/// that somebody has put in its place. What is behind it is not the torrent's.
+fn is_behind_link(root: &Path, folder: &Path) -> bool {
+    let is_link = |part: &Path| {
+        let found = fs::symlink_metadata(root.join(part));
+        found.is_ok_and(|found| found.is_symlink())
+    };
+    let mut parts = folder.ancestors().filter(|part| depth(part) > 0);
+    parts.any(is_link)
 }
 
 fn remove_file(path: &Path) {
