@@ -180,7 +180,7 @@ fn plain_number(line: &Line<'_>) -> Option<u64> {
 }
 
 /// Whether a line was meant to have two times, readable or not.
-pub(crate) fn is_like_timing(line: &str) -> bool {
+fn is_like_timing(line: &str) -> bool {
     let line = line.trim_start_matches('\u{feff}').trim_start();
     let is_whole = |time: Time| time.has_hours && time.has_thousandths;
     // With an arrow, one whole time on either side is enough. The other may be
@@ -216,7 +216,7 @@ fn has_time(line: &str, is_wanted: impl Fn(Time) -> bool) -> bool {
 
 /// `start --> end`, with whatever space, and an arrow of any length. Behind it
 /// may stand a place on the screen.
-pub(crate) fn timing(line: &str) -> Option<(i64, i64)> {
+fn timing(line: &str) -> Option<(i64, i64)> {
     timing_and_rest(line).map(|(start, end, _)| (start, end))
 }
 
@@ -463,21 +463,30 @@ pub(crate) fn escape(words: &str, out: &mut String) {
     out.push_str(rest);
 }
 
-/// Writes the finished words of a cue so that no line of them is taken for the
-/// times of another cue whose arrow is damaged. The first digit of such a line
-/// is written as a reference.
+/// Writes the finished words of a cue, marks included, so that no line of them
+/// is taken for the times of another cue. A mark can stand in the middle of a
+/// number, so only the line as it is written can tell.
 pub(crate) fn hide_times(words: &str, out: &mut String) {
     for line in words.split_inclusive('\n') {
-        let digit = line.find(|c: char| c.is_ascii_digit());
-        match digit.filter(|_| is_like_timing(line)) {
-            Some(at) => {
-                out.push_str(&line[..at]);
+        // No mark ends in an arrow, so each one is a part of the words.
+        let has_arrow = line.contains("-->") || timing(line).is_some() || is_like_timing(line);
+        let hidden = if has_arrow {
+            line.replace("->", "-&gt;")
+        } else {
+            line.to_owned()
+        };
+        // Without an arrow it takes two times, of which the line begins with
+        // the first. Without its first digit that is none.
+        let time = hidden.len() - hidden.trim_start_matches('\u{feff}').trim_start().len();
+        match hidden.as_bytes().get(time) {
+            Some(digit) if is_like_timing(&hidden) => {
+                out.push_str(&hidden[..time]);
                 out.push_str("&#");
-                out.push_str(&line.as_bytes()[at].to_string());
+                out.push_str(&digit.to_string());
                 out.push(';');
-                out.push_str(&line[at + 1..]);
+                out.push_str(&hidden[time + 1..]);
             }
-            None => out.push_str(line),
+            _ => out.push_str(&hidden),
         }
     }
 }
@@ -558,6 +567,15 @@ mod tests {
                 "a\n9:00:01,5 9:00:02\n10:30",
                 "a\n&#57;:00:01,5 9:00:02\n10:30",
             ),
+            (
+                "1<b>00:00:01,000 -> x</b>\na -> b",
+                "1<b>00:00:01,000 -&gt; x</b>\na -> b",
+            ),
+            (
+                "\u{feff} 00:00:01,000 -> 00:00:02,000",
+                "\u{feff} &#48;0:00:01,000 -&gt; 00:00:02,000",
+            ),
+            ("-00:00:01 --> x", "-00:00:01 --&gt; x"),
         ] {
             let mut out = String::new();
             hide_times(words, &mut out);

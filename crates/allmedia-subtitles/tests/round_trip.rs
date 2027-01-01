@@ -112,6 +112,15 @@ fn words_that_are_times() {
             styled("00:00:01", false, false, None),
             styled(",000 00:00:02", false, true, None),
         ],
+        // The mark in between cuts a time out of a number that is none.
+        vec![
+            styled("123456789", false, false, None),
+            styled("00:00:01,000 -> x", true, false, None),
+        ],
+        vec![
+            styled("-> 123456789", false, false, None),
+            styled("00:00:01,000", true, false, None),
+        ],
     ] {
         let cue = |start| Cue {
             start,
@@ -126,6 +135,66 @@ fn words_that_are_times() {
             read_webvtt(&track.to_webvtt()).unwrap(),
         ] {
             assert_eq!((read.track, read.left_out), (track.clone(), 0));
+        }
+    }
+}
+
+/// Words put together from parts of times, arrows, marks and references, with a
+/// style of its own for each part.
+#[test]
+fn words_made_of_parts_of_times() {
+    const PARTS: &[&str] = &[
+        "00:00:01,000",
+        "00:00:02",
+        "0:0:1.5",
+        "123456789",
+        "1",
+        "7",
+        "00:",
+        ",000",
+        ":",
+        "-",
+        "--",
+        "->",
+        "-->",
+        ">",
+        " ",
+        "\n",
+        "x",
+        "<",
+        "<b>",
+        "</i>",
+        "&",
+        "&gt;",
+        "&#48;",
+        "{\\i1}",
+        "\u{feff}",
+    ];
+    let mut random = Random(0x5eed_000c);
+    for _ in 0..40_000 {
+        let text = (0..1 + random.below(8))
+            .map(|_| {
+                let part = *random.pick(PARTS);
+                styled(part, random.below(3) == 0, random.below(3) == 0, None)
+            })
+            .collect::<Text>();
+        if text.is_empty() {
+            continue;
+        }
+        let cue = |start| Cue {
+            start,
+            end: start + 500,
+            text: text.clone(),
+        };
+        let track = Track {
+            cues: vec![cue(0), cue(1000)],
+        };
+        let (srt, webvtt) = (track.to_srt(), track.to_webvtt());
+        for (read, written) in [
+            (read_srt(&srt).unwrap(), &srt),
+            (read_webvtt(&webvtt).unwrap(), &webvtt),
+        ] {
+            assert_eq!((&read.track, read.left_out), (&track, 0), "{written}");
         }
     }
 }

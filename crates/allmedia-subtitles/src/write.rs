@@ -76,26 +76,12 @@ impl Track {
                     ..span.clone()
                 })
                 .collect();
-            // Words that would be read as the times of another cue.
-            let words = text.words();
-            let has_arrow = words.lines().any(|line| {
-                line.contains("-->") || srt::timing(line).is_some() || srt::is_like_timing(line)
-            });
             let mut written = String::new();
             for (index, span) in text.spans().iter().enumerate() {
                 if index > 0 && ends_line(&text, index - 1) {
                     written.push('\n');
                 }
-                write_span(&mut written, span, |words, out| {
-                    if has_arrow {
-                        let from = out.len();
-                        srt::escape(words, out);
-                        let escaped = out.split_off(from);
-                        out.push_str(&escaped.replace("->", "-&gt;"));
-                    } else {
-                        srt::escape(words, out);
-                    }
-                });
+                write_span(&mut written, span, srt::escape);
             }
             srt::hide_times(&written, &mut out);
             out.push('\n');
