@@ -54,8 +54,9 @@ GUIDS = {
 }
 
 # The elements and attributes in use, as the pages of WiX's schema have them:
-# https://docs.firegiant.com/wix/schema/wxs/ (read on 2026-12-26). First those
-# that have to be there, then the others.
+# https://docs.firegiant.com/wix/schema/wxs/ (read on 2026-12-26, and what
+# starts the app on 2027-01-01). First those that have to be there, then the
+# others.
 SCHEMA = {
     "Wix": ("", ""),
     "Fragment": ("", ""),
@@ -66,7 +67,8 @@ SCHEMA = {
     "MajorUpgrade": ("DowngradeErrorMessage", "Schedule AllowSameVersionUpgrades"),
     "MediaTemplate": ("", "EmbedCab"),
     "Icon": ("Id SourceFile", ""),
-    "Property": ("Id Value", ""),
+    "Property": ("Id", "Value Secure"),
+    "RegistrySearch": ("Root Key Type", "Id Name"),
     "StandardDirectory": ("Id", ""),
     "Directory": ("Id Name", ""),
     "Feature": ("Id Level", "Title"),
@@ -80,9 +82,12 @@ SCHEMA = {
     "Shortcut": ("Id Directory Name Target WorkingDirectory", "Icon Description"),
     "ShortcutProperty": ("Key Value", ""),
     "SetProperty": ("Id Value Before Sequence", "Condition"),
-    "CustomAction": ("Id BinaryRef DllEntry Execute Impersonate Return", ""),
+    "CustomAction": (
+        "Id Return",
+        "BinaryRef DllEntry Execute Impersonate FileRef ExeCommand",
+    ),
     "InstallExecuteSequence": ("", ""),
-    "Custom": ("Action Before Condition", ""),
+    "Custom": ("Action Condition", "Before After"),
 }
 CHOICES = {
     ("Package", "Scope"): "perUser",
@@ -98,7 +103,10 @@ CHOICES = {
     ("SetProperty", "Sequence"): "execute",
     ("CustomAction", "Execute"): "deferred",
     ("CustomAction", "Impersonate"): "yes",
-    ("CustomAction", "Return"): "ignore",
+    ("CustomAction", "Return"): "ignore asyncNoWait",
+    ("Property", "Secure"): "yes",
+    ("RegistrySearch", "Root"): "HKCU",
+    ("RegistrySearch", "Type"): "raw",
 }
 
 # What Windows wants at least, and what it takes at 125 %, 250 % and 400 %.
@@ -174,6 +182,7 @@ def check_sources(files, names):
         ("Shortcut", "Icon", ids["Icon"]),
         ("SetProperty", "Before", ids["CustomAction"]),
         ("Custom", "Action", ids["CustomAction"]),
+        ("CustomAction", "FileRef", ids["File"]),
     ]:
         for element in all_of(kind):
             name = element.get(attribute)
@@ -196,7 +205,13 @@ def check_sources(files, names):
     check_files(tree, names)
     check_registry(all_of("RegistryValue"))
     check_components(all_of("Component"), all_of("RemoveFolder"), ids["Directory"])
-    check_browsers(all_of("SetProperty"), all_of("CustomAction"), all_of("Custom"))
+    actions, at = all_of("CustomAction"), all_of("Custom")
+    check_browsers(
+        all_of("SetProperty"),
+        [action for action in actions if action.get("Id") != "StartApp"],
+        [step for step in at if step.get("Action") != "StartApp"],
+    )
+    check_start(tree)
 
     version = all_of("Package")[0].get("Version")
     need(re.fullmatch(r"\d+\.\d+\.\d+", version), "%s is not three numbers", version)
@@ -343,6 +358,41 @@ def check_browsers(lines, actions, steps):
         # Later there is no program to ask.
         early = step.get("Before") == "RemoveFiles"
         need(early, "%s runs too late", step.get("Action"))
+
+
+def check_start(tree):
+    """That the new version starts after an update that the app has begun, and
+    after nothing else."""
+
+    def one(kind, attribute, value):
+        found = [
+            e for e in tree if e.tag == SPACE + kind and e.get(attribute) == value
+        ]
+        need(len(found) == 1, "there has to be one %s %s", kind, value)
+        return found[0]
+
+    action, step = one("CustomAction", "Id", "StartApp"), one("Custom", "Action", "StartApp")
+    program = one("File", "Id", action.get("FileRef"))
+    need(program.get("Source") == "allmedia.exe", "StartApp starts another program")
+    need(action.get("ExeCommand") == "", "StartApp gives the app something to do")
+    # A later one would be a part of the installation, which waits for its end.
+    need(action.get("Return") == "asyncNoWait", "the installer waits for the app")
+    need("Execute" not in action.attrib, "StartApp is a part of the installation")
+    need(step.get("After") == "InstallFinalize", "StartApp runs before all is in place")
+    asked = 'STARTAFTER AND NOT REMOVE="ALL"'
+    need(step.get("Condition") == asked, "StartApp runs at another time")
+
+    note = one("Property", "Id", "STARTAFTER")
+    need("Value" not in note.attrib, "STARTAFTER is there without the app")
+    need(note.get("Secure") == "yes", "STARTAFTER may not reach the installation")
+    need([e.tag for e in note] == [SPACE + "RegistrySearch"], "nobody looks for STARTAFTER")
+    exchange = sources.read(ROOT, "apps/allmedia-desktop/src/updates/exchange.rs")
+    written = [
+        re.findall(r'const %s: &str = r?"(.+)";' % name, exchange)
+        for name in ("KEY", "VALUE")
+    ]
+    read = [[note[0].get(name)] for name in ("Key", "Name")]
+    need(read == written, "the app writes %s, and the installer reads %s", written, read)
 
 
 def pictures(icon):
@@ -815,6 +865,34 @@ class Broken(unittest.TestCase):
         self.refused("ForgetEdge runs", "--browser edge", "--browser chrome")
         self.refused("ForgetEdge runs", "uninstall --browser edge", "install --browser edge")
         self.refused("too late", 'Before="ForgetEdge"', 'Before="ForgetChrome"')
+
+    def test_only_an_update_of_the_app_starts_it(self):
+        _, plain = sources.sources([])
+        for start in (
+            '<Custom Action="StartApp"',
+            '<CustomAction Id="StartApp"',
+            "<RegistrySearch",
+        ):
+            whole = re.findall("%s[^>]*/>" % start, plain["allmedia.wxs"])
+            with self.subTest(without=start):
+                self.assertEqual(len(whole), 1)
+                self.refused("one Custom|is not there|nobody looks", whole[0], "")
+        for why, old, new in [
+            ("waits for the app", '"asyncNoWait"', '"ignore"'),
+            ("another program", 'FileRef="AppProgram"', 'FileRef="NativeHostProgram"'),
+            ("which is not there", 'FileRef="AppProgram"', 'FileRef="App"'),
+            ("before all is in place", 'After="InstallFinalize"', 'After="InstallFiles"'),
+            ("at another time", "STARTAFTER AND ", ""),
+            ("at another time", 'STARTAFTER AND NOT REMOVE="ALL"', "STARTAFTER"),
+            ("without the app", 'Secure="yes"', 'Secure="yes" Value="1"'),
+            ("may not reach", ' Secure="yes"', ""),
+            ("the app writes", r"AllMediaDownloader\Update", r"AllMediaDownloader\Updates"),
+            ("the app writes", 'Name="StartAfter"', 'Name="Start"'),
+            ("a part of the installation", 'ExeCommand=""', 'ExeCommand="" Execute="deferred"'),
+            ("something to do", 'ExeCommand=""', 'ExeCommand="a.zip"'),
+        ]:
+            with self.subTest(new=new, old=old):
+                self.refused(why, old, new)
 
     def test_icons(self):
         for size in ICON_SIZES:

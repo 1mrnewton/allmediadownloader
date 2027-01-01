@@ -42,6 +42,17 @@ Start menu: All Media Downloader
   can't be installed, the old one comes back. An older version is refused.
   Windows Installer compares three numbers, so 1.0.0-beta.2, 1.0.0-beta.1 and
   1.0.0 are the same to it, and each replaces the other.
+- **It starts the app after an update that the app has begun**, and never
+  otherwise. Before the app hands over its `.msi` and ends, it writes `1` to
+  `StartAfter` in `HKEY_CURRENT_USER\Software\AllMediaDownloader\Update`
+  (`apps/allmedia-desktop/src/updates/exchange.rs`). The installer looks for it
+  ([`RegistrySearch`](https://docs.firegiant.com/wix/schema/wxs/registrysearch/))
+  and starts `allmedia.exe` once all is in place, which for a program that it
+  has just installed can't be before
+  [`InstallFinalize`](https://learn.microsoft.com/en-us/windows/win32/msi/custom-action-type-18),
+  and [does not wait for its end](https://learn.microsoft.com/en-us/windows/win32/msi/custom-action-return-processing-options).
+  The app removes the key at its next start. If the update fails, nothing
+  starts, and the version that came back is opened by hand.
 - **Uninstalling leaves the downloads and the data** (`%APPDATA%\AllMediaDownloader`)
   where they are. It takes away the files above, the shortcut, and what the
   installer wrote to the registry.
@@ -270,6 +281,24 @@ administrator.
     & $app --version | Out-String; $LASTEXITCODE
     & $app --nonsense 2>&1 | Out-String; $LASTEXITCODE
     ```
+12. **The start after an update.** With the app installed and closed. The first
+    line stands in for the app, which does this by itself when its "Restart" is
+    pressed:
+
+    ```powershell
+    New-Item 'HKCU:\Software\AllMediaDownloader\Update' -Force | New-ItemProperty -Name StartAfter -Value 1
+    msiexec /i AllMediaDownloader-0.1.1-x64.msi /l*v update.log
+    ```
+
+    To look at:
+    - the app comes up by itself at the end, once, and the installer's window
+      goes without waiting for it;
+    - after that the key `Update` is gone. So far that is done only by a version
+      with the key and the address of the updates in it
+      (`apps/allmedia-desktop/src/updates/built_in.rs`): with any other, remove
+      it by hand;
+    - the same `.msi` without the first line starts nothing, and neither does
+      uninstalling with it.
 
 What does not work belongs on the team's board, with the log.
 
@@ -290,6 +319,9 @@ On a Mac, by `test.py`, which reads the files as WiX will get them:
   a component in `extension.wxs`;
 - uninstalling calls the native host once for each browser it knows, while it is
   still there, and a new version does not call it;
+- the app is started after `InstallFinalize`, only with the value that the app
+  writes before an update, under the same names as in its source, and not when
+  it is uninstalled;
 - the version is that of the workspace, in three numbers. The id of the
   shortcut is that of the app;
 - two rules of Windows Installer for a user's own folders:
@@ -334,6 +366,8 @@ All the rest. Above all:
 - the native host's entries in the real registry;
 - the C runtime inside of the programs (`crt-static`), with everything that is
   written in C and built into them;
+- the start of the app after an update: that the installer finds the value, and
+  that the app then comes up in front and as the user;
 - installing, notifications, upgrading, uninstalling, "Open with",
   "Default apps", links, and the options in a terminal;
 - signing.

@@ -116,11 +116,25 @@
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="ForgetFirefox" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
+
+    <!-- Starts the new version once it is in place, and only if the app itself
+         has begun this update: it leaves this value for the installer, and its
+         next start removes it (src/updates/exchange.rs). Who opens the .msi
+         starts the app on their own. The step runs as the user, and the
+         installer does not wait for the app to end. In capitals and Secure,
+         because the value may be read before the part of the installer that
+         does the work begins. -->
+    <Property Id="STARTAFTER" Secure="yes">
+      <RegistrySearch Id="StartAfter" Root="HKCU" Key="Software\AllMediaDownloader\Update"
+                      Name="StartAfter" Type="raw" />
+    </Property>
+    <CustomAction Id="StartApp" FileRef="AppProgram" ExeCommand="" Return="asyncNoWait" />
     <InstallExecuteSequence>
       <Custom Action="ForgetChrome" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
       <Custom Action="ForgetEdge" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
       <Custom Action="ForgetChromium" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
       <Custom Action="ForgetFirefox" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="StartApp" After="InstallFinalize" Condition='STARTAFTER AND NOT REMOVE="ALL"' />
     </InstallExecuteSequence>
   </Package>
 </Wix>
