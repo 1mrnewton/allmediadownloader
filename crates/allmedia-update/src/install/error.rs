@@ -31,7 +31,8 @@ pub enum InstallError {
         /// Where it was started from.
         app: PathBuf,
         /// An old version of it under a hidden name beside that, if there is
-        /// one. After [`InstallError::NotPutBack`] it is the one that runs.
+        /// one: the one that runs, as after [`InstallError::NotPutBack`], or
+        /// else the newest.
         old: Option<PathBuf>,
     },
     /// The file has changed since [`Updates::ready`](crate::Updates::ready)

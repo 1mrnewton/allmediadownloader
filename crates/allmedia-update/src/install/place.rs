@@ -16,7 +16,7 @@ use super::{
     running::Place,
     tools::{Step, Tools},
 };
-use crate::{Error, folder::failed};
+use crate::{Error, Version, folder::failed};
 
 /// What is in the names beside an app: of the new one until it has the place,
 /// and of the old one from then on. A name that ends like this is no app to
@@ -88,9 +88,13 @@ fn olds_beside(path: &Path) -> impl Iterator<Item = (PathBuf, About)> {
     beside(path, OLD).filter_map(|old| bundle_at(&old).map(|about| (old, about)))
 }
 
-/// The last of them.
-pub(super) fn old_beside(path: &Path) -> Option<PathBuf> {
-    olds_beside(path).last().map(|(old, _)| old)
+/// The one of them that runs, in version `running`, or else the newest. The
+/// numbers in the names say nothing: a new one gets the first that is free.
+pub(super) fn old_beside(path: &Path, running: &Version) -> Option<PathBuf> {
+    let running = running.without_pre();
+    olds_beside(path)
+        .max_by_key(|(_, old)| (old.version == running, old.version.clone()))
+        .map(|(old, _)| old)
 }
 
 /// What the bundle at `path` says of itself. `None` if there is nothing or

@@ -929,6 +929,39 @@ fn an_app_that_can_not_be_put_back_is_not_lost() {
     both_are_beside_the_place(&mac, &old, &new);
 }
 
+/// A hidden copy that could not be deleted long ago has a higher number than
+/// the one that runs, which took the first name that was free.
+#[test]
+fn of_several_hidden_copies_the_one_that_runs_is_named() {
+    let mac = Mac::new("several");
+    let apps = mac.0.join("apps");
+    let hidden = |end: &str| apps.join(format!(".{APP}.update-old{end}"));
+    let named = |running: &str| {
+        let mut app = mac.running();
+        app.version = running.parse().unwrap();
+        let plan = Install::plan_with(&mac.ready(), &app, Arc::new(mac.tools()));
+        match plan.unwrap_err() {
+            InstallError::Gone { old, .. } => old,
+            InstallError::PlaceTaken { old, .. } => Some(old),
+            error => panic!("{error:?}"),
+        }
+    };
+    fs::rename(mac.app(), hidden("")).unwrap();
+    make_app(&hidden("-2"), ID, "0.0.1", None);
+    make_app(&hidden("-3"), ID, "0.1.5", None);
+    make_app(&hidden("-4"), ID, "0.1.2", None);
+    for taken in [false, true] {
+        if taken {
+            fs::write(mac.app(), "text").unwrap();
+        }
+        assert_eq!(named("0.1.0"), Some(hidden("")));
+        // Its list can't say that it is a test version.
+        assert_eq!(named("0.1.0-beta.1"), Some(hidden("")));
+        assert_eq!(named("0.0.1"), Some(hidden("-2")));
+        assert_eq!(named("0.1.1"), Some(hidden("-3")));
+    }
+}
+
 /// An AppImage in version 0.1.0, and the file of 0.2.0.
 struct Linux(Mac);
 

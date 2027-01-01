@@ -90,7 +90,7 @@ impl Install {
                 running: running.version.clone(),
             });
         }
-        place.check()?;
+        place.check(&running.version)?;
         Ok(Self {
             ready: ready.clone(),
             running: running.version.clone(),
@@ -133,7 +133,7 @@ impl Install {
             return Err(InstallError::Changed);
         }
         // Since the plan was made, and before anything beside it is deleted.
-        self.place.check()?;
+        self.place.check(&self.running)?;
         let program = match &self.place {
             Place::Bundle(app) => {
                 self.make_room(folder.path())?;
@@ -197,7 +197,7 @@ impl Install {
             tools.reached(Step::CopyChecked);
             // All this took some seconds, in which the user can have moved
             // the app or put another one there.
-            self.place.check()?;
+            self.place.check(&self.running)?;
             let there = About::read(app)?;
             if there.id != ours.id {
                 // It belongs to somebody else, and ours is not there.
@@ -278,7 +278,7 @@ impl Install {
                 return Err(InstallError::Changed);
             }
             // Not where the user has taken it away from meanwhile.
-            self.place.check()?;
+            self.place.check(&self.running)?;
             make_program(&new, app).map_err(failed(&new))?;
             tools.reached(Step::CopyChecked);
             fs::rename(&new, app).map_err(failed(app))?;

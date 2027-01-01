@@ -109,8 +109,8 @@ impl Place {
 
     /// Whether the app is still there, and whether this user may replace it.
     /// If an install was cut off between two renames, something else can be
-    /// there by now.
-    pub(crate) fn check(&self) -> Result<(), InstallError> {
+    /// there by now. `running` is the version that asks.
+    pub(crate) fn check(&self, running: &Version) -> Result<(), InstallError> {
         let Some(path) = self.path() else {
             return Ok(());
         };
@@ -122,13 +122,13 @@ impl Place {
         let about = path.symlink_metadata().map_err(|e| match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => InstallError::Gone {
                 app: path.to_owned(),
-                old: place::old_beside(path),
+                old: place::old_beside(path, running),
             },
             _ => InstallError::NotWritable(path.to_owned()),
         })?;
         if matches!(self, Self::Bundle(_))
             && !place::holds_bundle(path)
-            && let Some(old) = place::old_beside(path)
+            && let Some(old) = place::old_beside(path, running)
         {
             return Err(InstallError::PlaceTaken {
                 app: path.to_owned(),
