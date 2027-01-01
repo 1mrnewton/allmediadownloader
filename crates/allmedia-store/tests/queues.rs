@@ -115,6 +115,7 @@ async fn what_can_not_be_read_costs_neither_a_job_nor_the_other_queues() {
         .execute_batch(
             "INSERT INTO queues VALUES ('no id', 'A', 1, 0, 0);
              INSERT INTO queues VALUES ('00000000-0000-7000-8000-000000000000', 'B', -7, 0, 0);
+             INSERT INTO queues VALUES ('00000000-0000-0000-0000-000000000000', 'C', 1, 1, 0);
              UPDATE jobs SET queue = 'no id';",
         )
         .unwrap();

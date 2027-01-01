@@ -56,7 +56,8 @@ pub(crate) fn from_column(value: ValueRef<'_>) -> QueueId {
 
 impl Store {
     /// The queues of the user, oldest first. A row that can't be read is left
-    /// out, and its jobs are in a queue that doesn't exist.
+    /// out, and its jobs are in a queue that doesn't exist. So is one with the id
+    /// of the main queue, which there is only once.
     pub async fn load_queues(&self) -> Result<Vec<QueueRecord>, StoreError> {
         self.db
             .call(|c| {
@@ -74,7 +75,7 @@ impl Store {
                             created_at: row.get(4).ok()?,
                         })
                     };
-                    queues.extend(read());
+                    queues.extend(read().filter(|queue| !queue.id.is_main()));
                 }
                 Ok(queues)
             })
