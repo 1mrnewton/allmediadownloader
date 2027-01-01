@@ -30,10 +30,10 @@
 //!
 //! That is over when the job is complete, when it has failed for another reason
 //! than the network, when it asks its user something, and when the user pauses
-//! it, also if they take that back at once. Whoever puts it in the queue again
-//! after that finds it waiting there like the others. So does a restart, for
-//! nothing of this is saved, and a move to another queue that is stopped, unless
-//! the job runs at that moment.
+//! it, also if they take that back at once. If it is put in the queue again
+//! after that, it waits there like the others. It is over too after a restart,
+//! for nothing of this is saved, and after a move to another queue that is
+//! stopped, unless the job runs at that moment.
 
 mod name;
 
@@ -184,9 +184,10 @@ impl CoreHandle {
     ///
     /// This does not pause what runs: those downloads go on to their end, and
     /// one that is interrupted on the way, by a network that was gone for
-    /// example, still goes on by itself. Only a restart of the app ends that:
-    /// then it waits with the others. What waits stays
-    /// [`crate::JobState::Queued`] and keeps its place.
+    /// example, still goes on by itself. But one that is paused, has failed or
+    /// asks for a choice waits with the others when it is put in the queue
+    /// again, and so does every one after a restart of the app. What waits
+    /// stays [`crate::JobState::Queued`] and keeps its place.
     /// [`CoreHandle::start_now`] starts a download all the same;
     /// [`CoreHandle::resume`] only puts it back in the queue.
     pub async fn stop_queue(&self, id: QueueId) -> Result<(), CoreError> {

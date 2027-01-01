@@ -1698,9 +1698,8 @@ impl CoreHandle {
 
     /// Puts every paused download back in its queue, but for those that wait
     /// for a choice ([`JobDetails::awaiting_choice`]). A stopped queue stays
-    /// stopped, and they wait there. Like
-    /// [`CoreHandle::pause_all`], it fails with [`CoreError::SomeRefused`]
-    /// when some of them could not be resumed.
+    /// stopped, and they wait there. Like [`CoreHandle::pause_all`], it fails
+    /// with [`CoreError::SomeRefused`] when some of them could not be resumed.
     pub async fn resume_all(&self) -> Result<(), CoreError> {
         self.ask(Command::ResumeAll).await?
     }
