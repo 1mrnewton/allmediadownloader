@@ -275,10 +275,11 @@ impl PartFile {
                 Err(e) if !is_missing(&e) => place(&path, dest, replace),
                 placed => placed,
             };
+            let placed = placed.map_err(|e| gone_or(e, &path));
             if let (Err(_), true, Ok(ours)) = (&placed, is_beside, ours) {
                 delete_again_if_empty(&path, &ours);
             }
-            Ok(placed.map_err(|e| gone_or(e, &path))?)
+            Ok(placed?)
         })
         .await
         .map_err(io::Error::other)?
@@ -723,7 +724,9 @@ mod tests {
             write_all_at(&file.file, data.as_bytes(), 0).unwrap();
             let nowhere = dir.join("missing").join("a.bin");
             let named = file.finish(nowhere, false, is_beside).await;
-            assert!(matches!(named, Err(EngineError::Io(_))), "{named:?}");
+            let error = named.unwrap_err();
+            assert!(matches!(error, EngineError::Io(_)), "{error:?}");
+            assert!(!error.is_partial_file_gone(), "{error:?}");
             let left = std::fs::read_to_string(&part).ok();
             assert_eq!(left.as_deref(), stays.then_some(data), "{is_beside}");
             let _ = std::fs::remove_file(&part);
