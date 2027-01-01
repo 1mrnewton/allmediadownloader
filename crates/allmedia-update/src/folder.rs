@@ -278,6 +278,7 @@ mod tests {
             assert_eq!(Folder::part(&path), part);
         }
     }
+
     #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_the_folder_is_not_followed() {
