@@ -689,7 +689,7 @@ async fn a_paused_download_can_get_its_link_too_and_stays_paused_if_told_to() {
     let gate = b.server.hold("/other.bin", 0);
     let other = AddRequest::new(b.link("/other.bin"));
     let other = b.core.add(other).await.unwrap();
-    gate.holds(1).await;
+    wait_for(&b.core, other, "its place", is(JobState::Downloading)).await;
     b.core.resume(id).await.unwrap();
     assert_eq!(b.fresh_link(id).await, None);
     b.core.pause(id).await.unwrap();

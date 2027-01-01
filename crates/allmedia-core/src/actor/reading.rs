@@ -5,7 +5,7 @@
 //! is asked, and sees the name and the size, while other downloads take all of
 //! them.
 //!
-//! - Reading is a run like any other, with [`Run::is_reading`] set, and stays
+//! - Reading is a run like any other, with `Run::is_reading` set, and stays
 //!   in `Phase::Probing`. So whatever ends such a run ends this one: a
 //!   pause, a removal, a shutdown, the end of the time for downloads.
 //! - It ends where the file would get its place. Nothing is written, and no
