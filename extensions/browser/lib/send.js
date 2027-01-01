@@ -138,7 +138,7 @@ export class Sender {
    * case it is not touched.
    */
   async download(item) {
-    if (!(await this.#wanted(item))) return false;
+    if (!this.#wanted(item)) return false;
     const url = item.finalUrl || item.url;
     const load = this.#book.load(url) ?? this.#book.load(item.url);
     // A form's answer, or a sign-in by header, can't be asked for again by a link.
@@ -161,10 +161,13 @@ export class Sender {
     return true;
   }
 
-  async #wanted(item) {
+  #wanted(item) {
     if (this.#seen.has(item.id)) return false;
     this.#seen.add(item.id);
     if (!this.#settings.takesOver) return false;
+    // Nobody has asked for it, and the app would remember it. What the user may
+    // have allowed the extension in private windows changes nothing about that.
+    if (item.incognito) return false;
     if (item.byExtensionId) return false;
     // Browsers also announce the entries of their list, old and finished ones.
     if (item.state !== "in_progress" || Date.now() - Date.parse(item.startTime) > FRESH) return false;
@@ -174,7 +177,6 @@ export class Sender {
     // Nothing says which tab a download is of.
     const links = [item.url, item.finalUrl || item.url];
     if (this.#store.entries().some(([, tab]) => links.some((url) => isProtectedLink(tab, url)))) return false;
-    if (item.incognito && !(await this.#api.extension.isAllowedIncognitoAccess())) return false;
     return true;
   }
 }

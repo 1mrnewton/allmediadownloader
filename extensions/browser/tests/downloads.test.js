@@ -107,11 +107,27 @@ describe("left to the browser", () => {
   });
 });
 
-test("a private window's download is taken where the user allowed the extension", async () => {
+test("in a private window only a click sends something: on a video in the popup or on the page, or in the menu", async () => {
   const browser = taking();
-  browser.incognitoAllowed = true;
-  await browser.download({ id: 8, incognito: true });
-  expect(browser.cancelled).toEqual([8]);
+  await browser.visit(1, "https://site.test/watch");
+  browser.tabs.get(1).incognito = true;
+  await browser.request(1, "https://cdn.test/a.mp4", { type: "media", mime: "video/mp4" });
+  await browser.request(1, "https://cdn.test/b.mp4", { type: "media", mime: "video/mp4" });
+  await browser.download({ id: 8, incognito: true, referrer: "https://site.test/watch" });
+  expect([browser.sent, browser.cancelled]).toEqual([[], []]);
+
+  const [first, second] = await browser.rows(1);
+  expect(await browser.popup(1, { type: "download", id: first.id })).toEqual({ state: "sent" });
+  expect(await browser.page(1, { type: "download", id: second.id })).toEqual({ state: "sent" });
+  await browser.choose(1, { linkUrl: "https://files.test/a.pdf" });
+  expect(browser.messages("add").map(({ links: [{ url, kind }] }) => [url, kind])).toEqual([
+    ["https://cdn.test/a.mp4", "caught"],
+    ["https://cdn.test/b.mp4", "caught"],
+    ["https://files.test/a.pdf", "chosen"],
+  ]);
+  // A window that is not private beside it is as ever.
+  await browser.download({ id: 9 });
+  expect(browser.cancelled).toEqual([9]);
 });
 
 test("a taken-over download has the page's plain headers and no cookie: nobody clicked for the app", async () => {

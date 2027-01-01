@@ -77,7 +77,6 @@ export class Browser {
   told = [];
   /** The scripts that run in pages: `{ tabId, frameId, hear }`. */
   scripts = [];
-  incognitoAllowed = false;
   /** Made up by the tests, as the browser gives them. */
   cookies = [];
   /** The tabs of each cookie store but the first, which has all others. */
@@ -189,7 +188,6 @@ export class Browser {
         browser.touched++;
         return new Proxy({}, { get: () => { throw new Error("no permission for cookies"); } });
       },
-      extension: { isAllowedIncognitoAccess: async () => browser.incognitoAllowed },
     };
   }
 
