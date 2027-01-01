@@ -2,12 +2,13 @@ mod answer;
 mod options;
 mod partial;
 mod resume;
+mod shared;
 
 use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -25,15 +26,15 @@ use tracing::{debug, info, warn};
 
 #[cfg(doc)]
 use self::answer::Compared;
-use self::answer::{Answer, EtagTrust, FileMeta, check_partial, strong_etag};
+use self::answer::{Answer, EtagTrust, FileMeta, strong_etag};
 use self::partial::{Partial, discard, is_there, open_part_file};
+use self::shared::{Shared, Signal, UNKNOWN};
 use crate::{
-    EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, Segment,
-    SegmentTable, Source, SourceRequest,
+    EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, SegmentTable,
+    Source, SourceRequest,
     error::{PartFileGone, nameless},
     file::PartFile,
     limits::{Limits, long_wait},
-    marks::Marks,
     probe::{self, Target},
     room,
     segments::SegmentIdx,
@@ -257,8 +258,6 @@ impl DownloadControl {
     }
 }
 
-const UNKNOWN: u64 = u64::MAX;
-
 /// After a sync the disk is left alone for so many times as long as that
 /// took: other writes to the file may have to wait for it.
 const SYNC_REST: u32 = 10;
@@ -295,165 +294,6 @@ const PIECE: usize = 16 * 1024;
 /// share, and whether it holds bytes that should be written. One that is not
 /// waiting looks after every chunk.
 const YIELD_CHECK: Duration = Duration::from_millis(250);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Signal {
-    Run,
-    Pause,
-    /// Another connection failed for good. The rest write out what they
-    /// already hold (it stays resumable) and stop; the download ends with
-    /// that connection's error.
-    Abort,
-    /// Nothing has to be kept. Nobody waits for the disk any more, and no
-    /// other signal comes after this one.
-    Cancel,
-}
-
-#[derive(Debug)]
-struct Shared {
-    table: Mutex<Option<SegmentTable>>,
-    /// The file as the probe saw it, and what range responses have shown
-    /// about it since. Each of them is checked against this.
-    meta: Mutex<Option<FileMeta>>,
-    /// Bytes written to disk.
-    downloaded: AtomicU64,
-    total: AtomicU64,
-    traffic: Traffic,
-    limits: Limits,
-    signal: watch::Sender<Signal>,
-    /// Whether the table has a range another connection could take
-    /// ([`SegmentTable::claimable`]), kept current by [`Shared::with_table`].
-    /// A connection that waits for a host slot watches it: when the last
-    /// such range is gone there is nothing left to wait for.
-    claimable: watch::Sender<bool>,
-    /// The marks of what the table says is written. Only used while the
-    /// table is locked, so that the two agree.
-    marks: Mutex<Marks>,
-    /// What of the table is on the disk.
-    synced: Synced,
-}
-
-impl Shared {
-    fn table(&self) -> MutexGuard<'_, Option<SegmentTable>> {
-        self.table.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn with_table<R>(&self, f: impl FnOnce(&mut SegmentTable) -> R) -> R {
-        let mut guard = self.table();
-        let table = guard
-            .as_mut()
-            .expect("segment table is set before workers start");
-        let result = f(table);
-        // Still under the table's lock, so the two never disagree.
-        let claimable = table.claimable();
-        self.claimable
-            .send_if_modified(|was| std::mem::replace(was, claimable) != claimable);
-        result
-    }
-
-    fn marks(&self) -> MutexGuard<'_, Marks> {
-        self.marks.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// What was written so far, whether the disk has it or not.
-    fn written(&self) -> Option<(Vec<Segment>, Marks)> {
-        let table = self.table();
-        let segments = table.as_ref()?.segments();
-        Some((segments, self.marks().clone()))
-    }
-
-    fn resume_state(&self) -> Option<ResumeState> {
-        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let FileMeta {
-            total,
-            etag,
-            last_modified,
-            trust,
-            encoding: _,
-            partial,
-        } = meta?;
-        // Set together with the table.
-        let written = self.written()?;
-        let (segments, marks) = match self.synced.is_trusted() {
-            true => written,
-            false => self.synced.known(),
-        };
-        Some(ResumeState {
-            total,
-            etag,
-            last_modified,
-            etag_varies: trust == EtagTrust::Useless,
-            segments,
-            as_sent: true,
-            marks,
-            partial,
-        })
-    }
-
-    /// Whether an answer comes from the file this download started with
-    /// ([`check_partial`]).
-    fn check(
-        &self,
-        answer: &Answer<'_>,
-        expected_start: u64,
-        sent_if_range: bool,
-    ) -> Result<(), FetchError> {
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let meta = meta
-            .as_mut()
-            .expect("the file is known before workers start");
-        check_partial(answer, expected_start, meta, sent_if_range)
-    }
-
-    fn signal(&self) -> Signal {
-        *self.signal.borrow()
-    }
-
-    /// Has every connection stop, unless they were told to do so for good.
-    fn tell(&self, to: Signal) {
-        self.signal.send_if_modified(|signal| {
-            let is_open = *signal != Signal::Cancel;
-            if is_open {
-                *signal = to;
-            }
-            is_open
-        });
-    }
-
-    /// Has every connection stop, if nobody has told them to yet.
-    fn abort(&self) {
-        self.signal.send_if_modified(|signal| {
-            let runs = *signal == Signal::Run;
-            if runs {
-                *signal = Signal::Abort;
-            }
-            runs
-        });
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.signal() == Signal::Cancel
-    }
-
-    /// Resolves once nothing of the download has to be kept.
-    async fn cancelled(&self) {
-        let mut signal = self.signal.subscribe();
-        // An error can't come: this has the sender.
-        let _ = signal.wait_for(|signal| *signal == Signal::Cancel).await;
-    }
-
-    /// What `work` gives, or `None` as soon as nothing of the download has to
-    /// be kept. For questions to a disk, which may never answer. The disk goes
-    /// on with what it was asked, so that must not make a file: the caller may
-    /// have deleted the folder by then.
-    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            biased;
-            () = self.cancelled() => None,
-            done = work => Some(done),
-        }
-    }
-}
 
 /// One download's place on the host it fetches from. A host's connection
 /// slots are shared evenly between the downloads that have a seat there

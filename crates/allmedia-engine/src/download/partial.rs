@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 #[cfg(doc)]
 use super::run;
-use super::{DownloadRequest, ResumeState, Shared};
+use super::{DownloadRequest, ResumeState, shared::Shared};
 use crate::{
     EngineError, ProbeInfo,
     file::{PartFile, create_beside},
