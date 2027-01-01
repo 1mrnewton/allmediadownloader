@@ -10,6 +10,7 @@
 //! Everything here waits for the disk.
 
 pub mod private;
+pub mod replace;
 
 #[cfg(test)]
 mod testing;
