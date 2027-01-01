@@ -1360,7 +1360,8 @@ mod tests {
         let good = server.url().to_string();
         thread::scope(|scope| {
             let second = scope.spawn(|| {
-                let links = args(&["magnet:?xt=urn:btih:abc", "notalink", &good]);
+                // Behind a magnet link the others would not be taken.
+                let links = args(&[&good, "magnet:?xt=urn:btih:abc", "notalink"]);
                 take_place(&folders.0.data, &links)
             });
             // Before it comes forward, so that this is what the user sees.
