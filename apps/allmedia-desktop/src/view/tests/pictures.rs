@@ -45,17 +45,25 @@ impl Screen<'_> {
         loop {
             self.cx.run_until_parked();
             if pictures.read_with(self.cx, |pictures, _| pictures.is_settled()) {
-                return;
+                break;
             }
             assert!(Instant::now() < end, "timed out waiting for the pictures");
             thread::sleep(Duration::from_millis(5));
         }
+        self.draw_again();
     }
 
     /// How many pictures the list holds, and their bytes.
     fn held(&mut self) -> (usize, usize) {
         let pictures = self.read(|view| view.pictures.clone());
         pictures.read_with(self.cx, |pictures, _| pictures.held())
+    }
+
+    /// How many rows were drawn so far, and how often the window was.
+    fn rows_and_frames(&mut self) -> (usize, usize) {
+        self.view.read_with(self.cx, |view, cx| {
+            (view.rows_drawn.get(), view.content.read(cx).drawn)
+        })
     }
 
     fn file_of_picture(&mut self, id: JobId) -> Option<PathBuf> {
@@ -189,12 +197,11 @@ impl Screen<'_> {
             self.wheel(step * ROW_H);
             // While they come, and with all of them there.
             for _ in 0..2 {
-                self.view.update(self.cx, |view, cx| {
-                    view.rows_drawn.set(0);
-                    cx.notify();
-                });
-                self.cx.run_until_parked();
-                most.rows = most.rows.max(self.read(|view| view.rows_drawn.get()));
+                let before = self.rows_and_frames();
+                self.draw_again();
+                // A picture that comes meanwhile has all of it drawn twice.
+                let now = self.rows_and_frames();
+                most.rows = most.rows.max((now.0 - before.0) / (now.1 - before.1));
                 let (pictures, bytes) = self.held();
                 most.pictures = most.pictures.max(pictures);
                 most.bytes = most.bytes.max(bytes);

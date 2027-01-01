@@ -28,6 +28,7 @@ mod offers;
 mod opened;
 mod pictures;
 mod settings;
+mod sidebar;
 mod torrent_rows;
 mod torrents;
 mod tray;
@@ -225,6 +226,15 @@ impl Screen<'_> {
     /// so this can't tell that something is gone.
     fn has_drawn(&mut self, name: &'static str) -> bool {
         self.cx.debug_bounds(name).is_some()
+    }
+
+    /// Draws every region of the window anew. gpui keeps what was drawn of the
+    /// last two frames apart, and a frame that takes a region from the one
+    /// before has nothing of it in its own: what was drawn once can't be found
+    /// after the next frame.
+    fn draw_again(&mut self) {
+        self.view.update(self.cx, |_, cx| cx.notify());
+        self.cx.run_until_parked();
     }
 
     fn press(&mut self, name: &'static str, button: MouseButton) {
@@ -832,7 +842,7 @@ fn the_lists_keys_do_nothing_while_a_menu_or_a_dialog_is_open(cx: &mut TestAppCo
                 let state = view.list.get(first).unwrap().job.state.clone();
                 (view.filter, state)
             });
-            assert_eq!(filter, Filter::All, "{key} in a {open}");
+            assert_eq!(filter, Filter::All.into(), "{key} in a {open}");
             assert_eq!(state, JobState::Downloading, "{key} in a {open}");
         }
     };
@@ -993,7 +1003,7 @@ fn several_links_are_added_at_once_and_the_refused_ones_stay(cx: &mut TestAppCon
         (&[], None),
     ] {
         screen.keys("secondary-3");
-        assert_eq!(screen.read(|view| view.filter), Filter::Paused);
+        assert_eq!(screen.read(|view| view.filter), Filter::Paused.into());
         let copied = three_links_and(&screen, refused);
         screen.copy(&copied);
         screen.keys("secondary-l secondary-v enter");
@@ -1006,7 +1016,7 @@ fn several_links_are_added_at_once_and_the_refused_ones_stay(cx: &mut TestAppCon
         assert_eq!(screen.refusal(), said.map(|said| (left, said.to_owned())));
         assert!(screen.field_has_focus());
         // They can be seen.
-        assert_eq!(screen.read(|view| view.filter), Filter::All);
+        assert_eq!(screen.read(|view| view.filter), Filter::All.into());
         // The good ones are not brought back.
         screen.keys("secondary-z");
         assert_eq!(screen.typed(), refused.join(" "));
@@ -1269,11 +1279,11 @@ fn tab_goes_through_the_window_in_the_order_it_is_read(cx: &mut TestAppContext) 
     assert!(nav(&mut screen));
     // The arrows move the ring, and Return chooses.
     screen.keys("down down");
-    assert_eq!(screen.read(|view| view.filter), Filter::All);
+    assert_eq!(screen.read(|view| view.filter), Filter::All.into());
     screen.keys("enter");
-    assert_eq!(screen.read(|view| view.filter), Filter::Paused);
+    assert_eq!(screen.read(|view| view.filter), Filter::Paused.into());
     screen.keys("up up enter");
-    assert_eq!(screen.read(|view| view.filter), Filter::All);
+    assert_eq!(screen.read(|view| view.filter), Filter::All.into());
 
     screen.keys("tab");
     assert!(screen.list_has_focus());
@@ -1335,11 +1345,11 @@ fn tab_comes_back_to_the_chosen_filter(cx: &mut TestAppContext) {
     let mut screen = open("tab-filters", cx);
     screen.show("a.zip", JobState::Completed);
     screen.keys("tab tab down down");
-    assert_eq!(screen.read(|view| view.nav_at), Filter::Paused);
+    assert_eq!(screen.read(|view| view.nav_at), Filter::Paused.into());
     // Before it comes back: what changes on the way in is not drawn.
     screen.keys("tab");
     assert!(screen.list_has_focus());
-    assert_eq!(screen.read(|view| view.nav_at), Filter::All);
+    assert_eq!(screen.read(|view| view.nav_at), Filter::All.into());
 }
 
 /// A link that is added comes into view, so the filter that hid it is left.
@@ -1348,7 +1358,7 @@ fn the_ring_is_on_all_after_a_link_was_added_under_another_filter(cx: &mut TestA
     let mut screen = open("filter-add", cx);
     screen.show("a.zip", JobState::Completed);
     screen.keys("secondary-4");
-    assert_eq!(screen.read(|view| view.filter), Filter::Done);
+    assert_eq!(screen.read(|view| view.filter), Filter::Done.into());
     let link = screen.server.url().to_string();
     screen.cx.simulate_input(&link);
     screen.keys("enter");
@@ -1356,7 +1366,7 @@ fn the_ring_is_on_all_after_a_link_was_added_under_another_filter(cx: &mut TestA
     screen.until("the empty field", |view| view.adding.is_none());
 
     let before = screen.read(|view| (view.filter, view.nav_at));
-    assert_eq!(before, (Filter::All, Filter::All));
+    assert_eq!(before, (Filter::All.into(), Filter::All.into()));
     // Past the buttons, to the filters.
     for _ in 0..5 {
         let view = screen.view.clone();
@@ -1370,7 +1380,7 @@ fn the_ring_is_on_all_after_a_link_was_added_under_another_filter(cx: &mut TestA
         screen.keys("tab");
     }
     assert!(screen.has_drawn("ring All") && !screen.has_drawn("ring Done"));
-    assert_eq!(screen.read(|view| view.filter), Filter::All);
+    assert_eq!(screen.read(|view| view.filter), Filter::All.into());
 }
 
 // ---- toasts and the banner ---------------------------------------------------
