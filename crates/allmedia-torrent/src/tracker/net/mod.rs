@@ -167,8 +167,12 @@ struct Known {
 #[derive(Debug, Clone, Copy)]
 enum Asked {
     Answered {
-        /// Before this it wants to hear of events only.
+        /// Before this it is sent events only.
         earliest: Instant,
+        /// Before this nobody asks it for peers beside another one. It may
+        /// have said how often it can be asked. If not, that is its interval:
+        /// only the tracker in use is asked sooner.
+        more_from: Instant,
         /// When it wants to hear the next time.
         due: Instant,
     },
@@ -273,11 +277,11 @@ impl Announcer {
     fn tier_in(&self, tier: &[String], needs_peers: bool) -> Option<Duration> {
         let asked = || tier.iter().map(|link| self.asked.get(link));
         let answered = asked().filter_map(|asked| match asked {
-            Some(Asked::Answered { earliest, due }) => Some((*earliest, *due)),
+            Some(Asked::Answered { more_from, due, .. }) => Some((*more_from, *due)),
             _ => None,
         });
-        if let Some((earliest, due)) = answered.max() {
-            return Some(until(Some(if needs_peers { earliest } else { due })));
+        if let Some((more_from, due)) = answered.max() {
+            return Some(until(Some(if needs_peers { more_from } else { due })));
         }
         let free = asked().map(|asked| match asked {
             Some(Asked::Failed { until: then }) => until(Some(*then)),
@@ -329,7 +333,7 @@ impl Announcer {
             self.failures = 0;
             self.due = Some(Instant::now() + reply.interval);
             self.current = Some(link.clone());
-            return Ok(self.take(&link, reply, progress));
+            return Ok(self.take(&link, reply, progress, false));
         }
         if let Some(link) = resting
             && let Some(Asked::Answered { due, .. }) = self.asked.get(link)
@@ -351,9 +355,10 @@ impl Announcer {
     /// Announces to another tier as well, for more peers than the tracker
     /// knows that [`announce`](Self::announce) has asked: to the first tier
     /// that [may be asked](Self::more_in), and there to the first tracker that
-    /// answers. A tracker that gives no answer is left alone for a while. If
-    /// there is nobody to ask, the error is [`Error::TooSoon`] or
-    /// [`Error::NoTrackers`].
+    /// answers. One that has answered is asked again after the least interval
+    /// it has named, or else after its whole interval. One that gives no answer
+    /// is left alone for a while. If there is nobody to ask, the error is
+    /// [`Error::TooSoon`] or [`Error::NoTrackers`].
     ///
     /// Not for a private torrent: that uses one tracker at a time, and another
     /// one only when that fails (BEP 27).
@@ -382,7 +387,7 @@ impl Announcer {
         let links: Vec<String> = first.chain(rest).cloned().collect();
         let Round { answer, errors } = self.ask(&links, progress, limit).await;
         match answer {
-            Some((link, reply)) => Ok(self.take(&link, reply, progress)),
+            Some((link, reply)) => Ok(self.take(&link, reply, progress, true)),
             None => Err(Error::AllFailed(errors)),
         }
     }
@@ -412,16 +417,19 @@ impl Announcer {
         Round { answer, errors }
     }
 
-    /// Notes what a tracker has answered.
-    fn take(&mut self, link: &str, reply: Reply, progress: Progress) -> Announced {
+    /// Notes what a tracker has answered. `is_extra` if it was asked beside
+    /// the one in use.
+    fn take(&mut self, link: &str, reply: Reply, progress: Progress, is_extra: bool) -> Announced {
         let now = Instant::now();
-        let least = match reply.min_interval {
-            Some(least) => least,
-            None if Link::parse(link).is_some_and(|link| link.is_udp()) => reply.interval,
-            None => MIN_INTERVAL,
+        let more_from = now + reply.min_interval.unwrap_or(reply.interval);
+        let is_udp = || Link::parse(link).is_some_and(|link| link.is_udp());
+        let earliest = match reply.min_interval {
+            None if !is_extra && !is_udp() => now + MIN_INTERVAL,
+            _ => more_from,
         };
         let asked = Asked::Answered {
-            earliest: now + least,
+            earliest,
+            more_from,
             due: now + reply.interval,
         };
         self.asked.insert(link.to_owned(), asked);

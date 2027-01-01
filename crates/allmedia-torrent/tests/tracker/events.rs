@@ -184,6 +184,60 @@ async fn the_next_tiers_are_asked_for_more_peers_each_at_its_own_time() {
     assert_eq!(announcer.more_in(true), Some(Duration::ZERO), "anew");
 }
 
+/// Lets time pass for the announcer. The clock runs again when it talks to a
+/// tracker, or its limits would pass while the answer is on its way.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+/// For almost three hours nobody is found, and peers are wanted all the time.
+#[tokio::test]
+async fn a_tracker_that_names_no_least_interval_is_asked_for_more_at_its_interval() {
+    const STEP: Duration = Duration::from_secs(20);
+    let first = HttpTracker::saying(REPLY).await;
+    let silent = HttpTracker::saying(b"d8:intervali1800e5:peers0:e").await;
+    let short = HttpTracker::saying(b"d8:intervali1800e12:min intervali600e5:peers0:e").await;
+    let links = [&first, &silent, &short].map(|tracker| [tracker.link("/announce")]);
+    let mut announcer = announcer(&[&links[0], &links[1], &links[2]]);
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    // Minutes before the next one would be due, so that it does not matter how
+    // long the test takes itself.
+    for _ in 0..(3 * 60 - 5) * 60 / STEP.as_secs() {
+        while announcer.more_in(true) == Some(Duration::ZERO) {
+            let more = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+            more.unwrap();
+        }
+        pass(STEP).await;
+    }
+    let asked = [&silent, &short].map(|tracker| tracker.asked().len());
+    assert_eq!(asked, [6, 18]);
+}
+
+/// The first tracker fails once, so the second one serves for that time. What
+/// it is asked then is no leave to ask it every minute later.
+#[tokio::test]
+async fn one_that_has_served_is_asked_for_more_at_its_interval_too() {
+    let to_fail = Arc::new(AtomicBool::new(true));
+    let is_broken = to_fail.clone();
+    let first = HttpTracker::start(move |_| match is_broken.load(Ordering::Relaxed) {
+        true => response("500 Oops", b""),
+        false => ok(REPLY),
+    })
+    .await;
+    let second = HttpTracker::saying(b"d8:intervali1800e5:peers0:e").await;
+    let mut announcer = announcer(&[&[first.link("/announce")], &[second.link("/announce")]]);
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    // It is the one in use.
+    assert_about(announcer.allowed_in(), 60);
+    to_fail.store(false, Ordering::Relaxed);
+    pass(Duration::from_secs(60)).await;
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    assert_about(announcer.more_in(true).unwrap(), 1_740);
+    assert_eq!((first.asked().len(), second.asked().len()), (2, 1));
+}
+
 #[tokio::test]
 async fn one_that_gives_no_more_peers_is_left_alone() {
     let first = HttpTracker::saying(REPLY).await;
@@ -224,9 +278,7 @@ async fn one_that_was_asked_for_more_peers_is_not_asked_again_too_soon() {
         .unwrap();
 
     to_fail.store(true, Ordering::Relaxed);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(1_800)).await;
-    tokio::time::resume();
+    pass(Duration::from_secs(1_800)).await;
     assert_eq!(announcer.due_in(), Duration::ZERO);
     let error = announcer.announce(UNFINISHED, LIMIT).await;
     assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 1));
