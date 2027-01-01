@@ -307,6 +307,12 @@ has moved the other thing away and renamed the old one. A hidden copy in another
 version than the one that runs is a leftover that could not be deleted. Nobody is
 told to rename that one: the answer is `Gone` then.
 
+Something else can also come to the place at the very last moment, after all
+checks. So what was moved aside is looked at once more. If it is not this app, or
+if it is a version newer than the update, it is put back, the copy is deleted,
+and the error is `Gone` or `NewerInstalled`. If the disk does not do even that,
+the error is `NotPutBack`, and it names what was moved aside.
+
 One app goes with one folder of updates. Two that share an app and not the
 folder do not see each other's locks.
 

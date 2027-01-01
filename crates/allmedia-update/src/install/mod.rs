@@ -209,13 +209,13 @@ impl Install {
             // All this took some seconds, in which the user can have moved
             // the app or put another one there.
             self.place.check(&self.running)?;
-            let there = About::read(app)?;
-            if there.id != ours.id {
+            let may_go = |path: &Path| match place::bundle_at(path) {
+                Some(there) if there.id == ours.id => self.is_no_step_back(&there),
                 // It belongs to somebody else, and ours is not there.
-                return Err(gone(app));
-            }
-            self.is_no_step_back(&there)?;
-            place::swap(tools, app, &new)?;
+                _ => Err(gone(app)),
+            };
+            may_go(app)?;
+            place::swap(tools, app, &new, &may_go)?;
             Ok(about.program(app))
         };
         work().inspect_err(|e| {

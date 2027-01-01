@@ -8,7 +8,10 @@ use std::{
     env,
     os::unix::fs::PermissionsExt,
     process::Command,
-    sync::{Mutex, atomic::AtomicBool, atomic::Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use super::{tools::Said, *};
@@ -46,10 +49,16 @@ struct StandIn {
     stuck: Option<PathBuf>,
     /// What happens at a step, besides.
     at: Option<At>,
+    /// What happens right before two names are exchanged, or before it turns
+    /// out that the disk can't do that. Once.
+    last_moment: Mutex<Option<Happens>>,
+    /// The disk exchanges two names only so many times.
+    exchanges: Option<AtomicUsize>,
     log: Mutex<Vec<Vec<OsString>>>,
 }
 
-type At = (Step, Box<dyn Fn() + Send + Sync>);
+type Happens = Box<dyn Fn() + Send + Sync>;
+type At = (Step, Happens);
 
 impl std::fmt::Debug for StandIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -150,6 +159,14 @@ impl Tools for StandIn {
     }
 
     fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+        if let Some(happens) = self.last_moment.lock().unwrap().take() {
+            happens();
+        }
+        if let Some(left) = &self.exchanges
+            && left.fetch_sub(1, Ordering::SeqCst) == 0
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         match self.old_disk {
             true => Err(io::ErrorKind::Unsupported.into()),
             false => place::exchange(one, other),
@@ -1271,6 +1288,105 @@ fn an_app_that_was_started_through_a_link_and_moved_is_gone_too() {
         "{error:?}"
     );
     assert_eq!(fs::read(mac.app()).unwrap(), b"text");
+}
+
+/// Has an app come to the place at the last moment, after everything was
+/// checked. Ours is moved away from there.
+fn at_the_last_moment(mac: &Mac, id: &str, version: &str) -> (Content, StandIn) {
+    let (place, moved) = (mac.app(), mac.0.join("Moved.app"));
+    let other = mac.0.join("other.app");
+    make_app(&other, id, version, Some("whole not set"));
+    let comes = content(&other);
+    let happens: Happens = Box::new(move || {
+        fs::rename(&place, &moved).unwrap();
+        fs::rename(&other, &place).unwrap();
+    });
+    let tools = StandIn {
+        last_moment: Mutex::new(Some(happens)),
+        ..mac.tools()
+    };
+    (comes, tools)
+}
+
+#[test]
+fn what_comes_to_the_place_at_the_last_moment_is_put_back() {
+    for old_disk in [false, true] {
+        let mac = Mac::new(&format!("last-moment-{old_disk}"));
+        let ours = content(&mac.app());
+        let (foreign, tools) = at_the_last_moment(&mac, "com.other.editor", "3.0.0");
+        let (result, _) = mac.install(StandIn { old_disk, ..tools });
+        let place = mac.app().canonicalize().unwrap();
+        let is_gone = |error: &InstallError| {
+            assert!(
+                matches!(error, InstallError::Gone { app, old: None } if *app == place),
+                "{error:?}"
+            );
+            assert_eq!(names(&mac.0.join("apps")), [APP]);
+            assert!(content(&mac.app()) == foreign);
+        };
+        is_gone(&result.unwrap_err());
+        // Nothing is in the way of the next try, nor is that app replaced.
+        let plan = Install::plan_with(&mac.ready(), &mac.running(), Arc::new(mac.tools()));
+        is_gone(&plan.unwrap().work().unwrap_err());
+        place::remove(&mac.app()).unwrap();
+        fs::rename(mac.0.join("Moved.app"), mac.app()).unwrap();
+        assert!(content(&mac.app()) == ours);
+        let _ = mac.install(mac.tools()).0.unwrap();
+        assert!(content(&mac.app()) == content(&mac.theirs()));
+
+        // One of ours that is newer than the update is not lost either.
+        let mac = Mac::new(&format!("last-moment-newer-{old_disk}"));
+        let (newer, tools) = at_the_last_moment(&mac, ID, "0.9.0");
+        let error = mac.install(StandIn { old_disk, ..tools }).0.unwrap_err();
+        assert!(
+            matches!(error, InstallError::NewerInstalled { .. }),
+            "{error:?}"
+        );
+        assert_eq!(names(&mac.0.join("apps")), [APP]);
+        assert!(content(&mac.app()) == newer);
+
+        // Nor is a file.
+        let mac = Mac::new(&format!("last-moment-file-{old_disk}"));
+        let (place, moved) = (mac.app(), mac.0.join("Moved.app"));
+        let happens: Happens = Box::new(move || {
+            fs::rename(&place, &moved).unwrap();
+            fs::write(&place, "text").unwrap();
+        });
+        let tools = StandIn {
+            old_disk,
+            last_moment: Mutex::new(Some(happens)),
+            ..mac.tools()
+        };
+        let error = mac.install(tools).0.unwrap_err();
+        assert!(matches!(error, InstallError::Gone { .. }), "{error:?}");
+        assert_eq!(names(&mac.0.join("apps")), [APP]);
+        assert_eq!(fs::read(mac.app()).unwrap(), b"text");
+    }
+}
+
+/// The names were exchanged once, and then the disk does not do it again.
+#[test]
+fn what_can_not_be_put_back_at_the_last_moment_is_not_lost() {
+    let mac = Mac::new("last-moment-stays");
+    let (foreign, tools) = at_the_last_moment(&mac, "com.other.editor", "3.0.0");
+    let tools = StandIn {
+        exchanges: Some(1.into()),
+        ..tools
+    };
+    let error = mac.install(tools).0.unwrap_err();
+    let apps = mac.0.join("apps").canonicalize().unwrap();
+    let hidden = format!(".{APP}.update-old");
+    assert!(
+        matches!(&error, InstallError::NotPutBack { app, old, new, .. }
+            if *app == apps.join(APP) && new == app && *old == apps.join(&hidden)),
+        "{error:?}"
+    );
+    for _ in 0..2 {
+        assert_eq!(names(&apps), [&*hidden, APP]);
+        assert!(content(&apps.join(&hidden)) == foreign);
+        assert!(content(&mac.app()) == content(&mac.theirs()));
+        tidy(&mac.tools(), &mac.updates(), &mac.place()).unwrap();
+    }
 }
 
 /// Each link leads to the one before, and the first one to the app.

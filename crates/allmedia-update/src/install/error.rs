@@ -76,6 +76,10 @@ pub enum InstallError {
     /// are whole at `old` and `new`, under hidden names, and nothing deletes
     /// them as long as that is so. The user has to rename one of them by hand,
     /// so show this. Only on a disk that can't exchange two names.
+    ///
+    /// Or, on any other disk: something else came to the place at the last
+    /// moment and was moved aside, and could not be put back. It is at `old`
+    /// then, and the new app at `app`, which is also `new`.
     NotPutBack {
         app: PathBuf,
         old: PathBuf,

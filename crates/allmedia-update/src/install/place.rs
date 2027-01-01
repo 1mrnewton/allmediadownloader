@@ -100,7 +100,7 @@ pub(super) fn old_beside(path: &Path, running: &Version) -> Option<PathBuf> {
 
 /// What the bundle at `path` says of itself. `None` if there is nothing or
 /// something else, which includes a link to one.
-fn bundle_at(path: &Path) -> Option<About> {
+pub(super) fn bundle_at(path: &Path) -> Option<About> {
     let about = path.symlink_metadata().ok()?;
     about.is_dir().then(|| About::read(path).ok())?
 }
@@ -156,24 +156,40 @@ fn allow_changes(folder: &Path) {
 #[cfg(not(unix))]
 fn allow_changes(_: &Path) {}
 
+/// Whether the app in a folder may be replaced by the new one.
+pub(super) type MayGo<'a> = &'a dyn Fn(&Path) -> Result<(), InstallError>;
+
 /// Puts the folder `new`, which is beside `path`, at `path`, and what was there
 /// aside.
 ///
-/// If it fails, the old app is at its place, but for two cases:
+/// Somebody can put something else there until the very last moment. So `may_go`
+/// is asked about what was moved aside, and if it says no, that is put back.
+///
+/// If it fails, what was at `path` is there again, but for two cases:
 /// [`InstallError::NotPutBack`] and [`InstallError::PlaceTaken`].
-pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), InstallError> {
+pub(super) fn swap(
+    tools: &dyn Tools,
+    path: &Path,
+    new: &Path,
+    may_go: MayGo<'_>,
+) -> Result<(), InstallError> {
     let old = free_beside(path, OLD)?;
     match tools.exchange(new, path) {
         // Never a moment without an app at its place.
         Ok(()) => {
             tools.reached(Step::Swapped);
+            let mut aside = &*old;
             if let Err(e) = fs::rename(new, &old) {
                 // It is deleted under this name, too.
                 warn!(path = %new.display(), error = %e, "the old version keeps this name");
+                aside = new;
+            }
+            if let Err(why) = may_go(aside) {
+                return Err(swap_back(tools, path, aside, may_go, why));
             }
         }
         Err(e) if is_unknown(&e) => {
-            swap_in_two(tools, path, new, &old)?;
+            swap_in_two(tools, path, new, &old, may_go)?;
             tools.reached(Step::Swapped);
         }
         Err(e) => return Err(failed(path)(e).into()),
@@ -186,19 +202,53 @@ pub(super) fn swap(tools: &dyn Tools, path: &Path, new: &Path) -> Result<(), Ins
     Ok(())
 }
 
+/// Exchanges the new app at `path` and what is at `aside` once more, because of
+/// `why`, and deletes the new one. Returns what to tell.
+fn swap_back(
+    tools: &dyn Tools,
+    path: &Path,
+    aside: &Path,
+    may_go: MayGo<'_>,
+    why: InstallError,
+) -> InstallError {
+    if let Err(source) = tools.exchange(aside, path) {
+        warn!(path = %path.display(), ?why, "what was at the place could not be put back");
+        return InstallError::NotPutBack {
+            app: path.to_owned(),
+            old: aside.to_owned(),
+            new: path.to_owned(),
+            source,
+        };
+    }
+    // Should it be something else by now, it is not ours to delete.
+    if may_go(aside).is_ok()
+        && let Err(e) = tools.remove(aside)
+    {
+        warn!(error = ?e, "the new app can't be deleted");
+    }
+    why
+}
+
 /// For disks that can't exchange two names, such as those of a Mac before
 /// APFS. If the process ends between the two renames, the app is not at its
 /// place. Both versions are complete beside it then, and nothing deletes them.
-fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result<(), InstallError> {
+fn swap_in_two(
+    tools: &dyn Tools,
+    path: &Path,
+    new: &Path,
+    old: &Path,
+    may_go: MayGo<'_>,
+) -> Result<(), InstallError> {
     fs::rename(path, old).map_err(failed(path))?;
     tools.reached(Step::Between);
-    let Err(why) = rename_to_free(new, path) else {
+    let put = || rename_to_free(new, path).map_err(|e| failed(path)(e).into());
+    let Err(why) = may_go(old).and_then(|()| put()) else {
         return Ok(());
     };
     let Err(source) = rename_to_free(old, path) else {
-        return Err(failed(path)(why).into());
+        return Err(why);
     };
-    warn!(path = %path.display(), error = %why, "the new app could not be put in place");
+    warn!(path = %path.display(), error = ?why, "the new app could not be put in place");
     if is_there(path) {
         // Somebody was faster, and it is theirs.
         return Err(InstallError::PlaceTaken {
