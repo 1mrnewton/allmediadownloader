@@ -258,6 +258,34 @@ async fn one_that_gives_no_more_peers_is_left_alone() {
     assert_eq!(asked, [1, 1, 1]);
 }
 
+/// As when the program starts before there is a network.
+#[tokio::test]
+async fn one_that_failed_together_with_all_others_is_asked_as_soon_as_they_are() {
+    let is_offline = Arc::new(AtomicBool::new(true));
+    let mut trackers = Vec::new();
+    for _ in 0..2 {
+        let is_offline = is_offline.clone();
+        let answer = move |_: &str| match is_offline.load(Ordering::Relaxed) {
+            true => response("500 Oops", b""),
+            false => ok(REPLY),
+        };
+        trackers.push(HttpTracker::start(answer).await);
+    }
+    let links = [0, 1].map(|at| [trackers[at].link("/announce")]);
+    let mut announcer = announcer(&[&links[0], &links[1]]);
+    let error = announcer.announce(UNFINISHED, LIMIT).await;
+    assert!(matches!(&error, Err(Error::AllFailed(errors)) if errors.len() == 2));
+    assert_about(announcer.due_in(), 30);
+
+    is_offline.store(false, Ordering::Relaxed);
+    pass(announcer.due_in()).await;
+    announcer.announce(UNFINISHED, LIMIT).await.unwrap();
+    assert_eq!(announcer.more_in(true), Some(Duration::ZERO));
+    let more = announcer.announce_more(UNFINISHED, true, LIMIT).await;
+    let named = more.unwrap().tracker.to_string();
+    assert_eq!(named, format!("http://{}", trackers[1].address));
+}
+
 /// The first tracker fails when it is asked again, and the second wants to
 /// hear nothing for two hours.
 #[tokio::test]

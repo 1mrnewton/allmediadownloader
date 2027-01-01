@@ -176,7 +176,8 @@ enum Asked {
         /// When it wants to hear the next time.
         due: Instant,
     },
-    /// It gave no answer. Until then nobody asks it just for more peers.
+    /// It gave no answer. Until then nobody asks it just for more peers. If
+    /// no other one has answered either, that is when all are asked again.
     Failed { until: Instant },
 }
 
@@ -348,7 +349,16 @@ impl Announcer {
         }
         let pause = FIRST_RETRY.saturating_mul(1 << self.failures.min(10));
         self.failures = self.failures.saturating_add(1);
-        self.due = Some(Instant::now() + pause.min(LAST_RETRY));
+        let due = Instant::now() + pause.min(LAST_RETRY);
+        self.due = Some(due);
+        // If nobody answers it is hardly the fault of each of them: there may
+        // be no network. So each can be asked for more peers, too, as soon as
+        // the next round begins.
+        for asked in self.asked.values_mut() {
+            if let Asked::Failed { until } = asked {
+                *until = due.min(*until);
+            }
+        }
         Err(Error::AllFailed(errors))
     }
 
