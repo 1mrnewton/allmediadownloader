@@ -139,6 +139,7 @@ impl Stage {
             task,
             phase: Phase::Starting,
             pause_requested: false,
+            is_reading: false,
         };
         self.actor.jobs.get_mut(&self.id).unwrap().run = Some(run);
         let state = JobState::Downloading;

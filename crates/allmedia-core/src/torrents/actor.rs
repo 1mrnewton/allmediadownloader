@@ -1021,6 +1021,7 @@ impl Actor {
                 task,
                 phase: Phase::Starting,
                 pause_requested: false,
+                is_reading: false,
             });
         }
         let live = Live {
@@ -1211,7 +1212,7 @@ impl Actor {
         // What there was to ask is known now. Before its time it was here for
         // nothing else.
         entry.asked = entry.question(ask_quality);
-        entry.has_looked = true;
+        entry.meta.looked_for = Some(entry.asked);
         if asks || is_early {
             entry.run = None;
             entry.torrent = None;

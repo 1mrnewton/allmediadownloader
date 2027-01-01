@@ -7,6 +7,8 @@
 //! - `jobs`: what the user does to one job (add, pause, resume, remove)
 //! - `expand`: a link to several items becomes several jobs
 //! - `schedule`: what starts next, and a run from its start to its result
+//! - `reading`: looking at the links of new jobs before there is a place for
+//!   them
 //! - `queues`: the queues, and which job is in which. It is with their rules,
 //!   in `src/queues`
 //! - `progress`: progress events and the periodic save
@@ -30,8 +32,8 @@
 //!    through `save`, which remembers what failed. Only `save` knows when
 //!    the database can be written to: see there.
 //! 4. A job holds a slot of its queue (`rec.queue`, which always is one that
-//!    exists) exactly while `entry.run` is set. Whatever clears `run` is
-//!    followed by `schedule()` (by the command dispatcher, for commands) and,
+//!    exists) exactly while `entry.run` is set, unless that run only reads
+//!    (`Entry::is_reading`). Whatever clears `run` is followed by `schedule()` (by the command dispatcher, for commands) and,
 //!    during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
@@ -87,6 +89,7 @@ mod jobs;
 mod progress;
 #[path = "../queues/actor.rs"]
 mod queues;
+mod reading;
 mod row_facts;
 mod save;
 mod schedule;
@@ -96,6 +99,7 @@ mod timetable;
 mod torrents;
 
 pub(crate) use jobs::parse_link;
+pub(crate) use reading::{Goal, Ready};
 pub(crate) use save::Tried;
 
 use std::{
@@ -202,9 +206,8 @@ struct Entry {
     /// The question that its last run was to put to the user, if its page
     /// had something to choose.
     asked: AskQuality,
-    /// That run found nothing to ask, before the time for downloads: so the
-    /// same question is no reason to start it again before that.
-    has_looked: bool,
+    /// What was found behind its link, until its download begins.
+    ready: Option<reading::Kept>,
     /// The UIs have been told of this job, or could list it from the start.
     is_told: bool,
     /// What its row shows beside the job.
@@ -235,7 +238,7 @@ impl Entry {
             told_position: None,
             told_scheduled: None,
             asked: AskQuality::Never,
-            has_looked: false,
+            ready: None,
             is_told: true,
             row: OfJob::default(),
             fresh: OwnLink::default(),
@@ -263,7 +266,7 @@ impl Entry {
         (is_all && !is_complete).then(|| ranges.clone())
     }
 
-    /// Waiting in its queue for a free slot.
+    /// Waiting in its queue for a free slot, or to be read.
     fn is_waiting(&self) -> bool {
         self.removing.is_none() && self.rec.state == JobState::Queued
     }
@@ -457,6 +460,9 @@ struct Run {
     task: AbortHandle,
     phase: Phase,
     pause_requested: bool,
+    /// It only looks at the link of the job, and holds no place: see
+    /// `reading`.
+    is_reading: bool,
 }
 
 enum Phase {
@@ -1551,6 +1557,7 @@ mod tests {
                 task: idle.abort_handle(),
                 phase: Phase::Starting,
                 pause_requested: false,
+                is_reading: false,
             });
             if !is_there {
                 std::fs::remove_file(&part).unwrap();
@@ -1571,6 +1578,7 @@ mod tests {
                 task: idle.abort_handle(),
                 phase: Phase::Probing,
                 pause_requested: false,
+                is_reading: false,
             });
             actor.finished(id, Err(failure().into())).await;
             assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
@@ -1600,6 +1608,7 @@ mod tests {
                 task: idle.abort_handle(),
                 phase,
                 pause_requested: false,
+                is_reading: false,
             });
             let failure = Failure::new(FailureKind::Network, "nobody there");
             actor.finished(id, Err(failure.into())).await;
@@ -1639,6 +1648,7 @@ mod tests {
             task: holding.abort_handle(),
             phase: Phase::Starting,
             pause_requested: false,
+            is_reading: false,
         });
         let mut queued = Vec::new();
         for i in 0..500 {
@@ -1699,6 +1709,7 @@ mod tests {
             task: lingering.abort_handle(),
             phase: Phase::Starting,
             pause_requested: false,
+            is_reading: false,
         });
         actor.max_active = 1;
 
@@ -1733,6 +1744,7 @@ mod tests {
             task: stuck.abort_handle(),
             phase: Phase::Starting,
             pause_requested: false,
+            is_reading: false,
         });
         actor.grace = Duration::from_millis(50);
         let (tx, commands) = mpsc::unbounded_channel();
@@ -1771,6 +1783,7 @@ mod tests {
                 task: stuck.abort_handle(),
                 phase: Phase::Starting,
                 pause_requested,
+                is_reading: false,
             });
         }
         actor.jobs.get_mut(&ids[2]).unwrap().removing = Some(false);

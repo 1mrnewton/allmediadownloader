@@ -173,9 +173,10 @@ impl Actor {
     /// Where a job would go now if there were a network. `None` for one that
     /// has no need of it: its server is nobody to ask. Such is one that is
     /// paused, and one that waits in the queue for its time, or in one that is
-    /// stopped.
+    /// stopped, unless its link is still to be read.
     fn wanted_server(&self, entry: &Entry) -> Option<String> {
-        let is_wanted = self.is_ready(entry) || entry.waits_for_network();
+        let is_wanted =
+            self.is_ready(entry) || self.may_be_read(entry) || entry.waits_for_network();
         if !is_wanted || entry.removing.is_some() {
             return None;
         }
@@ -250,12 +251,12 @@ impl Actor {
             let has_answered = (server.zip(found.as_ref()))
                 .is_some_and(|(server, found)| is_same_host(&server, found));
             self.end_wait(id, JobState::Queued).await;
+            // When its time comes, or its queue is started, it is long ago
+            // that the network came back, and says nothing about its server.
+            let goes =
+                (self.jobs.get(&id)).is_some_and(|e| self.is_ready(e) || self.may_be_read(e));
             if let Some(entry) = self.jobs.get_mut(&id) {
-                // When its time comes, or its queue is started, it is long ago
-                // that the network came back, and says nothing about its server.
-                let waits_for_its_time = entry.scheduled(&self.timetable).is_some();
-                let waits = waits_for_its_time || self.queues.holds(entry);
-                entry.row.was_sent_on = !has_answered && !waits;
+                entry.row.was_sent_on = !has_answered && goes;
             }
         }
         self.row_facts.pictures.try_again();
@@ -512,6 +513,7 @@ mod tests {
                 task: task.abort_handle(),
                 phase: Phase::Probing,
                 pause_requested: false,
+                is_reading: false,
             });
             actor.set_state(id, JobState::Probing).await;
             ids.push(id);

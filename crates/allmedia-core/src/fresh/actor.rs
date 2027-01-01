@@ -186,6 +186,7 @@ impl Actor {
         }
         entry.rec.url = link.url.into();
         entry.rec.headers = link.headers;
+        entry.forget_what_was_read();
         if let Some(page) = link.page {
             caught::moved_to(&mut entry.meta, &page);
         }

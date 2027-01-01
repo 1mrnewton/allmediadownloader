@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use allmedia_extract::types::LeftOut;
+use allmedia_settings::AskQuality;
 use allmedia_store::JobId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -143,10 +144,15 @@ pub(crate) struct JobMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<FileMark>,
     /// The name its file would have got when its page or link was looked at
-    /// before the time for downloads. When the file is made, the name is
-    /// asked for again.
+    /// before there was a place for the download, or before its time. When the
+    /// file is made, the name is asked for again. A job without it, and
+    /// without a file, has not been read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) found_name: Option<String>,
+    /// What its user was to be asked about in that look, which found nothing
+    /// to ask. The same question is no reason for another look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) looked_for: Option<AskQuality>,
     /// The download folder as it was when the job was added, if the user has
     /// named no other one for it. The job's category says where in there, or
     /// beside it, its file goes. While the app is given a folder for one run,
@@ -247,6 +253,7 @@ impl JobMeta {
             home: field(id, &mut map, "home"),
             file: field(id, &mut map, "file"),
             found_name: field(id, &mut map, "found_name"),
+            looked_for: field(id, &mut map, "looked_for"),
             sort_in: field(id, &mut map, "sort_in"),
             made_folders: field(id, &mut map, "made_folders").unwrap_or_default(),
             start_now: field(id, &mut map, "start_now").unwrap_or_default(),
@@ -365,6 +372,7 @@ mod tests {
             home: HomeId::of(here),
             file: FileMark::at(here),
             found_name: Some("clip (HD).mp4".into()),
+            looked_for: Some(AskQuality::Playlists),
             sort_in: Some("/home/ama/Downloads".into()),
             made_folders: MadeFolder::of(vec![here.parent().unwrap().into()]),
             start_now: true,

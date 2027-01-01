@@ -52,6 +52,7 @@ async fn run(actor: &mut Actor, id: JobId) {
         task: task.abort_handle(),
         phase: Phase::Probing,
         pause_requested: false,
+        is_reading: false,
     });
     actor.set_state(id, JobState::Probing).await;
 }

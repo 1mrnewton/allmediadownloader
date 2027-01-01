@@ -9,8 +9,8 @@ use std::{
 
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
-    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
-    Segment, Source, SourceRequest, UrlSource,
+    DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, ProbeInfo, Progress,
+    RangeProgress, Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -27,7 +27,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     Failure, FailureKind, JobRange,
-    actor::Tried,
+    actor::{Goal, Ready, Tried},
     caught::{Caught, Decided},
     choice::Offer,
     cookies::Sent,
@@ -82,6 +82,17 @@ pub(crate) enum Internal {
         offer: Offer,
         /// How many items there are, if it is a list.
         list_len: Option<usize>,
+    },
+    /// The link has been looked at, and there is nothing to ask
+    /// ([`JobTask::only_reads`]). The run is over: no `Finished` follows.
+    Read {
+        id: JobId,
+        generation: u64,
+        /// Filenames for what it leads to, the best first.
+        names: Vec<String>,
+        /// The size, if it is known already.
+        total: Option<u64>,
+        ready: Box<Ready>,
     },
     /// The link leads to several items, each of which is to be a job. The
     /// run is over: no `Finished` follows.
@@ -317,6 +328,16 @@ fn in_one_piece(progress: &Progress) -> Option<Vec<RangeProgress>> {
     })
 }
 
+/// What the server of a file has said about it before the run that downloads
+/// it asks.
+enum Told {
+    Nothing,
+    /// That was a while ago. The link may have stopped working since.
+    Before,
+    /// This, a moment ago.
+    Now(Box<ProbeInfo>),
+}
+
 /// One download's life: find the media, get a destination, download.
 pub(crate) struct JobTask {
     pub(crate) id: JobId,
@@ -354,6 +375,10 @@ pub(crate) struct JobTask {
     pub(crate) resume: Option<Saved>,
     /// Where its file was to go in an earlier run.
     pub(crate) dest: Option<PathBuf>,
+    /// To stop when it is known what there is to download.
+    pub(crate) only_reads: bool,
+    /// What such a run has found a while ago. Nothing is read then.
+    pub(crate) ready: Option<Box<Ready>>,
 }
 
 /// What a job does whose link turns out to lead to several items.
@@ -391,17 +416,40 @@ impl JobTask {
     }
 
     async fn run(mut self) {
+        let ended = match self.ready.take() {
+            Some(ready) => self.go_on_with(*ready).await,
+            None => match self.read().await {
+                Ok(Some(goal)) if self.only_reads => self.tell_what_was_read(goal).await,
+                Ok(Some(goal)) => self.download(goal, Told::Nothing).await,
+                Ok(None) => Ok(None),
+                Err(failure) => Err(failure.into()),
+            },
+        };
+        if let Some(result) = ended.transpose() {
+            let _ = self.itx.send(Internal::Finished {
+                id: self.id,
+                generation: self.generation,
+                result,
+            });
+        }
+    }
+
+    /// Begins where a run that only read has ended.
+    async fn go_on_with(&mut self, ready: Ready) -> Result<Option<Ended>, RunFailure> {
+        (self.link, self.sent, self.media) = (ready.link, ready.sent, ready.media);
+        self.plan.item = ready.item;
+        let told = ready
+            .probe
+            .map_or(Told::Before, |probe| Told::Now(Box::new(probe)));
+        self.download(ready.goal, told).await
+    }
+
+    /// Looks at the link. `Ok(None)`: the actor was told what becomes of the
+    /// job, which has nothing to download now.
+    async fn read(&mut self) -> Result<Option<Goal>, Failure> {
         let (id, generation) = (self.id, self.generation);
         let asks_all = self.ask == AskQuality::Always;
         let looked = self.look(!asks_all).await;
-        let finish = |result: Result<Ended, RunFailure>| {
-            let _ = self.itx.send(Internal::Finished {
-                id,
-                generation,
-                result,
-            });
-        };
-
         let Looked {
             mut facts,
             media,
@@ -444,7 +492,8 @@ impl JobTask {
             });
         }
         if let Some(list) = list {
-            return self.found_list(list, download.err());
+            self.found_list(list, download.err());
+            return Ok(None);
         }
         if let Some(info) = offered {
             let _ = self.itx.send(Internal::Offered {
@@ -453,37 +502,82 @@ impl JobTask {
                 offer: Offer::media(*info),
                 list_len: None,
             });
-            return;
+            return Ok(None);
         }
         if self.chose_items && download.is_ok() {
-            return self.choice_gone(choose_again("the link is not a list any more"));
+            self.choice_gone(choose_again("the link is not a list any more"));
+            return Ok(None);
         }
         let download = match download {
             Ok(download) => download,
             // Another choice may work where this one does not. A page that
             // offers nothing, or could not be read, says so itself.
             Err(e) if self.chosen && (has_others || e.kind == FailureKind::FormatGone) => {
-                return self.choice_gone(choice_gone(e));
+                self.choice_gone(choice_gone(e));
+                return Ok(None);
             }
-            Err(e) => return finish(Err(e.into())),
+            Err(e) => return Err(e),
         };
-        let ended = match download {
+        let is_seen = was_asked
+            && matches!(&download, Download::File { request, .. } if request.url == self.link.url);
+        Ok(Some(Goal {
+            download,
+            again,
+            is_seen,
+        }))
+    }
+
+    /// The end of a run that only reads: what it has found is for a later one,
+    /// which has a place for it. Of a file, its server tells the name and the
+    /// size. `Ok(None)`: the actor knows all about it.
+    async fn tell_what_was_read(&self, goal: Goal) -> Result<Option<Ended>, RunFailure> {
+        let (probe, names) = match &goal.download {
+            Download::File { request, name, .. } => {
+                let source = UrlSource(request.clone());
+                let is_page = goal.again.is_some();
+                let Some(probe) = self.probe(&source, goal.is_seen, is_page).await? else {
+                    return Ok(None);
+                };
+                let names = self.media.names(name.clone(), &probe.filename);
+                (Some(probe), names)
+            }
+            Download::Parts { name, .. } => (None, vec![name.clone()]),
+        };
+        let _ = self.itx.send(Internal::Read {
+            id: self.id,
+            generation: self.generation,
+            names,
+            total: probe.as_ref().and_then(|probe| probe.total),
+            ready: Box::new(Ready {
+                link: self.link.clone(),
+                sent: self.sent.clone(),
+                media: self.media.clone(),
+                item: self.plan.item.clone(),
+                goal,
+                probe,
+            }),
+        });
+        Ok(None)
+    }
+
+    /// Downloads what was found. `Ok(None)`: the actor has already dealt with
+    /// the job.
+    async fn download(&self, goal: Goal, told: Told) -> Result<Option<Ended>, RunFailure> {
+        let (again, is_seen) = (goal.again, goal.is_seen);
+        match goal.download {
             Download::File {
                 request,
                 name,
                 is_media,
             } => {
-                let is_seen = was_asked && request.url == self.link.url;
-                self.run_file(request, name, again, is_seen, is_media).await
+                self.run_file(request, name, again, is_seen, is_media, told)
+                    .await
             }
             Download::Parts {
                 parts,
                 container,
                 name,
             } => self.run_parts(parts, container, name, again).await,
-        };
-        if let Some(result) = ended.transpose() {
-            finish(result);
         }
     }
 
@@ -602,8 +696,8 @@ impl JobTask {
 
     /// Downloads one file and leaves it as it is. `is_seen`: the look at the
     /// job's link asked for this file, and got it. `is_media`: it is not kept
-    /// if it is protected. `Ok(None)`: the actor has already dealt with the
-    /// job.
+    /// if it is protected. `told`: what its server has said. `Ok(None)`: the
+    /// actor has already dealt with the job.
     async fn run_file(
         &self,
         request: SourceRequest,
@@ -611,6 +705,7 @@ impl JobTask {
         again: Option<Plan>,
         is_seen: bool,
         is_media: bool,
+        told: Told,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
         let mut ends = stopped.clone();
@@ -619,23 +714,25 @@ impl JobTask {
             None => Arc::new(UrlSource(request)),
             Some(links) => Arc::new(PageSource::new(links.clone(), 0)),
         };
-        let probe = match self.engine.probe(&*source).await {
-            Ok(probe) => probe,
-            Err(e) => {
-                let were_refused = self.sent.were_refused(&e);
-                let mut failed = match is_seen {
-                    true => after_a_look(e).into(),
-                    false => RunFailure::from(e),
-                };
-                failed.failure.facts.cookies_sent = were_refused;
-                return Err(failed);
-            }
+        let was_before = matches!(told, Told::Before);
+        let mut probe = match told {
+            Told::Now(probe) => Ok(Some(*probe)),
+            Told::Nothing | Told::Before => self.probe(&*source, is_seen, links.is_some()).await,
         };
-        let kind = probe.content_type.as_deref();
-        if self.opens_torrents && links.is_none() && is_torrent_file(&probe.filename, kind) {
-            self.open_torrent().await?;
-            return Ok(None);
+        if let (Err(failed), Some(links)) = (&probe, &links)
+            && was_before
+            && is_refused(&failed.failure)
+        {
+            // The engine finds another link only for what it has begun.
+            if links.refresh(0).await.is_ok() {
+                probe = self.probe(&*source, false, true).await;
+            } else if let Some(why) = links.take_failure() {
+                probe = probe.map_err(|failed| failed.because(why));
+            }
         }
+        let Some(probe) = probe? else {
+            return Ok(None);
+        };
         let names = self.media.names(name, &probe.filename);
         let kept = self.kept().await;
         let given = self.destination(names, probe.total, false, kept).await;
@@ -722,6 +819,36 @@ impl JobTask {
                 })
             }
         }
+    }
+
+    /// Asks the server of a file about it. `is_seen`: see
+    /// [`JobTask::run_file`]. `Ok(None)`: it was a torrent file, and the actor
+    /// has what it says. One that is a media on a page is not looked at for
+    /// that.
+    async fn probe(
+        &self,
+        source: &dyn Source,
+        is_seen: bool,
+        is_of_page: bool,
+    ) -> Result<Option<ProbeInfo>, RunFailure> {
+        let probe = match self.engine.probe(source).await {
+            Ok(probe) => probe,
+            Err(e) => {
+                let were_refused = self.sent.were_refused(&e);
+                let mut failed = match is_seen {
+                    true => after_a_look(e).into(),
+                    false => RunFailure::from(e),
+                };
+                failed.failure.facts.cookies_sent = were_refused;
+                return Err(failed);
+            }
+        };
+        let kind = probe.content_type.as_deref();
+        if self.opens_torrents && !is_of_page && is_torrent_file(&probe.filename, kind) {
+            self.open_torrent().await?;
+            return Ok(None);
+        }
+        Ok(Some(probe))
     }
 
     /// Reads the torrent file behind the link, and leaves the job to the
@@ -929,6 +1056,12 @@ fn input(
         .with_bandwidth(part.bandwidth)
         .decrypt_with(Arc::new(aes));
     Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
+}
+
+/// Whether a server takes a link for one that has stopped working.
+fn is_refused(failure: &Failure) -> bool {
+    let status = failure.facts.status;
+    failure.kind == FailureKind::LinkExpired || matches!(status, Some(401 | 403 | 410))
 }
 
 /// Looks at a video or audio that is a file as it came, for a page need not

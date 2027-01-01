@@ -44,7 +44,7 @@ impl Entry {
 
     /// Whether its page is to be read for a question to the user.
     pub(super) fn is_to_ask(&self, timetable: &Timetable) -> bool {
-        let is_answered = |question| self.has_looked && self.asked == question;
+        let is_answered = |question| self.meta.looked_for == Some(question);
         match self.question(timetable.settings().ask_quality) {
             AskQuality::Never => false,
             // Who asks about every link has asked about the lists.
@@ -220,8 +220,7 @@ impl Actor {
     pub(super) async fn put_back(&mut self, id: JobId, name: String) {
         if let Some(entry) = self.jobs.get_mut(&id) {
             entry.run = None;
-            entry.has_looked = true;
-            entry.meta.found_name = Some(name);
+            entry.was_looked_at(name);
         }
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
@@ -329,7 +328,17 @@ impl Actor {
         if self.shutdown.is_some() {
             return;
         }
-        let is_busy = self.jobs.values().any(|e| e.is_busy(&self.queues));
+        let (mut is_busy, mut reads) = (false, false);
+        for entry in self.jobs.values() {
+            match entry.only_reads(&self.queues) {
+                true => reads = true,
+                false => is_busy |= entry.is_busy(&self.queues),
+            }
+        }
+        if reads && !is_busy {
+            // Once that is over there is nothing more to do, or there is.
+            return;
+        }
         if let Some(event) = self.timetable.settle(is_busy) {
             self.emit(event);
         }

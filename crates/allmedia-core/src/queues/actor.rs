@@ -32,6 +32,13 @@ impl Entry {
     pub(super) fn goes_on(&self) -> bool {
         self.run.as_ref().is_some_and(|run| !run.pause_requested)
     }
+
+    /// The same for its place in the queue, which takes none while it is only
+    /// read. So that is not the start of a download which goes on to its end
+    /// in a stopped queue.
+    fn has_place(&self) -> bool {
+        self.goes_on() && !self.is_reading()
+    }
 }
 
 impl Queues {
@@ -107,7 +114,7 @@ impl Actor {
         if self.queues.stop(&self.store, id, is_stopped).await? {
             info!(%id, is_stopped, "a queue is stopped or started");
             for entry in self.jobs.values_mut().filter(|e| e.rec.queue == id) {
-                entry.is_to_end = is_stopped && entry.goes_on();
+                entry.is_to_end = is_stopped && entry.has_place();
             }
         }
         Ok(())
@@ -133,7 +140,7 @@ impl Actor {
         for id in jobs {
             if let Some(entry) = self.jobs.get_mut(id) {
                 entry.rec.queue = queue;
-                entry.is_to_end = is_stopped && entry.goes_on();
+                entry.is_to_end = is_stopped && entry.has_place();
             }
         }
     }
@@ -141,14 +148,16 @@ impl Actor {
     /// How many places of each queue are taken.
     pub(super) fn taken_places(&self) -> HashMap<QueueId, usize> {
         let mut taken = HashMap::new();
-        for entry in self.jobs.values().filter(|e| e.run.is_some()) {
+        let has_one = |e: &&Entry| e.run.is_some() && !e.is_reading();
+        for entry in self.jobs.values().filter(has_one) {
             *taken.entry(entry.rec.queue).or_default() += 1;
         }
         taken
     }
 
     /// Whether a job would start now if there were a place for it: it waits,
-    /// and neither for its time nor in a queue that is stopped.
+    /// and neither for its time nor in a queue that is stopped. It may have to
+    /// be read before that.
     pub(super) fn is_ready(&self, entry: &Entry) -> bool {
         entry.is_waiting()
             && entry.run.is_none()
@@ -167,7 +176,9 @@ impl Actor {
             let taken = taken.get(&queue).copied().unwrap_or_default();
             taken < self.queues.at_once(queue, self.max_active)
         };
-        self.is_ready(entry) && (entry.meta.start_now || has_room())
+        self.is_ready(entry)
+            && !entry.is_to_read(&self.timetable)
+            && (entry.meta.start_now || has_room())
     }
 }
 

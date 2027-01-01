@@ -113,7 +113,8 @@ impl Left {
 impl Actor {
     /// Starts queued jobs, oldest first, while there are free slots in their
     /// queues. One that waits for its time is passed over, and one that the user
-    /// has started by hand needs no slot.
+    /// has started by hand needs no slot. What is behind a new link is read
+    /// before that: see `reading`.
     pub(super) async fn schedule(&mut self) {
         if self.shutdown.is_some() {
             return;
@@ -129,11 +130,17 @@ impl Actor {
     }
 
     async fn start_what_is_ready(&mut self) {
+        self.read_what_is_new().await;
         let mut taken = self.taken_places();
         for id in self.order.clone() {
-            let next = self.jobs.get(&id).filter(|e| self.may_start(e, &taken));
-            if let Some(queue) = next.map(|e| e.rec.queue) {
-                self.start(id).await;
+            let Some(entry) = self.jobs.get(&id) else {
+                continue;
+            };
+            let queue = entry.rec.queue;
+            if self.will_want_a_place(entry) {
+                *taken.entry(queue).or_default() += 1;
+            } else if self.may_start(entry, &taken) {
+                self.start(id, false).await;
                 // A job that could not even be started has failed and
                 // holds no slot: the next one in line gets it now, not at
                 // whatever happens next.
@@ -144,10 +151,13 @@ impl Actor {
         }
     }
 
-    async fn start(&mut self, id: JobId) {
+    /// `only_reads`: the run ends when it is known what there is to download,
+    /// and takes no slot.
+    pub(super) async fn start(&mut self, id: JobId, only_reads: bool) {
         if self.start_torrent(id).await {
             return;
         }
+        let ready = self.take_ready(id);
         let Some(entry) = self.jobs.get(&id) else {
             return;
         };
@@ -206,6 +216,8 @@ impl Actor {
             retry_delay: self.config.waits.retry,
             resume,
             dest: entry.rec.dest.clone(),
+            only_reads,
+            ready: ready.filter(|_| !only_reads),
         };
         self.next_generation += 1;
 
@@ -219,10 +231,11 @@ impl Actor {
                 task,
                 phase: Phase::Probing,
                 pause_requested: false,
+                is_reading: only_reads,
             });
             entry.row.answers_before = answers_before;
             entry.asked = ask;
-            entry.has_looked = false;
+            entry.meta.looked_for = None;
         }
         self.set_state(id, JobState::Probing).await;
     }
@@ -272,6 +285,17 @@ impl Actor {
             } => {
                 if self.run_mut(id, generation).is_some() {
                     self.offered(id, offer, list_len).await;
+                }
+            }
+            Internal::Read {
+                id,
+                generation,
+                names,
+                total,
+                ready,
+            } => {
+                if self.run_mut(id, generation).is_some() {
+                    self.has_read(id, names, total, ready).await;
                 }
             }
             Internal::List {
