@@ -169,6 +169,35 @@ impl Segment {
     }
 }
 
+/// Sound that is in its segments without a container: frame after frame, with
+/// at most a tag in front. RFC 8216, 3.4, calls that packed audio, and these
+/// are all it allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackedAudio {
+    /// AAC, each frame behind an ADTS header.
+    Aac,
+    Mp3,
+    Ac3,
+    /// Enhanced AC-3.
+    Eac3,
+}
+
+impl PackedAudio {
+    /// By the ending of a segment's name, which is all there is to see of it
+    /// in a playlist.
+    fn named(segment: &Url) -> Option<Self> {
+        let name = segment.path().rsplit('/').next()?;
+        let (_, ext) = name.rsplit_once('.')?;
+        Some(match ext.to_ascii_lowercase().as_str() {
+            "aac" => Self::Aac,
+            "mp3" => Self::Mp3,
+            "ac3" => Self::Ac3,
+            "ec3" => Self::Eac3,
+            _ => return None,
+        })
+    }
+}
+
 /// A media playlist: the segments of one stream.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -212,6 +241,20 @@ impl MediaPlaylist {
         self.segments
             .iter()
             .fold(0.0, |total, segment| total + segment.duration)
+    }
+
+    /// The sound its segments are, when their names say that they are sound
+    /// without a container. `None` says nothing: a server may give them any
+    /// name.
+    pub fn packed_audio(&self) -> Option<PackedAudio> {
+        // What has an initialization section has a container.
+        let kind = |segment: &Segment| match segment.map {
+            None => PackedAudio::named(&segment.uri),
+            Some(_) => None,
+        };
+        let first = kind(self.segments.first()?)?;
+        let is_same = |segment| kind(segment) == Some(first);
+        self.segments.iter().all(is_same).then_some(first)
     }
 
     /// What it takes to use this playlist: DRM if any key in it belongs to

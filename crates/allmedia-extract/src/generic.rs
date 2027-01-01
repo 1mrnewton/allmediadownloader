@@ -392,6 +392,12 @@ impl Listing {
             // The link has one quality, and is that quality's own.
             [only] if offer.is_one_quality(&found.url) => self.formats.push(Format {
                 ext: only.ext.clone(),
+                // Of the pieces more can be told than of a tag around them.
+                kind: match only.kind {
+                    FormatKind::AudioOnly => only.kind,
+                    _ => found.kind,
+                },
+                acodec: only.acodec.clone().or(found.acodec),
                 ..found
             }),
             // The page may have named one of these qualities before.

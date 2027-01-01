@@ -4,7 +4,7 @@
 
 mod support;
 
-use allmedia_stream::{Limits, Plan, Resolution, StreamError, StreamRequest, plan};
+use allmedia_stream::{Limits, PackedAudio, Plan, Resolution, StreamError, StreamRequest, plan};
 use support::{Reply, Server, playlist};
 
 const MASTER: &str = r#"#EXTM3U
@@ -145,8 +145,12 @@ async fn a_media_playlist_is_planned_as_one() {
         assert_eq!(media.url, server.url(found));
         assert_eq!(media.has_init, has_init, "{asked}");
         assert_eq!(media.is_live, asked == "/v/live.m3u8", "{asked}");
-        let is_sound = ["/v/aac.m3u8", "/v/mp3.m3u8"].contains(&asked);
-        assert_eq!(media.is_bare_sound, is_sound, "{asked}");
+        let sound = match asked {
+            "/v/aac.m3u8" => Some(PackedAudio::Aac),
+            "/v/mp3.m3u8" => Some(PackedAudio::Mp3),
+            _ => None,
+        };
+        assert_eq!(media.packed_audio, sound, "{asked}");
     }
     // No segment was asked for.
     assert!(

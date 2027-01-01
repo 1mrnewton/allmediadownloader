@@ -776,7 +776,7 @@ async fn read_or_note(
 /// What the playlist of a stream says about its pieces, before one of them
 /// is downloaded.
 async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, StreamError> {
-    use allmedia_stream::Plan;
+    use allmedia_stream::{PackedAudio, Plan};
     match allmedia_stream::plan(&kit.net, &request, &Limits::default()).await {
         Ok(Plan::Master(_)) => Ok(Pieces::No(unlisted_stream())),
         // Not every page says that it is live.
@@ -784,8 +784,12 @@ async fn read_playlist(kit: &Kit, request: StreamRequest) -> Result<Pieces, Stre
         Ok(Plan::Media(media)) if media.has_init => Ok(Pieces::In(Some(Container::Mp4))),
         // A format that is taken to have a picture may be sound alone: nobody
         // may have said.
-        Ok(Plan::Media(media)) if media.is_bare_sound => Ok(Pieces::In(None)),
-        Ok(Plan::Media(_)) => Ok(Pieces::In(Some(Container::Ts))),
+        Ok(Plan::Media(media)) => Ok(Pieces::In(match media.packed_audio {
+            Some(PackedAudio::Aac) => Some(Container::Aac),
+            Some(PackedAudio::Mp3) => Some(Container::Mp3),
+            Some(_) => None,
+            None => Some(Container::Ts),
+        })),
         // This can be otherwise in a minute. Another format is for good, so
         // it is not taken because of this.
         Err(StreamError::Net(e)) if !is_final(&e) => Err(StreamError::Net(e)),
@@ -849,6 +853,8 @@ fn pieces_of_track(manifest: &DashManifest, plan: &DashPlan, track: &str) -> Pie
         )),
         Of::WebM => Pieces::In(Some(Container::WebM)),
         Of::MpegTs => Pieces::In(Some(Container::Ts)),
+        Of::Aac => Pieces::In(Some(Container::Aac)),
+        Of::Mp3 => Pieces::In(Some(Container::Mp3)),
         _ => Pieces::In(None),
     }
 }

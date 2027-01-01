@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    io::{self, BufRead},
+    io::{self, BufRead, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -10,7 +10,13 @@ use std::{
 
 use allmedia_hls::Playlist;
 use allmedia_net::Net;
-use tokio::{fs::File, io::AsyncReadExt, sync::mpsc, task::JoinSet, time::MissedTickBehavior};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::mpsc,
+    task::JoinSet,
+    time::MissedTickBehavior,
+};
 
 use crate::{
     Cancel, Connections, Decryptor, Limits, NoRoom, PieceId, Progress, ProgressFn, Room, Sizes,
@@ -19,6 +25,7 @@ use crate::{
     container::{self, Container},
     disk::{Disk, DiskIdle},
     folder::FolderLock,
+    packed,
     parts::{self, Partial, WORTH_KEEPING, part_name},
     pieces::{self, Layout, Piece},
     playlist,
@@ -838,13 +845,21 @@ impl Report<'_> {
     }
 }
 
-/// The first bytes of a piece, for telling what it is.
+/// The first bytes of a piece, for telling what it is. A tag in front of it
+/// says nothing about that, and is passed over.
 async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(container::HEAD_BYTES);
-    let file = File::open(path).await?;
-    file.take(container::HEAD_BYTES as u64)
-        .read_to_end(&mut head)
-        .await?;
+    let mut file = File::open(path).await?;
+    let mut read = async |at: u64, head: &mut Vec<u8>| {
+        head.clear();
+        file.seek(SeekFrom::Start(at)).await?;
+        let mut start = (&mut file).take(container::HEAD_BYTES as u64);
+        start.read_to_end(head).await
+    };
+    read(0, &mut head).await?;
+    if let Some(len) = packed::tag(&head) {
+        read(len, &mut head).await?;
+    }
     Ok(head)
 }
 

@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{
     Candidate, Codecs, MAX_TEXT, NO_SOUND, clean_text, finish, fps, joined_note, kbps, language,
-    real_duration, sound,
+    real_duration, sound, sound_ext,
 };
 use crate::util::new_format;
 
@@ -55,7 +55,11 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
         if !ids.contains_key(id) || !others.iter().all(same) {
             continue;
         }
-        let codecs = Codecs::of(&representation.codecs);
+        let mut codecs = Codecs::of(&representation.codecs);
+        if kind == FormatKind::AudioOnly && codecs.audio.is_none() {
+            codecs.audio = packed_codec(representation).map(str::to_owned);
+        }
+        let ext = ext(kind, representation, codecs.audio.as_deref());
         let side = |side: Option<u32>| side.filter(|side| *side > 0 && kind.has_video());
         let tbr_kbps = kbps(representation.bandwidth);
         candidates.push(Candidate {
@@ -81,11 +85,7 @@ pub fn dash_formats(manifest: &Manifest, manifest_url: &Url) -> Vec<Format> {
                     .filter(|bytes| *bytes > 0 && others.is_empty()),
                 language: language(set.language.as_deref()),
                 note: note(kind, set, representation),
-                ..new_format(
-                    format_id(id),
-                    manifest_url.clone(),
-                    ext(kind, representation),
-                )
+                ..new_format(format_id(id), manifest_url.clone(), ext)
             },
         });
     }
@@ -189,14 +189,25 @@ fn kind(
     })
 }
 
-fn ext(kind: FormatKind, representation: &Representation) -> &'static str {
+/// The codec that a representation's type says by itself: sound without a
+/// container.
+fn packed_codec(representation: &Representation) -> Option<&'static str> {
+    let mime = representation.mime_type.as_deref()?.to_ascii_lowercase();
+    Some(match mime.split(';').next()?.trim() {
+        "audio/aac" | "audio/aacp" => "aac",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        _ => return None,
+    })
+}
+
+fn ext(kind: FormatKind, representation: &Representation, sound: Option<&str>) -> &'static str {
     let mime = representation.mime_type.as_deref().unwrap_or("");
     if mime.to_ascii_lowercase().ends_with("/webm") {
         "webm"
     } else if kind.has_video() {
         "mp4"
     } else {
-        "m4a"
+        sound_ext(sound)
     }
 }
 

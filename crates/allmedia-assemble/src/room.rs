@@ -5,6 +5,9 @@
 //! joined to one file. No media backend can do with less, as none of them lets
 //! go of an input before its output is complete. So the disk is asked for all
 //! of that, before the first piece and again when the estimate grows.
+//!
+//! Sound without a container is joined as well when it is alone, which is not
+//! counted here: nobody knows before it is there, and it is small.
 
 use std::{
     collections::HashSet,

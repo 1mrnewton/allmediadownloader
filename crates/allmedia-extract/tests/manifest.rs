@@ -1151,6 +1151,72 @@ async fn reading_a_manifest() {
     assert!(matches!(got, Err(ExtractError::Net(_))), "{got:?}");
 }
 
+/// Radio and podcasts mostly: the pieces are AAC or MP3 as it is, and nobody
+/// says so but their names.
+#[tokio::test]
+async fn sound_without_a_container_is_sound() {
+    const HLS: &str = "application/vnd.apple.mpegurl";
+    let pieces = |ext: &str| {
+        format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n0.{ext}?s=1\n\
+             #EXTINF:2,\n1.{ext}\n#EXT-X-ENDLIST\n"
+        )
+    };
+    let variants = |more: &str| {
+        format!(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000\n/aac.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000{more}\n/more.m3u8\n"
+        )
+    };
+    let raw = |mime: &str| set(mime, &representation("a", "bandwidth='64000'"));
+    let server = serve_pages_logged(vec![
+        Page::new("/aac.m3u8", HLS, pieces("aac")),
+        Page::new("/mp3.m3u8", HLS, pieces("mp3")),
+        Page::new("/ec3.m3u8", HLS, pieces("ec3")),
+        Page::new("/radio.m3u8", HLS, variants("")),
+        Page::new("/film.m3u8", HLS, variants(",RESOLUTION=640x360")),
+        Page::new("/aac.mpd", "application/dash+xml", mpd(&[raw("audio/aac")])),
+        Page::new(
+            "/mp3.mpd",
+            "application/dash+xml",
+            mpd(&[raw("audio/mpeg")]),
+        ),
+        Page::new(
+            "/watch",
+            "text/html",
+            "<title>Radio</title><video src='/mp3.m3u8'></video>",
+        ),
+    ])
+    .await;
+    let cx = cx();
+    let (aac, mp3) = (("aac", "m4a"), ("mp3", "mp3"));
+    for (path, sounds, videos) in [
+        ("/aac.m3u8", &[("hls", aac)][..], 0),
+        ("/mp3.m3u8", &[("hls", mp3)], 0),
+        ("/ec3.m3u8", &[("hls", ("ec-3", "m4a"))], 0),
+        ("/radio.m3u8", &[("hls-64", aac), ("hls-900", aac)], 0),
+        ("/film.m3u8", &[("hls-64", aac)], 1),
+        ("/aac.mpd", &[("dash-a", aac)], 0),
+        ("/mp3.mpd", &[("dash-a", mp3)], 0),
+    ] {
+        let offer = read(&cx, &url(&server, path), &[]).await.expect(path);
+        let (video, sound) = offer.formats.split_at(videos);
+        assert!(video.iter().all(|f| f.kind == FormatKind::Muxed), "{path}");
+        assert!(sound.iter().all(|f| f.kind == FormatKind::AudioOnly));
+        let sound: Vec<_> = sound
+            .iter()
+            .map(|f| (f.id.as_str(), (f.acodec.as_deref().unwrap_or(""), &*f.ext)))
+            .collect();
+        assert_eq!(sound, sounds, "{path}");
+    }
+
+    let info = page(&server).await.expect("a page");
+    let [f] = info.formats.as_slice() else {
+        panic!("{info:?}");
+    };
+    assert_eq!((f.kind, &*f.ext), (FormatKind::AudioOnly, "mp3"));
+}
+
 #[tokio::test]
 async fn a_page_with_streams() {
     let markup = r#"<title>Show</title>

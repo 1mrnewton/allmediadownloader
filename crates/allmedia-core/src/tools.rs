@@ -208,6 +208,9 @@ pub(crate) struct PartShape {
     pub(crate) streams: Vec<StreamDesc>,
     /// Which streams it has is a guess.
     pub(crate) is_guess: bool,
+    /// What its sound is called, in a codec that the backends have no name for.
+    /// It is for the words of a refusal only.
+    pub(crate) odd_sound: Option<&'static str>,
 }
 
 impl PartShape {
@@ -219,6 +222,9 @@ impl PartShape {
     /// before the download, and looks into the file itself when it is there.
     pub(crate) fn of(format: &Format, container: Option<Container>) -> Self {
         let is_stream = format.protocol != Protocol::Http;
+        if let Some(shape) = Self::of_packed(format, container.filter(|_| is_stream)) {
+            return shape;
+        }
         let mut is_guess = false;
         let mut streams = StreamDesc::from_format(format);
         for stream in &mut streams {
@@ -242,11 +248,47 @@ impl PartShape {
                 _ => {}
             }
         }
+        let is_odd = |stream: &StreamDesc| stream.codec == Codec::Audio(None);
+        let has_odd = streams.iter().any(is_odd);
         Self {
             is_stream,
             streams,
             is_guess,
+            odd_sound: format
+                .acodec
+                .as_deref()
+                .filter(|_| has_odd)
+                .and_then(called),
         }
+    }
+
+    /// The pieces are AAC or MP3 and have no container: that is all they can
+    /// hold. `None` where they are not, or the site said something else.
+    fn of_packed(format: &Format, container: Option<Container>) -> Option<Self> {
+        let codec = match container? {
+            Container::Aac => AudioCodec::Aac,
+            Container::Mp3 => AudioCodec::Mp3,
+            _ => return None,
+        };
+        let has_picture = format.kind.has_video();
+        let is_shown = format.width.or(format.height).is_some() || !unsaid(&format.vcodec);
+        let said = format
+            .acodec
+            .as_deref()
+            .filter(|said| !said.trim().is_empty());
+        let is_other = said.is_some_and(|said| AudioCodec::parse(said) != Some(codec));
+        if !format.kind.has_audio() || has_picture && is_shown || is_other {
+            return None;
+        }
+        let mut sound = StreamDesc::audio(codec).in_container(container);
+        sound.language.clone_from(&format.language);
+        Some(Self {
+            is_stream: true,
+            streams: vec![sound],
+            // That there is no picture goes by the names of the pieces.
+            is_guess: has_picture,
+            odd_sound: None,
+        })
     }
 
     /// A part of this shape that brings nothing.
@@ -261,6 +303,20 @@ impl PartShape {
 
 fn unsaid(codec: &Option<String>) -> bool {
     codec.as_deref().is_none_or(|codec| codec.trim().is_empty())
+}
+
+/// What people call a codec for sound that the media backends have no name
+/// for.
+fn called(codec: &str) -> Option<&'static str> {
+    let codec = codec.trim().to_ascii_lowercase();
+    Some(match codec.split('.').next()? {
+        "ac-3" | "ac3" => "AC-3",
+        "ec-3" | "eac3" => "E-AC-3",
+        "ac-4" => "AC-4",
+        "alac" => "ALAC",
+        "dtsc" | "dtse" | "dtsh" | "dtsl" | "dtsx" => "DTS",
+        _ => return None,
+    })
 }
 
 /// How the parts become one file.
@@ -286,7 +342,15 @@ impl Kit {
         let would_help = |with: &Assembler| container_by(with, parts).is_ok();
         match self.with_ffmpeg.as_ref().is_some_and(would_help) {
             true => needs_ffmpeg(merging),
-            false => unsupported(merging),
+            false => match parts {
+                [
+                    PartShape {
+                        odd_sound: Some(codec),
+                        ..
+                    },
+                ] => sound_unsupported(codec),
+                _ => unsupported(merging),
+            },
         }
     }
 
@@ -319,6 +383,15 @@ fn needs_ffmpeg(merging: bool) -> Failure {
             "needs ffmpeg to make one file of this stream. Install ffmpeg, \
              or pick another format"
         },
+    )
+}
+
+/// For sound alone: what it is, as a stream of the same site with other sound
+/// may be fine.
+fn sound_unsupported(codec: &str) -> Failure {
+    Failure::new(
+        FailureKind::Unsupported,
+        format!("{codec} sound can't be saved as a file of its own yet"),
     )
 }
 
@@ -430,7 +503,10 @@ pub(crate) fn containers_instead(parts: &[PartShape]) -> Vec<Container> {
     } else {
         (vec![C::M4a, C::Mp3], OPUS_ALONE)
     };
-    for other in others {
+    let may_be_sound = parts.iter().any(|part| part.is_guess);
+    // At the very last, for pieces that turn out to have no picture.
+    let sound: &[Container] = if may_be_sound { &[C::M4a, C::Mp3] } else { &[] };
+    for other in others.iter().chain(sound) {
         if !first.contains(other) {
             first.push(*other);
         }
@@ -571,6 +647,7 @@ mod tests {
             is_stream: false,
             streams: streams.to_vec(),
             is_guess: false,
+            odd_sound: None,
         }
     }
 
@@ -686,6 +763,7 @@ mod tests {
                     is_stream: true,
                     streams,
                     is_guess: false,
+                    odd_sound: None,
                 })
                 .collect();
             for kit in [&with, &without] {
@@ -708,6 +786,7 @@ mod tests {
                 .map(|stream| stream.in_container(Container::Ts))
                 .to_vec(),
             is_guess: true,
+            odd_sound: None,
         };
         let mut assembly = Assembly::new(
             vec![shape.nowhere()],

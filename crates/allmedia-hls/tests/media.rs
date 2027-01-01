@@ -142,6 +142,36 @@ fn a_playlist_with_no_segments_lasts_zero_seconds_not_minus_zero() {
 }
 
 #[test]
+fn sound_without_a_container_is_known_by_the_names_of_its_segments() {
+    use allmedia_hls::PackedAudio::{Aac, Ac3, Eac3, Mp3};
+    let of = |names: &[&str]| {
+        let segments = names.iter().map(|name| format!("#EXTINF:4,\n{name}\n"));
+        let text = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n{}",
+            segments.collect::<String>()
+        );
+        media(&text).packed_audio()
+    };
+    for (names, sound) in [
+        (&["a/0.aac", "a/1.aac"][..], Some(Aac)),
+        (&["a.b/0.MP3?of=x.ts"], Some(Mp3)),
+        (&["0.ac3"], Some(Ac3)),
+        (&["0.ec3"], Some(Eac3)),
+        (&["0.ts"], None),
+        (&["a.mp3/0?of=x.aac"], None),
+        // Not all of them, or not the same.
+        (&["0.aac", "1.ts"], None),
+        (&["0.aac", "1.mp3"], None),
+        (&[], None),
+    ] {
+        assert_eq!(of(names), sound, "{names:?}");
+    }
+    // These are in an MP4, whatever their names say.
+    let text = "#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\"\n#EXTINF:4,\n0.aac\n";
+    assert_eq!(media(text).packed_audio(), None);
+}
+
+#[test]
 fn a_live_playlist() {
     let media = media_at(LIVE, "https://live.test/channel-5/720p/live.m3u8");
     assert_eq!(media.target_duration, Some(4));
