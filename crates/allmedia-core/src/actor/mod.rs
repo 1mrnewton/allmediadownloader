@@ -1653,7 +1653,9 @@ mod tests {
         let mut queued = Vec::new();
         for i in 0..500 {
             let request = AddRequest::new(format!("http://127.0.0.1:9/{i}.bin"));
-            queued.push(actor.add(request).await.unwrap());
+            let id = actor.add(request).await.unwrap();
+            actor.is_read(id).await;
+            queued.push(id);
         }
         actor.announce_queue();
 
@@ -1702,6 +1704,10 @@ mod tests {
     #[tokio::test]
     async fn resume_all_resumes_the_others_and_names_how_many_refused() {
         let (mut actor, ids) = actor_with_paused_jobs(3).await;
+        for id in &ids {
+            let entry = actor.jobs.get_mut(id).unwrap();
+            entry.was_looked_at("file.bin".into());
+        }
         // One job's last run has not let go of it yet.
         let lingering = tokio::spawn(std::future::pending::<()>());
         actor.jobs.get_mut(&ids[1]).unwrap().run = Some(Run {

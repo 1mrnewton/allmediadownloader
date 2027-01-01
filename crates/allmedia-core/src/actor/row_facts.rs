@@ -507,6 +507,7 @@ mod tests {
             // On this machine every port is a server of its own.
             let link = format!("http://127.0.0.1:{}/file.bin", n + 1);
             let id = actor.add(AddRequest::new(link)).await.unwrap();
+            actor.is_read(id).await;
             let task = tokio::spawn(std::future::pending::<()>());
             actor.jobs.get_mut(&id).unwrap().run = Some(Run {
                 generation: u64::MAX,
@@ -648,6 +649,7 @@ mod tests {
                 ..AddRequest::new(link)
             };
             let id = actor.add(request).await.unwrap();
+            actor.is_read(id).await;
             let wanted = actor.wanted_server(&actor.jobs[&id]);
             assert_eq!(wanted.as_deref(), server, "{link}");
         }
@@ -658,6 +660,7 @@ mod tests {
             ..AddRequest::new("http://127.0.0.1:9/7")
         };
         let id = actor.add(request).await.unwrap();
+        actor.is_read(id).await;
         let entry = actor.jobs.get_mut(&id).unwrap();
         entry.meta.thumbnail = Some("http://127.0.0.1:9/7.jpg".into());
         let picture = wanted_picture(entry).unwrap();
@@ -673,6 +676,7 @@ mod tests {
         let (mut actor, [a, b], mut heard) = running().await;
         let queued = AddRequest::new("http://127.0.0.1:9/file.bin");
         let queued = actor.add(queued).await.unwrap();
+        actor.is_read(queued).await;
         ends_unreached(&mut actor, a).await;
         ends_unreached(&mut actor, b).await;
         assert!(actor.jobs[&a].waits_for_network() && actor.jobs[&b].waits_for_network());

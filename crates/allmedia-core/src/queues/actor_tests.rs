@@ -12,8 +12,8 @@ use crate::{
     task::{Ended, Internal},
 };
 
-/// An actor nobody runs, with a queue for one and `N` jobs in it. Nothing has
-/// started yet, and what starts goes nowhere.
+/// An actor nobody runs, with a queue for one and `N` jobs in it. Their links
+/// have been looked at, and nothing has started yet, and what starts goes nowhere.
 async fn with_jobs<const N: usize>() -> (Actor, QueueId, [JobId; N]) {
     let mut config = CoreConfig::new(std::env::temp_dir().join("amd-never-written"));
     config.extractors = Registry::new();
@@ -30,7 +30,9 @@ async fn with_jobs<const N: usize>() -> (Actor, QueueId, [JobId; N]) {
             // On this machine every port is a server of its own.
             ..AddRequest::new(format!("http://127.0.0.1:{}/file.bin", n + 1))
         };
-        ids.push(actor.add(request).await.unwrap());
+        let id = actor.add(request).await.unwrap();
+        actor.is_read(id).await;
+        ids.push(id);
     }
     assert!(
         states(&actor)

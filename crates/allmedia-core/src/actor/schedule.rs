@@ -157,7 +157,8 @@ impl Actor {
         if self.start_torrent(id).await {
             return;
         }
-        let ready = self.take_ready(id);
+        let ready = self.take_ready(id).filter(|_| !only_reads);
+        let goes_on = ready.as_ref().is_some_and(|kept| kept.is_new);
         let Some(entry) = self.jobs.get(&id) else {
             return;
         };
@@ -217,7 +218,7 @@ impl Actor {
             resume,
             dest: entry.rec.dest.clone(),
             only_reads,
-            ready: ready.filter(|_| !only_reads),
+            ready: ready.map(|kept| kept.ready),
         };
         self.next_generation += 1;
 
@@ -236,6 +237,10 @@ impl Actor {
             entry.row.answers_before = answers_before;
             entry.asked = ask;
             entry.meta.looked_for = None;
+            if goes_on {
+                // It was told and saved so, and has not stopped since.
+                entry.rec.state = JobState::Probing;
+            }
         }
         self.set_state(id, JobState::Probing).await;
     }

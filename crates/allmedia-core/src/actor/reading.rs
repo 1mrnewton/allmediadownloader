@@ -66,9 +66,11 @@ pub(crate) struct Goal {
 
 /// [`Ready`], and when that was.
 pub(super) struct Kept {
-    ready: Box<Ready>,
+    pub(super) ready: Box<Ready>,
     /// In Unix seconds.
     at: i64,
+    /// It was this moment: nobody has been told that the job has waited.
+    pub(super) is_new: bool,
 }
 
 impl Kept {
@@ -161,10 +163,10 @@ impl Actor {
     }
 
     /// What was read for a job whose turn has come, if it is still good.
-    pub(super) fn take_ready(&mut self, id: JobId) -> Option<Box<Ready>> {
+    pub(super) fn take_ready(&mut self, id: JobId) -> Option<Kept> {
         let now = self.config.clock.now();
         let kept = self.jobs.get_mut(&id)?.ready.take()?;
-        kept.is_good(now).then_some(kept.ready)
+        kept.is_good(now).then_some(kept)
     }
 
     /// A job has been read, and there is nothing to ask its user. It waits for
@@ -193,7 +195,11 @@ impl Actor {
         entry.replace &= !sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
         entry.was_looked_at(name);
         entry.rec.total = total.or(entry.rec.total);
-        entry.ready = Some(Kept { ready, at });
+        entry.ready = Some(Kept {
+            ready,
+            at,
+            is_new: true,
+        });
         entry.run = None;
         // Nobody is told of it, or has to save it, if it goes on right now.
         let before = std::mem::replace(&mut entry.rec.state, JobState::Queued);
@@ -204,6 +210,7 @@ impl Actor {
             if let Some(kept) = &mut entry.ready {
                 // The server may have another file by then, or send elsewhere
                 // for it.
+                kept.is_new = false;
                 kept.ready.probe = None;
                 kept.ready.goal.is_seen = false;
             }
@@ -213,5 +220,19 @@ impl Actor {
             self.set_state(id, JobState::Queued).await;
         }
         self.check_shutdown().await;
+    }
+}
+
+#[cfg(test)]
+impl Actor {
+    /// Nobody looks at the link of this job any more: it waits for its place.
+    pub(super) async fn is_read(&mut self, id: JobId) {
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            if let Some(run) = entry.run.take() {
+                run.task.abort();
+            }
+            entry.was_looked_at("file.bin".into());
+        }
+        self.set_state(id, JobState::Queued).await;
     }
 }
