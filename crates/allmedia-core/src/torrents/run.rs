@@ -24,13 +24,14 @@ use allmedia_torrent::{
     peer::Bitfield,
     picker::Priority,
     session::{
-        DetailsSearch, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState, storage_state,
+        DetailsSearch, Enough, Error, SeedLimit, TorrentHandle, TorrentRequest, TorrentState,
+        storage_state,
     },
     storage::{DiskStorage, Note, Owners, Storage},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    task::AbortHandle,
+    task::{AbortHandle, JoinSet},
     time::{MissedTickBehavior, interval},
 };
 use tracing::{error, warn};
@@ -39,6 +40,8 @@ use super::{
     facts::{FilePriority, SeedingEnd, TorrentTrouble, all_refuse},
     failures,
     hub::Hub,
+    kept::Kept,
+    limits::OwnLimits,
     place::{self, Mending, Past, Place, Refusal},
     record::{Marks, Numbers, OnDisk, Origin, Origins, Proof, Proofs, Told},
 };
@@ -71,6 +74,8 @@ pub(crate) struct Looked {
 pub(crate) enum Event {
     /// Somebody has looked at the disk for a choice of files.
     Looked(JobId, FileChoice, Result<Looked, Failure>),
+    /// The files of a torrent that was removed have gone, or stay.
+    Gone(JobId),
     /// This port was chosen, and is to be kept.
     Port(u16),
     Run {
@@ -183,6 +188,7 @@ pub(crate) enum Order {
     },
     Sequential(bool),
     Limit(SeedLimit),
+    UploadSlots(usize),
 }
 
 /// What the task and the actor both see.
@@ -224,6 +230,8 @@ pub(crate) struct TorrentTask {
     /// Raised to end the run.
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) orders: mpsc::UnboundedReceiver<Order>,
+    /// The speed limits of this torrent alone. The actor changes them.
+    pub(crate) own: OwnLimits,
     pub(crate) shared: Arc<Shared>,
     /// Once it has a place for them.
     pub(crate) files: Option<Files>,
@@ -242,7 +250,6 @@ pub(crate) struct Files {
 struct Joined {
     handle: TorrentHandle,
     storage: Arc<DiskStorage>,
-    limit: SeedLimit,
 }
 
 /// Why a run ends before the torrent has begun.
@@ -310,6 +317,8 @@ impl TorrentTask {
     }
 
     async fn run(mut self) {
+        let (ending, ended) = oneshot::channel::<()>();
+        let flushing = tokio::spawn(self.hub.kept.clone().keep_flushing(self.id, ended));
         let begun = self.begin().await;
         let mut told = Told::new();
         let (end, numbers) = match begun {
@@ -340,7 +349,10 @@ impl TorrentTask {
                 let _ = reply.send(Ok(()));
             }
         }
-        let files = self.look().await;
+        let files = look(self.files.clone()).await;
+        // Nobody writes to the files any more, so there are no more notes.
+        drop(ending);
+        let _ = flushing.await;
         let last = Last {
             numbers,
             files,
@@ -367,10 +379,8 @@ impl TorrentTask {
             Some(Go::Wait) => return Err(Before::Waits),
             Some(Go::Stop) | None => return Err(STOPPED),
         };
-        let (root, resume, mut past) = self.place(&metainfo, &plan).await?;
-        if !self.only_seeds {
-            past = self.settle(&metainfo, &plan, &root, past).await?;
-        }
+        let (root, resume, past) = self.place(&metainfo, &plan).await?;
+        let past = self.settle(&metainfo, &plan, &root, past).await?;
         let mut files = Files {
             root: root.clone(),
             metainfo: metainfo.clone(),
@@ -408,16 +418,12 @@ impl TorrentTask {
                 request.seeding = plan.limit;
                 request.upload_slots = plan.upload_slots;
                 request.peers = self.magnet.as_ref().map(peers).unwrap_or_default();
-                self.hub.limit(&mut request);
+                self.hub.limit(&mut request, &self.own);
                 session.add(request).map_err(failed)?
             }
         };
         self.tell(Step::Joined(handle.clone(), true));
-        Ok(Joined {
-            handle,
-            storage,
-            limit: plan.limit,
-        })
+        Ok(Joined { handle, storage })
     }
 
     /// Asks peers what is behind the magnet link.
@@ -428,7 +434,7 @@ impl TorrentTask {
         let session = self.hub.session().await?;
         self.hub.forget(self.info_hash).await;
         let mut request = TorrentRequest::magnet(magnet);
-        self.hub.limit(&mut request);
+        self.hub.limit(&mut request, &self.own);
         let handle = (session.add(request)).map_err(|e| failures::of_session(&e))?;
         self.tell(Step::Joined(handle.clone(), false));
 
@@ -508,9 +514,10 @@ impl TorrentTask {
         }
     }
 
-    /// Looks at the places of all files before anything is written, and has
-    /// the actor save what is there: without that nobody would know after a
-    /// crash what is the user's.
+    /// Looks at the places of all files before anything is written or sent,
+    /// and has the actor save what is there: without that nobody would know
+    /// after a crash what is the user's. Also a job that is complete can have
+    /// lost a file to another one that has the same bytes.
     async fn settle(
         &self,
         metainfo: &Arc<Metainfo>,
@@ -518,26 +525,41 @@ impl TorrentTask {
         root: &Path,
         past: Past,
     ) -> Result<Past, Before> {
+        let known = past.proofs.clone();
         let (metainfo, marks) = (metainfo.clone(), plan.marks.clone());
         let (root, shared) = (root.to_owned(), self.shared.clone());
-        let mending = plan.mending.clone();
+        let only_seeds = self.only_seeds;
+        let mending = match only_seeds {
+            // Nothing of it is downloaded, so nothing is mended.
+            true => Mending::Asks(Told::new()),
+            false => plan.mending.clone(),
+        };
         let settled = blocking(move || {
             let info = metainfo.info();
+            if only_seeds && place::are_gone(&root, info, &marks) {
+                return Err(Before::Ends(End::Over(SeedingEnd::FilesGone)));
+            }
             let all: Vec<usize> = (0..info.files().len()).collect();
             let settled =
                 place::settle(&root, info, &marks, &all, &past, &mending, &shared.cancel)?;
-            Ok::<_, Refusal>(Past {
+            Ok(Past {
                 origins: settled.origins.into_iter().collect(),
                 proofs: settled.proofs,
                 ..past
             })
         });
         let past = settled.await??;
-        let noted = self
-            .ask(|reply| Step::Origins(past.origins.clone(), reply))
-            .await;
-        noted.ok_or(STOPPED)?;
-        self.hub.kept.keep_proofs(self.id, &past.proofs).await;
+        // For those that go on sending, and there can be many at the start,
+        // that is what is saved already.
+        if !only_seeds || past.origins != plan.origins {
+            let noted = self
+                .ask(|reply| Step::Origins(past.origins.clone(), reply))
+                .await;
+            noted.ok_or(STOPPED)?;
+        }
+        if past.proofs != known {
+            self.hub.kept.keep_proofs(self.id, &past.proofs).await;
+        }
         Ok(past)
     }
 
@@ -562,6 +584,8 @@ impl TorrentTask {
             // First of all what outlives a crash.
             kept.note(id, file, proof);
             let step = match note {
+                // Only a crash makes that worth knowing.
+                Note::Making => return,
                 Note::Made(_) => Step::Made(file),
                 Note::Whole(_) => Step::Whole(vec![file]),
             };
@@ -580,8 +604,6 @@ impl TorrentTask {
                     let words = format!("couldn't create {}: {e}", root.display());
                     Failure::disk((&e).into(), words)
                 })?;
-            } else if place::are_gone(&root, info, &marks) {
-                return Err(Before::Ends(End::Over(SeedingEnd::FilesGone)));
             }
             let storage = DiskStorage::open_among(&root, info, marks.selection(), owners);
             let storage = storage.map_err(|e| failures::of_storage(&e))?;
@@ -589,9 +611,6 @@ impl TorrentTask {
                 let checked = storage.resume(&past.saved, &mut |_| (), &shared.cancel);
                 checked.map_err(|e| failures::of_storage(&e))?;
                 if !place::is_complete(&storage) {
-                    let wanted: Vec<usize> = marks.wanted().collect();
-                    let (asks, cancel) = (Mending::Asks(Told::new()), &shared.cancel);
-                    place::settle(&root, info, &marks, &wanted, &past, &asks, cancel)?;
                     return Err(failures::damaged().into());
                 }
             }
@@ -602,25 +621,32 @@ impl TorrentTask {
 
     /// Goes with the torrent until it stops, or is stopped.
     async fn mind(&mut self, joined: Joined) -> (End, Numbers) {
-        let Joined {
-            handle,
-            storage,
-            mut limit,
-        } = joined;
+        let Joined { handle, storage } = joined;
         let mut watch = Watch::new(self.hub.config().no_peers_after);
+        let mut saver = Saver {
+            kept: self.hub.kept.clone(),
+            id: self.id,
+            files: self.files.clone(),
+            handle: handle.clone(),
+            storage: storage.clone(),
+            saving: JoinSet::new(),
+            again: false,
+        };
         let mut is_complete = false;
         let mut saved = Instant::now();
         let mut tick = ticks();
-        let end = loop {
+        let mut end = loop {
             tokio::select! {
                 () = raised(&mut self.stop) => break End::Stopped,
                 Some(order) = self.orders.recv() => match order {
                     Order::Sequential(is_sequential) => {
                         let _ = handle.set_sequential(is_sequential).await;
                     }
-                    Order::Limit(new) => {
-                        limit = new;
-                        let _ = handle.set_seed_limit(new).await;
+                    Order::Limit(limit) => {
+                        let _ = handle.set_seed_limit(limit).await;
+                    }
+                    Order::UploadSlots(slots) => {
+                        let _ = handle.set_upload_slots(slots).await;
                     }
                     Order::Files { files, before, reply } => {
                         let set = handle.set_files(files).await;
@@ -633,19 +659,23 @@ impl TorrentTask {
                     }
                 },
                 done = handle.downloaded(), if !is_complete => match done {
+                    // What is told of it waits until nothing is sent any more.
+                    Ok(()) if !self.hub.config().seeds => break End::Stopped,
                     Ok(()) => {
                         if let Err(failure) = self.complete(&handle, &storage).await {
                             break End::Failed(failure);
                         }
                         is_complete = true;
+                        // After a crash nobody has to look at the files.
+                        saver.save();
                         saved = Instant::now();
                     }
                     Err(Error::Stopped) => break End::Stopped,
                     Err(e) => break End::Failed(failures::of_session(&e)),
                 },
                 ended = handle.wait(), if is_complete => break match ended {
-                    Ok(()) => reached(limit, &handle).map_or(End::Stopped, End::Over),
-                    Err(Error::Stopped) => End::Stopped,
+                    // Which limit it was is asked below.
+                    Ok(()) | Err(Error::Stopped) => End::Stopped,
                     Err(e) => {
                         warn!(id = %self.id, "the torrent stopped sending: {e}");
                         End::Over(match failures::is_files_gone(&e) {
@@ -659,13 +689,17 @@ impl TorrentTask {
                         watch.look(&handle, &self.shared).await;
                     }
                     if saved.elapsed() >= SAVE {
-                        self.save(&handle).await;
+                        saver.save();
                         saved = Instant::now();
                     }
                 }
+                Some(whole) = saver.saved() => self.tell(Step::Whole(whole)),
             }
         };
-        if let Ok(state) = handle.stop().await {
+        let state = handle.stop().await;
+        // Or an older state would take the place of the last one.
+        saver.finish().await;
+        if let Ok(state) = state {
             self.hub.kept.keep_resume(self.id, state).await;
         }
         // The last pieces can have come just before it was stopped, or while
@@ -676,6 +710,17 @@ impl TorrentTask {
             && let Err(failure) = self.complete(&handle, &storage).await
         {
             return (End::Failed(failure), Numbers::of(&handle.stats()));
+        }
+        // The session alone knows this. The limit may be another one by now,
+        // and somebody may have stopped the torrent while it ended: it says
+        // goodbye to its trackers for a few seconds.
+        if end == End::Stopped
+            && let Some(enough) = handle.stats().enough
+        {
+            end = End::Over(match enough {
+                Enough::Ratio => SeedingEnd::Ratio,
+                Enough::Time => SeedingEnd::Time,
+            });
         }
         (end, Numbers::of(&handle.stats()))
     }
@@ -690,32 +735,101 @@ impl TorrentTask {
         let made = blocking(move || disk.create_empty_files()).await?;
         made.map_err(|e| failures::of_storage(&e))?;
         self.shared.set_trouble(None);
-        // After a crash nobody has to look at the files.
-        self.save(handle).await;
         self.tell(Step::Complete(Numbers::of(&handle.stats()), storage.have()));
         Ok(())
     }
+}
 
-    async fn save(&self, handle: &TorrentHandle) {
-        // Before the state: then that says how they are for good, and any
-        // change after it is the user's.
-        let whole = self.look().await.whole;
-        if let Ok(state) = handle.resume_state().await {
-            self.hub.kept.keep_resume(self.id, state).await;
+/// Which files are there, and which are complete.
+async fn look(files: Option<Files>) -> OnDisk {
+    let Some(files) = files else {
+        return OnDisk::default();
+    };
+    let look = blocking(move || {
+        let have = files.storage.map(|storage| storage.have());
+        place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
+    });
+    look.await.unwrap_or_default()
+}
+
+/// Saves the state of a torrent that goes on, beside the task that goes with
+/// it: the disk is waited for once for each file that was written to, and a
+/// torrent can have thousands. Nobody is to wait for that to hear that it is
+/// complete, or to have other files.
+struct Saver {
+    kept: Kept,
+    id: JobId,
+    files: Option<Files>,
+    handle: TorrentHandle,
+    storage: Arc<DiskStorage>,
+    /// One at most, so that no state takes the place of a newer one. It ends
+    /// with the task of the torrent.
+    saving: JoinSet<Vec<usize>>,
+    /// There is news since that one began.
+    again: bool,
+}
+
+impl Saver {
+    /// Begins to save how things are now, or does so after the save that is
+    /// under way.
+    fn save(&mut self) {
+        if !self.saving.is_empty() {
+            self.again = true;
+            return;
         }
-        self.tell(Step::Whole(whole));
+        let (kept, id, files) = (self.kept.clone(), self.id, self.files.clone());
+        let (handle, storage) = (self.handle.clone(), self.storage.clone());
+        self.saving.spawn(async move {
+            // Before the state: then that says how they are for good, and any
+            // change after it is the user's.
+            let whole = look(files).await.whole;
+            if let Ok(state) = handle.resume_state().await {
+                keep_state(&kept, id, state, &storage).await;
+            }
+            whole
+        });
     }
 
-    /// Which files are there, and which are complete.
-    async fn look(&self) -> OnDisk {
-        let Some(files) = self.files.clone() else {
-            return OnDisk::default();
-        };
-        let look = blocking(move || {
-            let have = files.storage.map(|storage| storage.have());
-            place::on_disk(&files.root, files.metainfo.info(), have.as_ref())
-        });
-        look.await.unwrap_or_default()
+    /// Waits for the end of a save, and gives the files that are complete.
+    /// `None` if there is none under way.
+    async fn saved(&mut self) -> Option<Vec<usize>> {
+        let saved = self.saving.join_next().await?;
+        if std::mem::take(&mut self.again) {
+            self.save();
+        }
+        let crashed = |e| error!(id = %self.id, "saving the state of a torrent crashed: {e}");
+        Some(saved.map_err(crashed).unwrap_or_default())
+    }
+
+    /// Waits until nothing is saved any more. The torrent has stopped, and
+    /// what it said last is still to be kept.
+    async fn finish(mut self) {
+        while self.saving.join_next().await.is_some() {}
+    }
+}
+
+/// Keeps this state of a torrent that goes on, once the disk has all of the
+/// pieces it names. A power failure would take those back that only the
+/// system has, and then they would look as if somebody had changed them. If
+/// the disk does not take them, the state before this one stays.
+pub(crate) async fn keep_state(kept: &Kept, id: JobId, state: Vec<u8>, storage: &Arc<DiskStorage>) {
+    let disk = storage.clone();
+    #[cfg(test)]
+    let flushes = kept.file_flushes.clone();
+    let flush = move || {
+        #[cfg(test)]
+        let mut flushes = flushes.blocking_lock();
+        #[cfg(test)]
+        {
+            *flushes += 1;
+        }
+        disk.sync()
+    };
+    match blocking(flush).await {
+        Ok(Ok(())) => kept.keep_resume(id, state).await,
+        Ok(Err(e)) => warn!(%id, "the state of the torrent isn't saved: {e}"),
+        // That has been told.
+        Err(_) => {}
     }
 }
 
@@ -727,17 +841,6 @@ fn past(plan: &Plan, info_hash: InfoHash, resume: &[u8], origins: Origins, proof
         proofs,
         saved: storage_state(resume, info_hash).unwrap_or(resume.to_vec()),
         is_last: !plan.was_cut_off,
-    }
-}
-
-/// Which limit has stopped a torrent, if it was one.
-fn reached(limit: SeedLimit, handle: &TorrentHandle) -> Option<SeedingEnd> {
-    let stats = handle.stats();
-    let enough = |ratio: f64| stats.total_uploaded as f64 >= ratio * stats.bytes_have as f64;
-    match limit {
-        limit if limit.ratio.is_some_and(enough) => Some(SeedingEnd::Ratio),
-        limit if limit.time.is_some() => Some(SeedingEnd::Time),
-        _ => None,
     }
 }
 

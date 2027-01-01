@@ -21,12 +21,12 @@ use crate::{
 /// The patch set entry that names more streaming services whose video is
 /// protected: `{"streaming": {"domains": ["service.example"]}}`. One that is
 /// only a part of a site has its path as well: `"shop.example/video"`.
-const SERVICES: (&str, &str) = ("streaming", "domains");
+pub const PROTECTED_SERVICES: (&str, &str) = ("streaming", "domains");
 
 /// Whether the patch set lists the place `url` leads to as a streaming
 /// service whose video is protected.
 pub(crate) fn is_listed_service(cx: &ExtractCx, url: &Url) -> bool {
-    let (extractor, name) = SERVICES;
+    let (extractor, name) = PROTECTED_SERVICES;
     let domains = cx.patches().get(extractor, name).and_then(|v| v.as_array());
     domains.into_iter().flatten().any(|domain| {
         domain

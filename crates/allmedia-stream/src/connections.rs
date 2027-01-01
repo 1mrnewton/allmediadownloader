@@ -10,7 +10,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// The parts of one download, such as its picture and its sound, get clones
 /// of one in [`FetchOptions::connections`](crate::FetchOptions::connections).
 /// They get their turns in the order they asked, so a part that needs fewer
-/// leaves the others more.
+/// leaves the others more. Only a stream's keys are asked for beside them:
+/// see [`FetchOptions::parallel`](crate::FetchOptions::parallel).
 #[derive(Debug, Clone)]
 pub struct Connections {
     free: Arc<Semaphore>,

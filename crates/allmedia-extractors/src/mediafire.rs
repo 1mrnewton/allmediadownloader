@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::{
     folder::{Contents, Folders, MAX_FILES, Root, playlist},
     github::url_with,
+    names::mediafire as name,
 };
 
 const ID: &str = "mediafire";
@@ -97,7 +98,7 @@ impl Extractor for MediaFire {
                 Some(Link::Folder(key)) => return folder(cx, url, key).await,
                 None => return Err(ExtractError::Unsupported(url.clone())),
             };
-            let base = cx.patches().str(ID, "base", BASE);
+            let base = cx.patches().str(ID, name::base, BASE);
             let page_url = url_with(ID, base, &["file", &key])?;
             let response = cx.get_any(&page_url, &[]).await?;
             if let Some(error) = response.status_error() {
@@ -160,8 +161,8 @@ struct Api<'a>(&'a ExtractCx);
 impl Api<'_> {
     async fn call(&self, name: &str, query: &[(&str, &str)]) -> Result<Value, ExtractError> {
         let (cx, patches) = (self.0, self.0.patches());
-        let base = patches.str(ID, "base", BASE);
-        let version = patches.str(ID, "api_version", API_VERSION);
+        let base = patches.str(ID, name::base, BASE);
+        let version = patches.str(ID, name::api_version, API_VERSION);
         let mut link = url_with(ID, base, &["api", version, "folder", name])?;
         link.query_pairs_mut()
             .extend_pairs(query)
@@ -189,7 +190,7 @@ impl Api<'_> {
                 ("chunk", &chunk.to_string()),
                 (
                     "chunk_size",
-                    self.0.patches().str(ID, "chunk_size", CHUNK_SIZE),
+                    self.0.patches().str(ID, name::chunk_size, CHUNK_SIZE),
                 ),
             ];
             let mut reply = self.call("get_content.php", &query).await?;
@@ -329,14 +330,14 @@ fn error_number(url: &Url) -> Option<u32> {
 /// Why a file that exists is held back, from its error page. `None` if the
 /// page is not about such a file.
 fn reason_on(page: &str, patches: &PatchSet) -> Option<ExtractError> {
-    let blocked = patches.str(ID, "blocked_class", BLOCKED_CLASS);
+    let blocked = patches.str(ID, name::blocked_class, BLOCKED_CLASS);
     if !html::tags(page, "body")
         .iter()
         .any(|t| has_class(t, blocked))
     {
         return None;
     }
-    let heading = text_in(page, patches.str(ID, "error_class", ERROR_CLASS));
+    let heading = text_in(page, patches.str(ID, name::error_class, ERROR_CLASS));
     Some(ExtractError::Refused(match heading {
         Some(heading) => format!("MediaFire says \"{heading}\""),
         None => "MediaFire is holding this file back".into(),
@@ -395,7 +396,7 @@ fn has_class(tag: &html::Tag, class: &str) -> bool {
 /// Reads the file's name and link from its page. No I/O. The page also shows
 /// a size, but a rounded one.
 fn from_page(url: &Url, page: &str, patches: &PatchSet) -> Result<FileInfo, ExtractError> {
-    let button_id = patches.str(ID, "button_id", BUTTON_ID);
+    let button_id = patches.str(ID, name::button_id, BUTTON_ID);
     let button = html::tags(page, "a")
         .into_iter()
         .find(|t| t.attr("id") == Some(button_id));
@@ -404,13 +405,13 @@ fn from_page(url: &Url, page: &str, patches: &PatchSet) -> Result<FileInfo, Extr
 
     let link = button.as_ref().and_then(|b| {
         // Where the page hides the link, `href` is only a script stub.
-        b.attr(patches.str(ID, "encoded_attr", ENCODED_ATTR))
+        b.attr(patches.str(ID, name::encoded_attr, ENCODED_ATTR))
             .and_then(|text| String::from_utf8(from_base64(text.trim())?).ok())
             .and_then(|link| web_link(&link))
             .or_else(|| web_link(b.attr("href")?))
     });
     let Some(link) = link else {
-        if by_class(patches.str(ID, "password_class", PASSWORD_CLASS)).is_some() {
+        if by_class(patches.str(ID, name::password_class, PASSWORD_CLASS)).is_some() {
             return Err(ExtractError::Refused(
                 "this MediaFire file is protected by a password".into(),
             ));
@@ -418,7 +419,7 @@ fn from_page(url: &Url, page: &str, patches: &PatchSet) -> Result<FileInfo, Extr
         return Err(ExtractError::parse(ID, "no download link on the file page"));
     };
 
-    let shown = by_class(patches.str(ID, "name_class", NAME_CLASS))
+    let shown = by_class(patches.str(ID, name::name_class, NAME_CLASS))
         .and_then(|d| d.attr("title"))
         .map(str::trim)
         .filter(|n| !n.is_empty())

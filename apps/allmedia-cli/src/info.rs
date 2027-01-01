@@ -1,7 +1,8 @@
 //! `amd info`: what is behind a link, without downloading it.
 //!
-//! Links are printed with their queries: they are what was asked for. Only a
-//! login is left out.
+//! The link that was given is printed with its query: that is what was asked
+//! for. One that a site gave can have a key in there, and is printed without
+//! ([`of_site`]). A login is left out of both.
 
 use std::{
     fmt::Write,
@@ -11,22 +12,25 @@ use std::{
 };
 
 use allmedia_core::{
-    Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FileInfo, Format, FormatKind,
-    Inspection, LiveFixes, MediaInfo, Playlist, PlaylistEntry, Protocol, Url,
+    AddRequest, Core, CoreConfig, CoreError, CoreHandle, DEFAULT_FORMAT, Failure, FailureKind,
+    FileInfo, Format, FormatKind, Inspection, LiveFixes, MediaInfo, Playlist, PlaylistEntry,
+    Protocol, TorrentInfo, Url,
 };
-use allmedia_extract::ExtractCx;
+use allmedia_extract::{ExtractCx, Selection, Selector, util::percent_decode};
 use allmedia_net::{Net, NetResponse, header::CONTENT_TYPE};
+use allmedia_torrent::Metainfo;
 use tokio::time::timeout;
 
 use crate::{
     Result,
     args::InfoArgs,
-    kind,
-    link::without_login,
+    ffmpeg, kind,
+    link::{Source, of_site, without_login},
     paths,
     stop::{Stop, interrupts},
-    ui::{self, Screen},
-    wait::Look,
+    torrent,
+    ui::{self, Screen, Size},
+    wait::{self, Look},
 };
 
 /// How long to wait for the size or the type of a file when the first look
@@ -39,18 +43,31 @@ pub(crate) fn config() -> CoreConfig {
     let mut config = CoreConfig::new(PathBuf::new());
     config.timetable = false;
     config.live_fixes = LiveFixes::built_in(&paths::data());
+    config.ffmpeg_folders = paths::ffmpeg();
     config
 }
 
 /// Looks at the link and returns the text to print.
-pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
+pub(crate) async fn info(source: Source, args: InfoArgs) -> Result<String> {
+    let text = match &source {
+        Source::Link(url) => return of_link(url.clone(), args).await,
+        Source::Magnet(magnet) => torrent::describe_magnet(magnet),
+        Source::File(file) => torrent::describe(&file.info()),
+    };
+    match args.headers.is_empty() {
+        true => Ok(text),
+        false => Err(Stop::usage("`--header` doesn't go with a torrent")),
+    }
+}
+
+async fn of_link(url: Url, args: InfoArgs) -> Result<String> {
     let mut interrupts = interrupts()?;
     let mut screen = Screen::new(args.verbose);
-    let mut look = Look::start(&mut screen);
+    let mut look = Look::start(&mut screen, wait::LINK);
     let config = config();
     let net = Net::new(&config.net).map_err(|e| Stop::failed(e.to_string()))?;
     let core = Core::spawn(config).await?;
-    let answer = look_at(&core, net, &url, args.headers);
+    let answer = look_at(&core, net, &url, args.headers.clone());
     let found = tokio::select! {
         found = look.wait_for(&mut screen, answer) => found,
         // Nothing is lost, so there is nothing to say.
@@ -59,19 +76,37 @@ pub(crate) async fn info(url: Url, args: InfoArgs) -> Result<String> {
     // An error means it has stopped already.
     let _ = core.shutdown().await;
     let (found, kind) = found?;
+    let mut text = describe(&url, &found, kind.as_deref())?;
+    if let Inspection::Media { pick: Err(why), .. } = &found
+        && why.kind == FailureKind::NeedsFfmpeg
+    {
+        let mut link = AddRequest::new(url);
+        link.headers = args.headers;
+        let advice = ffmpeg::advice(link, None, &[]);
+        tokio::select! {
+            advice = look.wait_for(&mut screen, advice) => text = format!("{text}{advice}\n"),
+            Some(()) = interrupts.recv() => return Err(Stop::Interrupted),
+        }
+    }
+    Ok(text)
+}
+
+/// The text to print about what was found behind the link.
+fn describe(url: &Url, found: &Inspection, kind: Option<&str>) -> Result<String> {
     Ok(match found {
         Inspection::Media { info, pick, .. } => {
-            media(&info, pick.as_ref().map(|p| p.ids.as_slice()))
+            media(info, pick.as_ref().map(|p| p.ids.as_slice()))
         }
-        Inspection::File(file) => site_file(&file),
-        Inspection::Playlist(list) => playlist(&list),
+        Inspection::File(file) => site_file(url, file),
+        Inspection::Playlist(list) => playlist(url, list),
+        Inspection::Torrent(info) => torrent::describe(info),
         Inspection::Plain {
             name,
             size,
             resumable,
             url: last,
             ..
-        } => plain_file(&url, &name, size, kind.as_deref(), resumable, &last),
+        } => plain_file(url, name, *size, kind, *resumable, last),
         _ => {
             let why = "this version of amd can't describe what is behind this link";
             return Err(Stop::failed(why));
@@ -94,9 +129,17 @@ async fn look_at(
             let answer = size_on_server(core, url, headers, file);
             file.size = timeout(EXTRA_WAIT, answer).await.ok().flatten();
         }
-        Inspection::Plain { url: last, .. } => {
-            let answer = type_on_server(net, url, headers, last);
+        Inspection::Plain {
+            name, url: last, ..
+        } => {
+            let answer = type_on_server(net.clone(), url, headers.clone(), last);
             kind = timeout(EXTRA_WAIT, answer).await.ok().flatten();
+            // The core opens one only for a download.
+            if torrent::is_one(name, kind.as_deref())
+                && let Some(info) = torrent_on_server(net, url, headers, last).await
+            {
+                found = Inspection::Torrent(Box::new(info));
+            }
         }
         _ => {}
     }
@@ -111,12 +154,7 @@ async fn type_on_server(
     headers: Vec<(String, String)>,
     last: &Url,
 ) -> Option<String> {
-    let mut last = last.clone();
-    // The login in the user's link is for its own server, like the headers.
-    if last.origin() == url.origin() && last.username().is_empty() {
-        last.set_username(url.username()).ok()?;
-        last.set_password(url.password()).ok()?;
-    }
+    let last = with_login_of(url, last)?;
     let cx = ExtractCx::new(net).with_link_headers(url, &headers);
     if let Ok(reply) = cx.head(&last, &[]).await
         && let Some(kind) = type_in(&reply)
@@ -127,6 +165,38 @@ async fn type_on_server(
     // the ones that run out and lead to a page. Nothing of the file is read.
     let reply = cx.get(&last, &[("Range", "bytes=0-0")]).await.ok()?;
     type_in(&reply)
+}
+
+/// Reads the torrent file at `last`, where the link led. `None` if that is no
+/// torrent file after all, or can't be had again.
+async fn torrent_on_server(
+    net: Net,
+    url: &Url,
+    headers: Vec<(String, String)>,
+    last: &Url,
+) -> Option<TorrentInfo> {
+    let last = with_login_of(url, last)?;
+    let cx = ExtractCx::new(net).with_link_headers(url, &headers);
+    let mut reply = cx.get(&last, &[]).await.ok()?;
+    let mut bytes = Vec::new();
+    while let Some(more) = reply.chunk().await.ok()? {
+        bytes.extend_from_slice(&more);
+        if bytes.len() > torrent::MOST_BYTES {
+            return None;
+        }
+    }
+    Some(torrent::info(&Metainfo::from_bytes(&bytes).ok()?))
+}
+
+/// The address that the link led to, with the login in the user's link if it is
+/// on the same server. It is for that one alone, like the headers.
+fn with_login_of(url: &Url, last: &Url) -> Option<Url> {
+    let mut last = last.clone();
+    if last.origin() == url.origin() && last.username().is_empty() {
+        last.set_username(url.username()).ok()?;
+        last.set_password(url.password()).ok()?;
+    }
+    Some(last)
 }
 
 /// The type that a reply names, without what may follow it, as in
@@ -168,6 +238,9 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
     if m.drm {
         out.push_str("drm:         yes (can't be downloaded)\n");
     }
+    if let Some(missing) = ui::left_out(&m.left_out) {
+        let _ = writeln!(out, "left out:    {missing}");
+    }
     let mut rows = vec![["id", "ext", "resolution", "proto", "size", "note"].map(str::to_owned)];
     rows.extend(m.formats.iter().map(|f| row(f, m.duration_ms)));
     // By id: the tracks of one manifest all have its link.
@@ -185,6 +258,10 @@ fn media(m: &MediaInfo, pick: std::result::Result<&[String], &Failure>) -> Strin
                 out,
                 "* = what the app downloads by default ({DEFAULT_FORMAT})"
             );
+        }
+        // What to do comes behind this.
+        Err(why) if why.kind == FailureKind::NeedsFfmpeg => {
+            let _ = writeln!(out, "{}", ui::sentence(ffmpeg::NEEDED));
         }
         Err(why) => {
             let _ = writeln!(out, "{}", ui::sentence(&why.message));
@@ -270,13 +347,141 @@ fn in_columns(rows: &[[String; 6]]) -> impl Iterator<Item = String> {
         })
 }
 
-/// The size; `~` marks one worked out from the bitrate and the duration.
+/// The size, or what it is about: worked out from the bitrate and the duration.
 fn size(f: &Format, duration_ms: Option<u64>) -> String {
     match (f.filesize, f.estimated_size(duration_ms)) {
-        (Some(exact), _) => ui::bytes(exact),
-        (None, Some(guess)) => format!("~{}", ui::bytes(guess)),
+        (Some(exact), _) => Size::Exact(exact).to_string(),
+        (None, Some(guess)) => Size::About(guess).to_string(),
         (None, None) => "?".to_owned(),
     }
+}
+
+/// The items of a list, each as the words of its line: what it is called,
+/// whether it is a video or a sound, how long and how large it is, and where
+/// it is.
+///
+/// All that a page holds itself has the link of the page, which tells nobody
+/// one from another. The end of the file's own link stands there instead, if
+/// the page has no name for the item, or if nothing else is known of it.
+fn rows(list: &Playlist, given: &Url) -> Vec<[String; 5]> {
+    let of_page = list.entries.iter().map(|entry| match entry {
+        PlaylistEntry::Media(m) if m.webpage_url == list.webpage_url => Some(&**m),
+        _ => None,
+    });
+    let own: Vec<Option<&MediaInfo>> = of_page.collect();
+    let ends = path_ends(own.iter().map(|m| Some(&m.as_ref()?.formats.last()?.url)));
+    let page = list.title.as_deref().unwrap_or_default();
+    let has_name = |m: &MediaInfo| {
+        let alike = own.iter().flatten().filter(|other| other.title == m.title);
+        !is_title_of(&m.title, page) && alike.count() == 1
+    };
+    let mut rows: Vec<_> = list.entries.iter().map(|e| entry(e, given)).collect();
+    for ((row, m), end) in rows.iter_mut().zip(&own).zip(ends) {
+        let Some(m) = m else {
+            continue;
+        };
+        let [_, _, length, size, place] = row;
+        let is_told = has_name(m) && !(length.is_empty() && size.is_empty());
+        *place = if is_told { String::new() } else { end };
+    }
+    rows
+}
+
+fn entry(entry: &PlaylistEntry, given: &Url) -> [String; 5] {
+    let m = match entry {
+        PlaylistEntry::Media(m) => m,
+        PlaylistEntry::Url { url, title, .. } => {
+            let title = title.as_deref().map(ui::one_line).unwrap_or_default();
+            let none = String::new;
+            return [title, none(), none(), none(), of_site(url, given)];
+        }
+    };
+    let kind = match &*m.formats {
+        [] => "",
+        all if all.iter().any(|f| f.kind.has_video()) => "video",
+        _ => "sound",
+    };
+    let length = match m.duration_ms {
+        _ if m.is_live => "live".to_owned(),
+        Some(ms) => ui::duration(ms / 1000),
+        None => String::new(),
+    };
+    let size = download_size(m).map_or_else(String::new, |size| size.to_string());
+    let place = of_site(&m.webpage_url, given);
+    [ui::one_line(&m.title), kind.to_owned(), length, size, place]
+}
+
+/// Whether an item is called what its page is, alone or with a number: that is
+/// what one gets for which the page has no name.
+fn is_title_of(title: &str, page: &str) -> bool {
+    let Some(rest) = title.strip_prefix(page) else {
+        return false;
+    };
+    let number = rest.strip_prefix(" (").and_then(|n| n.strip_suffix(')'));
+    rest.is_empty() || number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The size of what is downloaded where nobody asks for a format.
+fn download_size(m: &MediaInfo) -> Option<Size> {
+    let selector = Selector::parse(DEFAULT_FORMAT).ok()?;
+    let parts = match selector.select(&m.formats, m.duration_ms)? {
+        Selection::Single(format) => vec![format],
+        Selection::Merge { video, audio } => vec![video, audio],
+    };
+    let sizes = parts.iter().map(|f| f.estimated_size(m.duration_ms));
+    let sum = sizes.reduce(|sum, size| sum?.checked_add(size?))??;
+    Some(match parts.iter().all(|f| f.filesize.is_some()) {
+        true => Size::Exact(sum),
+        false => Size::About(sum),
+    })
+}
+
+/// What the paths of these links end in: the name of the file, with as many of
+/// the folders before it as it takes to tell it from the others. Every stream
+/// of a site can be called `index.m3u8`.
+fn path_ends<'a>(links: impl Iterator<Item = Option<&'a Url>>) -> Vec<String> {
+    // Each from its end.
+    let parts = links.map(|link| {
+        let parts = link.and_then(Url::path_segments).into_iter().flatten();
+        parts.rev().filter(|part| !part.is_empty()).collect()
+    });
+    let paths: Vec<Vec<&str>> = parts.collect();
+    let end = |path: &Vec<&str>| {
+        let others = paths.iter().filter(|other| *other != path);
+        let same = others.map(|other| {
+            let pairs = path.iter().zip(other);
+            pairs.take_while(|(one, other)| one == other).count()
+        });
+        let count = 1 + same.max().unwrap_or(0);
+        let mut shown: Vec<_> = path.iter().take(count).map(|p| percent_decode(p)).collect();
+        shown.reverse();
+        ui::one_line(&shown.join("/"))
+    };
+    paths.iter().map(end).collect()
+}
+
+/// The items of a list with their words below each other. A column in which
+/// nobody has a word is left out, and a very long name moves only its own
+/// line.
+fn lines_of(rows: &[[String; 5]]) -> impl Iterator<Item = String> {
+    const LONGEST: usize = 48;
+    let length = |word: &String| word.chars().count();
+    let widths: [usize; 5] = std::array::from_fn(|at| {
+        let longest = rows.iter().map(|row| length(&row[at])).max();
+        longest.unwrap_or(0).min(LONGEST)
+    });
+    rows.iter().map(move |row| {
+        // The link of a page without a name stands at the start.
+        let is_link_alone = row[..4].iter().all(String::is_empty);
+        let columns = row.iter().zip(widths).enumerate();
+        let words = columns.filter(|(at, (_, width))| *width > 0 && (!is_link_alone || *at == 4));
+        let words = words.map(|(at, (word, width))| match at {
+            // Numbers are in line on the right.
+            2 | 3 => format!("{word:>width$}"),
+            _ => format!("{word:<width$}"),
+        });
+        words.collect::<Vec<_>>().join("  ").trim_end().to_owned()
+    })
 }
 
 fn exact_size(size: Option<u64>) -> String {
@@ -286,38 +491,36 @@ fn exact_size(size: Option<u64>) -> String {
     )
 }
 
-fn site_file(f: &FileInfo) -> String {
+/// The site's own link to the file is not shown. It is good for an hour or
+/// so, for anybody.
+fn site_file(url: &Url, f: &FileInfo) -> String {
     format!(
         "name:        {}\nsite:        {}\nsize:        {}\nlink:        {}\n",
         ui::one_line(&f.name),
         f.extractor,
         exact_size(f.size),
-        without_login(&f.url)
+        without_login(url)
     )
 }
 
 /// One line per entry: its number, which is the one `--items` takes, its title
 /// when the site gives one, and its link. All of them: one that is not there
-/// could not be chosen.
-fn playlist(list: &Playlist) -> String {
+/// could not be chosen. What the site didn't give has no number.
+fn playlist(url: &Url, list: &Playlist) -> String {
     let title = list.title.as_deref().unwrap_or(&list.id);
     let count = list.entries.len();
     let mut out = format!(
-        "playlist:    {}\nsite:        {}\nentries:     {count}\n\n",
+        "playlist:    {}\nsite:        {}\nentries:     {count}\n",
         ui::one_line(title),
         list.extractor,
     );
+    if let Some(missing) = ui::left_out(&list.left_out) {
+        let _ = writeln!(out, "left out:    {missing}");
+    }
+    out.push('\n');
     let width = count.to_string().len();
-    for (n, entry) in (1..).zip(&list.entries) {
-        let (title, link) = match entry {
-            PlaylistEntry::Media(m) => (ui::one_line(&m.title), &m.webpage_url),
-            PlaylistEntry::Url { url, title, .. } => {
-                (title.as_deref().map(ui::one_line).unwrap_or_default(), url)
-            }
-        };
-        let link = without_login(link);
-        let gap = if title.is_empty() { "" } else { "  " };
-        let _ = writeln!(out, "  {n:>width$}  {title}{gap}{link}");
+    for (n, line) in (1..).zip(lines_of(&rows(list, url))) {
+        let _ = writeln!(out, "  {n:>width$}  {line}");
     }
     if count > 0 {
         out.push_str(
@@ -364,9 +567,8 @@ fn plain_file(
     );
     // The user's login is sent as a header and is not in the address that
     // answered. A redirect can lead to a link that holds another one.
-    let last = without_login(last);
-    if last != without_login(url) {
-        let _ = writeln!(out, "final url:   {last}");
+    if without_login(last) != without_login(url) {
+        let _ = writeln!(out, "final url:   {}", of_site(last, url));
     }
     out
 }
@@ -377,12 +579,12 @@ mod tests {
 
     use std::sync::Arc;
 
-    use allmedia_core::{FailureFacts, FailureKind};
+    use allmedia_core::{FailureFacts, FailureKind, LeftOut, LeftOutReason};
     use allmedia_extract::{
-        ExtractCx, Extraction, PatchSet,
+        BoxFuture, ExtractError, Extraction, Extractor, PatchSet,
         util::{new_format, new_media},
     };
-    use allmedia_net::{Net, NetConfig};
+    use allmedia_net::NetConfig;
     use allmedia_testkit::{Page, ServerConfig, serve, serve_pages, serve_pages_logged};
 
     use super::*;
@@ -581,7 +783,7 @@ site:        test
 
   id                                 ext         resolution  proto     size  note
   hls-audio-en-original-high-128000  m4a         audio only  hls          ?  mp4a.40.2, 128 kbit/s, en, English, original
-  opus                               webm        audio only  http   1.5 KiB  ak, Opus, 96 kbit/s, stereo
+  opus                               webm        audio only  http   1.50 KB  ak, Opus, 96 kbit/s, stereo
 * silent                             mp4         3840x2160   http         ?  no sound, HD
   gif                                mp4         ?           http         ?  No sound
   é4                                 a-long-one  720p        http       1 B
@@ -642,13 +844,13 @@ site:        test
     }
 
     #[test]
-    fn only_estimates_carry_a_tilde() {
+    fn only_estimates_are_about_so_much() {
         let mut f = new_format("a", url("https://x.test/a.mp4"), "mp4");
         assert_eq!(size(&f, Some(60_000)), "?");
         f.tbr_kbps = Some(1000);
-        assert_eq!(size(&f, Some(60_000)), "~7.2 MiB");
+        assert_eq!(size(&f, Some(60_000)), "about 7.15 MB");
         f.filesize = Some(1536);
-        assert_eq!(size(&f, Some(60_000)), "1.5 KiB");
+        assert_eq!(size(&f, Some(60_000)), "1.50 KB");
     }
 
     #[test]
@@ -662,20 +864,21 @@ site:        test
             webpage_url: url("https://x.test/p"),
             entries: vec![
                 PlaylistEntry::Media(Box::new(titled)),
-                PlaylistEntry::link(url("https://u:p@x.test/2?key=1")),
+                PlaylistEntry::link(url("https://u:p@x.test/2?page=1")),
                 PlaylistEntry::titled(
-                    url("https://u:p@x.test/3"),
+                    url("https://u:p@x.test/3?key=1"),
                     Some("Übung 1 &\n\u{1b}[31m2.txt".into()),
                 ),
             ],
             left_out: vec![],
         };
+        let given = url("https://x.test/p");
         assert_eq!(
-            playlist(&list),
+            playlist(&given, &list),
             "playlist:    p\nsite:        test\nentries:     3\n\n  \
-             1  First of two  https://x.test/watch\n  \
-             2  https://x.test/2?key=1\n  \
-             3  Übung 1 & [31m2.txt  https://x.test/3\n\n\
+             1  First of two         https://x.test/watch\n  \
+             2  https://x.test/2?page=1\n  \
+             3  Übung 1 & [31m2.txt  https://x.test/3?…\n\n\
              `amd get <link> --items 1,3-5` downloads the ones you name, `--items all` all.\n"
         );
 
@@ -684,13 +887,121 @@ site:        test
         list.entries = (1..=23)
             .map(|n| PlaylistEntry::link(url(&format!("https://x.test/{n}"))))
             .collect();
-        let text = playlist(&list);
-        assert!(text.contains("entries:     23\n"), "{text}");
+        let why = (LeftOutReason::Protected, "DRM");
+        list.left_out.push(LeftOut::new("x", 3, why.0, why.1));
+        let text = playlist(&given, &list);
+        let counts = "entries:     23\n\
+                      left out:    1 video is DRM-protected and can't be downloaded\n\n";
+        assert!(text.contains(counts), "{text}");
         assert!(text.contains("\n   1  https://x.test/1\n"), "{text}");
         assert!(text.contains("\n  23  https://x.test/23\n\n`amd"), "{text}");
 
         list.entries.clear();
-        assert!(playlist(&list).ends_with("entries:     0\n\n"));
+        list.left_out.clear();
+        assert!(playlist(&given, &list).ends_with("entries:     0\n\n"));
+    }
+
+    #[test]
+    fn the_items_of_a_page_say_what_they_are() {
+        let of_page = |title: &str, format: Format| {
+            let mut one = sample(vec![format]);
+            one.title = title.to_owned();
+            one
+        };
+        let file = |name: &str, ext| new_format("1", url(&format!("https://c.test/{name}")), ext);
+        let mut talk = of_page("Talk", file("a/talk.mp4?key=tok3n", "mp4"));
+        (talk.duration_ms, talk.formats[0].filesize) = (Some(3_723_000), Some(1_572_864));
+        let mut song = of_page("Song", file("song.m4a?key=tok3n", "m4a"));
+        (song.duration_ms, song.formats[0].tbr_kbps) = (Some(60_000), Some(128));
+        // Only its own link tells which one it is.
+        let clip = of_page("Page (3)", file("x/My%20clip.webm?key=tok3n", "webm"));
+        let folder = of_page("Page (4)", file("clips/7/?key=tok3n", "mp4"));
+        let mut live = of_page("On air", file("live.m3u8?key=tok3n", "mp4"));
+        live.is_live = true;
+        let mut elsewhere = of_page(&"Long ".repeat(12), file("b.mp4", "mp4"));
+        elsewhere.webpage_url = url("https://other.test/v/1?key=tok3n");
+        let entries = [talk, song, clip, folder, live, elsewhere];
+        let list = Playlist {
+            extractor: "test".into(),
+            id: "p".into(),
+            title: Some("Page".into()),
+            webpage_url: url("https://x.test/watch"),
+            entries: entries
+                .map(|one| PlaylistEntry::Media(Box::new(one)))
+                .into(),
+            left_out: vec![],
+        };
+        let text = playlist(&list.webpage_url, &list);
+        let long = "Long ".repeat(12);
+        let name = |name| format!("{name:<48}");
+        let rows = format!(
+            "\n\n  1  {}  video  1:02:03       1.50 MB\n  \
+             2  {}  sound     1:00  about 938 KB\n  \
+             3  {}  video                         My clip.webm\n  \
+             4  {}  video                         7\n  \
+             5  {}  video     live\n  \
+             6  {}  video                         https://other.test/v/1?…\n\n`amd",
+            name("Talk"),
+            name("Song"),
+            name("Page (3)"),
+            name("Page (4)"),
+            name("On air"),
+            long.trim_end(),
+        );
+        assert!(text.contains(&rows), "{text}");
+    }
+
+    /// All of the same length, so only the link tells.
+    #[test]
+    fn items_without_a_name_have_as_much_of_their_link_as_it_takes() {
+        let titles = ["Page (1)", "Page (2)", "Page", "Talk", "Talk", "Page (one)"];
+        for (paths, ends) in [
+            (
+                ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4", "f.mp4"],
+                ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4", ""],
+            ),
+            (
+                [
+                    "x/one/index.m3u8?key=tok3n",
+                    "x/two/index.m3u8?key=tok3n",
+                    "y/two/index.m3u8",
+                    "index.m3u8",
+                    "other.m3u8",
+                    "x/f.m3u8",
+                ],
+                [
+                    "one/index.m3u8",
+                    "x/two/index.m3u8",
+                    "y/two/index.m3u8",
+                    "index.m3u8",
+                    "other.m3u8",
+                    "",
+                ],
+            ),
+            // Only the query is another one, and that is not told.
+            (
+                ["get?id=1", "get?id=2", "get?id=3", "a/b", "c/b/", "get"],
+                ["get", "get", "get", "a/b", "c/b", ""],
+            ),
+        ] {
+            let items = titles.iter().zip(paths).map(|(title, path)| {
+                let link = url(&format!("https://c.test/{path}"));
+                let mut one = sample(vec![new_format("1", link, "mp4")]);
+                (one.title, one.duration_ms) = ((*title).to_owned(), Some(90_000));
+                PlaylistEntry::Media(Box::new(one))
+            });
+            let list = Playlist {
+                extractor: "test".into(),
+                id: "p".into(),
+                title: Some("Page".into()),
+                webpage_url: url("https://x.test/watch"),
+                entries: items.collect(),
+                left_out: vec![],
+            };
+            let rows = rows(&list, &list.webpage_url);
+            let shown: Vec<_> = rows.iter().map(|[.., place]| place).collect();
+            assert_eq!(shown, ends);
+        }
     }
 
     /// The pages are those of the services, trimmed. Their links have an id
@@ -762,23 +1073,117 @@ site:        test
             let Extraction::Playlist(list) = found else {
                 panic!("expected a list: {link}");
             };
-            let text = playlist(&list);
+            let text = playlist(&url(link), &list);
             for (n, name) in (1..).zip(names) {
-                let row = format!("\n  {n}  {name}  https://");
-                assert!(text.contains(&row), "{text}");
+                let row = text
+                    .lines()
+                    .find(|l| l.starts_with(&format!("  {n}  {name}  ")));
+                assert!(row.is_some_and(|l| l.contains("  https://")), "{text}");
             }
         }
     }
 
-    #[test]
-    fn the_file_of_a_site_is_shown_without_the_login() {
-        let link = url("https://u:p@cdn.x.test/a.zip?key=1");
-        let file = FileInfo::new("site", "a.zip", link, url("https://x.test/a"));
-        assert_eq!(
-            site_file(&file),
-            "name:        a.zip\nsite:        site\nsize:        unknown\n\
-             link:        https://cdn.x.test/a.zip?key=1\n"
-        );
+    /// OneDrive's link to a file lets anybody in who has it, for an hour.
+    #[tokio::test]
+    async fn a_file_on_onedrive_is_shown_without_the_query_of_its_link() {
+        const REPLY: &str =
+            include_str!("../../../crates/allmedia-extractors/tests/fixtures/onedrive-item.json");
+        assert!(REPLY.contains("&tempauth="), "no key to leave out");
+        const SHARED: &str = "/shares/u!aHR0cHM6Ly8xZHJ2Lm1zL3UvcyFhYmM/driveItem";
+        let token = r#"{"authScheme": "badger", "token": "invented"}"#;
+        let base = serve_pages(vec![
+            Page::new("/token", "application/json", token),
+            Page::new(SHARED, "application/json", REPLY),
+        ])
+        .await;
+        let mut patches = PatchSet::new();
+        patches.set("onedrive", "token_url", format!("{base}/token").into());
+        patches.set("onedrive", "api_base", base.into());
+        let cx = ExtractCx::new(Net::new(&NetConfig::default()).unwrap())
+            .with_patches(Arc::new(patches));
+        let link = url("https://1drv.ms/u/s!abc");
+        let registry = allmedia_extractors::registry();
+        let Extraction::File(file) = registry.extract(&cx, &link).await.unwrap() else {
+            panic!("expected a file");
+        };
+        // The download still has all of it.
+        assert!(file.url.query().is_some_and(|q| q.contains("tempauth=")));
+        let text = describe(&link, &Inspection::File(file), None).unwrap();
+        assert!(text.ends_with("\nlink:        https://1drv.ms/u/s!abc\n"));
+        assert!(!text.contains(['?', '&', '=']), "{text}");
+    }
+
+    /// A site that shares a file and a folder. The links to the files have a
+    /// key that is good for an hour.
+    struct Share(Url);
+
+    impl Extractor for Share {
+        fn id(&self) -> &'static str {
+            "share"
+        }
+
+        fn matches(&self, link: &Url) -> bool {
+            link.path().starts_with("/s/")
+        }
+
+        fn extract<'a>(
+            &'a self,
+            _: &'a ExtractCx,
+            link: &'a Url,
+        ) -> BoxFuture<'a, std::result::Result<Extraction, ExtractError>> {
+            let file = |name: &str| {
+                let mut file = self.0.clone();
+                file.set_query(Some(&format!("name={name}&tempauth=v1.tok3n")));
+                file
+            };
+            Box::pin(async move {
+                if link.path() == "/s/file" {
+                    let file = FileInfo::new("share", "a.zip", file("a"), link.clone());
+                    return Ok(Extraction::File(Box::new(file)));
+                }
+                let entries = ["a", "b"].map(|name| PlaylistEntry::link(file(name)));
+                Ok(Extraction::Playlist(Playlist {
+                    extractor: "share".into(),
+                    id: "folder".into(),
+                    title: Some("Shared".into()),
+                    webpage_url: link.clone(),
+                    entries: entries.into(),
+                    left_out: vec![],
+                }))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_file_or_folder_is_shown_without_the_key_to_it() {
+        let server = serve(ServerConfig::new(10)).await;
+        server.add_file("/file.bin?name=a&tempauth=v1.tok3n", 1536, "\"a\"");
+        let mut config = CoreConfig::new(PathBuf::new());
+        config.extractors.add(Share(server.url()));
+        let core = Core::spawn(config).await.unwrap();
+        let files = without_login(&server.url());
+        for (link, end) in [
+            (
+                "https://u:p@x.test/s/file?e=mine",
+                "size:        1.50 KB (1536 bytes)\nlink:        https://x.test/s/file?e=mine\n"
+                    .to_owned(),
+            ),
+            (
+                "https://x.test/s/folder?e=mine",
+                format!(
+                    "\n  1  {files}?…\n  2  {files}?…\n\n`amd get <link> --items 1,3-5` \
+                     downloads the ones you name, `--items all` all.\n"
+                ),
+            ),
+        ] {
+            let link = url(link);
+            let net = Net::new(&Default::default()).unwrap();
+            let (found, kind) = look_at(&core, net, &link, Vec::new()).await.unwrap();
+            let text = describe(&link, &found, kind.as_deref()).unwrap();
+            assert!(text.ends_with(&end), "{text}");
+            assert!(!text.contains("tok3n") && !text.contains("u:p"), "{text}");
+        }
+        core.shutdown().await.unwrap();
     }
 
     #[test]
@@ -788,16 +1193,16 @@ site:        test
         let text = plain_file(&asked, "a.zip", Some(2048), None, true, &same);
         assert_eq!(
             text,
-            "name:        a.zip\nsize:        2.0 KiB (2048 bytes)\n\
+            "name:        a.zip\nsize:        2.00 KB (2048 bytes)\n\
              resumable:   yes (multi-connection)\n"
         );
-        let moved = url("https://v:q@cdn.x.test/a.zip?key=2");
+        let moved = url("https://v:q@cdn.x.test/a.zip?key=2&n=1");
         let text = plain_file(&asked, "a.zip", None, None, true, &moved);
         assert_eq!(
             text,
             "name:        a.zip\nsize:        unknown\n\
              resumable:   no (single connection)\n\
-             final url:   https://cdn.x.test/a.zip?key=2\n"
+             final url:   https://cdn.x.test/a.zip?…\n"
         );
     }
 }

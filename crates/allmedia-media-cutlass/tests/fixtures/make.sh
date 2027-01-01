@@ -48,6 +48,13 @@ ff $PICTURE $AV1 $PLAIN av1.mp4
 # Audio only, plain and fragmented.
 ff $TONE $AAC $PLAIN aac.m4a
 ff $TONE $AAC $PLAIN -movflags +empty_moov+default_base_moof -frag_duration 250000 aac.frag.m4a
+# By Apple's encoder, which says in a note and in no edit what is played. Only
+# a Mac has it; elsewhere the file stays as it is.
+if command -v afconvert >/dev/null; then
+    ff $TONE $PLAIN noted.wav
+    afconvert -f m4af -d aac -b 32000 noted.wav noted.m4a
+    rm noted.wav
+fi
 
 # Video and audio in one file, plain and fragmented.
 ff $PICTURE $TONE $H264 $AAC $PLAIN av.mp4
@@ -94,6 +101,7 @@ ff $WIDE -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p $AAC $PLAIN ts/w
 # Sound a transport stream can have and this crate does not copy.
 ff $PICTURE $TONE -t 0.2 $H264 -c:a libmp3lame -b:a 32k -ac 1 $PLAIN ts/mp3.ts
 ff $PICTURE $TONE -t 0.2 $H264 -c:a ac3 -b:a 64k -ac 1 $PLAIN ts/ac3.ts
+ff $TONE -t 0.2 -c:a eac3 -b:a 64k -ac 1 $PLAIN ts/eac3-alone.ts
 
 # The files below are made from the ones above with nothing re-encoded.
 

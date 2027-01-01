@@ -27,6 +27,11 @@ use crate::{
 /// piece with the last one.
 const MAX_REFRESHES: u32 = 3;
 
+/// How long a stream that is given up has to leave its folder in order. That
+/// takes a moment, unless the disk is slow, and whoever removes the folder
+/// copes with a stream that has not left it.
+const LET_GO: Duration = Duration::from_secs(1);
+
 /// What the parts of one run share.
 #[derive(Debug)]
 pub(crate) struct Run {
@@ -201,7 +206,14 @@ impl Run {
                 // In this order: an engine that gets its request now must
                 // find itself paused.
                 paused.send_replace(true);
-                ended.await
+                tokio::select! {
+                    biased;
+                    () = self.shared.dropped() => {
+                        control.cancel();
+                        ended.await
+                    }
+                    ended = &mut ended => ended,
+                }
             }
         }
     }
@@ -289,7 +301,14 @@ impl Run {
                 result = &mut fetch => (result, false),
                 () = self.shared.halted() => {
                     cancel.cancel();
-                    (fetch.await, true)
+                    let given_up = async {
+                        self.shared.dropped().await;
+                        tokio::time::sleep(LET_GO).await;
+                    };
+                    tokio::select! {
+                        result = &mut fetch => (result, true),
+                        () = given_up => return Ok(None),
+                    }
                 }
             };
             let error = match result {

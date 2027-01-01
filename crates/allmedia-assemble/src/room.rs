@@ -23,10 +23,25 @@ const RESERVE: u64 = 8 * 1024 * 1024;
 
 /// How much of a part there will be, and is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Size {
-    total: u64,
-    there: u64,
-    is_stream: bool,
+pub(crate) struct Size {
+    pub(crate) total: u64,
+    pub(crate) there: u64,
+    pub(crate) is_stream: bool,
+}
+
+/// What is still to be written for parts of these sizes: beside the finished
+/// file, and that file.
+pub(crate) fn to_write(parts: &[Size]) -> (u64, u64) {
+    let sum = |bytes: &dyn Fn(&Size) -> u64| {
+        let all = parts.iter().map(bytes);
+        all.fold(0, u64::saturating_add)
+    };
+    let missing = sum(&|part| part.total.saturating_sub(part.there));
+    let joined = match parts.len() {
+        1 => 0,
+        _ => sum(&|part| if part.is_stream { part.total } else { 0 }),
+    };
+    (missing.saturating_add(joined), sum(&|part| part.total))
 }
 
 /// What an assembly needs on its disks, as far as its parts have said.
@@ -146,17 +161,7 @@ enum At {
 /// Whether what is missing of parts of these sizes fits, with all that is made
 /// of them. `free` says how much is free, if the disk tells.
 fn fits(parts: &[Size], same_disk: bool, free: impl Fn(At) -> Option<u64>) -> Result<(), NoRoom> {
-    let sum = |bytes: &dyn Fn(&Size) -> u64| {
-        let all = parts.iter().map(bytes);
-        all.fold(0, u64::saturating_add)
-    };
-    let missing = sum(&|part| part.total.saturating_sub(part.there));
-    let joined = match parts.len() {
-        1 => 0,
-        _ => sum(&|part| if part.is_stream { part.total } else { 0 }),
-    };
-    let work = missing.saturating_add(joined);
-    let result = sum(&|part| part.total);
+    let (work, result) = to_write(parts);
     let enough = |needed: u64, at: At| {
         let needed = needed.saturating_add(RESERVE);
         match free(at) {

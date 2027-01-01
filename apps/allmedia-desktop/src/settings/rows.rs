@@ -21,8 +21,9 @@ use crate::{
 };
 
 /// Under a folder that is not that of the setting.
-const FOLDER_GIVEN: &str = "ALLMEDIA_DOWNLOAD_DIR sets this folder for this run of the app. The one \
-                            chosen here before is kept, and counts again without it.";
+const FOLDER_GIVEN: &str = "ALLMEDIA_DOWNLOAD_DIR sets this folder for this run of the app, and the \
+                            folders of all categories are in it. What was chosen here before is \
+                            kept, and counts again without it.";
 
 /// A row of the form.
 struct FormRow {
@@ -270,6 +271,7 @@ impl SettingsView {
                     .kind(ButtonKind::Quiet)
                     .on_press(cx.listener(|view, _, window, cx| view.show_licences(window, cx)))]),
             ),
+            Row::Extension => FormRow::new("Extension", self.browsers(t, cx)),
             // Drawn by themselves.
             Row::Scheduled | Row::Times | Row::Categories | Row::Cookies => FormRow::new("", div()),
             // In no section yet: see `waiting.rs`.

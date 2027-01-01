@@ -8,8 +8,8 @@ use std::{
 };
 
 use allmedia_core::{
-    Settings,
-    settings::{Change, Field as Setting, Limit, read_command},
+    Settings, category_folder,
+    settings::{Category, Change, Field as Setting, Limit, read_command},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle,
@@ -22,6 +22,7 @@ use super::{
     category_table::CategoryTable,
     cookie_table::CookieTable,
     dialog::CategoryDialog,
+    extension::ExtensionRow,
     ffmpeg::Ffmpeg,
     licences::Licences,
     parts::ReturnHeld,
@@ -31,6 +32,7 @@ use super::{
     words::{Choices, LANGUAGES},
 };
 use crate::{
+    browsers::{self, Panel},
     cookies::Cookies,
     paths::SaveFolder,
     theme::{
@@ -110,7 +112,7 @@ const SECTIONS: &[Section] = &[
     Section {
         name: "Browser",
         icon: "link",
-        groups: &[&[Row::Cookies]],
+        groups: &[&[Row::Extension], &[Row::Cookies]],
     },
     Section {
         name: "Schedule",
@@ -223,6 +225,8 @@ pub(crate) struct Options {
     /// Rows whose setting nobody acts on yet. A section without a row left is
     /// not in the nav.
     pub(crate) hidden: Vec<Row>,
+    /// The browsers and their extension. Without it there is no row of them.
+    pub(crate) browsers: Option<browsers::Setup>,
     /// The saved cookies. Without them there is no table of them.
     pub(crate) cookies: Option<Entity<Cookies>>,
     pub(crate) pick_path: PickPath,
@@ -233,6 +237,7 @@ pub(super) enum Over {
     Category(Entity<CategoryDialog>),
     Question(Entity<Dialog>),
     Licences(Entity<Licences>),
+    Browser(Entity<Panel>),
 }
 
 impl Over {
@@ -241,6 +246,7 @@ impl Over {
             Self::Category(dialog) => dialog.clone().into_any_element(),
             Self::Question(dialog) => dialog.clone().into_any_element(),
             Self::Licences(licences) => licences.clone().into_any_element(),
+            Self::Browser(panel) => panel.clone().into_any_element(),
         }
     }
 }
@@ -267,6 +273,7 @@ pub(crate) struct SettingsView {
     selects: HashMap<Row, (Entity<Select>, Subscription)>,
     pub(super) schedule: Schedule,
     pub(super) categories: CategoryTable,
+    pub(super) extension: Option<ExtensionRow>,
     pub(super) cookies: Option<CookieTable>,
     pub(super) is_picking: bool,
     /// The line that installs ffmpeg has just been copied.
@@ -343,6 +350,7 @@ impl SettingsView {
             selects: HashMap::new(),
             schedule: Schedule::new(cx),
             categories: CategoryTable::new(cx),
+            extension: options.browsers.map(|setup| ExtensionRow::new(setup, cx)),
             cookies: options
                 .cookies
                 .map(|saved| CookieTable::new(saved, window, cx)),
@@ -475,6 +483,11 @@ impl SettingsView {
     /// The download folder.
     pub(crate) fn save_to(&self) -> &Path {
         self.downloads.folder(&self.values)
+    }
+
+    /// Where the files of a category go in this run.
+    pub(super) fn folder_of(&self, category: &Category) -> PathBuf {
+        category_folder(category, self.save_to(), self.downloads.given.as_deref())
     }
 
     /// Whether the environment names the download folder. What is chosen here
@@ -831,7 +844,11 @@ impl SettingsView {
     pub(super) fn is_shown(&self, row: Row) -> bool {
         // Where the system updates the app, there is nothing to look for.
         let is_moot = row == Row::CheckUpdates && self.facts.update == Update::BySystem;
-        let is_there = row != Row::Cookies || self.cookies.is_some();
+        let is_there = match row {
+            Row::Extension => self.extension.is_some(),
+            Row::Cookies => self.cookies.is_some(),
+            _ => true,
+        };
         !is_moot && is_there && !self.hidden.contains(&row)
     }
 

@@ -3,16 +3,20 @@
 //! them with. Nothing is tried again by itself.
 
 use allmedia_core::JobId;
-use gpui::{AppContext, Context, Entity, Subscription, Window};
+use allmedia_ipc::Answer;
+use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 
 use super::{
     MainView, failures,
     model::{Downloads, Row, State},
     needs::Surroundings,
 };
-use crate::cookies::{
-    Cookies, Imported, Importer, NotImported, SignIns, Wanted,
-    words::{self, Place},
+use crate::{
+    cookies::{
+        Cookies, Imported, Importer, NotImported, SignIns, Wanted,
+        words::{self, Place},
+    },
+    tray,
 };
 
 /// What the window has of the user's cookies.
@@ -27,7 +31,7 @@ pub(super) struct Logins {
 
 impl Logins {
     pub(super) fn new(saved: Entity<Cookies>, cx: &mut Context<MainView>) -> Self {
-        let importer = cx.new(|_| Importer::new(saved.clone(), Place::Elsewhere));
+        let importer = cx.new(|cx| Importer::new(saved.clone(), Place::Elsewhere, cx));
         let events = [
             cx.observe(&saved, |this, saved, cx| {
                 this.logins.follow(&saved, cx);
@@ -53,6 +57,18 @@ impl Logins {
         logins
     }
 
+    /// Lets go of what belongs to the window, because that goes.
+    pub(super) fn leave_window(&mut self, cx: &mut Context<MainView>) {
+        let Self {
+            importer,
+            // The app's, whatever window shows them.
+            saved: _,
+            seen: _,
+            _events: _,
+        } = self;
+        importer.update(cx, |importer, cx| importer.leave_window(cx));
+    }
+
     fn follow(&mut self, saved: &Entity<Cookies>, cx: &Context<MainView>) {
         self.seen.follow(saved.read(cx).sites().unwrap_or_default());
     }
@@ -63,6 +79,12 @@ impl Row {
     pub(super) fn needs_login(&self) -> bool {
         let details = &self.job.details;
         self.state() == State::Failed && failures::needs_login(details.failure, &details.facts)
+    }
+
+    /// The same, or it was refused with the saved login.
+    pub(super) fn is_about_login(&self) -> bool {
+        let details = &self.job.details;
+        self.state() == State::Failed && failures::is_about_login(details.failure, &details.facts)
     }
 
     /// The same, or it may be so: the server only said no.
@@ -80,10 +102,10 @@ impl Row {
         )
     }
 
-    /// Whether it needs a login and there is one that it was not tried with.
+    /// Whether a login could help and there is one that it was not tried with.
     pub(super) fn has_new_login(&self, around: &Surroundings) -> bool {
         let got_some = self.job.details.facts.cookies_sent;
-        self.needs_login()
+        self.is_about_login()
             && around
                 .logins
                 .has_new(self.job.id, &self.wants_cookies_of(), got_some)
@@ -118,8 +140,36 @@ impl MainView {
         });
     }
 
+    /// Asks the user about the cookies that the extension handed over for the
+    /// page of `site`. The window comes forward with the question, and opens
+    /// for it if it is closed. It stays where it is without one: then the user
+    /// reads why in the browser, whose popup would close.
+    pub(crate) fn take_cookies(
+        &mut self,
+        site: String,
+        json: Vec<u8>,
+        answer: Answer,
+        cx: &mut Context<Self>,
+    ) {
+        // Its own dialog is for the importer to say.
+        if self.has_panel(cx) && !self.asks_for_cookies(cx) {
+            answer.refuse_with(words::ASKING);
+            return;
+        }
+        let answer = move |opened| {
+            match opened {
+                Ok(()) => answer.accept(),
+                Err(why) => answer.refuse_with(why),
+            };
+        };
+        let bring = |cx: &mut App| tray::show(cx).map(Into::into);
+        self.logins.importer.update(cx, |importer, cx| {
+            importer.hand_over(json, site, bring, answer, cx);
+        });
+    }
+
     /// Whether the dialog about cookies is open.
-    pub(super) fn asks_for_cookies(&self, cx: &gpui::App) -> bool {
+    pub(super) fn asks_for_cookies(&self, cx: &App) -> bool {
         self.logins.importer.read(cx).is_open()
     }
 }

@@ -40,11 +40,15 @@ const ROOM_STEP: u64 = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     /// The most pieces downloaded at the same time, and so the most
-    /// requests in flight. The default is 6.
+    /// requests in flight. The default is 6. The key of an encrypted stream is
+    /// asked for beside them, so that pieces which need no new one go on
+    /// however long that takes. Pieces and keys together are never more than
+    /// twice as many requests, and the client's own limit for a host holds for
+    /// all of them.
     pub parallel: usize,
     /// Connections this fetch shares with others. Each of its requests waits
-    /// for one, that for the playlist included. Without it, only `parallel`
-    /// counts.
+    /// for one, that for the playlist included and those for keys not. Without
+    /// it, only `parallel` counts.
     pub connections: Option<Connections>,
     /// How many more times a piece is asked for after a try failed. Only
     /// failures in a row count: a try that brought more of the piece than
@@ -243,7 +247,7 @@ pub async fn fetch(
 }
 
 /// Fetches the playlist and lists its pieces.
-async fn read_playlist(
+pub(crate) async fn read_playlist(
     sender: &Sender,
     request: &StreamRequest,
     options: &FetchOptions,
@@ -390,7 +394,7 @@ async fn bring(
     let (events, mut inbox) = mpsc::unbounded_channel();
     let (disk, disk_idle): (Disk, DiskIdle) = Disk::new(lock);
     let mut workers = JoinSet::new();
-    for _ in 0..options.parallel.max(1).min(left) {
+    for _ in 0..job.workers() {
         workers.spawn(work(Arc::clone(&job), events.clone(), disk.clone()));
     }
     drop(events);

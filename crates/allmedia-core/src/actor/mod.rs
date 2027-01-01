@@ -32,7 +32,8 @@
 //!    for commands) and, during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
-//!    control.
+//!    control. That of a removed job is stopped with `cancel`, which waits
+//!    for no disk.
 //! 6. Once `rec.dest` is set it stays, and no other job may take it. It
 //!    changes only when something that is not the job's turns up there
 //!    before the job's own file is complete (`other_dest`, `reserve_place`
@@ -42,12 +43,22 @@
 //!    What keeps the name from other processes is the partial file: it is
 //!    there from the moment the name is chosen, also for a download made of
 //!    parts, and no run goes without it. `meta.part` tells it from every
-//!    other file, whatever its length (`Entry::owns`): one that is damaged,
-//!    or that parts take the place of, is emptied and used again. While its
-//!    folder is not there, everything stays as it is, for the folder may
-//!    come back. A job that stops with nothing in
-//!    it gives the name back (`release`); its partial file is then not the
-//!    job's to touch until the name is reserved again.
+//!    other file, whatever its length (`Entry::may_use`): one that is damaged,
+//!    or that parts take the place of, is emptied and used again, and so is a
+//!    copy of it (`meta.part_was`). Another download's is never written to or
+//!    deleted, also if it has all that the job is known by: it can lack some of
+//!    the rest. The job takes another name then. Nothing is read here to find
+//!    that out: a run looks into the file before it asks for its place
+//!    (`Kept`), and until then one of the right size that is not known to be
+//!    another passes for the job's. A job that stops with nothing in it gives
+//!    the name back (`release`); its partial file is then not the job's to
+//!    touch until the name is reserved again.
+//!    With the name go the folders that were made for the job's category
+//!    (`meta.made_folders`), as they do with a removed job, if they are empty.
+//!    While its folder is not there, or another one is in its place
+//!    (`Entry::is_elsewhere`), everything stays as it is, for the folder may
+//!    come back. No run starts over then (`Entry::waits_for_folder`): it
+//!    ends with [`DiskProblem::Away`].
 //! 7. A job with `removing` set is gone as far as the user knows: use
 //!    `visible_mut` for anything a user asks for.
 //! 8. What the core learns about a job lives in `entry.meta`; whoever
@@ -57,14 +68,18 @@
 //!    each progress tick.
 //! 9. A job that waits for its user's choice is `Paused` with a mark in its
 //!    meta (`awaits_choice`) and has no run. Only `choose` ends the wait, or
-//!    `cannot_offer` when its page can't be read again; whatever resumes
-//!    jobs leaves it alone.
+//!    `fail_waiting` when its page can't be read again (`cannot_offer`) or has
+//!    nothing that can be chosen (`give_up`); whatever resumes jobs leaves it
+//!    alone.
 //! 10. Jobs that took the place of another, or came by the hundred, are
 //!     told to the UIs little by little (`announce_news`). Until its
 //!     `Added` was sent (`is_told`), a job sends no other event but
 //!     `Removed`.
 
 mod expand;
+#[path = "../fresh/actor.rs"]
+mod fresh;
+mod goes_to;
 mod jobs;
 mod progress;
 mod row_facts;
@@ -99,25 +114,28 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use expand::News;
+use jobs::REMOVAL;
 use save::{Part, Unsaved};
 use shutdown::{Closing, SHUTDOWN_GRACE};
-use timetable::{expected_name, known_name, sort};
+use timetable::{known_name, sort_at_start};
 use torrents::Torrents;
 
 use crate::{
-    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, Failure, FailureFacts, FailureKind,
-    Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem, caught,
+    Command, CoreConfig, CoreError, CoreEvent, DiskProblem, ExpectedSize, Failure, FailureFacts,
+    FailureKind, Inspection, JobDetails, JobRange, JobView, Offers, PlaylistPlace, TorrentProblem,
+    caught,
     choice::{Found, Offer},
     cookies::Cookies,
     failure::RunFailure,
+    fresh::{OfJob as OwnLink, offer as offer_of_link},
     live::Sites,
     media::{Media, link_request, parse_selector},
     meta::JobMeta,
-    naming::name_from_url,
+    naming::{is_empty_file, name_from_url, part_path},
     preferences::{Preferences, selector_for},
     ranges::{held, share},
     row_facts::{OfJob, RowFacts},
-    saved::{Saved, is_other_part, is_own_part},
+    saved::{Home, HomeId, Kept, Look, OnDisk, Saved, is_other_part, is_own_part},
     source::raised,
     task::{Internal, RunControl},
     timetable::{Scheduled, Timetable},
@@ -137,11 +155,19 @@ struct Entry {
     /// What `rec.resume` says is on disk. The list of jobs is told often, and
     /// the text is not read again for it.
     ranges: Option<Arc<[JobRange]>>,
+    /// See [`JobDetails::total_is_estimate`] and [`JobDetails::to_write`]:
+    /// from there too.
+    is_estimated: bool,
+    to_write: Option<u64>,
+    /// See [`JobDetails::expected_size`].
+    expected_size: Option<ExpectedSize>,
     /// What there is to choose, while the job waits for that choice.
     offer: Offer,
     /// How its torrent was doing a moment ago, if it runs.
     torrent: Option<TorrentFacts>,
     run: Option<Run>,
+    /// The folder of its file, from when the run took its place there.
+    home: Option<Home>,
     meter: SpeedMeter,
     /// A file at the place the user named is to be replaced
     /// ([`crate::AddRequest::replace`]).
@@ -150,7 +176,8 @@ struct Entry {
     /// told so: `release` waits for that, with this for its `is_ours`.
     to_release: Option<bool>,
     /// The user removed this job while it was downloading; the removal
-    /// completes once the download has stopped. `true` = delete files too.
+    /// completes once the download has stopped. That of a torrent completes
+    /// once its files are dealt with. `true` = delete files too.
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
     /// The queue position in the last view of this job the UIs were given.
@@ -167,6 +194,8 @@ struct Entry {
     is_told: bool,
     /// What its row shows beside the job.
     row: OfJob,
+    /// Whether it waits for a fresh link.
+    fresh: OwnLink,
 }
 
 impl Entry {
@@ -175,9 +204,13 @@ impl Entry {
             rec,
             meta,
             ranges: None,
+            is_estimated: false,
+            to_write: None,
+            expected_size: None,
             offer: Offer::default(),
             torrent: None,
             run: None,
+            home: None,
             meter: SpeedMeter::new(),
             replace: false,
             to_release: None,
@@ -188,15 +221,20 @@ impl Entry {
             has_looked: false,
             is_told: true,
             row: OfJob::default(),
+            fresh: OwnLink::default(),
         };
-        entry.read_ranges();
+        entry.read_saved();
         entry
     }
 
     /// After every change of `rec.resume`.
-    fn read_ranges(&mut self) {
-        let saved = || Saved::read(self.rec.resume.as_deref()?).ok()?.ranges();
-        share(&mut self.ranges, saved());
+    fn read_saved(&mut self) {
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        let saved = saved();
+        let saved = saved.as_ref();
+        share(&mut self.ranges, saved.and_then(Saved::ranges));
+        self.is_estimated = saved.is_some_and(Saved::is_estimated);
+        self.to_write = saved.and_then(Saved::to_write);
     }
 
     /// See [`JobDetails::ranges`]. What was saved can be away with its disk,
@@ -248,17 +286,59 @@ impl Entry {
         }
     }
 
-    /// Whether a file at `part`, where the partial file of this job goes, is
-    /// the job's own. If not, it is another download's.
-    fn owns(&self, part: &Path) -> bool {
-        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
-        !self.meta.released && is_own_part(self.meta.part, saved().as_ref(), part)
+    fn saved(&self) -> Option<Saved> {
+        Saved::read(self.rec.resume.as_deref()?).ok()
+    }
+
+    /// Whether a run may write to the partial file at `dest`, where this job
+    /// has had its own. If not, it takes another name. `kept` is what the run
+    /// has found in the file.
+    fn may_use(&self, dest: &Path, kept: Option<Kept>) -> bool {
+        let part = part_path(dest);
+        if self.meta.released {
+            return false;
+        }
+        let has_it = kept.is_some_and(|kept| self.has_kept(&part, kept));
+        if !is_other_part(self.meta.part, &part) {
+            let is_known = self.meta.part.is_some();
+            return is_known
+                || match self.saved() {
+                    Some(Saved::File(state)) if state.downloaded() > 0 => has_it,
+                    saved => is_own_part(None, saved.as_ref(), &part, Look::Size),
+                };
+        }
+        // In a folder that was put back from a copy an empty one is the copy of
+        // the job's own. In the same one it keeps the name for somebody.
+        let is_new_home = || HomeId::is_gone(self.meta.home, dest) != Some(false);
+        has_it || (is_empty_file(&part) && is_new_home())
+    }
+
+    /// Whether the file at `part`, where a run has found `kept`, has all that
+    /// was saved.
+    fn has_kept(&self, part: &Path, kept: Kept) -> bool {
+        kept.is_at(part) && self.may_have_kept(part)
+    }
+
+    /// Whether what was saved can be in the file at `part`. It is not in one that
+    /// is known to be another, whatever that has: a second download of the link
+    /// has the same data, but not everywhere, and what it lacks need not be where
+    /// one looks. Only a copy of the job's own has all of it.
+    fn may_have_kept(&self, part: &Path) -> bool {
+        let is_copy = || (self.meta.part_was).is_some_and(|was| was.is_copied_to(part));
+        !is_other_part(self.meta.part, part) || is_copy()
     }
 
     /// Whether the file at `part` may go with this job. One that is only like
     /// its own may not.
-    fn may_delete(&self, part: &Path) -> bool {
-        self.owns(part) && !is_other_part(self.meta.part, part)
+    async fn may_delete(&self, part: &Path) -> bool {
+        if self.meta.part.is_some() || self.meta.released {
+            return self.has_made(part);
+        }
+        // From before it was saved which file it is.
+        let (saved, part) = (self.saved(), part.to_owned());
+        let look = move || is_own_part(None, saved.as_ref(), &part, Look::Content);
+        let looked = tokio::time::timeout(REMOVAL, tokio::task::spawn_blocking(look)).await;
+        matches!(looked, Ok(Ok(true)))
     }
 
     /// Whether the file at `part` is the very one that was made for this job.
@@ -267,9 +347,58 @@ impl Entry {
         made.is_some_and(|made| made.is_at(part))
     }
 
+    /// Whether what this job left at `dest`, where its file goes, is out of
+    /// reach: its folder is gone, or is another one with nothing of it. Unless
+    /// that was found before, only for a folder whose disk is not connected.
+    ///
+    /// In a folder that is still the same, somebody has deleted the file, or
+    /// its disk has lost it. Then there is nothing to wait for.
+    ///
+    /// `kept` is what a run has found there. Without one, a file of the right
+    /// size passes for the job's, if it is not known to be another.
+    fn is_elsewhere(&self, dest: &Path, kept: Option<Kept>) -> bool {
+        let was_away = self.out_of_reach().is_some();
+        if !was_away && (self.rec.downloaded == 0 || self.has_its_disk(dest) != Some(false)) {
+            return false;
+        }
+        let has_data = || {
+            let saved = self.saved()?;
+            let part = part_path(dest);
+            let is_there = match kept {
+                Some(kept) => self.has_kept(&part, kept),
+                None => {
+                    (matches!(saved, Saved::Parts(_)) || self.may_have_kept(&part))
+                        && saved.on_disk(dest, self.rec.id, Look::Size) == OnDisk::There
+                }
+            };
+            Some(saved.downloaded() > 0 && is_there)
+        };
+        HomeId::is_gone(self.meta.home, dest).unwrap_or(was_away)
+            && !self.has_made(&part_path(dest))
+            && !has_data().unwrap_or(false)
+    }
+
+    /// Whether the disk that this job has begun on is connected where `dest`
+    /// is. `None`: nobody knows which one that was.
+    fn has_its_disk(&self, dest: &Path) -> Option<bool> {
+        self.meta.home.map(|home| home.has_its_disk(dest))
+    }
+
+    /// Whether a run may not begin at `dest`, because it would start over: it
+    /// would throw away what the user was told is only out of reach, or leave
+    /// the old file for good on a disk that is not connected.
+    ///
+    /// A disk that is there can have lost a folder that was new when it was
+    /// pulled out. If nothing was saved, that is no reason to wait.
+    fn waits_for_folder(&self, dest: &Path, kept: Option<Kept>) -> bool {
+        let had_some = self.out_of_reach() > Some(0);
+        self.is_elsewhere(dest, kept) && (had_some || self.has_its_disk(dest) == Some(false))
+    }
+
     /// See [`JobDetails::out_of_reach`]. The record of what was saved is kept
     /// without its number of bytes only when the folder was not there
-    /// (`finished`).
+    /// (`finished`). Where nothing was saved the mark tells, unless the job
+    /// has given its name back and so has nothing there.
     fn out_of_reach(&self) -> Option<u64> {
         let has_begun = matches!(
             self.rec.state,
@@ -278,8 +407,10 @@ impl Entry {
         if has_begun || self.rec.downloaded > 0 {
             return None;
         }
-        let saved = Saved::read(self.rec.resume.as_deref()?).ok()?;
-        Some(saved.downloaded()).filter(|bytes| *bytes > 0)
+        let saved = || Saved::read(self.rec.resume.as_deref()?).ok();
+        let saved = saved().map(|saved| saved.downloaded());
+        let is_away = self.meta.away && !self.meta.released;
+        (saved.filter(|bytes| *bytes > 0)).or(is_away.then_some(0))
     }
 
     /// It has failed for want of a network, and goes on when that is back.
@@ -344,6 +475,8 @@ pub(crate) struct Actor {
     next_generation: u64,
     /// The number of the next [`crate::Batch`].
     next_batch: u64,
+    /// How often a fresh link was asked for ([`crate::fresh`]).
+    links_asked: u64,
     itx: mpsc::UnboundedSender<Internal>,
     irx: mpsc::UnboundedReceiver<Internal>,
     shutdown: Option<Closing>,
@@ -382,7 +515,7 @@ impl Actor {
         let row_facts = RowFacts::new(&config, &net);
         let engine = Engine::new(net.clone());
         let clock = config.timetable.then(|| config.clock.clone());
-        let timetable = Timetable::new(clock, preferences.saved().clone());
+        let timetable = Timetable::new(clock, preferences.saved().clone(), config.save_to.clone());
         let ffmpeg = preferences.ffmpeg().map(Path::to_owned);
         let places = match config.ffmpeg_folders.clone() {
             Some(folders) => Discovery::new()
@@ -441,7 +574,10 @@ impl Actor {
                 }
             }
             order.push(rec.id);
-            jobs.insert(rec.id, Entry::new(rec, meta));
+            let mut entry = Entry::new(rec, meta);
+            // For the user it is gone. `begin_torrents` does the rest.
+            entry.removing = entry.meta.torrent.as_ref().and_then(|t| t.removing);
+            jobs.insert(entry.rec.id, entry);
         }
         info!(jobs = order.len(), "core loaded");
         let batches = jobs.values().filter_map(|entry: &Entry| entry.meta.batch);
@@ -467,6 +603,7 @@ impl Actor {
             news: VecDeque::new(),
             next_generation: 0,
             next_batch,
+            links_asked: 0,
             itx,
             irx,
             shutdown: None,
@@ -505,8 +642,7 @@ impl Actor {
                     place += 1;
                     place
                 });
-                let name = expected_name(&entry.rec, &entry.meta);
-                sort(&actor.timetable, &entry.meta, &mut entry.rec, &name);
+                sort_at_start(&actor.timetable, entry);
                 entry.told_scheduled = entry.scheduled(&actor.timetable);
             }
         }
@@ -581,12 +717,11 @@ impl Actor {
             return;
         }
         match cmd {
-            Command::Add(req, reply) => {
-                let _ = reply.send(self.add(*req).await);
+            Command::Add(adds) => self.add_all(adds).await,
+            Command::WaitForFreshLink(id, reply) => {
+                let _ = reply.send(self.wait_for_fresh_link(id));
             }
-            Command::AddMany(requests, reply) => {
-                let _ = reply.send(self.add_many(requests).await);
-            }
+            Command::UseLink(id, link, reply) => self.use_link(id, &link, reply),
             Command::Pause(id, reply) => {
                 let r = self.pause(id).await;
                 self.schedule().await;
@@ -607,9 +742,12 @@ impl Actor {
                 delete_files,
                 reply,
             } => {
+                let reply = self.answer_when_gone(id, delete_files, reply);
                 let r = self.remove(id, delete_files).await;
                 self.schedule().await;
-                let _ = reply.send(r);
+                if let Some(reply) = reply {
+                    let _ = reply.send(r);
+                }
             }
             Command::List(reply) => {
                 let _ = reply.send(self.views());
@@ -630,8 +768,20 @@ impl Actor {
                 self.schedule().await;
                 let _ = reply.send(r);
             }
+            Command::GoesTo(choices, reply) => self.goes_to(choices, reply),
+            Command::GiveUp(id, why, reply) => {
+                let _ = reply.send(self.give_up(id, *why).await);
+            }
             Command::SetFolder(id, folder, reply) => {
                 let _ = reply.send(self.set_folder(id, folder).await);
+            }
+            Command::WaitsForFolder(id, reply) => {
+                let waits = |entry: &mut Entry| {
+                    let dest = entry.rec.dest.as_deref();
+                    entry.rec.state != JobState::Completed
+                        && dest.is_some_and(|dest| entry.waits_for_folder(dest, None))
+                };
+                let _ = reply.send(self.visible_mut(id).map(waits));
             }
             Command::Ffmpeg(look_again, reply) => {
                 if look_again && let Some(tools) = self.media.tools().anew() {
@@ -1061,6 +1211,7 @@ impl Actor {
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
+        entry.fresh.state_is(&state, &entry.meta);
         entry.rec.state = state;
         self.save(id, Part::State).await;
         if completed {
@@ -1082,7 +1233,10 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
         // The title goes through the rules for filenames, as the link does:
         // a UI may treat a name as a path or print it to a terminal.
         name: (known_name(rec, meta).map(str::to_owned))
-            .or_else(|| meta.title.as_deref().map(sanitize_filename))
+            .or_else(|| {
+                let title = meta.title.as_ref().or(meta.title_in_list.as_ref());
+                title.map(|title| sanitize_filename(title))
+            })
             .filter(|name| !name.is_empty())
             .or_else(|| caught::row_name(rec, meta))
             .unwrap_or_else(|| name_from_url(&rec.url)),
@@ -1104,6 +1258,8 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
                 .as_ref()
                 .map(|f| f.label.clone())
                 .filter(|label| !label.is_empty()),
+            format_ids: (meta.format.as_ref()).map_or_else(Vec::new, |f| f.ids.clone()),
+            left_out: meta.left_out.clone(),
             failure: meta.failure.filter(|_| has_failed),
             facts: match has_failed {
                 true => meta.facts.clone(),
@@ -1112,7 +1268,11 @@ fn view(entry: &Entry, queue_position: Option<usize>, timetable: &Timetable) -> 
             has_room: entry.row.has_room && entry.lacked_room(),
             waits_for_network: entry.waits_for_network(),
             out_of_reach: entry.out_of_reach(),
+            fresh_link: offer_of_link(rec, meta, &entry.fresh),
             ranges: entry.ranges(),
+            total_is_estimate: entry.is_estimated,
+            expected_size: entry.expected_size,
+            to_write: entry.to_write.filter(|_| rec.state != JobState::Completed),
             queue_position,
             awaiting_choice: entry.awaits_choice(),
             folder: Some(entry.folder().to_owned()),
@@ -1327,6 +1487,124 @@ mod tests {
         // The choice is judged by the same as the answer.
         assert!(!actor.media.tools().kit_now().unwrap().lacks_ffmpeg);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Where a disk is connected there is often a folder without it too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_on_a_disk_that_went_away_under_its_folder_is_not_lost() {
+        use crate::{saved::FileId, torrents::test_dir::TestDir};
+
+        let dir = TestDir::new("away-under-its-folder");
+        let dest = dir.join("a.bin");
+        let part = part_path(&dest);
+        let saved = r#"{"total":4,"etag":null,"last_modified":null,
+            "segments":[{"start":0,"end":3,"downloaded":2}]}"#;
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        actor.max_active = 0;
+        let id = ids[0];
+        let idle = tokio::spawn(std::future::pending::<()>());
+
+        for (is_same_disk, is_there, downloaded, out_of_reach) in [
+            (true, true, 2, None),
+            (true, false, 0, None),
+            (false, false, 0, Some(2)),
+            // It is back, and the system has given it another number.
+            (false, true, 2, None),
+        ] {
+            let case = format!("same disk: {is_same_disk}, file there: {is_there}");
+            std::fs::write(&part, "some").unwrap();
+            let entry = actor.jobs.get_mut(&id).unwrap();
+            entry.rec.dest = Some(dest.clone());
+            entry.rec.state = JobState::Downloading;
+            entry.rec.downloaded = 2;
+            entry.rec.resume = Some(saved.into());
+            entry.meta.part = FileId::at(&part);
+            entry.meta.released = false;
+            entry.home = Home::of(&dest).map(|home| match is_same_disk {
+                true => home,
+                false => home.elsewhere(),
+            });
+            entry.run = Some(Run {
+                generation: u64::MAX,
+                task: idle.abort_handle(),
+                phase: Phase::Starting,
+                pause_requested: false,
+            });
+            if !is_there {
+                std::fs::remove_file(&part).unwrap();
+            }
+            let failure = || Failure::new(FailureKind::Network, "nobody there");
+            actor.finished(id, Err(failure().into())).await;
+            let left = |actor: &Actor| {
+                let job = actor.views().remove(0);
+                (job.downloaded, job.details.out_of_reach)
+            };
+            assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
+
+            // A run that doesn't get to the folder has no more to say.
+            let entry = actor.jobs.get_mut(&id).unwrap();
+            entry.rec.state = JobState::Probing;
+            entry.run = Some(Run {
+                generation: u64::MAX,
+                task: idle.abort_handle(),
+                phase: Phase::Probing,
+                pause_requested: false,
+            });
+            actor.finished(id, Err(failure().into())).await;
+            assert_eq!(left(&actor), (downloaded, out_of_reach), "{case}");
+        }
+        idle.abort();
+    }
+
+    /// Nothing was saved yet, and its partial file is on the disk all the
+    /// same. It must not stay there for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_file_of_no_use_is_known_until_its_disk_is_back() {
+        use crate::{saved::FileId, torrents::test_dir::TestDir};
+
+        let dir = TestDir::new("away-with-nothing");
+        let dest = dir.join("a.bin");
+        let (part, away) = (part_path(&dest), dir.join("away"));
+        let (mut actor, ids) = actor_with_paused_jobs(1).await;
+        actor.max_active = 0;
+        let id = ids[0];
+        let idle = tokio::spawn(std::future::pending::<()>());
+        let ends = async |actor: &mut Actor, state, phase| {
+            let entry = actor.jobs.get_mut(&id).unwrap();
+            entry.rec.state = state;
+            entry.run = Some(Run {
+                generation: u64::MAX,
+                task: idle.abort_handle(),
+                phase,
+                pause_requested: false,
+            });
+            let failure = Failure::new(FailureKind::Network, "nobody there");
+            actor.finished(id, Err(failure.into())).await;
+            let job = actor.views().remove(0);
+            assert_eq!(job.downloaded, 0);
+            let saved = JobMeta::read(id, actor.jobs[&id].rec.meta.as_deref());
+            assert_eq!(saved, actor.jobs[&id].meta);
+            job.details.out_of_reach
+        };
+
+        std::fs::write(&part, "some").unwrap();
+        let entry = actor.jobs.get_mut(&id).unwrap();
+        entry.rec.dest = Some(dest.clone());
+        entry.meta.part = FileId::at(&part);
+        entry.home = Home::of(&dest).map(Home::elsewhere);
+        std::fs::rename(&part, &away).unwrap();
+        let left = ends(&mut actor, JobState::Downloading, Phase::Starting).await;
+        assert_eq!(left, Some(0));
+        // Tries that don't get to the folder.
+        let left = ends(&mut actor, JobState::Probing, Phase::Probing).await;
+        assert_eq!(left, Some(0));
+        std::fs::rename(&away, &part).unwrap();
+        let left = ends(&mut actor, JobState::Probing, Phase::Probing).await;
+        assert_eq!(left, None);
+        assert!(!part.exists());
+        idle.abort();
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! one. All files are made here, and so is what is in them.
 
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -15,7 +16,10 @@ use gpui::{
     VisualTestContext, Window, div, prelude::*, px, size,
 };
 
-use super::{words::Place, *};
+use super::{
+    words::{NOTHING_HANDED_OVER, ONE_AT_A_TIME, Place},
+    *,
+};
 use crate::{
     input,
     settings::PickPath,
@@ -97,7 +101,7 @@ fn open<'a>(name: &str, theme: Theme, cx: &'a mut TestAppContext) -> Stage<'a> {
     let (host, cx) = cx.add_window_view(move |window, cx| {
         let behind = cx.focus_handle();
         window.focus(&behind);
-        let importer = cx.new(|_| Importer::new(of_host.clone(), Place::Settings));
+        let importer = cx.new(|cx| Importer::new(of_host.clone(), Place::Settings, cx));
         cx.observe(&importer, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&importer, |host: &mut Host, _, NotImported(why), _| {
             host.told.push(why.to_string());
@@ -350,22 +354,47 @@ fn a_file_that_is_gone_by_then_is_said_after_the_dialog(cx: &mut TestAppContext)
     assert_eq!((stage.saved(), stage.imported()), (vec![], vec![]));
 }
 
-/// The extension does not send them yet. This is what it will use.
+/// What comes of cookies that the extension sent, once that is known.
+type Answers = Rc<RefCell<Vec<Result<(), &'static str>>>>;
+
+fn hand_over(
+    importer: &Entity<Importer>,
+    json: Vec<u8>,
+    host: &str,
+    cx: &mut VisualTestContext,
+) -> Answers {
+    let answers = Answers::default();
+    let given = answers.clone();
+    importer.update_in(cx, |importer, window, cx| {
+        let answer = move |it| given.borrow_mut().push(it);
+        let window = window.window_handle();
+        importer.hand_over(json, host.to_owned(), move |_| Some(window), answer, cx);
+    });
+    answers
+}
+
 #[gpui::test]
 fn the_dialog_takes_cookies_that_came_from_no_file(cx: &mut TestAppContext) {
     let mut stage = open("ck-extension", Theme::dark(), cx);
-    let hand_over = |stage: &mut Stage, json, host: &str| {
-        let importer = stage.importer();
-        importer.update_in(stage.cx, |importer, window, cx| {
-            importer.hand_over(json, host.to_owned(), window, cx);
-        });
-    };
-    hand_over(
-        &mut stage,
-        json("www.one.example", VALID),
-        "www.one.example",
-    );
+    let importer = stage.importer();
+    let cookies = json("www.one.example", VALID);
+    let answers = hand_over(&importer, cookies.clone(), "www.one.example", stage.cx);
+    // It has to wait for the core.
+    assert_eq!(*answers.borrow(), []);
+    let second = hand_over(&importer, cookies.clone(), "www.one.example", stage.cx);
+    assert_eq!(*second.borrow(), [Err(ONE_AT_A_TIME)]);
     stage.until("the dialog", |stage| stage.is_open());
+    // The answer does not wait for what the user says.
+    assert_eq!(*answers.borrow(), [Ok(())]);
+    let third = hand_over(&importer, cookies.clone(), "www.one.example", stage.cx);
+    assert_eq!(*third.borrow(), [Err(ONE_AT_A_TIME)]);
+    // Nor is there a second dialog in another window.
+    let saved = stage.cookies.clone();
+    let other = stage
+        .cx
+        .new(|cx| Importer::new(saved, Place::Elsewhere, cx));
+    let fourth = hand_over(&other, cookies, "www.one.example", stage.cx);
+    assert_eq!(*fourth.borrow(), [Err(ONE_AT_A_TIME)]);
     // It names the site they will be sent to, and not the one host.
     let texts = stage.texts();
     assert_eq!(texts[0], "Import cookies for one.example?");
@@ -380,16 +409,12 @@ fn the_dialog_takes_cookies_that_came_from_no_file(cx: &mut TestAppContext) {
         json("two.example", VALID),
         b"[]".to_vec(),
     ] {
-        hand_over(&mut stage, json, "one.example");
-        stage.until("the sentence", |stage| {
-            let host = stage.host.clone();
-            host.read_with(stage.cx, |host, _| !host.told.is_empty())
-        });
-        assert_eq!(
-            stage.told(),
-            ["The browser extension sent no cookies that can be used for one.example."]
-        );
-        assert!(!stage.is_open());
+        let answers = hand_over(&importer, json, "one.example", stage.cx);
+        stage.until("the answer", |_| !answers.borrow().is_empty());
+        assert_eq!(*answers.borrow(), [Err(NOTHING_HANDED_OVER)]);
+        assert!(!stage.is_open() && !other.read_with(stage.cx, |it, _| it.is_busy()));
+        // The popup says it, and the window nothing.
+        assert_eq!(stage.told(), [""; 0]);
     }
 }
 

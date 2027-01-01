@@ -47,10 +47,11 @@ use cutlass_isobmff::{CodecId, Packet, StreamParams, Timescale};
 use cutlass_mpegts::{
     SYNC_BYTE, SYNC_RUN, TIMESCALE,
     packet::{self, find_grid},
+    pes::pes_body,
     psi::{Elementary, Kind, Pmt},
 };
 
-pub(crate) use self::sets::{Codec, Place};
+pub(crate) use self::sets::{Codec, Place, without_filling};
 use self::{
     lane::{Lane, Media},
     packets::{Event, Packets},
@@ -142,7 +143,16 @@ pub(crate) fn open<'a>(
             "it has no table that says which picture and sound it holds",
         )
     })?;
-    let holds: Vec<StreamDesc> = program.streams.iter().filter_map(described).collect();
+    let mut holds = Vec::new();
+    for from in &program.streams {
+        let Some(mut desc) = described(from) else {
+            continue;
+        };
+        if from.kind == Kind::MpegAudio && is_mp3(&mut pieces, from.pid, control)? {
+            desc.codec = AudioCodec::Mp3.into();
+        }
+        holds.push(desc);
+    }
     let unfit = |reason: String| MediaError::unfit(&path, reason, holds.clone());
     let wanted: &[StreamKind] = match take {
         Take::All => &[StreamKind::Video, StreamKind::Audio],
@@ -257,6 +267,40 @@ pub(crate) fn open<'a>(
     })
 }
 
+/// Whether the MPEG audio in the packets with this number is MP3. The tables
+/// have one word for it and MP2, and a frame says of which layer it is.
+fn is_mp3(pieces: &mut Pieces<'_>, pid: u16, control: &Control) -> Result<bool, MediaError> {
+    let mut packets = Packets::new(false);
+    let mut read = 0usize;
+    while read < SEARCHED
+        && let Some(event) = packets.next(pieces, control)?
+    {
+        if control.stopped() {
+            return Err(MediaError::Cancelled);
+        }
+        let Event::Packet(bytes) = event else {
+            continue;
+        };
+        read += 1;
+        let Ok(parsed) = packet::parse(bytes) else {
+            continue;
+        };
+        let header = parsed.header;
+        if header.pid != pid || header.error || !header.start || header.scrambling != 0 {
+            continue;
+        }
+        let payload = bytes.get(parsed.payload_at..).unwrap_or_default();
+        // A frame starts with eleven ones, two bits for the version and two
+        // for the layer, of which 01 is the third.
+        if let Some([0xFF, second, ..]) = pes_body(payload)
+            && second & 0xE0 == 0xE0
+        {
+            return Ok(second & 0b110 == 0b010);
+        }
+    }
+    Ok(false)
+}
+
 /// A stream of a program as the pipeline describes it, whether or not it can
 /// be copied. `None` for one that is neither picture nor sound.
 fn described(stream: &Elementary) -> Option<StreamDesc> {
@@ -267,7 +311,7 @@ fn described(stream: &Elementary) -> Option<StreamDesc> {
             _ => None,
         })
     } else if tables::is_sound(stream.kind) {
-        // MP2 and MP3 are listed as one.
+        // MP2 and MP3 are listed as one: see `is_mp3`.
         StreamDesc::audio(match stream.kind {
             Kind::Adts | Kind::Latm => Some(AudioCodec::Aac),
             Kind::Opus => Some(AudioCodec::Opus),

@@ -118,7 +118,7 @@ pub(super) fn check_seal(
 /// It reads what `plutil` and Xcode write, and nothing cleverer: no texts in
 /// `CDATA`, no names for texts of one's own, no name twice. An app is refused
 /// for these rather than guessed at.
-fn strings(xml: &str) -> Option<BTreeMap<String, String>> {
+pub(crate) fn strings(xml: &str) -> Option<BTreeMap<String, String>> {
     let mut found = BTreeMap::new();
     let (mut rest, mut open) = (xml, Vec::new());
     let mut key = None;

@@ -187,13 +187,9 @@ fn the_menu_of_what_waits_has_what_helps(cx: &mut TestAppContext) {
     });
     assert!(said.contains("marked “Video + sound”"), "{said}");
     // It has come: nothing is to be set up any more.
-    let has_come = |view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>| {
-        view.ffmpeg_was_looked_for(true, window, cx);
-    };
-    let view = screen.view.clone();
-    screen.cx.update(|window, cx| {
-        view.update(cx, |view, cx| has_come(view, window, cx));
-    });
+    screen
+        .view
+        .update(screen.cx, |view, cx| view.ffmpeg_was_looked_for(true, cx));
     screen.cx.run_until_parked();
     screen.place("hint ffmpeg is there now");
     screen.place("retry joins.zip");
@@ -300,7 +296,7 @@ fn downloads_go_on_by_themselves_when_the_network_is_back(cx: &mut TestAppContex
 
 /// The matters of the banner in the order of the design, and what each says.
 const MATTERS: [&str; 6] = [
-    "banner Can’t write to ~/nowhere.",
+    "banner Can’t write to /nowhere.",
     "banner No internet connection. Downloads resume when it’s back.",
     "banner Macintosh HD is almost full. The active downloads need 3.00 GB more.",
     "banner 1 download needs ffmpeg.",
@@ -313,8 +309,7 @@ impl Screen<'_> {
     fn last(&mut self, matters: &[usize]) {
         let lasts = |matter: usize| matters.contains(&matter);
         self.view.update(self.cx, |view, cx| {
-            view.folder_name = "~/nowhere".to_owned();
-            view.folder_blocked = lasts(0);
+            view.set_blocked(lasts(0).then_some(Path::new("/nowhere")));
             view.offered = lasts(5).then(|| Offered {
                 count: 1,
                 first: Shown::Link("a.example/…/file.zip".to_owned()),
@@ -365,7 +360,7 @@ fn one_banner_shows_at_a_time_and_goes_with_its_matter(cx: &mut TestAppContext) 
     let mut screen = open_on(ground, config, cx);
     screen.until("a look", |view| !view.conditions.disks.is_empty());
     let place = |matter: &Matter| match matter {
-        Matter::Folder => 0,
+        Matter::Folder { .. } => 0,
         Matter::NoNetwork => 1,
         Matter::DiskLow { .. } => 2,
         Matter::Ffmpeg { .. } => 3,

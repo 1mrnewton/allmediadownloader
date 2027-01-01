@@ -2,11 +2,11 @@
 
 mod support;
 
-use std::{fs, sync::Mutex};
+use std::{collections::HashSet, fs, sync::Mutex};
 
 use allmedia_media::{
-    CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress, StreamDesc,
-    StreamKind, VideoCodec,
+    AudioCodec, CancelToken, Container, Input, MediaBackend, MediaError, MediaOp, Output, Progress,
+    StreamDesc, StreamKind, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
 use support::{
@@ -491,10 +491,19 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
     // The packets are counted on through the pieces, so the third shows
     // what the second lacks.
     for name in ["h264", "plain", "hevc"] {
-        for spread in [None, Some((150, false)), Some((150, true))] {
+        for (spread, tables) in [
+            (None, false),
+            (None, true),
+            (Some((150, false)), false),
+            (Some((150, true)), false),
+        ] {
             let mut whole = Pieces::of(name);
             if let Some((size, stated)) = spread {
                 whole.spread_pictures(size, stated);
+            }
+            // Then their count does not go on after most cuts either.
+            if tables {
+                whole.repeat_tables(7);
             }
             whole.recount(true);
             let want = origin(name);
@@ -518,6 +527,248 @@ fn wherever_a_piece_is_cut_no_picture_comes_out_in_part() {
                     "{name}, {spread:?}, cut at {cut}: {missing:?}"
                 );
             }
+        }
+    }
+}
+
+/// A clip with a picture at each of these seconds, whose sound comes `ahead`
+/// seconds before them, in PES packets of at most `most` frames, and ends with
+/// the last of them or `longer` seconds later. The packets are counted on.
+fn clip(name: &str, pictures: &[f64], end: f64, ahead: f64, most: usize, longer: f64) -> Pieces {
+    const START: f64 = 2.0;
+    let mut clip = Pieces::paced(name, pictures, end + longer, ahead, 1.5);
+    let over = ((START + end + longer) * ts::SECOND as f64) as i64;
+    clip.pack_sound(most, |time| time < over);
+    clip.state_sound();
+    clip.recount(true);
+    clip
+}
+
+/// The same clip, with its sound written as it comes in PES packets that are
+/// all full but the last.
+fn written(name: &str, pictures: &[f64], end: f64, ahead: f64, most: usize, longer: f64) -> Pieces {
+    let mut clip = clip(name, pictures, end, ahead, 1, longer);
+    clip.write_sound(most, ahead);
+    clip.recount(true);
+    clip
+}
+
+/// So many pictures at this pace.
+fn moving(count: u32, pace: f64) -> (Vec<f64>, f64) {
+    let pictures = (0..count).map(|at| f64::from(at) / pace).collect();
+    (pictures, f64::from(count) / pace)
+}
+
+/// Cuts the last piece of a clip at every packet in front of another clip, and
+/// returns the places where a picture that is not whole comes out.
+fn parts(name: &str, clip: &Pieces) -> Vec<usize> {
+    let both = |first: &Pieces| Pieces([first.0.clone(), clip.0.clone()].concat());
+    let whole = joined(name, &both(clip));
+    let whole: HashSet<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
+    let last = clip.0.last().expect("a piece");
+    let cuts = 3..last.len() / ts::PACKET;
+    let cuts = cuts.filter(|cut| {
+        // The new count is zero, which may be the next by chance.
+        let kept = ts::packets_of(last)[..*cut].iter().rev();
+        let mut kept = kept.filter(|packet| pid(packet.as_slice()) == ts::PICTURE);
+        if kept.next().is_some_and(|packet| packet[3] & 0x0F == 15) {
+            return false;
+        }
+        let mut first = clip.clone();
+        let end = first.0.last_mut().expect("a piece");
+        end.truncate(cut * ts::PACKET);
+        let got = joined(name, &both(&first));
+        let mut pictures = got.video().samples.iter();
+        !pictures.all(|sample| whole.contains(&sample.payload))
+    });
+    cuts.collect()
+}
+
+#[test]
+fn no_picture_comes_out_in_part_before_a_clip_with_its_own_count() {
+    for fixture in ["plain", "h264", "hevc"] {
+        for ahead in [-0.5, 0.0, 0.5] {
+            let (pictures, end) = moving(100, 25.0);
+            let mut clip = Pieces::paced(fixture, &pictures, end, ahead, 1.5);
+            clip.recount(true);
+            let name = format!("ts-cut-count-{fixture}-{ahead}");
+            assert!(parts(&name, &clip).is_empty(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_picture_is_cut_where_the_pieces_before_it_end_with_sound() {
+    // The sound that was written last reaches over any picture near the end,
+    // and none of the pictures waits for another.
+    for (count, pace) in [
+        (88, 25.0),
+        (97, 25.0),
+        (100, 25.0),
+        (101, 30.0),
+        (116, 30.0),
+    ] {
+        let (pictures, end) = moving(count, pace);
+        for longer in [-0.2, 0.0, 0.2] {
+            let mut clip = clip("plain", &pictures, end, 0.0, 14, longer);
+            clip.hold_sound();
+            clip.recount(true);
+            let name = format!("ts-cut-held-{count}-{pace}-{longer}");
+            assert_eq!(parts(&name, &clip), [0; 0], "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_picture_is_cut_wherever_the_sound_happens_to_end_beside_it() {
+    // The sound is written when it is due or earlier, in small PES packets, and
+    // so some pieces end with a picture. Many pictures in the middle of a clip
+    // end when the sound does that was written last.
+    for fixture in ["plain", "h264"] {
+        for (count, pace) in [(78, 25.0), (83, 25.0), (97, 25.0), (88, 30.0), (116, 30.0)] {
+            for most in [1, 3, 6] {
+                for ahead in [0.0, 0.1, 0.5] {
+                    let (pictures, end) = moving(count, pace);
+                    let mut clip = Pieces::paced(fixture, &pictures, end, ahead, 0.7);
+                    clip.write_sound(most, ahead);
+                    clip.recount(true);
+                    // Inside the last picture all of the sound may be there, and
+                    // end with that. Then nothing says that the picture is cut.
+                    let packets = ts::packets_of(clip.0.last().expect("a piece"));
+                    let last = packets
+                        .iter()
+                        .rposition(|packet| pid(packet) == ts::PICTURE && ts::starts(packet))
+                        .expect("a picture");
+                    let mut after = packets[last..].iter();
+                    let is_over = after.all(|packet| pid(packet) != ts::SOUND);
+                    let name = format!("ts-cut-due-{fixture}-{count}-{pace}-{most}-{ahead}");
+                    let parts = parts(&name, &clip);
+                    assert!(
+                        parts.iter().all(|cut| is_over && *cut > last),
+                        "{name}: {parts:?}, the last starts at {last}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn without_sound_a_picture_is_cut_when_its_last_packet_is_full() {
+    let mut inside = 0;
+    for count in [97, 101, 108, 116] {
+        let (pictures, end) = moving(count, 25.0);
+        let mut clip = clip("plain", &pictures, end, 0.0, 14, 0.0);
+        clip.keep(|_, packet| pid(packet) != ts::SOUND);
+        clip.recount(true);
+        let before_another = |first: &Pieces| {
+            let dir = support::scratch("ts-cut-silent");
+            let both = Pieces([first.0.clone(), clip.0.clone()].concat());
+            let output = both.join_silent(&dir).expect("joined");
+            read(&output.path).expect("read back")
+        };
+        let whole = before_another(&clip);
+        let whole: Vec<_> = whole.video().samples.iter().map(|s| &s.payload).collect();
+        assert_eq!(whole.len(), 2 * pictures.len());
+        let last = clip.0.last().expect("a piece");
+        let packets = ts::packets_of(last);
+        for cut in 4..packets.len() {
+            // The new count is zero, which may be the next by chance.
+            if ts::starts(&packets[cut]) || packets[cut - 1][3] & 0x0F == 15 {
+                continue;
+            }
+            inside += 1;
+            let mut first = clip.clone();
+            let end = first.0.last_mut().expect("a piece");
+            end.truncate(cut * ts::PACKET);
+            let got = before_another(&first);
+            let mut pictures = got.video().samples.iter();
+            assert!(
+                pictures.all(|s| whole.contains(&&s.payload)),
+                "{count}, {cut}"
+            );
+        }
+    }
+    assert!(inside > 0);
+}
+
+#[test]
+fn the_last_picture_before_a_clip_with_its_own_count_stays() {
+    // Nothing says that it is whole when its last packet has no room to spare,
+    // or for the flags of its filling alone.
+    let slides: Vec<f64> = (0..6).map(|at| f64::from(at) * 7.0).collect();
+    for fixture in ["plain", "h264", "hevc"] {
+        for (what, (pictures, end)) in [
+            ("moving", moving(100, 25.0)),
+            ("slides", (slides.clone(), 42.0)),
+        ] {
+            for spare in [0, 1, 2, 3, 10] {
+                for ahead in [-0.5, 0.0, 0.5] {
+                    let mut clip = written(fixture, &pictures, end, ahead, 14, 0.0);
+                    clip.spare_at_the_end(spare);
+                    clip.recount(true);
+                    // The next one counts from zero. Or it goes on somewhere,
+                    // and its clock is another one.
+                    for (counts, clock) in [(0, 0), (0, 4), (9, -1), (9, 3000)] {
+                        let mut next = clip.clone();
+                        next.each(|_, packet| {
+                            packet[3] = packet[3] & 0xF0 | (packet[3] + counts) & 0x0F;
+                        });
+                        next.retime(|_, time| time + clock * ts::SECOND);
+                        let both = Pieces([clip.0.clone(), next.0].concat());
+                        let name =
+                            format!("ts-count-{fixture}-{what}-{spare}-{ahead}-{counts}-{clock}");
+                        let got = joined(&name, &both);
+                        let there = got.video().samples.len();
+                        assert_eq!(there, 2 * pictures.len(), "{name}");
+                        assert_eq!(got.audio().samples.len(), 2 * clip.sounds(), "{name}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_last_picture_of_a_clip_of_any_length_stays() {
+    // How the sound is written, and how many of 108 clips may lose the picture,
+    // by the number of frames in a PES packet. Those are clips where nothing
+    // tells the end from a cut: the sound ends more than half a picture away from
+    // it, which is common at 50 pictures a second, or is no less ahead than usual
+    // and has no short packet at the end. Or the last piece is short and has none.
+    for (what, is_held, ahead, longer, all) in [
+        ("held", true, 0.0, 0.0, [(1, 7), (14, 7)]),
+        ("held and longer", true, 0.0, 0.2, [(1, 0), (14, 0)]),
+        ("held and shorter", true, 0.0, -0.2, [(1, 46), (14, 46)]),
+        ("later", false, -0.5, 0.0, [(1, 0), (14, 0)]),
+        ("beside", false, 0.0, 0.0, [(1, 2), (14, 54)]),
+        ("just ahead", false, 0.1, 0.0, [(1, 53), (3, 50)]),
+        ("ahead", false, 0.2, 0.0, [(1, 41), (14, 41)]),
+    ] {
+        for (frames, most) in all {
+            let mut lost = Vec::new();
+            for fixture in ["plain", "h264", "hevc"] {
+                for (counts, pace) in [(88..100, 25.0), (88..100, 30.0), (148..160, 50.0)] {
+                    for count in counts {
+                        let (pictures, end) = moving(count, pace);
+                        let mut clip = match is_held {
+                            true => clip(fixture, &pictures, end, ahead, frames, longer),
+                            false => written(fixture, &pictures, end, ahead, frames, longer),
+                        };
+                        if is_held {
+                            clip.hold_sound();
+                        }
+                        clip.spare_at_the_end(if count % 2 == 0 { 0 } else { 2 });
+                        clip.recount(true);
+                        let both = Pieces([clip.0.clone(), clip.0].concat());
+                        let got = joined("ts-count-any", &both);
+                        if got.video().samples.len() != 2 * pictures.len() {
+                            lost.push((fixture, count, pace));
+                        }
+                    }
+                }
+            }
+            assert!(lost.len() <= most, "{what}, {frames}: {lost:?}");
         }
     }
 }
@@ -553,6 +804,41 @@ fn wherever_bytes_are_missing_nothing_comes_out_in_part() {
                         assert!(pictures.len() <= packets, "{label}: {pictures:?}");
                         assert!(sounds.len() <= 16 + packets, "{label}: {sounds:?}");
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_slide_alone_in_its_piece_is_shown_when_it_says() {
+    // Four seconds of a moving picture and slides that stand for twelve, each
+    // slide in a piece of its own. How much of the sound is written before one
+    // of them differs from run to run of one encoder.
+    let mut pictures: Vec<f64> = (0..100).map(|at| f64::from(at) / 25.0).collect();
+    pictures.extend([16.0, 28.0, 40.0]);
+    for fixture in ["plain", "h264"] {
+        let mut whole = Pieces::paced(fixture, &pictures, 44.0, 0.0, 11.0);
+        whole.pack_sound(14, |_| true);
+        let want = [ts::PICTURE, ts::SOUND].map(|stream| whole.shown(stream));
+        assert!(whole.0.len() > 2, "{fixture}");
+        let all = want[1].len();
+        for first in [5, 12, 13, 14, 20, 40, all] {
+            for shares in [[first, 0, 0], [first, 0, 8], [first, 1, 0], [first, 8, 30]] {
+                let name = format!("ts-alone-{fixture}-{first}-{}-{}", shares[1], shares[2]);
+                let mut pieces = whole.clone();
+                pieces.share_sound(&shares);
+                pieces.recount(true);
+                let got = joined(&name, &pieces);
+                let got = [got.video().shown(), got.audio().shown()];
+                assert_eq!(got[0].len(), want[0].len(), "{name}");
+                for (number, (got_at, want_at)) in got[0].iter().zip(&want[0]).enumerate() {
+                    let due = (want_at - want[1][0]) as f64 / ts::SECOND as f64;
+                    let at = got_at - got[1][0];
+                    assert!(
+                        (at - due).abs() < 0.001,
+                        "{name}: picture {number} at {at}, not {due}"
+                    );
                 }
             }
         }
@@ -733,20 +1019,45 @@ fn sound_that_is_not_copied_is_named() {
             format!("its audio is {called}, which can't be copied yet")
         );
     }
-    // What is there is told, so that it can be planned again.
+    // What is there is told, so that it can be planned again. The tables have
+    // one word for MP3 and MP2, and only the frames tell them apart.
     let dir = support::scratch("ts-holds");
-    let error = support::run(MediaOp::Remux {
-        input: Input::new(fixture("ts/ac3.ts"), both(VideoCodec::H264)),
-        out: Output::new(dir.join("out.mp4"), Container::Mp4),
-    });
-    let holds = [
-        StreamDesc::video(VideoCodec::H264).in_container(Container::Ts),
-        StreamDesc::audio(None).in_container(Container::Ts),
-    ];
-    assert!(
-        matches!(&error, Err(MediaError::InputUnfit { holds: there, .. }) if *there == holds),
-        "{error:?}"
-    );
+    let mp3 = fs::read(fixture("ts/mp3.ts")).expect("read");
+    let mut mp2 = mp3.clone();
+    let starts = mp2.windows(4).enumerate();
+    let starts = starts.filter(|(_, four)| *four == [0, 0, 1, 0xC0]);
+    let starts: Vec<usize> = starts.map(|(at, _)| at).collect();
+    assert!(!starts.is_empty());
+    for at in starts {
+        // Behind the header of its packet, a frame begins with its own.
+        let frame = at + 9 + usize::from(mp2[at + 8]);
+        assert_eq!(
+            (mp2[frame], mp2[frame + 1] & 0b1110_0110),
+            (0xFF, 0b1110_0010)
+        );
+        mp2[frame + 1] ^= 0b110;
+    }
+    let ac3 = fs::read(fixture("ts/ac3.ts")).expect("read");
+    for (name, bytes, sound) in [
+        ("mp3", mp3, Some(AudioCodec::Mp3)),
+        ("mp2", mp2, None),
+        ("ac3", ac3, None),
+    ] {
+        let file = dir.join(format!("{name}.ts"));
+        fs::write(&file, bytes).expect("written");
+        let error = support::run(MediaOp::Remux {
+            input: Input::new(file, both(VideoCodec::H264)),
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        });
+        let holds = [
+            StreamDesc::video(VideoCodec::H264).in_container(Container::Ts),
+            StreamDesc::audio(sound).in_container(Container::Ts),
+        ];
+        assert!(
+            matches!(&error, Err(MediaError::InputUnfit { holds: there, .. }) if *there == holds),
+            "{name}: {error:?}"
+        );
+    }
     // And when it changes to that on the way.
     let mut pieces = Pieces::of("h264");
     pieces.0[1] = fs::read(fixture("ts/mp3.ts")).expect("read");

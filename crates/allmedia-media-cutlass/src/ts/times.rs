@@ -57,10 +57,10 @@ use cutlass_mpegts::{es::Pes, pes::RawPes, time};
 
 /// How far two times that follow each other may be apart to belong
 /// together: ten seconds.
-const NEAR: i64 = 900_000;
+pub(crate) const NEAR: i64 = 900_000;
 
 /// A step back of up to this much is rounding: 50 ms.
-const ROUNDING: i64 = 4500;
+pub(crate) const ROUNDING: i64 = 4500;
 
 /// Times that agree but for their own rounding: 2 ms.
 const EXACT: i64 = 180;
@@ -82,7 +82,7 @@ const SECOND: i64 = 90_000;
 const MINUTE: i64 = 60 * SECOND;
 
 /// The distance from one picture to the next while nothing says what it is.
-const USUAL: i64 = 3000;
+pub(crate) const USUAL: i64 = 3000;
 
 /// How many bytes, and PES packets, may wait for a time.
 const WAITING: (usize, usize) = (4 * 1024 * 1024, 1024);
@@ -99,7 +99,7 @@ pub(crate) const AHEAD: i64 = 300 * SECOND;
 /// The most that may lie between the last sound of one file and the first of
 /// the next for the sound to have gone on, when nothing says how far its PES
 /// packets are apart.
-const JOINED: i64 = 2 * SECOND;
+pub(crate) const JOINED: i64 = 2 * SECOND;
 
 /// Of how many files is kept what each stream had in them.
 const FILES: usize = 64;
@@ -132,8 +132,10 @@ pub(crate) enum Part<P> {
 /// The one line all times of a program are put on.
 #[derive(Default)]
 pub(crate) struct Line {
-    /// Where the last time that holds is.
-    at: Option<i64>,
+    /// Where the last time that holds is, for each of the last files that has
+    /// one. The two streams are not settled side by side, so one may still be
+    /// in a file when the other is two clocks on.
+    at: VecDeque<(u64, i64)>,
     /// The last time each of the two streams had, whether it holds or not.
     heard: [Option<Heard>; 2],
     /// The first time each had since a PES packet of the other started.
@@ -155,11 +157,15 @@ struct Span {
     second: Option<i64>,
     /// The furthest that two in a row are apart, unless one is missing there.
     step: Option<i64>,
+    /// The closest that two in a row are.
+    least_step: Option<i64>,
     /// How long what has the last of them lasts, once that is known.
     lasts: i64,
     /// The first and the last moment something of it is shown, from the first
     /// time on, as far as it says that.
     shown: Option<(i64, i64)>,
+    /// The last but one.
+    before: Option<i64>,
 }
 
 impl Span {
@@ -202,6 +208,10 @@ impl Span {
             let off = distance(self.first, show);
             let (first, last) = self.shown.unwrap_or((off, off));
             self.shown = Some((first.min(off), last.max(off)));
+            let before = if off > last { last } else { off };
+            if before < last.max(off) {
+                self.before = self.before.max(Some(before));
+            }
         }
     }
 
@@ -341,7 +351,10 @@ impl Line {
             let step = distance(span.last, time);
             span.second.get_or_insert(step);
             let is_step = (1..=JOINED).contains(&step);
-            span.step = span.step.max(is_step.then_some(step));
+            if is_step {
+                span.step = span.step.max(Some(step));
+                span.least_step = Some(span.least_step.map_or(step, |least| least.min(step)));
+            }
             (span.last, span.lasts) = (time, 0);
             return;
         }
@@ -356,8 +369,10 @@ impl Line {
             most: 0,
             second: None,
             step: None,
+            least_step: None,
             lasts: 0,
             shown: None,
+            before: None,
         });
     }
 
@@ -429,14 +444,29 @@ impl Line {
         })
     }
 
-    /// Puts a time on the line, at the place that is nearest to the last.
-    fn place(&mut self, raw: u64) -> i64 {
+    /// Puts a time on the line, at the place that is nearest to the last of its
+    /// file. That may be of the other stream, and what is in one file is by one
+    /// clock. The first of a file goes where it is nearest to the file before.
+    fn place(&mut self, raw: u64, file: u64) -> i64 {
         // The line starts one turn in, so that what comes a little before
         // the first time is not below zero.
         let first = time::WRAP.saturating_add(i64::try_from(raw).unwrap_or(0));
-        let at = time::unwrap(raw, self.at.unwrap_or(first));
-        self.at = Some(at);
+        let at = time::unwrap(raw, self.near(file).unwrap_or(first));
+        let after = self.at.partition_point(|(other, _)| *other < file);
+        match self.at.get_mut(after) {
+            Some((other, last)) if *other == file => *last = at,
+            _ => self.at.insert(after, (file, at)),
+        }
+        if self.at.len() > FILES {
+            self.at.pop_front();
+        }
         at
+    }
+
+    /// The last time that holds in a file, or in the nearest that has one.
+    fn near(&self, file: u64) -> Option<i64> {
+        let before = self.at.iter().rev().find(|(other, _)| *other <= file);
+        Some(before.or(self.at.front())?.1)
     }
 
     /// When one of the streams ends that goes on in this file, in the times of
@@ -455,10 +485,114 @@ impl Line {
         Some(time::unwrap(last.ends(), near))
     }
 
+    /// Whether a file ends with a picture that others are to be shown right in
+    /// front of, which are not there: they are decoded after it. `lasts` is how
+    /// long one stands. Where they stand for long, a gap says nothing.
+    pub(crate) fn ends_early(&self, file: u64, lasts: Option<i64>) -> bool {
+        let picture = self.span(Which::Picture, file);
+        let last_two = picture.and_then(|span| span.shown.map(|(_, last)| last).zip(span.before));
+        let lasts = lasts.filter(|lasts| is_moving(*lasts));
+        last_two
+            .zip(lasts)
+            .is_some_and(|((last, before), lasts)| last - before > lasts + lasts / 2)
+    }
+
+    /// Whether the sound of a file ends while its last picture is shown, which
+    /// lasts so long. That goes for one picture only. A file with no sound has
+    /// it in the one before, when it is written ahead.
+    ///
+    /// It says little alone: what is written last ends beside some picture in the
+    /// middle of a file too.
+    pub(crate) fn end_together(&self, file: u64, lasts: i64) -> bool {
+        let sound = self.spans_near(Which::Sound, file)[0];
+        let sound = sound.filter(|sound| sound.lasts > 0);
+        let over = self.over(file, lasts);
+        sound.zip(over).is_some_and(|(sound, over)| {
+            (-lasts / 2..lasts / 2).contains(&distance(over, sound.ends()))
+        })
+    }
+
+    /// Whether the last PES packet of sound in a file is shorter than any that
+    /// another follows in its file. Then it has what was left.
+    pub(crate) fn ends_with_a_rest(&self, file: u64) -> bool {
+        let steps = self.spans[Which::Sound as usize].iter();
+        let least = steps.filter_map(|span| span.least_step).min();
+        let sound = self.span(Which::Sound, file);
+        sound
+            .zip(least)
+            .is_some_and(|(sound, least)| sound.lasts > 0 && sound.lasts + EXACT < least)
+    }
+
+    /// Whether the sound of a file may be over with its last slide, which stands
+    /// so long: the last PES packet of it starts before that is over and ends
+    /// after that. And it ends right there, or is shorter than others are,
+    /// because it has what was left. Not all say where they end.
+    ///
+    /// Without any sound nothing says that it is. A file may have a slide alone,
+    /// whose sound is in others.
+    pub(crate) fn may_end_with_a_slide(&self, file: u64, lasts: i64) -> bool {
+        let [Some(sound), _] = self.spans_near(Which::Sound, file) else {
+            return false;
+        };
+        let Some(over) = self.over(file, lasts).filter(|_| sound.file == file) else {
+            return true;
+        };
+        let most = self.spans[Which::Sound as usize].iter();
+        let most = most.filter_map(|span| span.step).max();
+        let after = distance(sound.last, over);
+        let is_beside = distance(over, sound.ends()).abs() <= lasts;
+        let is_rest = most.is_none_or(|most| sound.lasts + EXACT < most);
+        after >= -ROUNDING
+            && most.is_none_or(|most| after <= most + EXACT)
+            && (sound.lasts == 0 || is_beside || is_rest)
+    }
+
+    /// When the last picture of a file is over, which lasts so long.
+    fn over(&self, file: u64, lasts: i64) -> Option<u64> {
+        let picture = self.span(Which::Picture, file)?;
+        let shown = picture.shown.map_or(picture.most, |(_, last)| last);
+        Some(moved(picture.first, shown + lasts))
+    }
+
+    /// How far the sound that was written so far goes beyond this time of a
+    /// picture, when that is known. `here` is the file it has to be in.
+    pub(crate) fn lead(&self, time: u64, here: Option<u64>) -> Option<i64> {
+        let sound = self.spans[Which::Sound as usize].back()?;
+        let is_it = sound.lasts > 0 && here.is_none_or(|file| file == sound.file);
+        is_it.then(|| distance(time, sound.ends()))
+    }
+
+    /// Whether a time that one of the streams starts a file with is before its
+    /// last, or so long after it that the clock is at another place.
+    pub(crate) fn is_elsewhere(&self, which: Which, time: u64) -> bool {
+        let last = self.heard[which as usize];
+        last.is_some_and(|last| !(-ROUNDING..=MINUTE).contains(&distance(last.time, time)))
+    }
+
+    /// Whether the times of one of the streams only go forward from one file to
+    /// another. `None` while nothing of it was there in that one or after it.
+    pub(crate) fn goes_forward(&self, which: Which, from: u64, to: u64) -> Option<bool> {
+        let mut spans = self.spans[which as usize].iter();
+        let mut last = spans.find(|span| span.file >= from)?;
+        if last.file != from {
+            return Some(false);
+        }
+        for span in spans {
+            if distance(last.last, span.first) < -ROUNDING {
+                return Some(false);
+            }
+            if span.file >= to {
+                return Some(true);
+            }
+            last = span;
+        }
+        None
+    }
+
     /// When the last that one of the streams had ends.
     pub(crate) fn reached(&self, which: Which) -> Option<i64> {
         let last = self.spans[which as usize].back()?;
-        Some(time::unwrap(last.ends(), self.at?))
+        Some(time::unwrap(last.ends(), self.near(last.file)?))
     }
 }
 
@@ -501,6 +635,11 @@ impl Times {
             wrong: 0,
             held: 0,
         }
+    }
+
+    /// How far the last two that hold are apart.
+    pub(crate) fn apart(&self) -> Option<i64> {
+        self.apart
     }
 
     /// The bytes that wait.
@@ -673,7 +812,7 @@ impl Times {
                 Which::Picture => stepped.or(self.step),
                 Which::Sound => around.lasts,
             };
-            let decode = line.place(time);
+            let decode = line.place(time, pes.position);
             let shown = match self.which {
                 Which::Picture => self.shown_with_sound(&around, line),
                 Which::Sound => None,
@@ -1496,11 +1635,11 @@ impl Times {
         if self.which == Which::Sound {
             self.step = around.lasts;
             // Without a time it follows on from the sound before it.
-            let at = is_told.then(|| line.place(time));
+            let at = is_told.then(|| line.place(time, pes.position));
             let pes = with(pes, at, at);
             return Part::Pes { pes, short };
         }
-        let decode = line.place(time);
+        let decode = line.place(time, pes.position);
         // The time it is shown at may be right.
         let show = pes.pts.filter(|_| pes.dts.is_some());
         let show = show.map_or(decode, |raw| time::unwrap(raw, decode));
@@ -1695,6 +1834,11 @@ fn stated(part: &Part<RawPes>) -> Option<u64> {
         Part::Pes { pes, .. } => pes.dts.or(pes.pts),
         Part::Break => None,
     }
+}
+
+/// Whether pictures that are so far apart are a film and no slides.
+pub(crate) fn is_moving(apart: i64) -> bool {
+    apart < SECOND / 2
 }
 
 /// Whether one bit is wrong in a time that would be right without that.

@@ -4,13 +4,16 @@ use allmedia_extract::{
     BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, PatchSet, Url, host_matches, html,
     types::{Author, Format, FormatKind, MediaInfo},
     util::{
-        TITLE_CHARS, cookies_set_by, ext_from_mime, ext_from_url, link, new_format, new_media,
-        new_thumbnail, number, query_value, small_number, text, title_from_text,
+        TITLE_CHARS, cookies_set_by, ext_from_url, link, new_format, new_media, new_thumbnail,
+        number, query_value, small_number, text, title_from_text,
     },
 };
 use serde_json::Value;
 
-use crate::frame::Looks;
+use crate::{
+    frame::{self, Looks},
+    names::tiktok as name,
+};
 
 const ID: &str = "tiktok";
 
@@ -191,14 +194,14 @@ fn from_page(
     cookies: Option<&str>,
     patches: &PatchSet,
 ) -> Result<MediaInfo, ExtractError> {
-    let script_id = patches.str(ID, "state_script_id", STATE_SCRIPT_ID);
+    let script_id = patches.str(ID, name::state_script_id, STATE_SCRIPT_ID);
     let state = html::script_by_id(page, script_id)
         .ok_or_else(|| ExtractError::parse(ID, "no page state on the video page"))?;
     let state: Value = serde_json::from_str(&state)
         .map_err(|e| ExtractError::parse(ID, format!("page state: {e}")))?;
     let detail = state
         .get("__DEFAULT_SCOPE__")
-        .and_then(|s| s.get(patches.str(ID, "detail_key", DETAIL_KEY)))
+        .and_then(|s| s.get(patches.str(ID, name::detail_key, DETAIL_KEY)))
         .ok_or_else(|| ExtractError::parse(ID, "no video detail in the page state"))?;
     match number(&detail["statusCode"]) {
         Some(0) | None => {}
@@ -251,7 +254,7 @@ fn from_page(
         .collect();
     info.http_headers.insert(
         "Referer".into(),
-        patches.str(ID, "referer", REFERER).to_owned(),
+        patches.str(ID, name::referer, REFERER).to_owned(),
     );
     if let Some(cookies) = cookies {
         info.http_headers
@@ -311,10 +314,11 @@ fn formats(item: &Value) -> Vec<Format> {
     out.extend(encodings);
 
     if let Some(url) = link(&item["music"]["playUrl"]) {
+        let ext = stated_in_link(&url).unwrap_or_else(|| guess_from_link(&url));
         out.push(Format {
             kind: FormatKind::AudioOnly,
             note: sound_note(item),
-            ..new_format(SOUND, url.clone(), ext_in_link(&url).unwrap_or("m4a"))
+            ..new_format(SOUND, url, ext)
         });
     }
     out
@@ -343,36 +347,39 @@ fn sound_note(item: &Value) -> Option<String> {
     Some(Vec::from_iter(words.into_iter().flatten()).join(", "))
 }
 
-/// What kind of file the link of a sound says it is. That of an original sound
+/// What kind of sound the link of one says it is. That of an original sound
 /// does (`mime_type=audio_mpeg`), that of a song doesn't.
-fn ext_in_link(url: &Url) -> Option<&'static str> {
-    let stated = query_value(url, "mime_type")
-        .and_then(|mime| ext_from_mime(&mime.replacen('_', "/", 1)))
-        .and_then(audio_ext);
-    stated.or_else(|| audio_ext(&ext_from_url(url)?))
+fn stated_in_link(url: &Url) -> Option<&'static str> {
+    let mime = query_value(url, "mime_type")?;
+    frame::sound_called(&mime.replacen('_', "/", 1))
 }
 
-/// The extension for a sound in a file of this kind.
-fn audio_ext(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "mp3" => "mp3",
-        "m4a" | "mp4" => "m4a",
-        "aac" => "aac",
-        "ogg" => "ogg",
-        _ => return None,
-    })
+/// What to call a sound whose link and server and first bytes don't tell. One
+/// without an ending was never seen as anything but M4A.
+fn guess_from_link(url: &Url) -> &'static str {
+    match ext_from_url(url).as_deref() {
+        Some("mp3") => "mp3",
+        Some("aac") => "aac",
+        Some("ogg") => "ogg",
+        _ => "m4a",
+    }
 }
 
-/// Asks the server what kind of file the sound is. What its link says of that
-/// counts only when the server doesn't tell: the site has sent songs as M4A
-/// behind links that call them MP3.
+/// Finds out what kind of file the sound is, where its link doesn't say.
+///
+/// The link goes first because it says the same on every visit. The servers
+/// don't: the file of one sound is on several of them, and to one of these
+/// every file is a video.
 async fn name_the_sound(cx: &ExtractCx, info: &mut MediaInfo) {
     let Some(sound) = info.formats.iter_mut().find(|f| f.id == SOUND) else {
         return;
     };
+    if stated_in_link(&sound.url).is_some() {
+        return;
+    }
     let headers: Vec<_> = info.http_headers.clone().into_iter().collect();
-    let stated = Looks::default().ext_of(cx, &sound.url, &headers).await;
-    if let Some(ext) = stated.and_then(audio_ext) {
+    let found = Looks::default().sound_of(cx, &sound.url, &headers).await;
+    if let Some(ext) = found {
         sound.ext = ext.to_owned();
     }
 }
@@ -402,6 +409,8 @@ fn codec_name(codec: &str) -> &str {
 mod tests {
     use super::*;
     use allmedia_extract::{Preset, Selection, Selector};
+    use allmedia_net::{Net, NetConfig};
+    use allmedia_testkit::{Page, RequestRecord, serve_pages_logged};
     use serde_json::json;
 
     const PAGE: &str = include_str!("../tests/fixtures/tiktok-video.html");
@@ -632,82 +641,106 @@ mod tests {
 
     #[test]
     fn what_the_link_of_a_sound_says() {
-        for (link, want) in [
+        for (link, stated, guess) in [
             (
                 "https://cdn.example/a/?a=1&mime_type=audio_mpeg&rc=x",
                 Some("mp3"),
+                "m4a",
             ),
-            ("https://cdn.example/a/?mime_type=audio_mp4", Some("m4a")),
-            ("https://cdn.example/a/?mime_type=video_mp4", Some("m4a")),
-            ("https://cdn.example/obj/sound.mp3", Some("mp3")),
-            ("https://cdn.example/obj/sound.M4A?mime_type=", Some("m4a")),
-            ("https://cdn.example/obj/946baef7dd7c4357af69f109", None),
+            (
+                "https://cdn.example/a/?mime_type=audio_mp4",
+                Some("m4a"),
+                "m4a",
+            ),
+            // That is no sound, and no word about one.
+            ("https://cdn.example/a/?mime_type=video_mp4", None, "m4a"),
             (
                 "https://cdn.example/obj/page.html?mime_type=text_html",
                 None,
+                "m4a",
+            ),
+            ("https://cdn.example/obj/sound.mp3", None, "mp3"),
+            ("https://cdn.example/obj/sound.M4A?mime_type=", None, "m4a"),
+            (
+                "https://cdn.example/obj/946baef7dd7c4357af69f109",
+                None,
+                "m4a",
             ),
         ] {
-            assert_eq!(ext_in_link(&url(link)), want, "{link}");
+            let url = url(link);
+            assert_eq!(stated_in_link(&url), stated, "{link}");
+            assert_eq!(guess_from_link(&url), guess, "{link}");
         }
     }
 
-    /// The link of a song doesn't say what kind of file it is. Its server does.
-    #[tokio::test]
-    async fn the_sound_of_a_post() {
-        use allmedia_net::{Net, NetConfig};
-        use allmedia_testkit::{Page, serve_pages_logged};
-        const SONG: &str = include_str!("../tests/fixtures/tiktok-song.html");
-        const PATH: &str = "/obj/tos-alisg-ve-2774/946baef7dd7c4357af69f10968c5bdae";
-
+    /// The sound of the post on `page`, named, and the requests for it. The
+    /// server of the sound answers like `sound`.
+    async fn named(page: &str, host: &str, sound: Page) -> (Format, Vec<RequestRecord>) {
+        let path = sound.path.clone();
+        let server = serve_pages_logged(vec![sound]).await;
+        let page = page.replace(host, &server.base);
+        let link = url("https://www.tiktok.com/@/video/7000000000000000002");
+        let cookies = Some("tt_chain_token=abc");
+        let mut info = from_page(&link, &page, cookies, &PatchSet::new()).expect("info");
         let cx = ExtractCx::new(Net::new(&NetConfig::default()).expect("net"));
-        let page = url("https://www.tiktok.com/@/video/7000000000000000002");
-        for (stated, status, want) in [
-            ("audio/mp4", 200, "m4a"),
-            ("audio/mpeg", 200, "mp3"),
-            // Nothing to go by: a song was never seen as anything else.
-            ("application/octet-stream", 200, "m4a"),
-            ("text/html", 200, "m4a"),
-            ("audio/mpeg", 503, "m4a"),
+        name_the_sound(&cx, &mut info).await;
+        let sound = info.formats.pop().expect("sound");
+        assert_eq!(sound.id, "sound");
+        assert!(sound.url.as_str().starts_with(&server.base));
+        (sound, server.requests_to(&path))
+    }
+
+    /// The link of an original sound says what it is, and is believed: one of
+    /// its servers calls every file a video.
+    #[tokio::test]
+    async fn the_link_of_a_sound_is_believed() {
+        const HOST: &str = "https://v77.tiktokcdn.example";
+        const PATH: &str = "/28b5efbb/6b309204/video/tos/useast2a/fdec9588/\
+                            ?a=1233&bt=125&mime_type=audio_mpeg&rc=c2FtcGxl";
+        for server_says in ["video/mp4", "audio/mpeg", "audio/mp4", "text/html"] {
+            let sound = Page::new(PATH, server_says, "\0\0\0\x20ftypM4A ");
+            let (sound, asked) = named(PAGE, HOST, sound).await;
+            assert_eq!(sound.ext, "mp3", "{server_says}");
+            assert_eq!(asked.len(), 0, "there is nothing to ask");
+        }
+    }
+
+    /// The link of a song doesn't say what kind of file it is.
+    #[tokio::test]
+    async fn the_kind_of_a_song_is_looked_up() {
+        const SONG: &str = include_str!("../tests/fixtures/tiktok-song.html");
+        const HOST: &str = "https://sf16-ies-music-sg.tiktokcdn.example";
+        const PATH: &str = "/obj/tos-alisg-ve-2774/946baef7dd7c4357af69f10968c5bdae";
+        const M4A: &[u8] = b"\0\0\0\x20ftypM4A \0\0\0\0isom";
+        const TAG: &[u8] = b"ID3\x04\0\0\0\0\0\x23TSSE\0\0";
+        const ADTS: &[u8] = b"\xff\xf1\x50\x80\x2e\x7f\xfc";
+        for (server_says, status, starts, want) in [
+            ("audio/mp4", 200, &b"sound"[..], "m4a"),
+            ("audio/mpeg", 200, b"sound", "mp3"),
+            ("Audio/MPEG; x=1", 200, b"sound", "mp3"),
+            // Where the server names no sound, the file tells.
+            ("video/mp4", 200, TAG, "mp3"),
+            ("video/mp4", 200, M4A, "m4a"),
+            ("application/octet-stream", 200, ADTS, "aac"),
+            ("", 200, b"\xff\xfb\x90\x64\0\0", "mp3"),
+            // Nothing to go by.
+            ("video/mp4", 200, b"sound", "m4a"),
+            ("text/html", 200, b"<html>", "m4a"),
+            ("application/octet-stream", 200, b"", "m4a"),
+            ("audio/mpeg", 503, TAG, "m4a"),
         ] {
-            let sound = Page::new(PATH, stated, "sound").with_status(status);
-            let server = serve_pages_logged(vec![sound]).await;
-            let song = SONG.replace("https://sf16-ies-music-sg.tiktokcdn.example", &server.base);
-            let mut info = from_page(&page, &song, Some("tt_chain_token=abc"), &PatchSet::new())
-                .expect("info");
-            name_the_sound(&cx, &mut info).await;
-            let sound = info.formats.last().expect("sound");
-            assert_eq!(sound.id, "sound");
-            assert_eq!(sound.ext, want, "{stated} {status}");
+            let sound = Page::new(PATH, server_says, starts).with_status(status);
+            let (sound, asked) = named(SONG, HOST, sound).await;
+            assert_eq!(sound.ext, want, "{server_says} {status} {starts:?}");
             assert_eq!(
                 sound.note.as_deref(),
                 Some("Sample Song, 12 s, the song, may be shorter than the video")
             );
             // One small question, as the file itself has to be asked for.
-            let asked = server.requests_to(PATH);
             assert_eq!(asked.len(), 1);
-            assert_eq!(asked[0].header("range"), Some("bytes=0-0"));
+            assert_eq!(asked[0].header("range"), Some("bytes=0-15"));
             assert_eq!(asked[0].header("cookie"), Some("tt_chain_token=abc"));
             assert_eq!(asked[0].header("referer"), Some("https://www.tiktok.com/"));
-        }
-
-        // The link of an original sound says it is MP3. The server knows better,
-        // unless it doesn't say.
-        const ORIGINAL: &str = "/28b5efbb/6b309204/video/tos/useast2a/fdec9588/\
-                                ?a=1233&bt=125&mime_type=audio_mpeg&rc=c2FtcGxl";
-        for (stated, want) in [
-            ("audio/mp4", "m4a"),
-            ("audio/mpeg", "mp3"),
-            ("application/octet-stream", "mp3"),
-        ] {
-            let sound = Page::new(ORIGINAL, stated, "sound");
-            let server = serve_pages_logged(vec![sound]).await;
-            let original = PAGE.replace("https://v77.tiktokcdn.example", &server.base);
-            let mut info = from_page(&page, &original, None, &PatchSet::new()).expect("info");
-            name_the_sound(&cx, &mut info).await;
-            let sound = info.formats.last().expect("sound");
-            assert!(sound.url.as_str().starts_with(&server.base));
-            assert_eq!(sound.ext, want, "{stated}");
-            assert_eq!(server.requests_to(ORIGINAL).len(), 1);
         }
     }
 

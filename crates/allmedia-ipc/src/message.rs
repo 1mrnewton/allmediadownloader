@@ -145,6 +145,9 @@ pub enum Reason {
     Other,
 }
 
+/// The names of all requests.
+const KNOWN: [&str; 4] = ["show", "add", "cookies", "ping"];
+
 /// The refusal of a message that is JSON and not a [`crate::Request`].
 pub(crate) fn not_understood(body: &[u8]) -> Refusal {
     #[derive(Deserialize)]
@@ -152,7 +155,7 @@ pub(crate) fn not_understood(body: &[u8]) -> Refusal {
         request: String,
     }
     match frame::decode::<Named>(body) {
-        Ok(named) if !matches!(named.request.as_str(), "show" | "add" | "ping") => Refusal::new(
+        Ok(named) if !KNOWN.contains(&named.request.as_str()) => Refusal::new(
             Reason::Unknown,
             "the app does not know this kind of request",
         ),
@@ -239,6 +242,7 @@ mod tests {
             (r#"{"request":"dance"}"#, Reason::Unknown),
             (r#"{"request":"add"}"#, Reason::Invalid),
             (r#"{"request":"add","links":[{}]}"#, Reason::Invalid),
+            (r#"{"request":"cookies"}"#, Reason::Invalid),
             (r#"{"request":1}"#, Reason::Invalid),
             ("[]", Reason::Invalid),
         ] {

@@ -29,7 +29,10 @@ use allmedia_torrent::{
     picker::Priority,
     session::{TorrentHandle, storage_state},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
 use tracing::{info, warn};
 
 use super::{
@@ -39,17 +42,19 @@ use super::{
     timetable::{expected_name, sort, sort_in},
 };
 use crate::{
-    AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Settings,
+    AddRequest, Ask, Choice, CoreConfig, CoreError, CoreEvent, Failure, JobProgress, Removed,
+    Settings,
     choice::Found,
     meta::JobMeta,
     task::Internal,
     torrents::{
         FilePriority, SeedLimit, SeedingEnd, TorrentCommand, TorrentDetails, TorrentFacts,
-        TorrentInfo, TorrentStage,
+        TorrentInfo, TorrentLimits, TorrentStage,
         asked::Asked,
         failures,
         hub::{Hub, Wishes},
         kept::Kept,
+        limits::OwnLimits,
         place::{self, Mending, Past, Place},
         record::{Marks, Numbers, Origin, Origins, Seeding, TorrentMeta},
         run::{
@@ -80,8 +85,25 @@ pub(super) struct Torrents {
     looks: HashMap<JobId, VecDeque<FileChoice>>,
     /// Complete torrents that go on sending when it is time for that.
     held: HashSet<JobId>,
+    /// The speed limits of each alone, for those that have run. The session
+    /// keeps them between two runs, while a torrent waits for its choice.
+    own: HashMap<JobId, OwnLimits>,
+    /// Who waits to hear which file of a torrent stays. That is only known
+    /// when the session has closed them and somebody has looked at them.
+    leaving: HashMap<JobId, Answer>,
+    /// Those whose files are being removed. The job is there until that is
+    /// done, but nobody sees it: see [`Entry::removing`].
+    going: HashMap<JobId, Going>,
     /// Raised when the core has ended, for whoever still reads files.
     ending: Arc<AtomicBool>,
+}
+
+type Answer = oneshot::Sender<Result<Removed, CoreError>>;
+
+/// A removal under way. [`Event::Gone`] tells of its end.
+struct Going {
+    task: JoinHandle<()>,
+    since: Instant,
 }
 
 /// A torrent that has a task.
@@ -176,7 +198,10 @@ impl Torrents {
         settings: &Settings,
         itx: mpsc::UnboundedSender<Internal>,
     ) -> Self {
-        let kept = Kept::new(config.database.as_deref());
+        let kept = match (&config.database, &config.torrents.folder) {
+            (Some(_), Some(folder)) => Kept::within(Some(folder.clone())),
+            (database, _) => Kept::new(database.as_deref()),
+        };
         let hub = Hub::new(config.torrents.clone(), net, down, kept, itx, of(settings));
         let up = settings.limit_upload.bytes_per_second();
         hub.up.set_rate(up.unwrap_or(0));
@@ -186,9 +211,16 @@ impl Torrents {
             known: HashMap::new(),
             looks: HashMap::new(),
             held: HashSet::new(),
+            own: HashMap::new(),
+            leaving: HashMap::new(),
+            going: HashMap::new(),
             ending: Arc::default(),
         }
     }
+}
+
+fn upload_slots(settings: &Settings) -> usize {
+    usize::try_from(settings.upload_slots).unwrap_or(usize::MAX)
 }
 
 fn of(settings: &Settings) -> Wishes {
@@ -242,8 +274,8 @@ impl Actor {
         self.visible_where(has).first().copied()
     }
 
-    /// Whether another job with the same torrent is being removed, and still
-    /// has its files open.
+    /// Whether another job with the same torrent is being removed. Its files
+    /// may be open, or about to go.
     fn is_leaving(&self, id: JobId) -> bool {
         let hash_of = |entry: &Entry| Some(entry.meta.torrent.as_ref()?.info_hash.clone());
         let own = self.jobs.get(&id).and_then(hash_of);
@@ -254,11 +286,23 @@ impl Actor {
     // ---- at the start ------------------------------------------------------
 
     /// Goes on sending what was sent when the app stopped, and forgets what
-    /// was kept for jobs that are gone.
+    /// was kept for jobs that are gone. Those that were being removed when it
+    /// was cut off go now.
     pub(super) async fn begin_torrents(&mut self) {
         let jobs = self.jobs.keys().copied().collect();
         self.torrents.hub.kept.tidy(jobs).await;
-        if self.config.resume_on_start {
+        let going = &self.torrents.going;
+        let left = self
+            .jobs
+            .values()
+            .filter(|e| !going.contains_key(&e.rec.id));
+        let removed = left.filter_map(|entry| Some((entry.rec.id, entry.removing?)));
+        let removed: Vec<_> = removed.collect();
+        for (id, delete_files) in removed {
+            info!(%id, "the app was cut off while this torrent was being removed");
+            self.purge_torrent(id, delete_files).await;
+        }
+        if self.config.resume_on_start && self.config.torrents.seeds {
             for id in self.visible_where(Entry::is_seeding) {
                 self.send(id).await;
             }
@@ -455,15 +499,13 @@ impl Actor {
         if seeding == Seeding::On && (is_on || is_held) {
             return Some(Err(CoreError::NotAllowed("this download isn't paused")));
         }
-        // It has reached that one, and would end again at once.
-        let mut limit = torrent.seed_limit.unwrap_or(settings);
-        match seeding {
-            Seeding::Over(SeedingEnd::Ratio) => limit.ratio.on = false,
-            Seeding::Over(SeedingEnd::Time) => limit.time.on = false,
-            _ => {}
-        }
-        if limit != torrent.seed_limit.unwrap_or(settings) {
-            torrent.seed_limit = Some(limit);
+        let limit = torrent.seed_limit.unwrap_or(settings);
+        if matches!(seeding, Seeding::Over(_)) {
+            // The limit may be a higher one than that which it had reached.
+            let beyond = limit.beyond(torrent);
+            if beyond != limit {
+                torrent.seed_limit = Some(beyond);
+            }
         }
         torrent.seeding = Seeding::On;
         self.save_meta(id).await;
@@ -497,17 +539,14 @@ impl Actor {
                 seed_limit,
             } => {
                 if let Some(limit) = seed_limit {
-                    // The rules are those of the settings.
-                    let mut rules = Settings::default();
-                    rules.apply(Change::SeedRatio(limit.ratio))?;
-                    rules.apply(Change::SeedTime(limit.time))?;
+                    limit.check()?;
                 }
                 if let Some(no_file) = files.iter().find(|at| !torrent.files.is_file(**at)) {
                     return Err(no_such_file(*no_file));
                 }
                 torrent.files = torrent.files.only(&files);
                 torrent.sequential = sequential;
-                torrent.seed_limit = seed_limit;
+                torrent.seed_limit = seed_limit.or(torrent.seed_limit);
                 folder
             }
             _ => {
@@ -581,6 +620,9 @@ impl Actor {
             }
             TorrentCommand::SetSequential(id, is_sequential, reply) => {
                 let _ = reply.send(self.set_sequential(id, is_sequential).await);
+            }
+            TorrentCommand::SetLimits(id, limits, reply) => {
+                let _ = reply.send(self.set_limits(id, limits).await);
             }
             TorrentCommand::StopSeeding(id, reply) => {
                 let _ = reply.send(self.stop_seeding(id).await);
@@ -776,6 +818,26 @@ impl Actor {
         Ok(())
     }
 
+    async fn set_limits(&mut self, id: JobId, limits: TorrentLimits) -> Result<(), CoreError> {
+        let general = SeedLimit::of(self.preferences.saved());
+        let entry = self.visible_mut(id)?;
+        let torrent = entry.meta.torrent.as_mut().ok_or(NO_TORRENT)?;
+        limits.check()?;
+        torrent.download_limit = limits.download;
+        torrent.upload_limit = limits.upload;
+        torrent.seed_limit = limits.seeding;
+        self.save_meta(id).await;
+        if let Some(own) = self.torrents.own.get(&id) {
+            own.set(&limits);
+        }
+        if let Some(live) = self.torrents.live.get(&id) {
+            let limit = limits.seeding.unwrap_or(general);
+            let _ = live.orders.send(Order::Limit(limit.for_session()));
+        }
+        self.announce(id);
+        Ok(())
+    }
+
     async fn stop_seeding(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
         let is_over = matches!(entry.seeding(), None | Some(Seeding::Over(_)));
@@ -815,6 +877,8 @@ impl Actor {
         };
         let known = self.torrents.known.get(&id).cloned();
         let hub = self.torrents.hub.clone();
+        let limits = TorrentLimits::of(&torrent);
+        let in_force = limits.with(hub.rates(), self.preferences.saved());
         let live = self.torrents.live.get(&id);
         let handle = live.and_then(|live| Some((live.handle.clone()?, live.has_files)));
         tokio::spawn(async move {
@@ -849,13 +913,14 @@ impl Actor {
                 details.met(peers, trackers, handle.stats().pieces);
             }
             details.listens_at = hub.address().await;
+            details.limits = limits;
+            details.in_force = in_force;
             let _ = reply.send(Ok(details));
         });
     }
 
-    /// A setting has changed. What is not here counts later: the upload
-    /// slots for a torrent that starts, the port and the search for peers
-    /// for the next start of the app, if there was a torrent in this one.
+    /// A setting has changed. Those for the port and the search for peers count
+    /// from the next start of the app, if there was a torrent in this one.
     pub(super) fn torrent_setting(&mut self, field: Field) {
         let settings = self.preferences.saved().clone();
         match field {
@@ -870,6 +935,12 @@ impl Actor {
                     if torrent.is_some_and(|torrent| torrent.seed_limit.is_none()) {
                         let _ = live.orders.send(Order::Limit(limit));
                     }
+                }
+            }
+            Field::UploadSlots => {
+                let slots = upload_slots(&settings);
+                for live in self.torrents.live.values() {
+                    let _ = live.orders.send(Order::UploadSlots(slots));
                 }
             }
             Field::TorrentPort | Field::FindPeers => self.torrents.hub.wish(of(&settings)),
@@ -925,6 +996,8 @@ impl Actor {
         let (stop, stopped) = watch::channel(false);
         let (orders, ordered) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::default());
+        let own = self.torrents.own.entry(id).or_default().clone();
+        own.set(&torrent.map(TorrentLimits::of).unwrap_or_default());
         let only_seeds = entry.rec.state == JobState::Completed;
         let task = TorrentTask {
             id,
@@ -937,6 +1010,7 @@ impl Actor {
             only_seeds,
             stop: stopped,
             orders: ordered,
+            own,
             shared: shared.clone(),
             files: None,
         };
@@ -974,6 +1048,7 @@ impl Actor {
                 return;
             }
             Event::Looked(id, choice, looked) => return self.looked(id, choice, looked).await,
+            Event::Gone(id) => return self.torrent_gone(id).await,
             Event::Run {
                 id,
                 generation,
@@ -1166,7 +1241,7 @@ impl Actor {
             marks: torrent.files.clone(),
             sequential: torrent.sequential,
             limit: limit.for_session(),
-            upload_slots: usize::try_from(settings.upload_slots).unwrap_or(usize::MAX),
+            upload_slots: upload_slots(&settings),
             root: entry.root(),
             has_begun: entry.rec.downloaded > 0,
             search,
@@ -1253,6 +1328,7 @@ impl Actor {
         // A pause that came while the last piece was written holds: the
         // session is about to stop.
         torrent.seeding = match run.pause_requested {
+            _ if !self.config.torrents.seeds => Seeding::Over(SeedingEnd::Stopped),
             true => Seeding::Paused,
             false => Seeding::On,
         };
@@ -1323,8 +1399,11 @@ impl Actor {
         } else if entry.rec.state == JobState::Completed {
             let torrent = entry.meta.torrent.as_mut();
             let is_on = torrent.as_ref().is_some_and(|t| t.seeding == Seeding::On);
+            // It was stopped, and is to go on after all. If it has given
+            // enough, the next run finds that out.
+            let is_again = live.is_some_and(|live| live.again);
             match end {
-                End::Over(end) if is_on => {
+                End::Over(end) if is_on && !is_again => {
                     info!(%id, ?end, "the torrent has stopped sending");
                     if let Some(torrent) = torrent {
                         torrent.seeding = Seeding::Over(end);
@@ -1343,7 +1422,7 @@ impl Actor {
                 }
                 _ => {
                     self.save_meta(id).await;
-                    if is_on && !is_ending && live.is_some_and(|live| live.again) {
+                    if is_on && is_again && !is_ending {
                         self.send(id).await;
                     }
                     self.announce(id);
@@ -1361,43 +1440,96 @@ impl Actor {
 
     /// Lets the session close the files of a torrent that is removed.
     /// `false`: it has none open.
-    pub(super) fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
+    pub(super) async fn remove_torrent(&mut self, id: JobId, delete_files: bool) -> bool {
         if !self.torrents.live.contains_key(&id) {
             return false;
         }
         self.stop_torrent(id);
-        if let Some(entry) = self.jobs.get_mut(&id) {
-            entry.removing = Some(delete_files);
-        }
+        self.note_removal(id, delete_files).await;
         self.emit(CoreEvent::Removed(id));
         true
     }
 
-    /// The part of [`Actor::purge`] that is about the files of a torrent.
-    /// Gives one that was to be deleted and was left.
-    pub(super) async fn purge_torrent(
+    /// Takes a torrent off the list for good, and saves that: whatever becomes
+    /// of the app until its files have gone, it does not come back.
+    async fn note_removal(&mut self, id: JobId, delete_files: bool) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.removing = Some(delete_files);
+        if let Some(torrent) = &mut entry.meta.torrent {
+            torrent.removing = Some(delete_files);
+        }
+        self.save_meta(id).await;
+    }
+
+    /// Has the removal that comes next answered when the files have gone, if
+    /// it is one that nobody else can answer: to find out which ones stay can
+    /// take long, and the actor doesn't wait for it. Or gives the answer back.
+    /// So it does for a download that runs: it is only told to stop. And for
+    /// one that sends, if its files are to stay.
+    pub(super) fn answer_when_gone(
         &mut self,
-        entry: &Entry,
+        id: JobId,
         delete_files: bool,
-    ) -> Option<PathBuf> {
-        let (id, torrent) = (entry.rec.id, entry.meta.torrent.as_ref()?);
+        answer: Answer,
+    ) -> Option<Answer> {
+        // For one that is being removed already there is an error.
+        let entry = self.jobs.get(&id).filter(|entry| entry.removing.is_none());
+        let is_leaving = entry.is_some_and(|entry| {
+            let is_complete = entry.rec.state == JobState::Completed;
+            let is_live = entry.run.is_some() || self.torrents.live.contains_key(&id);
+            entry.meta.torrent.is_some() && (is_complete && delete_files || !is_live)
+        });
+        if !is_leaving {
+            return Some(answer);
+        }
+        self.torrents.leaving.insert(id, answer);
+        None
+    }
+
+    /// [`Actor::purge`] for a torrent. Its files are looked at and removed in
+    /// a task, and the job goes when that is done. Until then nobody adds the
+    /// same torrent again, which would find files that are about to go, and no
+    /// other job gets its place.
+    ///
+    /// If the app is cut off meanwhile, the next start begins anew with it. Of
+    /// the files that are left then, one can stay that is the torrent's: if the
+    /// others that it shared a piece with have gone already, and it has changed
+    /// since the state was saved, its bytes can't be held against anything.
+    pub(super) async fn purge_torrent(&mut self, id: JobId, delete_files: bool) {
         if let Some(live) = self.torrents.live.remove(&id) {
             live.stop();
         }
-        let known = self.metainfo(id).await;
-        self.torrents.known.remove(&id);
+        let known = self.torrents.known.remove(&id);
         self.torrents.held.remove(&id);
+        self.torrents.own.remove(&id);
+        let answer = self.torrents.leaving.remove(&id);
+        // Before the first file goes.
+        self.note_removal(id, delete_files).await;
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.run = None;
+        let Some(torrent) = &entry.meta.torrent else {
+            return;
+        };
         let hub = self.torrents.hub.clone();
         let info_hash = torrent.info_hash.parse::<InfoHash>().ok();
-        let root = entry.root();
         let mut origins = torrent.origins.clone();
         let (is_apart, is_open) = (torrent.is_apart, torrent.is_open);
+        let root = entry.root();
         let ending = self.torrents.ending.clone();
-        let removal = tokio::spawn(async move {
+        let itx = self.itx.clone();
+        let remove = async move {
             let mut left = None;
             if let Some(info_hash) = info_hash {
                 hub.forget(info_hash).await;
             }
+            let known = match known {
+                Some(known) => Some(known),
+                None => hub.kept.metainfo(id).await.map(Arc::new),
+            };
             if let (Some(root), Some(known)) = (root, known) {
                 let state = hub.kept.resume(id).await;
                 let proofs = hub.kept.proofs(id).await;
@@ -1415,19 +1547,48 @@ impl Actor {
                     is_apart,
                     all: delete_files,
                 };
+                #[cfg(test)]
+                let mut removals = hub.kept.removals.lock().await;
                 let run = tokio::task::spawn_blocking(move || removal.run(&ending));
                 left = run.await.ok().flatten();
+                #[cfg(test)]
+                {
+                    *removals += 1;
+                }
             }
-            hub.kept.forget(id).await;
-            left
-        });
-        // It goes on by itself if it takes longer.
-        let removal = tokio::time::timeout(REMOVAL, removal).await;
-        let left = removal.ok().and_then(Result::ok).flatten();
-        if let Some(left) = &left {
-            info!(%id, "{} is not as the torrent has left it: it stays", left.display());
+            if let Some(left) = &left {
+                info!(%id, "{} is not as the torrent has left it: it stays", left.display());
+            }
+            if let Some(answer) = answer {
+                let _ = answer.send(Ok(Removed { left }));
+            }
+            let _ = itx.send(Internal::Torrent(Event::Gone(id)));
+        };
+        let going = Going {
+            task: tokio::spawn(remove),
+            since: Instant::now(),
+        };
+        self.torrents.going.insert(id, going);
+    }
+
+    /// The files of a torrent that was removed are dealt with.
+    async fn torrent_gone(&mut self, id: JobId) {
+        // If not, the core has given up on it.
+        if self.torrents.going.remove(&id).is_none() {
+            return;
         }
-        left
+        self.forget_removed(id).await;
+        self.schedule().await;
+        self.check_shutdown().await;
+    }
+
+    async fn forget_removed(&mut self, id: JobId) {
+        self.jobs.remove(&id);
+        self.order.retain(|job| *job != id);
+        self.save(id, Part::Removal).await;
+        // Last of all: if the app is cut off before that, the next start does
+        // it. The other way round it would find a job without its torrent.
+        self.torrents.hub.kept.forget(id).await;
     }
 
     /// Tells all torrents to stop.
@@ -1437,24 +1598,42 @@ impl Actor {
         }
     }
 
+    /// Whether one of them has a task, or files that are being removed.
     pub(super) fn has_live_torrents(&self) -> bool {
-        !self.torrents.live.is_empty()
+        !self.torrents.live.is_empty() || !self.torrents.going.is_empty()
     }
 
     /// Time is up. A torrent that was sending when it was removed has no run
     /// to say so.
     pub(super) async fn settle_torrents(&mut self) {
-        let gone = |entry: &&Entry| entry.run.is_none() && entry.meta.torrent.is_some();
-        let gone = self.jobs.values().filter(gone);
-        let gone = gone.filter_map(|entry| Some((entry.rec.id, entry.removing?)));
-        for (id, delete_files) in gone.collect::<Vec<_>>() {
-            self.purge(id, delete_files, false).await;
+        let going = &self.torrents.going;
+        let is_left = |entry: &&Entry| {
+            let has_run = entry.run.is_some() || going.contains_key(&entry.rec.id);
+            entry.meta.torrent.is_some() && !has_run
+        };
+        let left = self.jobs.values().filter(is_left);
+        let left = left.filter_map(|entry| Some((entry.rec.id, entry.removing?)));
+        for (id, delete_files) in left.collect::<Vec<_>>() {
+            self.purge_torrent(id, delete_files).await;
         }
     }
 
     pub(super) async fn end_torrents(&mut self) {
+        // Some may have begun only because time is up.
+        let mut going = std::mem::take(&mut self.torrents.going);
+        let begun = going.values().map(|going| going.since).max();
+        let patience = begun.map_or(Duration::ZERO, |begun| {
+            REMOVAL.saturating_sub(begun.elapsed())
+        });
+        let _ = tokio::time::timeout(patience, all_gone(&mut going)).await;
         self.torrents.ending.store(true, Ordering::Relaxed);
         self.torrents.hub.stop().await;
+        // Now they read no more, and what they can't tell about stays.
+        let _ = tokio::time::timeout(REMOVAL, all_gone(&mut going)).await;
+        // One that the user has removed must not come back.
+        for id in going.into_keys() {
+            self.forget_removed(id).await;
+        }
     }
 
     // ---- progress ----------------------------------------------------------
@@ -1525,6 +1704,15 @@ impl Actor {
                 self.save(id, Part::Progress).await;
             }
             self.save_meta(id).await;
+        }
+    }
+}
+
+/// Waits for those that are not at their end yet.
+async fn all_gone(going: &mut HashMap<JobId, Going>) {
+    for going in going.values_mut() {
+        if !going.task.is_finished() {
+            let _ = (&mut going.task).await;
         }
     }
 }

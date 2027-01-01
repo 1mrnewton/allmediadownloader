@@ -160,6 +160,19 @@ middle of a stream, or a stream that begins at ten seconds), all tracks
 move up together until it starts at zero; picture and sound keep their
 distance.
 
+**What is played of the sound.** An AAC encoder starts with about 2000 samples
+that are not part of it and fills up its last frame. Most files say in an edit
+what is played. Apple's encoder says it in a note among the tags (`iTunSMPB`)
+and writes no edit. In an M4A with that sound alone the note is written again as
+it was, still with no edit, so every player does with it what it did with the
+input. In an MP4 it becomes an edit, because Apple's reader does not take from a
+note there where the sound ends. Wherever an edit leaves out the start of the
+sound, also one of the input, the samples are marked as needing the one before
+them (a group of the kind `roll`). Without that Apple's reader leaves out 2112
+samples whatever the edit says, and plays the filling (`src/gapless.rs`; seen
+with `afinfo` and `afconvert`). In Matroska it is `CodecDelay` and
+`DiscardPadding`.
+
 **Picture and sound that were shown together in an input are shown together
 in the output**, within one frame or one packet of sound, however many
 files the input came in. The next section says how, and where the limits are.
@@ -225,6 +238,10 @@ name alone.
 | Stay the same, whatever the input's name is | `hvc1` | In the description, whose lists are marked complete. Those among the pictures are taken out, and one the description did not have is added to it |
 | One comes again under its number with other contents | `hev1` | The pictures of an MP4 stay byte for byte as they are; those of a transport stream carry the sets they need |
 
+Zeros behind a set are filling and no part of it, and some writers leave one in
+the description or among the pictures. Sets are compared and written without
+them, so they do not make a file `hev1`.
+
 The second row is a decision. The description can hold only one of the two, so
 `hvc1` would not be true, and players that trust it would decode with the wrong
 settings. Such a file plays in ffmpeg and what is built on it, and not in
@@ -265,10 +282,13 @@ of its own for it, `avc3`, but Apple's players refuse files that have it, and
 play this one under the usual name. HEVC goes by the rule below.
 
 **Times.** They have 33 bits and start again from zero after 26.5 hours; a
-turn is no break. Between pieces the rule above holds. A frame that starts in
-one piece and ends in the next belongs to the first. A picture without a time
-follows the one before it by the same step; when pictures are shown in another
-order than they are stored in, that can't be told, and the input is refused.
+turn is no break. Which turn a time is of is told by the times of its own piece,
+of picture and sound alike, and only for the first of a piece by the piece
+before: clips on several clocks may go round the whole circle together. Between
+pieces the rule above holds. A frame that starts in one piece and ends in the
+next belongs to the first. A picture without a time follows the one before it by
+the same step; when pictures are shown in another order than they are stored in,
+that can't be told, and the input is refused.
 
 **A time that is wrong**, by a damaged bit for instance, moves nothing but the
 picture or the sound it is of. Every PES packet waits for the next one of its
@@ -309,6 +329,13 @@ went on between two pieces. The first and the last picture of a clip, which have
 a neighbour on one side only, are right when they lie among the times of the
 sound that belongs to their piece.
 
+**A slide alone in its piece.** How much of the sound is written before a slide
+differs from run to run of one encoder, and sometimes a piece gets none of it.
+A slide that comes more than ten seconds after everything before it looks like a
+jump of the clock then. So such a piece waits for the next sound. When that goes
+on from the last, and the pictures only go forward until then, the clock went on
+too, and the slide is shown when it says.
+
 **A first picture that is decoded early.** Encoders that store pictures in
 another order than they are shown in have the first one decoded one or two whole
 pictures before it is shown. With slides that is half a minute. Picture and
@@ -336,6 +363,8 @@ cases:
 | Among pictures that stand long, a wrong time still lies between its neighbours, or a picture says it is shown later but before the sound of its clip is over | It is taken as it is. A clip after it starts later by as much as the picture is shown after the end |
 | Among pictures that stand long, a wrong time comes after the next one, but before the one after that, and nothing says at what pace they come | It may be taken as it is, and the next one is put after it instead |
 | A clip on a clock of its own, such as an advert, is cut in between slides whose sound lies in other pieces than they do | The slides after it may be out of step with their sound, by as long as some of them stand |
+| A piece ends early, exactly between two packets, in front of a clip with a count of its own. The cut is inside a picture that moves, all sound of the clip is written before it, and that ends within half a picture of where this one does. It is the last picture of the clip, or one a little before that when the sound ends earlier | That picture is shown in part |
+| The same in slides, when the piece has no sound of its own, or that was written so far ahead that it is over with the slide | The slide may be shown in part |
 | A clip whose first picture is decoded early is cut before its sound starts, so that its first piece has pictures alone. That takes a key picture among the first three or so | Picture and sound of that clip may be out of step, by seconds |
 | The first picture of slides is decoded early, the time it is shown at is wrong, and the sound of its clip has not started when the next two pictures have | It is shown when it is decoded, and the sound starts after it by as much as that is early |
 | There is no sound, and the last picture's time is wrong by up to a minute | It is taken as it is, and the file is longer by as much |
@@ -370,6 +399,48 @@ of a stream, in a stream that counts anew in every piece, and when a multiple of
 16 packets is missing, because the count goes to 16. Two streams or tables have
 to agree that the count goes on before it is relied on.
 
+**A new clip brings a count of its own**, and that is no loss. Its first packets
+are told from those after a loss by two signs of three: the count of a table
+does not go on, everything counts from zero, and the clock is at another place,
+which is back or more than a minute ahead. The last picture before such a clip
+stays, although nothing in its own packets may say that it is whole. That is so
+when the last of them has no byte to spare, or two, in about one clip of 90.
+
+When sound of its file comes after such a picture, it is whole. Otherwise the
+sound has to be over with it. For pictures that move, that takes two things:
+
+- The sound ends within half a picture of where the picture does. In the middle of
+  a clip that happens by chance, so it is not enough.
+- The sound ran out. Either it is less ahead of the picture than it was of any
+  before in the clip, by more than half a picture, and there were 32 or more. Or
+  its last PES packet is in the same piece and shorter than every one that has
+  another behind it in its piece. That does not count when all pieces before end
+  with sound: many writers, ffmpeg among them, put what they have left of it at
+  the end of every piece.
+
+For slides the last PES packet of sound has to start before the slide ends and end
+after that, and not all pieces before may end with sound. A slide in a piece with
+no sound stays, when there is some in the pieces before.
+
+In all other cases the picture is taken for cut, and left out. So it is when the
+stream has no sound, and when pictures move and there is a gap in front of it:
+those that are shown there are decoded after it, and are missing.
+
+So a whole picture can still be lost there: it has to fill its last packet, no
+sound may come after it, and nothing says that the sound ran out with it. How
+often that is, among clips of 71 to 173 pictures that all fill their last packet:
+
+| How the sound is written | Lost |
+|---|---|
+| By ffmpeg, as long as the pictures | None of 96 |
+| By ffmpeg, 0.2 s shorter | 11 of 96, nearly all that end with a picture |
+| Ahead by 0.1 s or more, 25 or 30 pictures a second | 2 or 3 of 16 |
+| The same by 0.1 s, some pictures decoded early. The sound may be no less ahead of the last than of others | 4 to 10 of 16, and all with one frame in a PES packet at 30 a second |
+| Ahead by 0.05 s with one or two frames in a PES packet, 25 a second | 15 of 16 |
+| When it is due, three frames or more in a PES packet, 25 or 30 a second. The last one may be full | Up to 8 of 16 |
+| Either way, 60 pictures a second. A frame of sound is longer than one of them | Up to 13 of 16 |
+| Shorter than the pictures by 0.2 s, or longer and ahead by more than that | Nearly all |
+
 **A hole that can't be seen.** When the number of bytes that are missing is a
 multiple of 188 and they are not whole packets, everything after the hole is
 where it should be, and the packet it starts in passes for whole. The same goes
@@ -387,7 +458,9 @@ that only the stream itself describes, and several blocks in one frame.
 **Refused by name:** scrambled packets (a few among clear ones are enough, one
 alone is taken for damage), SAMPLE-AES, sound that is MP3, MP2,
 AC-3, E-AC-3, Opus or AAC in LATM frames, video that is MPEG-2 or MPEG-4 part 2,
-and a stream that changes from one codec to another part-way.
+and a stream that changes from one codec to another part-way. The tables have
+one word for MP3 and MP2. For what the error says is in the file, the first
+frame is asked which it is, because ffmpeg can do more with MP3.
 
 **What a transport stream can't say** is lost before it gets here: the silence
 an encoder puts in front of the first sound (one packet, 23 ms at 44.1 kHz) is
@@ -506,7 +579,7 @@ an MP4 they are written from its boxes:
 | the matrix that turns or mirrors a picture | `Projection`, yaw 180 for a mirror, roll for the turn |
 | the shape of its pixels (`pasp`) | `DisplayWidth` and `DisplayHeight`; when that is no whole number of pixels, their ratio in an MKV and the nearest pixel in a WebM, whose guidelines have no ratio |
 | colours, light and screen of HDR (`colr`, `clli`, `mdcv`) | `Colour` |
-| the edit list of the sound | `CodecDelay` and `DiscardPadding` |
+| the edit list of the sound, or the note in its place | `CodecDelay` and `DiscardPadding` |
 
 The files that ffmpeg reads the same from the MP4 and from the output are in
 the tests: eight ways a picture may stand, HDR, and wide pixels.
@@ -640,11 +713,14 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   file that can be read. The ignored test has ffprobe read them.
 - `tests/audio_memory.rs`: two hours of sound through every way there is, in a
   process that grows by less than 16 MiB over what two minutes take.
-- `tests/ts.rs`: transport streams. Pieces cut at every packet, tables that
-  change, several programs, a picture or sound that starts late, holes, damage,
-  packets lost at every place, bytes missing from inside them, protection, changed parameter
-  sets, and 300 streams damaged at random. The pieces were cut from an MP4
-  with nothing re-encoded, and every sample is compared with that MP4's.
+- `tests/ts.rs`: transport streams. Pieces cut at every packet, slides alone in
+  a piece with the sound of theirs in others, clips that end in a packet with no
+  room to spare in front of one with a count of its own, or are cut there,
+  tables that change, several programs, a picture or sound that starts late,
+  holes, damage, packets lost at every place, bytes missing from inside them,
+  protection, changed parameter sets, and 300 streams damaged at random. The
+  pieces were cut from an MP4 with nothing re-encoded, and every sample is
+  compared with that MP4's.
 - `tests/memory.rs`: 160 MB of pictures through a process that stays at its
   size.
 - `tests/cancel.rs`: a cancel, and a dropped future, in the middle of a
@@ -663,6 +739,7 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   sound that is written up to a whole clip before its pictures, first pictures
   that are decoded early, 1500 mixtures of clips at any pace on clocks that
   break anywhere, 1500 of clips with all sound of a piece in one PES packet,
+  clips whose clocks go round the whole circle,
   pictures without sound, and single bits changed in the times of pictures and
   sound, also of slides, of a still that opens a clip, of a piece's only
   sound, and of the last pictures before a clock that is far ahead.
@@ -678,8 +755,9 @@ cargo test -p allmedia-media-cutlass --test matroska_memory -- --ignored --nocap
   inputs, protected files, existing outputs, progress.
 - `tests/fidelity.rs`: pictures turned by 90, 180 and 270 degrees, mirrored, and
   both; pixels of 4:3, 40:33 and 1:2; HEVC under both names, with its sets in
-  the description, repeated, only among the pictures, and changing. Plain,
-  fragmented and in pieces. Two more tests need ffmpeg and are ignored by
+  the description, repeated, only among the pictures, with a zero behind them,
+  and changing. Plain, fragmented and in pieces. Sound of Apple's encoder with
+  its note, alone and next to a picture. Two more tests need ffmpeg and are ignored by
   default. One has ffmpeg decode HEVC from every kind of input, and on a Mac
   `avconvert` too.
 - `tests/ffprobe.rs` (ignored by default) asks ffprobe about each output and

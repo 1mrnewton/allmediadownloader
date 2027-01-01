@@ -79,16 +79,22 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 
 - **The handle.** `stats` is brought up to date four times a second and costs
   nothing to read. `pause` and `resume`, `set_files`, `set_sequential`,
-  `set_seed_limit` and `add_peers` change a torrent while it runs; `peers`,
-  `trackers`, `web_seeds` and `pieces` give its details. The torrent goes on without a
-  handle, and `Session::get` gives a new one.
+  `set_seed_limit`, `set_upload_slots` and `add_peers` change a torrent while it
+  runs; `peers`, `trackers`, `web_seeds` and `pieces` give its details. The
+  torrent goes on without a handle, and `Session::get` gives a new one.
 - **Magnet links.** `TorrentRequest::magnet` adds a torrent of which only the
   link is known; the next section is about them.
 - **States.** `Checking`, then `Downloading`, then `Seeding`; `Paused`,
   `Failed` and `Stopped`. A torrent fails when its disk does. `resume` then
   looks at the files again and goes on.
 - **Done** means that every chosen file is complete. It seeds from then on,
-  until it is stopped or a limit in the request is reached.
+  until it is stopped or its `SeedLimit` is reached. One that `set_seed_limit`
+  gives counts within a quarter of a second, with all that was sent before; if
+  that is enough already, the torrent ends. `TorrentStats::enough` says which
+  part of the limit it was. From then on another limit comes too late: the
+  torrent ends, also while it still says goodbye to its trackers.
+- **Upload slots** are how many peers are served at a time, beside one on trial.
+  Another number counts at once: more peers get a slot, or some lose theirs.
 - **Starting again.** With the state of the last run only files that have
   changed since are read. Without it all of them are. Either way no piece that
   is on the disk and good is downloaded again.
@@ -101,8 +107,11 @@ async fn download(torrent: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
   nothing else: no DHT, no exchange. One without a tracker is refused.
 - **Speed limits.** `TorrentRequest::down` and `up` take a `Throttle`: one
   function that waits until so many bytes may pass. One limiter can stand
-  behind many torrents. What the protocol adds to the files counts as well.
-  Web seeds go through `down` like the peers.
+  behind many torrents, and one throttle can ask several limiters: then the
+  smallest limit is what is seen. The session asks for every step of 16 KiB at
+  most, so a rate that changes behind the throttle counts from the next step on.
+  What the protocol adds to the files counts as well. Web seeds go through
+  `down` like the peers.
 - **The end.** `stop` closes the connections, writes what has arrived, flushes
   the files and tells the trackers, for which it waits three seconds at most.
   Dropping the `Session` breaks everything off at once. In both cases no task
@@ -327,6 +336,17 @@ The first line, the disk queue, the number of jobs and all times are in
 
 Not done yet: only TCP is spoken, connections are not encrypted, and no router
 is asked to open the port.
+
+### Checked with other programs
+
+| When | What | From whom |
+|---|---|---|
+| 30 December 2026 | Armbian 26.11.3 for the Raspberry Pi 4, 235 MB, by a magnet link without web seeds: details after 3 seconds, all of it after 38, and the SHA-256 is the project's | Transmission 4.0.6 and 4.1.5, qBittorrent 5.3.1. The DHT named two of them (75 % of the bytes), a tracker the third |
+
+They only gave: all three had the whole file, so nothing was sent to another
+program, and none of them was found by peer exchange. The check is
+`tests/torrent_live.rs` in `allmedia-core`, and it is run by hand. Between
+copies of this app both directions are tested, in `tests/torrent_swap.rs` there.
 
 ## bencode
 

@@ -33,6 +33,7 @@ use allmedia_extract::{
         Format, FormatKind, LeftOut, LeftOutReason, MediaInfo, Playlist, PlaylistEntry, Protocol,
     },
 };
+use allmedia_net::shown;
 use tracing::{debug, warn};
 
 use crate::frame::Looks;
@@ -184,7 +185,7 @@ async fn open_in(
                 return Ok(());
             }
             Err(error) => {
-                debug!(extractor = %info.extractor, url = %stream.url, %error, "stream not read");
+                debug!(extractor = %info.extractor, url = %shown(&stream.url), %error, "stream not read");
                 let error = match error.http_status() {
                     Some(429) => ExtractError::RateLimited,
                     _ => error,

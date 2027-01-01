@@ -7,8 +7,8 @@ use allmedia_assemble::{Assembler, Assembly, Finish, Part, StreamFetch};
 use allmedia_engine::{Engine, EngineError, Source, SourceRequest};
 use allmedia_extract::types::{Format, Protocol};
 use allmedia_media::{
-    AudioCodec, Codec, Container, MediaBackend, MediaRouter, StreamDesc, StreamKind, Unsupported,
-    VideoCodec,
+    AudioCodec, CancelToken, Codec, Container, MediaBackend, MediaError, MediaOp, MediaOutput,
+    MediaRouter, OpSpec, ProgressSink, StreamDesc, StreamKind, Support, Unsupported, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
 use allmedia_media_ffmpeg::{Discovery, FfmpegBackend, Status};
@@ -140,8 +140,12 @@ impl Inner {
                 (MediaRouter::new(backends), lacks, state)
             }
         };
+        let assembler =
+            |router| Assembler::new(self.engine.clone(), self.net.clone(), Arc::new(router));
         Kit {
-            assembler: Assembler::new(self.engine.clone(), self.net.clone(), Arc::new(router)),
+            with_ffmpeg: lacks_ffmpeg.then(|| assembler(with_ffmpeg(&router))),
+            ffmpeg_alone: lacks_ffmpeg.then(|| assembler(ffmpeg_alone())),
+            assembler: assembler(router),
             net: self.net.clone(),
             lacks_ffmpeg,
             ffmpeg: state,
@@ -187,6 +191,11 @@ pub(crate) struct Kit {
     pub(crate) net: Net,
     /// There is no ffmpeg that can be used. With one, more can be done.
     pub(crate) lacks_ffmpeg: bool,
+    /// Knows what more that is, where there is none. Nothing is made with it.
+    with_ffmpeg: Option<Assembler>,
+    /// The same without the others: they have had their turn when a download
+    /// can't be made a file.
+    ffmpeg_alone: Option<Assembler>,
     /// What is told of it. An app that gave its own backends knows more.
     pub(crate) ffmpeg: Ffmpeg,
 }
@@ -267,55 +276,88 @@ impl Kit {
     /// The container that these parts become one file in: the best that a
     /// backend can write. Nothing is downloaded for the answer.
     pub(crate) fn container_for(&self, parts: &[PartShape]) -> Result<Container, Unsupported> {
-        let mut refused = None;
-        let mut wanted = wanted(parts).iter().copied();
-        let found = wanted.find(|container| {
-            let assembly = Assembly::new(
-                parts.iter().map(PartShape::nowhere).collect(),
-                finish(parts.len(), *container),
-                "out",
-                "work",
-            );
-            match self.assembler.check(&assembly) {
-                Ok(()) => true,
-                Err(no) => {
-                    // The first "no" is about the container one wants most.
-                    refused.get_or_insert(no);
-                    false
-                }
-            }
-        });
-        match (found, refused) {
-            (Some(container), _) => Ok(container),
-            (None, Some(no)) => Err(no),
-            // `wanted` is never empty, so this is never reached.
-            (None, None) => Ok(Container::Mp4),
+        container_by(&self.assembler, parts)
+    }
+
+    /// Why there is no [container for](Self::container_for) these parts. It is
+    /// for want of ffmpeg only if they could become one file with it.
+    pub(crate) fn why_not(&self, parts: &[PartShape]) -> Failure {
+        let merging = parts.len() > 1;
+        let would_help = |with: &Assembler| container_by(with, parts).is_ok();
+        match self.with_ffmpeg.as_ref().is_some_and(would_help) {
+            true => needs_ffmpeg(merging),
+            false => unsupported(merging),
         }
     }
 
-    /// The failure of a download that no backend can put together:
-    /// `merging` a picture and its sound, or making a file of one stream.
-    pub(crate) fn cannot(&self, merging: bool) -> Failure {
-        if self.lacks_ffmpeg {
-            return Failure::new(
-                FailureKind::NeedsFfmpeg,
-                if merging {
-                    "needs ffmpeg to join the video and sound. Install ffmpeg, \
-                     or pick a format marked “Video + sound”"
-                } else {
-                    "needs ffmpeg to make one file of this stream. Install ffmpeg, \
-                     or pick another format"
-                },
-            );
+    /// The failure of a download that no backend here could make a file of,
+    /// because part `part` turned out to be what `holds` says. `None` if
+    /// ffmpeg is there, or could do no more with it.
+    pub(crate) fn why_unfit(
+        &self,
+        assembly: &Assembly,
+        part: Option<usize>,
+        holds: &[StreamDesc],
+    ) -> Option<Failure> {
+        let ffmpeg = self.ffmpeg_alone.as_ref()?;
+        let could = match part {
+            Some(part) if !holds.is_empty() => ffmpeg.could_use(assembly, part, holds),
+            // Nobody looked that far.
+            _ => true,
+        };
+        could.then(|| needs_ffmpeg(assembly.parts.len() > 1))
+    }
+}
+
+fn needs_ffmpeg(merging: bool) -> Failure {
+    Failure::new(
+        FailureKind::NeedsFfmpeg,
+        if merging {
+            "needs ffmpeg to join the video and sound. Install ffmpeg, \
+             or pick a format marked “Video + sound”"
+        } else {
+            "needs ffmpeg to make one file of this stream. Install ffmpeg, \
+             or pick another format"
+        },
+    )
+}
+
+fn unsupported(merging: bool) -> Failure {
+    Failure::new(
+        FailureKind::Unsupported,
+        if merging {
+            "this video and its sound can't be joined into one file yet"
+        } else {
+            "this kind of stream can't be saved as a file yet"
+        },
+    )
+}
+
+/// The container that `assembler` can make one file of these parts in.
+fn container_by(assembler: &Assembler, parts: &[PartShape]) -> Result<Container, Unsupported> {
+    let mut refused = None;
+    let mut wanted = wanted(parts).iter().copied();
+    let found = wanted.find(|container| {
+        let assembly = Assembly::new(
+            parts.iter().map(PartShape::nowhere).collect(),
+            finish(parts.len(), *container),
+            "out",
+            "work",
+        );
+        match assembler.check(&assembly) {
+            Ok(()) => true,
+            Err(no) => {
+                // The first "no" is about the container one wants most.
+                refused.get_or_insert(no);
+                false
+            }
         }
-        Failure::new(
-            FailureKind::Unsupported,
-            if merging {
-                "this video and its sound can't be joined into one file yet"
-            } else {
-                "this kind of stream can't be saved as a file yet"
-            },
-        )
+    });
+    match (found, refused) {
+        (Some(container), _) => Ok(container),
+        (None, Some(no)) => Err(no),
+        // `wanted` is never empty, so this is never reached.
+        (None, None) => Ok(Container::Mp4),
     }
 }
 
@@ -353,6 +395,40 @@ pub(crate) fn containers_instead(parts: &[PartShape]) -> Vec<Container> {
         wanted(parts).to_vec()
     } else {
         vec![C::M4a, C::Mp3, C::Ogg, C::Mkv]
+    }
+}
+
+/// These backends and an ffmpeg, to ask what they could do with one.
+fn with_ffmpeg(router: &MediaRouter) -> MediaRouter {
+    let there = router.names().into_iter();
+    let there = there.filter_map(|name| router.backend(name).cloned());
+    MediaRouter::new(there.chain([Arc::new(WouldBe) as _]).collect())
+}
+
+/// An ffmpeg and nothing else, to ask the same.
+fn ffmpeg_alone() -> MediaRouter {
+    MediaRouter::new(vec![Arc::new(WouldBe)])
+}
+
+/// Stands in for an ffmpeg that is not there while it is only talked about.
+struct WouldBe;
+
+impl MediaBackend for WouldBe {
+    fn name(&self) -> &'static str {
+        "ffmpeg"
+    }
+
+    fn supports(&self, spec: &OpSpec) -> Support {
+        allmedia_media_ffmpeg::would_support(spec)
+    }
+
+    fn run<'a>(
+        &'a self,
+        _: MediaOp,
+        _: &'a dyn ProgressSink,
+        _: CancelToken,
+    ) -> BoxFuture<'a, Result<MediaOutput, MediaError>> {
+        Box::pin(async { Err(MediaError::backend("ffmpeg", "it is not there")) })
     }
 }
 
@@ -410,13 +486,14 @@ impl Kit {
         if ffmpeg {
             backends.push(Arc::new(tests::AnyFfmpeg));
         }
+        let router = MediaRouter::new(backends);
+        let assembler =
+            |router| Assembler::new(Engine::new(net.clone()), net.clone(), Arc::new(router));
         Self {
-            assembler: Assembler::new(
-                Engine::new(net.clone()),
-                net.clone(),
-                Arc::new(MediaRouter::new(backends)),
-            ),
-            net,
+            with_ffmpeg: (!ffmpeg).then(|| assembler(with_ffmpeg(&router))),
+            ffmpeg_alone: (!ffmpeg).then(|| assembler(ffmpeg_alone())),
+            assembler: assembler(router),
+            net: net.clone(),
             lacks_ffmpeg: !ffmpeg,
             ffmpeg: Ffmpeg::default(),
         }
@@ -426,10 +503,6 @@ impl Kit {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-
-    use allmedia_media::{
-        CancelToken, MediaError, MediaOp, MediaOutput, OpSpec, ProgressSink, Support,
-    };
 
     use super::*;
 
@@ -513,7 +586,52 @@ mod tests {
         assert_eq!(pair(&vp9, &aac).ok(), Some(Container::Mkv));
         let flac = StreamDesc::audio(AudioCodec::Flac);
         assert!(pair(&h264, &flac).is_err());
-        assert_eq!(without.cannot(true).kind, FailureKind::NeedsFfmpeg);
-        assert_eq!(with.cannot(true).kind, FailureKind::Unsupported);
+        let parts = [&h264, &flac].map(|stream| part(std::slice::from_ref(stream)));
+        assert_eq!(without.why_not(&parts).kind, FailureKind::NeedsFfmpeg);
+        assert_eq!(with.why_not(&parts).kind, FailureKind::Unsupported);
+    }
+
+    /// Where the site doesn't say what is in a stream, its pieces do. Then
+    /// nobody is sent to get ffmpeg for what it can't use either.
+    #[test]
+    fn what_shows_in_the_pieces_is_for_ffmpeg_only_if_that_can_use_it() {
+        let sound = |codec: Option<AudioCodec>| StreamDesc::audio(codec);
+        let picture = |codec: Option<VideoCodec>| StreamDesc::video(codec);
+        let (h264, aac) = (Some(VideoCodec::H264), Some(AudioCodec::Aac));
+        let shape = PartShape {
+            is_stream: true,
+            streams: [picture(h264), sound(aac)]
+                .map(|stream| stream.in_container(Container::Ts))
+                .to_vec(),
+            is_guess: true,
+        };
+        let mut assembly = Assembly::new(
+            vec![shape.nowhere()],
+            finish(1, Container::Mp4),
+            "out",
+            "work",
+        );
+        assembly.options.guessed = true;
+        assembly.options.other_containers = containers_instead(&[shape]);
+        let (without, with) = (Kit::of_test(false), Kit::of_test(true));
+        for (holds, could) in [
+            // It takes sound without a name along with its picture.
+            (vec![picture(h264), sound(None)], true),
+            (vec![picture(h264), sound(Some(AudioCodec::Mp3))], true),
+            (vec![sound(Some(AudioCodec::Mp3))], true),
+            (vec![picture(Some(VideoCodec::Hevc)), sound(aac)], true),
+            (vec![sound(None)], false),
+            (vec![picture(None), sound(aac)], false),
+            (vec![picture(h264), sound(Some(AudioCodec::Opus))], false),
+            // Nobody looked that far.
+            (vec![], true),
+        ] {
+            let holds = holds.into_iter().map(|s| s.in_container(Container::Ts));
+            let holds: Vec<StreamDesc> = holds.collect();
+            let why = without.why_unfit(&assembly, Some(0), &holds);
+            let kind = could.then_some(FailureKind::NeedsFfmpeg);
+            assert_eq!(why.map(|why| why.kind), kind, "{holds:?}");
+            assert_eq!(with.why_unfit(&assembly, Some(0), &holds), None);
+        }
     }
 }

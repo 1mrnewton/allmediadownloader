@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use allmedia_core::GoesTo;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, DismissEvent, Div, Entity,
     EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Pixels, Render, ScrollHandle,
@@ -22,7 +23,7 @@ use super::{
     parts, words,
 };
 use crate::{
-    format, paths,
+    format,
     theme::{
         BORDER, BUTTON_MIN_W, BUTTON_PRIMARY_MIN_W, CHECKBOX, CONTROL_LG, CONTROL_SM,
         FMT_COL_BITRATE, FMT_COL_CONTAINS, FMT_COL_QUALITY, FMT_COL_SIZE, FeaturesExt,
@@ -33,8 +34,8 @@ use crate::{
     },
     ui::{
         Button, ButtonKind, ButtonSize, Check, Checkbox, DIALOG, FocusBack, Pictures, Scrollbar,
-        Select, TooltipExt, check_box, cut_text, cycle_focus, fitted_line, focus_keeper_in,
-        in_menu, message, panel, picture, radio, row, rows, section, shows_ring, tab_direction,
+        Select, check_box, cut_text, cycle_focus, fitted_line, focus_keeper_in, in_menu, message,
+        panel, path_line, picture, radio, row, rows, section, shows_ring, tab_direction,
     },
 };
 
@@ -95,8 +96,9 @@ pub(crate) enum Message {
 }
 
 pub(crate) struct Options {
-    /// Where the downloads go, unless another folder is picked.
-    pub(crate) folder: PathBuf,
+    /// Where the downloads go, unless another folder is picked. `None`: it is
+    /// said as soon as it is known ([`FormatSheet::set_goes_to`]).
+    pub(crate) goes_to: Option<GoesTo>,
     /// The default from the settings, chosen when the sheet opens.
     pub(crate) preset: Preset,
 }
@@ -118,9 +120,11 @@ pub(crate) struct FormatSheet {
     default: Preset,
     chosen: Choosing,
     remember: bool,
-    folder: PathBuf,
-    /// The user picked the folder in this sheet.
-    is_picked: bool,
+    /// Where the downloads go by themselves with what is chosen now.
+    goes_to: Option<GoesTo>,
+    /// The folder that the user picked in this sheet. It stays, whatever is
+    /// chosen next.
+    picked: Option<PathBuf>,
     message: Option<Message>,
     /// The choice is the one the message was about, whatever is known of its
     /// size.
@@ -175,10 +179,6 @@ impl Focusable for FormatSheet {
 impl FormatSheet {
     pub(crate) fn title(&self) -> Option<String> {
         self.offer.title.as_ref().map(ToString::to_string)
-    }
-
-    pub(crate) fn chosen(&self) -> Option<Choice> {
-        self.chosen.choice(&self.offer)
     }
 
     /// It came up at this time.
@@ -290,8 +290,8 @@ impl FormatSheet {
             chosen,
             default: options.preset,
             remember: false,
-            folder: options.folder,
-            is_picked: false,
+            goes_to: options.goes_to,
+            picked: None,
             message: offer.lacks_ffmpeg().then_some(Message::NeedsFfmpeg),
             refused: false,
             busy: false,
@@ -502,15 +502,30 @@ impl FormatSheet {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn folder(&self) -> &std::path::Path {
-        &self.folder
+    /// What is chosen now, whether or not it can be downloaded.
+    pub(crate) fn chosen(&self) -> Option<Choice> {
+        self.chosen.choice(&self.offer)
+    }
+
+    /// Where the downloads go. `None`: that is not known yet.
+    pub(crate) fn goes_to(&self) -> Option<GoesTo> {
+        let picked = self.picked.clone().map(GoesTo::Folder);
+        picked.or_else(|| self.goes_to.clone())
+    }
+
+    /// Where the downloads go with what is chosen now, unless the user has
+    /// picked a folder.
+    pub(crate) fn set_goes_to(&mut self, goes_to: GoesTo, cx: &mut Context<Self>) {
+        let goes_to = Some(goes_to);
+        if self.goes_to != goes_to {
+            self.goes_to = goes_to;
+            cx.notify();
+        }
     }
 
     /// The user has picked this folder.
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.folder = folder;
-        self.is_picked = true;
+        self.picked = Some(folder);
         cx.notify();
     }
 
@@ -640,7 +655,7 @@ impl FormatSheet {
             SheetEvent::Download {
                 choice,
                 remember: self.remembers(),
-                folder: self.is_picked.then(|| self.folder.clone()),
+                folder: self.picked.clone(),
                 sound,
                 subtitles,
             }
@@ -1427,39 +1442,43 @@ impl FormatSheet {
     }
 
     fn save_to(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let whole = paths::shown(&self.folder);
-        let short = format::middle(&whole);
-        // The tooltip has all of a path that was shortened, by us or by the
-        // edge of its box.
-        let folder = if short == whole {
-            cut_text("folder", whole, 1)
-        } else {
+        let said = |text: &'static str| {
             div()
-                .id("folder")
-                .min_w_0()
-                .one_line()
-                .child(short)
-                .tip(whole)
+                .debug_selector(move || text.into())
+                .flex_none()
+                .text(TEXT_SM)
+                .text_color(t.text_tertiary)
+                .child(text)
         };
+        let goes_to = self.goes_to();
+        let is_sorted = matches!(goes_to, Some(GoesTo::Sorted(_)));
+        let folder = goes_to.map(|goes_to| match goes_to {
+            GoesTo::Folder(folder) | GoesTo::Sorted(folder) => {
+                path_line("folder", &folder).into_any_element()
+            }
+            _ => div()
+                .debug_selector(|| SEVERAL_FOLDERS.into())
+                .one_line()
+                .child(SEVERAL_FOLDERS)
+                .into_any_element(),
+        });
         div()
             .flex()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap(px(SP_8))
-            .child(
+            .child(said("Save to"))
+            .children(folder.map(|folder| {
                 div()
-                    .flex_none()
-                    .text(TEXT_SM)
-                    .text_color(t.text_tertiary)
-                    .child("Save to"),
-            )
-            .child(
-                folder
+                    .debug_selector(|| "save to".into())
+                    .min_w_0()
                     .text(TEXT_MD)
                     .text_color(t.text_secondary)
-                    .features(features_data()),
-            )
+                    .features(features_data())
+                    .child(folder)
+            }))
+            .children(is_sorted.then(|| said(BY_CATEGORY)))
             .child(
                 Button::new("change-folder", "Change…")
                     .kind(ButtonKind::Quiet)
@@ -1504,6 +1523,11 @@ impl FormatSheet {
         .inset_0()
     }
 }
+
+/// Beside the download folder, when the downloads go to several in there.
+const BY_CATEGORY: &str = "sorted by category";
+/// In place of a folder, when they have none in common.
+const SEVERAL_FOLDERS: &str = "Several folders";
 
 const SUBTITLES_HELP: &str =
     "Saved inside the video when the format allows it, otherwise as a file beside it.";

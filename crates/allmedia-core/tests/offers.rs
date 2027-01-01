@@ -55,7 +55,7 @@ fn everything(server: &Server) -> Vec<Format> {
     for (path, body) in [
         ("/v.mp4", fixture("h264.mp4")),
         ("/a.m4a", fixture("aac.m4a")),
-        ("/v.ogv", vec![1; 2000]),
+        ("/v.ts", vec![1; 2000]),
         ("/a.webm", vec![2; 1000]),
         ("/drm/index.m3u8", playlist(WIDEVINE, "").into_bytes()),
     ] {
@@ -71,9 +71,9 @@ fn everything(server: &Server) -> Vec<Format> {
         aac("aac", server.url_for("/a.m4a")),
         // Only ffmpeg joins this one.
         named(
-            h264("theora", 2160, server.url_for("/v.ogv")),
-            "ogv",
-            "theora",
+            h264("ts", 2160, server.url_for("/v.ts")),
+            "ts",
+            "avc1.640033",
         ),
         named(aac("opus", server.url_for("/a.webm")), "webm", "opus"),
         hls("hls", 480, serve_stream(server, "/hls/", "")),
@@ -206,7 +206,7 @@ async fn what_is_offered_is_what_a_choice_gets() {
             panic!("{offers:?}");
         };
         let best = if has_ffmpeg {
-            "theora+aac = 2160p mp4"
+            "ts+aac = 2160p mp4"
         } else {
             "h264+aac = 1080p mp4"
         };
@@ -217,7 +217,7 @@ async fn what_is_offered_is_what_a_choice_gets() {
             "h264+aac = 1080p mp4",
             "aac = audio m4a",
             "aac = audio m4a",
-            "theora = 2160p ogv, no sound",
+            "ts = 2160p ts, no sound",
             "NeedsStreams",
         ];
         assert_eq!(taken, expected);
@@ -228,7 +228,7 @@ async fn what_is_offered_is_what_a_choice_gets() {
         let expected = [
             ("h264 = 1080p mp4, no sound", Some("h264+aac = 1080p mp4")),
             ("aac = audio m4a", None),
-            ("theora = 2160p ogv, no sound", Some(joined)),
+            ("ts = 2160p ts, no sound", Some(joined)),
             ("opus = audio webm", None),
             ("hls = 480p mp4", None),
             ("Drm", None),

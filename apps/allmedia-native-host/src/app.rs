@@ -21,8 +21,20 @@ pub(crate) fn find() -> Option<PathBuf> {
     paths::var("ALLMEDIA_APP").or_else(|| {
         // The real place, if the manifest names a link to it.
         let own = env::current_exe().and_then(|own| own.canonicalize()).ok()?;
+        #[cfg(windows)]
+        let own = plain(own);
         beside(own.parent()?)
     })
+}
+
+/// Not every program understands `\\?\`, and what the app is started by is
+/// what it takes its own place for.
+#[cfg(any(windows, test))]
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => crate::windows::plain(text).into(),
+        None => path,
+    }
 }
 
 fn beside(folder: &Path) -> Option<PathBuf> {
@@ -80,6 +92,16 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn the_app_is_started_by_a_path_that_every_program_understands() {
+        for (path, expected) in [
+            (r"\\?\C:\AMD\allmedia.exe", r"C:\AMD\allmedia.exe"),
+            (r"C:\AMD\allmedia.exe", r"C:\AMD\allmedia.exe"),
+        ] {
+            assert_eq!(plain(path.into()), PathBuf::from(expected));
+        }
+    }
 
     #[test]
     fn the_app_is_beside_this_program_or_in_its_bundle() {

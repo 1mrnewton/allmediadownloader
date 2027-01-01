@@ -3,8 +3,7 @@ name = "allmedia-tray"
 description = "The icon in the menu bar, the notification area or the tray, and its menu: one interface for three systems."
 version.workspace = true
 edition.workspace = true
-# tray-icon and muda ask for it; the rest of the workspace is content with less.
-rust-version = "1.92"
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

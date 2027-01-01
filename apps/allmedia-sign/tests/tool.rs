@@ -134,6 +134,53 @@ fn a_payload_the_app_can_not_read_is_not_signed() {
 }
 
 #[test]
+fn a_name_that_no_extractor_reads_is_warned_of() {
+    let folder = Folder::new("names");
+    folder.keygen();
+    // A right file, first and with every option.
+    for line in [SIGN, &format!("{SIGN} --strict")] {
+        let said = folder.succeeds(line);
+        assert!(!said.contains("warning"), "{said}");
+        fs::remove_file(folder.0.join("patches.signed")).unwrap();
+    }
+
+    let slips = r#"{"patches": {
+        "x": {"querry_id": "abc", "bearer": "def"},
+        "instagramm": {"referer": "ghi"}
+    }}"#;
+    fs::write(folder.0.join("payload.json"), slips).unwrap();
+    let output = folder.output(&format!("{SIGN} --strict"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let strict = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        strict.contains("error: payload.json: not signed"),
+        "{strict}"
+    );
+    assert!(!folder.0.join("patches.signed").exists());
+
+    let output = folder.output(SIGN);
+    assert_eq!(output.status.code(), Some(0));
+    let said = String::from_utf8(output.stderr).unwrap();
+    let warnings: Vec<_> = said.lines().collect();
+    assert_eq!(warnings.len(), 2, "{said}");
+    for (warning, slip, meant) in [
+        (warnings[0], "`x.querry_id`", "`x.query_id`"),
+        (warnings[1], "`instagramm.referer`", "`instagram.referer`"),
+    ] {
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(
+            warning.contains(slip) && warning.contains(meant),
+            "{warning}"
+        );
+        assert!(strict.contains(warning), "{strict}");
+    }
+    let said = String::from_utf8(output.stdout).unwrap();
+    assert!(said.contains("values: 3"), "{said}");
+    assert!(folder.0.join("patches.signed").exists());
+}
+
+#[test]
 fn the_private_key_is_never_printed() {
     let folder = Folder::new("secret");
     let public = folder.keygen();

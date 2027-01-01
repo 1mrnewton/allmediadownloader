@@ -20,6 +20,17 @@ const EMPTY: &str = "There are no cookies in this file.";
 pub(super) const ALL_EXPIRED: &str = "The cookies in this file have all expired.";
 const UNREADABLE: &str = "This file can’t be read.";
 
+// What the extension's popup says when nothing came of its cookies. An answer
+// that repeats nothing of the question can't give anything of it away.
+
+/// There is a picker or a dialog for cookies already, in whichever window.
+pub(crate) const ONE_AT_A_TIME: &str = "Finish the import that is open in the app first.";
+/// The same with a dialog about something else.
+pub(crate) const ASKING: &str = "Answer the question that is open in the app first.";
+pub(crate) const NOTHING_HANDED_OVER: &str =
+    "The browser has no login for this site that the app can use.";
+pub(crate) const NO_WINDOW: &str = "The app is closing. Open it again and try once more.";
+
 /// Where the user is told to remove them again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -121,14 +132,6 @@ pub(super) fn file_problem(error: &CoreError) -> String {
         ),
         _ => UNREADABLE.to_owned(),
     }
-}
-
-/// The browser extension has sent something of no use.
-pub(super) fn nothing_handed_over(site: &str) -> String {
-    format!(
-        "The browser extension sent no cookies that can be used for {}.",
-        shown(site)
-    )
 }
 
 pub(crate) fn imported(site: &str) -> String {
@@ -233,13 +236,20 @@ mod tests {
     }
 
     #[test]
+    fn what_the_popup_says_keeps_the_rules_too() {
+        for text in [ONE_AT_A_TIME, ASKING, NOTHING_HANDED_OVER, NO_WINDOW] {
+            assert!(text.ends_with('.') && !text.contains('\''), "{text}");
+            assert!(text.chars().count() <= 64, "too long: {text}");
+        }
+    }
+
+    #[test]
     fn every_sentence_fits_and_keeps_the_rules() {
         for site in sites() {
             for text in [
                 replaces(&site),
                 not_in_file(&site),
                 expired_in_file(&site),
-                nothing_handed_over(&site),
                 imported(&site),
                 not_imported(&site),
                 not_removed(&site),

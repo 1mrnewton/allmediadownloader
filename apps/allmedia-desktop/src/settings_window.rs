@@ -29,7 +29,7 @@ use tokio::sync::{
 use tracing::{error, warn};
 
 use crate::{
-    APP_ID,
+    APP_ID, browsers,
     cookies::Cookies,
     paths::SaveFolder,
     settings::{
@@ -37,7 +37,7 @@ use crate::{
         WAITING, window_options,
     },
     theme::{ReduceMotion, Theme, ThemeChoice},
-    title_bar,
+    title_bar, tray,
     view::{
         CloseWindow, HideApp, HideOtherApps, MainView, MinimiseWindow, OpenSettings, ShowWindow,
         ToggleFullScreen, ZoomWindow, can_write, error_text,
@@ -47,9 +47,22 @@ use crate::{
 /// Opens a file or a folder with the system.
 pub(crate) type OpenPath = Rc<dyn Fn(&Path, &mut App)>;
 
+/// Looks whether files can be saved in a folder, beside the interface.
+pub(crate) type TryFolder = Rc<dyn Fn(PathBuf, &App) -> Task<bool>>;
+
+/// By making a file in it.
+pub(crate) fn try_folder() -> TryFolder {
+    Rc::new(|folder, cx| {
+        cx.background_executor()
+            .spawn(async move { can_write(&folder) })
+    })
+}
+
 /// What the settings need of the app.
 pub(crate) struct Setup {
     pub(crate) core: CoreHandle,
+    /// The browsers whose extension speaks to the app.
+    pub(crate) browsers: browsers::Setup,
     /// The same list as in the main window.
     pub(crate) cookies: Entity<Cookies>,
     pub(crate) font: &'static str,
@@ -60,17 +73,24 @@ pub(crate) struct Setup {
     pub(crate) forced: ThemeChoice,
     pub(crate) pick_path: PickPath,
     pub(crate) open_path: OpenPath,
+    pub(crate) try_folder: TryFolder,
 }
 
 /// The settings as the app follows them, and their window while it is open.
 struct Keeper {
     setup: Setup,
-    main: WindowHandle<MainView>,
+    main: Entity<MainView>,
     now: Arc<Settings>,
     facts: Facts,
     open: Option<Open>,
     /// The look for ffmpeg that counts.
     look: Option<Task<()>>,
+    /// How many folders were chosen for downloads, here or in the banner of
+    /// the main window, and which of these choices the core has been given
+    /// last. One look can take much longer than the next, and an older choice
+    /// never comes after a newer one.
+    folders_chosen: u64,
+    folder_made: u64,
     /// The changes of the window that the core has made.
     made: mpsc::UnboundedSender<ChangeId>,
     _events: Task<()>,
@@ -101,8 +121,8 @@ pub(crate) fn follow_look(now: &Settings, forced: ThemeChoice, cx: &mut App) {
 }
 
 /// Follows the settings from now on, and opens their window when it is asked
-/// for. Called once, when there is the main window.
-pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: WindowHandle<MainView>, cx: &mut App) {
+/// for. Called once, when there is the main window. `main` is the view in it.
+pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: Entity<MainView>, cx: &mut App) {
     let window = Some(IN_WINDOW);
     cx.bind_keys([
         KeyBinding::new("secondary-w", CloseWindow, window),
@@ -131,6 +151,8 @@ pub(crate) fn begin(setup: Setup, now: Arc<Settings>, main: WindowHandle<MainVie
         now,
         open: None,
         look: None,
+        folders_chosen: 0,
+        folder_made: 0,
         made,
         _events: cx.spawn(async move |this, cx| {
             pump(core, events, heard, this, cx).await;
@@ -178,7 +200,8 @@ async fn pump(
 }
 
 /// Opens the window, or brings the one that is open to the front. With a row
-/// it goes to the section that has it.
+/// it goes to the section that has it. The main window is behind it: it opens
+/// first if it is closed.
 ///
 /// It can be asked for from inside another window's update, so this waits for
 /// the end of that.
@@ -188,6 +211,7 @@ pub(crate) fn open(row: Option<Row>, cx: &mut App) {
             return;
         };
         let keeper = keeper.clone();
+        tray::show_if_gone(cx);
         if let Some((window, view)) = opened(&keeper, cx) {
             let shown = window.update(cx, |_, window, cx| {
                 window.activate_window();
@@ -220,6 +244,7 @@ fn open_anew(keeper: &Entity<Keeper>, row: Option<Row>, cx: &mut App) -> gpui::R
         font,
         downloads: this.setup.downloads.clone(),
         hidden: WAITING.iter().map(|(row, _)| *row).collect(),
+        browsers: Some(this.setup.browsers.clone()),
         cookies: Some(this.setup.cookies.clone()),
         pick_path: this.setup.pick_path.clone(),
     };
@@ -277,10 +302,10 @@ fn settle(view: &Entity<SettingsView>, window: &mut Window, cx: &mut App) {
     });
 }
 
-/// Closes the window, if it is open, because the app is closing. What was
-/// typed in it has been given to the core at the end of the effects that come
-/// of this, so the core is to be stopped in a [`App::defer`] after it. Not to
-/// be called from inside an update of a window.
+/// Closes the window, if it is open, because the app is closing or goes on
+/// without its windows. What was typed in it has been given to the core at the
+/// end of the effects that come of this, so the core is to be stopped in a
+/// [`App::defer`] after it. Not to be called from inside an update of a window.
 pub(crate) fn close(cx: &mut App) {
     let Some(TheKeeper(keeper)) = cx.try_global() else {
         return;
@@ -291,6 +316,18 @@ pub(crate) fn close(cx: &mut App) {
             window.remove_window();
         });
     }
+}
+
+/// The main window gives the core another folder for downloads. That is newer
+/// than what was chosen in the settings and is still looked at.
+pub(crate) fn folder_chosen_elsewhere(cx: &mut App) {
+    let Some(TheKeeper(keeper)) = cx.try_global() else {
+        return;
+    };
+    keeper.clone().update(cx, |this, _| {
+        this.folders_chosen += 1;
+        this.folder_made = this.folders_chosen;
+    });
 }
 
 /// Sets the theme from the window's appearance, now and whenever the system
@@ -369,14 +406,20 @@ impl Keeper {
             Change::SaveTo(Some(folder)) if folder.is_absolute() => folder,
             _ => return self.make(id, change, cx),
         };
-        let folder = folder.clone();
-        let look = cx
-            .background_executor()
-            .spawn(async move { can_write(&folder) });
+        let look = (self.setup.try_folder)(folder.clone(), cx);
+        self.folders_chosen += 1;
+        let choice = self.folders_chosen;
         cx.spawn(async move |this, cx| {
             let can = look.await;
             let _ = this.update(cx, |this, cx| {
+                if choice < this.folder_made {
+                    // A newer one counts by now. The window hears that this
+                    // one is settled, and shows the settings as they are.
+                    let _ = this.made.send(id);
+                    return;
+                }
                 if can {
+                    this.folder_made = choice;
                     return this.make(id, change, cx);
                 }
                 this.on_window(cx, |view, window, cx| {
@@ -427,8 +470,8 @@ impl Keeper {
             let _ = this.update(cx, |this, cx| {
                 this.know(Ffmpeg::of(&found, this.now.ffmpeg.as_deref()), cx);
                 let is_there = this.facts.ffmpeg.is_found();
-                let _ = this.main.update(cx, |main, window, cx| {
-                    main.ffmpeg_was_looked_for(is_there, window, cx);
+                this.main.update(cx, |main, cx| {
+                    main.ffmpeg_was_looked_for(is_there, cx);
                 });
             });
         }));

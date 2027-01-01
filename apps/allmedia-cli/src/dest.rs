@@ -212,6 +212,13 @@ pub(crate) fn options_key(headers: &[(String, String)], format: &str) -> String 
     hash([format].into_iter().chain(headers))
 }
 
+/// Stands for these bytes. Not for whoever wants others to pass for them.
+pub(crate) fn fingerprint(bytes: &[u8]) -> String {
+    let mut hash = Fnv::new();
+    hash.bytes(bytes);
+    format!("{} {:016x}", bytes.len(), hash.0)
+}
+
 fn hash<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
     let mut hash = Fnv::new();
     for field in fields {

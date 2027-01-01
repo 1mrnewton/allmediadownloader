@@ -11,6 +11,7 @@
 //!   of it
 //! - `run`: the life of a torrent in the session, in a task of its own
 //! - `hub`: the session, started with the first torrent, and its limits
+//! - `limits`: what one torrent may take and give, beside what counts for all
 //! - `kept`: what is saved beside the database: the torrent files, how far
 //!   each torrent is, the nodes of the DHT
 //! - `place`: where the files go, and their removal
@@ -23,6 +24,7 @@ pub(crate) mod facts;
 pub(crate) mod failures;
 pub(crate) mod hub;
 pub(crate) mod kept;
+pub(crate) mod limits;
 pub(crate) mod place;
 pub(crate) mod record;
 pub(crate) mod run;
@@ -47,6 +49,7 @@ pub use facts::{
     FilePriority, SeedingEnd, TorrentCondition, TorrentDetails, TorrentEntry, TorrentFacts,
     TorrentFileState, TorrentInfo, TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
+pub use limits::{LimitsInForce, TorrentLimits};
 pub use record::SeedLimit;
 
 /// How torrents reach others, beside what the user can set
@@ -74,6 +77,17 @@ pub struct TorrentConfig {
     /// How long a torrent has nobody to talk to before its facts say so
     /// ([`TorrentTrouble::NoPeers`]).
     pub no_peers_after: Duration,
+    /// Whether a torrent goes on sending once it is complete, for as long as
+    /// the user's limits say. The default. Without this it ends with its last
+    /// piece ([`SeedingEnd::Stopped`]); while it downloads it gives to others
+    /// all the same, or nobody would give it anything.
+    pub seeds: bool,
+    /// The folder for what is saved about torrents beside the database.
+    /// `None`: `torrents`, next to the database. What it holds of jobs that
+    /// are not in this database is deleted, so several cores with their
+    /// databases in one folder need one for each. A core without a database
+    /// keeps nothing there.
+    pub folder: Option<PathBuf>,
 }
 
 impl Default for TorrentConfig {
@@ -85,6 +99,8 @@ impl Default for TorrentConfig {
             bootstrap: WELL_KNOWN_BOOTSTRAP.map(str::to_owned).to_vec(),
             details_patience: Duration::from_secs(10 * 60),
             no_peers_after: Duration::from_secs(30),
+            seeds: true,
+            folder: None,
         }
     }
 }
@@ -118,6 +134,7 @@ pub(crate) enum TorrentCommand {
         oneshot::Sender<Result<(), CoreError>>,
     ),
     SetSequential(JobId, bool, oneshot::Sender<Result<(), CoreError>>),
+    SetLimits(JobId, TorrentLimits, oneshot::Sender<Result<(), CoreError>>),
     StopSeeding(JobId, oneshot::Sender<Result<(), CoreError>>),
 }
 

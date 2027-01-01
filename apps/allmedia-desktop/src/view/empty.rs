@@ -1,24 +1,21 @@
 //! What the list area shows when it has no rows.
 
-use gpui::{
-    Div, Font, FontFeatures, FontStyle, SharedString, StyledText, TextRun, Window, div, prelude::*,
-    px, relative,
-};
+use gpui::{Div, div, prelude::*, px, relative};
 
 use super::{MainView, model::Area, words};
 use crate::{
-    format,
+    paths,
     theme::{
-        self, COL_PROGRESS_W, EMPTY_FROM_TOP, EMPTY_TEXT_W, SP_8, SP_32, TEXT_LG, TEXT_MD, TEXT_SM,
-        TextExt, Theme,
+        COL_PROGRESS_W, EMPTY_FROM_TOP, EMPTY_TEXT_W, SP_8, SP_16, SP_32, TEXT_LG, TEXT_MD,
+        TEXT_SM, TextExt, Theme,
     },
-    ui,
+    ui::{self, path_sentence},
 };
 
 impl MainView {
     /// The list area without rows. `None` leaves the bare sheet, which is
     /// all there is to show before the list has arrived.
-    pub(super) fn render_no_rows(&self, area: Area, window: &Window, t: &Theme) -> Option<Div> {
+    pub(super) fn render_no_rows(&self, area: Area, t: &Theme) -> Option<Div> {
         // Space above and below in the ratio that puts the content's
         // centre a little above the middle.
         let space = |part: f32| div().flex_grow().flex_shrink().flex_basis(relative(part));
@@ -41,24 +38,17 @@ impl MainView {
                     .child(text),
             ),
             Area::Unreadable => frame.child(unreadable(t)),
-            Area::NoDownloads => self.no_downloads(frame, window, t),
+            Area::NoDownloads => self.no_downloads(frame, t),
         };
         Some(frame.child(space(1. - EMPTY_FROM_TOP)))
     }
 
     /// The mark at the size of a row bar, a heading and two lines. It does
     /// not move and has no colour.
-    fn no_downloads(&self, frame: Div, window: &Window, t: &Theme) -> Div {
-        // A folder the line has no room for is shortened in the string,
-        // not wrapped and not cut at the edge.
-        let (mut text, mut runs) = self.saved_to(&self.folder_name, t);
-        let width = window
-            .text_system()
-            .shape_line(text.clone(), px(TEXT_SM.size), &runs, None)
-            .width;
-        if width > px(EMPTY_TEXT_W) {
-            (text, runs) = self.saved_to(&format::middle(&self.folder_name), t);
-        }
+    fn no_downloads(&self, frame: Div, t: &Theme) -> Div {
+        let (before, after) = self.saved_to();
+        let folder = paths::shown(&self.folder);
+        let said = format!("{before}{folder}{after}");
         frame
             .child(
                 div()
@@ -70,37 +60,33 @@ impl MainView {
             .child(line(t).child(NO_DOWNLOADS))
             .child(
                 line(t)
+                    // It is one line, and the path in it is cut before that
+                    // is wrapped: it may be as wide as the list.
+                    .max_w_full()
+                    .px(px(SP_16))
                     .text(TEXT_SM)
                     .text_color(t.text_tertiary)
-                    .child(StyledText::new(text).with_runs(runs)),
+                    .debug_selector(move || said)
+                    // The line shortens the path if it has no room for it.
+                    .child(path_sentence("files go to", before, folder, &[after])),
             )
     }
 
-    /// Where files go, as one text in two feature sets: the sentence is
-    /// interface text, and the folder in it is a machine string, set with
-    /// the slashed zero like every path.
-    fn saved_to(&self, folder: &str, t: &Theme) -> (SharedString, Vec<TextRun>) {
-        let run = |text: &str, features: FontFeatures| TextRun {
-            len: text.len(),
-            font: Font {
-                family: self.font.clone(),
-                features,
-                fallbacks: None,
-                weight: TEXT_SM.weight,
-                style: FontStyle::Normal,
-            },
-            color: t.text_tertiary,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+    /// What is true of where new files go, before and after the name of the
+    /// download folder.
+    fn saved_to(&self) -> (&'static str, &'static str) {
+        let mut folders = self.settings.categories.iter();
+        let elsewhere = folders.clone().any(|category| {
+            let folder = self.folder_of_category(category);
+            !folder.starts_with(&self.folder)
+        });
+        let sorts = folders.any(|category| self.folder_of_category(category) != self.folder);
+        let after = match (sorts, elsewhere) {
+            (false, _) => ".",
+            (true, false) => ", sorted by category.",
+            (true, true) => ", or where their category says.",
         };
-        let runs = vec![
-            run(SAVED_TO.0, theme::features_ui()),
-            run(folder, theme::features_data()),
-            run(SAVED_TO.1, theme::features_ui()),
-        ];
-        let text = format!("{}{folder}{}", SAVED_TO.0, SAVED_TO.1);
-        (text.into(), runs)
+        ("Files are saved to ", after)
     }
 }
 
@@ -145,6 +131,3 @@ fn line(t: &Theme) -> Div {
 
 const NO_DOWNLOADS: &str =
     "Paste a link in the field above, or drop a torrent file on this window.";
-
-/// The words before and after the folder files are saved to.
-const SAVED_TO: (&str, &str) = ("Files are saved to ", ".");

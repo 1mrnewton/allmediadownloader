@@ -5,23 +5,29 @@
 //! That text is for the log and for "Copy details", and nothing here gets to
 //! see it.
 
-use allmedia_core::{DiskProblem, FailureFacts, FailureKind, TorrentProblem, Url};
+use allmedia_core::{DiskProblem, FailureFacts, FailureKind, FreshLink, TorrentProblem, Url};
 
 use super::needs::Room;
 use crate::{
     format,
     refused::{SAME_TORRENT, UNREADABLE_TORRENT},
-    ui::short_path,
+    ui::{Fitted, path_sentence},
 };
 
 /// Said when there is nothing better to say.
 pub(super) const UNKNOWN: &str = "Couldn’t finish this download. Open the log for details.";
 
+const EXPIRED_WITH_PAGE: &str =
+    "This link has expired. Get a fresh link from its page, and the download goes on.";
+const EXPIRED: &str =
+    "This link has expired. The download can go on with another link to the file.";
+
 /// Not a failure: the torrent goes on without its trackers.
 pub(super) const TRACKERS_REFUSED: &str =
     "The trackers refused this torrent. Peers are still looked for without them.";
 
-/// A message fits a failed row at the window's default size.
+/// A message fits a failed row at the window's default size. One that names a
+/// folder is fitted to the row that it is in.
 const LONGEST: usize = 100;
 /// The most of a host that leaves room for the sentence.
 const HOST_MAX: usize = 28;
@@ -37,20 +43,87 @@ pub(super) struct Place<'a> {
     pub(super) room: &'a Room,
 }
 
-/// The sentence for a failure. `host` is the server the `link` names.
+/// What is said of a failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Said {
+    Text(String),
+    Folder(OfFolder),
+}
+
+/// A sentence that names a folder, and one that says what to do. How much of
+/// the path there is room for is known only when the line is laid out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OfFolder {
+    before: &'static str,
+    /// All of its path, as it is shown.
+    folder: String,
+    /// What follows the path: both sentences to their end, and only the first.
+    ends: [&'static str; 2],
+}
+
+impl Said {
+    /// As one text, for a place where it can have several lines. A path in it
+    /// is shortened as everywhere in the window (§3.5).
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Folder(said) => said.with(&format::middle(&said.folder)),
+        }
+    }
+
+    /// The same with all of the path, however long that is: for a tooltip.
+    pub(super) fn whole(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Folder(said) => said.with(&said.folder),
+        }
+    }
+}
+
+impl OfFolder {
+    fn with(&self, folder: &str) -> String {
+        format!("{}{folder}{}", self.before, self.ends[0])
+    }
+
+    /// On one line, after `start`. Where there is no room for what to do, that
+    /// is in the tooltip, which is up to the caller.
+    pub(super) fn line(&self, id: &'static str, start: &str) -> Fitted {
+        let before = format!("{start}{}", self.before);
+        path_sentence(id, before, self.folder.clone(), &self.ends).without_tip()
+    }
+}
+
+/// The sentence for a failure as one text: see [`failure`].
 pub(super) fn sentence(
     kind: Option<FailureKind>,
     facts: &FailureFacts,
     link: &str,
     host: Option<&str>,
     place: Place<'_>,
+    fresh: Option<FreshLink>,
 ) -> String {
+    failure(kind, facts, link, host, place, fresh).text()
+}
+
+/// What to say of a failure. `host` is the server the `link` names, and
+/// `fresh` what can be done if it has expired.
+pub(super) fn failure(
+    kind: Option<FailureKind>,
+    facts: &FailureFacts,
+    link: &str,
+    host: Option<&str>,
+    place: Place<'_>,
+    fresh: Option<FreshLink>,
+) -> Said {
     use FailureKind as K;
     if let Some(sentence) = facts.torrent.and_then(of_torrent) {
-        return sentence.to_owned();
+        return Said::Text(sentence.to_owned());
     }
-    if facts.cookies_sent && needs_login(kind, facts) {
-        return login_refused(facts.status);
+    if facts.cookies_sent && is_about_login(kind, facts) {
+        return Said::Text(match needs_login(kind, facts) {
+            true => login_refused(facts.status),
+            false => refused_with_login(facts.status, host),
+        });
     }
     let short = |host| format::ends(host, HOST_MAX);
     let who = host.map_or_else(|| "The server".to_owned(), short);
@@ -59,14 +132,19 @@ pub(super) fn sentence(
             let who = host.map_or_else(|| "the server".to_owned(), short);
             format!("Can’t reach {who}. Check the connection, then retry.")
         }
-        Some(K::Server) => return answered(facts.status, &who),
+        Some(K::Server) => return Said::Text(answered(facts.status, &who)),
         Some(K::NotFound) => "The file isn’t at this link any more.".to_owned(),
         Some(K::Refused) => {
             format!("{who} refused the download. The link may have expired or need a login.")
         }
-        Some(K::LinkExpired) => {
-            "This link has expired. Get a fresh link from the page and add it again.".to_owned()
-        }
+        Some(K::LinkExpired) => match fresh {
+            Some(fresh) if fresh.has_page => EXPIRED_WITH_PAGE.to_owned(),
+            Some(_) => EXPIRED.to_owned(),
+            // Of a supported site, or one that has nothing to go on from.
+            None => {
+                "This link has expired. Get a fresh link from the page and add it again.".to_owned()
+            }
+        },
         Some(K::NoMedia) => "No video or audio was found on this page.".to_owned(),
         Some(K::NeedsStreams) => {
             "This video comes in a form the app can’t download yet.".to_owned()
@@ -102,17 +180,7 @@ pub(super) fn sentence(
         }
         Some(K::Disk) => match facts.disk {
             Some(DiskProblem::Full { .. }) => place.room.sentence(),
-            // The settings would change nothing for this one.
-            _ if place.is_kept => about_folder(
-                "The download stays in ",
-                place.folder,
-                ". Make the folder writable, or add the link again.",
-            ),
-            _ => about_folder(
-                "Can’t write to ",
-                place.folder,
-                ". Choose another folder in Settings.",
-            ),
+            _ => return Said::Folder(of_folder(facts, place)),
         },
         Some(K::Internal) if facts.page_not_understood => {
             "Couldn’t read this page. The site may have changed.".to_owned()
@@ -121,7 +189,35 @@ pub(super) fn sentence(
         _ => UNKNOWN.to_owned(),
     };
     debug_assert!(text.chars().count() <= LONGEST, "too long: {text}");
-    text
+    Said::Text(text)
+}
+
+/// The folder is the reason, and not that its disk is full.
+fn of_folder(facts: &FailureFacts, place: Place<'_>) -> OfFolder {
+    let (before, ends) = match facts.disk {
+        // There can be another one in its place.
+        Some(DiskProblem::Away) => (
+            "The folder ",
+            [
+                " is gone. Connect its disk, or remove the download to start over.",
+                " is gone.",
+            ],
+        ),
+        // The settings would change nothing for this one.
+        _ if place.is_kept => (
+            "The download stays in ",
+            [". Make the folder writable, or add the link again.", "."],
+        ),
+        _ => (
+            "Can’t write to ",
+            [". Choose another folder in Settings.", "."],
+        ),
+    };
+    OfFolder {
+        before,
+        folder: place.folder.to_owned(),
+        ends,
+    }
 }
 
 /// What only a torrent fails with. `None` for what has no words of its own.
@@ -203,41 +299,55 @@ fn answered(status: Option<u16>, who: &str) -> String {
     }
 }
 
+/// The code as it follows the words, where the server answered with one.
+fn code(status: Option<u16>) -> String {
+    status.map(|code| format!(" ({code})")).unwrap_or_default()
+}
+
 /// The server has got the cookies that the user had imported, and still wants
-/// a login. A code follows where it answered with one.
+/// a login.
 fn login_refused(status: Option<u16>) -> String {
-    let code = status.map(|code| format!(" ({code})")).unwrap_or_default();
+    let code = code(status);
     format!("Your saved login for this site no longer works{code}. Import new cookies, then retry.")
 }
 
+/// The server has got them and only says no, for which there are other reasons
+/// than the login. A host that would make the message too long is not named.
+fn refused_with_login(status: Option<u16>, host: Option<&str>) -> String {
+    let said = format!(
+        " refused the download{}, with your saved login too. Retry, or import new cookies.",
+        code(status)
+    );
+    let room = LONGEST - said.chars().count();
+    let host = host.filter(|host| host.chars().count() <= room);
+    host.unwrap_or("The server").to_owned() + &said
+}
+
 /// Whether it has failed because nobody was signed in, or not any more. A
-/// server that only says no (403) may mean something else, unless it had got
-/// the login. A link that has expired stays so for everybody.
+/// server that only says no (403) may mean something else, also where it had
+/// got the login. A link that has expired stays so for everybody.
 pub(super) fn needs_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
     kind == Some(FailureKind::SignInNeeded)
-        || (kind != Some(FailureKind::LinkExpired)
-            && (facts.cookies_sent || facts.status == Some(401)))
+        || (kind != Some(FailureKind::LinkExpired) && facts.status == Some(401))
+}
+
+/// Whether it needs a login, or was refused with one: then other cookies are
+/// something new to try.
+pub(super) fn is_about_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
+    needs_login(kind, facts) || (kind != Some(FailureKind::LinkExpired) && facts.cookies_sent)
 }
 
 /// The same, or it may be so: a login could be what was missing.
 pub(super) fn may_need_login(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
     let is_refused = kind == Some(FailureKind::Refused)
         || (kind != Some(FailureKind::LinkExpired) && facts.status == Some(403));
-    is_refused || needs_login(kind, facts)
+    is_refused || is_about_login(kind, facts)
 }
 
 /// Whether the folder the files go to can't be written to. A full disk is
 /// another matter: it has room for one file and none for the next.
 pub(super) fn is_about_folder(kind: Option<FailureKind>, facts: &FailureFacts) -> bool {
     kind == Some(FailureKind::Disk) && !matches!(facts.disk, Some(DiskProblem::Full { .. }))
-}
-
-/// A sentence with a folder in it, which is shortened as everywhere in the
-/// window (§3.5).
-fn about_folder(before: &str, folder: &str, after: &str) -> String {
-    let room = LONGEST - before.chars().count() - after.chars().count();
-    let folder = short_path(folder, |text| text.chars().count() <= room);
-    format!("{before}{folder}{after}")
 }
 
 #[cfg(test)]
@@ -260,7 +370,14 @@ mod tests {
     }
 
     fn said(kind: FailureKind, facts: &FailureFacts) -> String {
-        sentence(Some(kind), facts, LINK, HOST, at("~/Downloads", false))
+        sentence(
+            Some(kind),
+            facts,
+            LINK,
+            HOST,
+            at("~/Downloads", false),
+            None,
+        )
     }
 
     fn facts(learn: impl FnOnce(&mut FailureFacts)) -> FailureFacts {
@@ -366,7 +483,16 @@ mod tests {
                     facts.status = Some(403);
                     facts.cookies_sent = true;
                 }),
-                "Your saved login for this site no longer works (403). Import new cookies, then \
+                "example.com refused the download (403), with your saved login too. Retry, or \
+                 import new cookies.",
+            ),
+            (
+                K::Server,
+                facts(|facts| {
+                    facts.status = Some(401);
+                    facts.cookies_sent = true;
+                }),
+                "Your saved login for this site no longer works (401). Import new cookies, then \
                  retry.",
             ),
             (
@@ -391,6 +517,12 @@ mod tests {
                 K::Disk,
                 disk(DiskProblem::MissingFolder),
                 "Can’t write to ~/Downloads. Choose another folder in Settings.",
+            ),
+            (
+                K::Disk,
+                disk(DiskProblem::Away),
+                "The folder ~/Downloads is gone. Connect its disk, or remove the download to \
+                 start over.",
             ),
             (
                 K::Disk,
@@ -455,30 +587,72 @@ mod tests {
         // Saved by a version that did not know kinds.
         let none = FailureFacts::default();
         assert_eq!(
-            sentence(None, &none, LINK, HOST, at("~/Downloads", false)),
+            sentence(None, &none, LINK, HOST, at("~/Downloads", false), None),
             UNKNOWN
         );
     }
 
     #[test]
+    fn an_expired_link_leads_to_what_helps() {
+        let mut fresh = FreshLink::default();
+        let of = |fresh| {
+            let (kind, none) = (Some(FailureKind::LinkExpired), FailureFacts::default());
+            sentence(kind, &none, LINK, HOST, at("~/Downloads", false), fresh)
+        };
+        assert_eq!(of(Some(fresh)), EXPIRED);
+        fresh.has_page = true;
+        assert_eq!(of(Some(fresh)), EXPIRED_WITH_PAGE);
+        assert!(of(None).ends_with("add it again."));
+        // The debug build would have said so if they were too long.
+    }
+
+    #[test]
+    fn a_long_host_is_not_named_where_there_is_no_room_for_it() {
+        let refused = facts(|facts| {
+            facts.status = Some(403);
+            facts.cookies_sent = true;
+        });
+        for (host, who) in [
+            (Some("www.example.com"), "www.example.com"),
+            (Some("downloads.example.com"), "The server"),
+            (None, "The server"),
+        ] {
+            let place = at("~/Downloads", false);
+            let text = sentence(Some(FailureKind::Server), &refused, LINK, host, place, None);
+            assert!(
+                text.starts_with(&format!("{who} refused the download (403), ")),
+                "{text}"
+            );
+            assert!(text.chars().count() <= LONGEST, "{text}");
+        }
+    }
+
+    #[test]
     fn cookies_are_offered_where_a_login_could_help() {
         use FailureKind as K;
-        let sent = facts(|facts| facts.cookies_sent = true);
+        let sent = |code| {
+            facts(|facts| {
+                facts.status = code;
+                facts.cookies_sent = true;
+            })
+        };
         let none = FailureFacts::default();
-        for (kind, facts, needs, may) in [
-            (Some(K::SignInNeeded), &none, true, true),
-            (Some(K::SignInNeeded), &sent, true, true),
-            (Some(K::Server), &status(401), true, true),
-            (Some(K::Server), &status(403), false, true),
-            (Some(K::Server), &sent, true, true),
-            (Some(K::Refused), &none, false, true),
-            (Some(K::Server), &status(404), false, false),
-            (Some(K::LinkExpired), &status(403), false, false),
-            (Some(K::LinkExpired), &sent, false, false),
-            (Some(K::GeoBlocked), &none, false, false),
-            (None, &none, false, false),
+        for (kind, facts, needs, about, may) in [
+            (Some(K::SignInNeeded), &none, true, true, true),
+            (Some(K::SignInNeeded), &sent(None), true, true, true),
+            (Some(K::Server), &status(401), true, true, true),
+            (Some(K::Server), &sent(Some(401)), true, true, true),
+            (Some(K::Server), &status(403), false, false, true),
+            (Some(K::Server), &sent(Some(403)), false, true, true),
+            (Some(K::Refused), &none, false, false, true),
+            (Some(K::Server), &status(404), false, false, false),
+            (Some(K::LinkExpired), &status(403), false, false, false),
+            (Some(K::LinkExpired), &sent(Some(403)), false, false, false),
+            (Some(K::GeoBlocked), &none, false, false, false),
+            (None, &none, false, false, false),
         ] {
             assert_eq!(needs_login(kind, facts), needs, "{kind:?} {facts:?}");
+            assert_eq!(is_about_login(kind, facts), about, "{kind:?} {facts:?}");
             assert_eq!(may_need_login(kind, facts), may, "{kind:?} {facts:?}");
         }
     }
@@ -510,7 +684,8 @@ mod tests {
                     &none,
                     link,
                     HOST,
-                    at("~/Downloads", false)
+                    at("~/Downloads", false),
+                    None,
                 ),
                 format!("{what} DRM-protected and can’t be downloaded."),
                 "{link}"
@@ -543,40 +718,55 @@ mod tests {
         let place = at("~/Downloads", true);
         let facts = disk(DiskProblem::NoPermission);
         assert_eq!(
-            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place),
+            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place, None),
             "The download stays in ~/Downloads. Make the folder writable, or add the link again."
         );
     }
 
     #[test]
     fn a_folder_is_shortened_as_everywhere() {
-        let facts = disk(DiskProblem::NoPermission);
-        let said = |folder, is_kept| {
-            let place = at(folder, is_kept);
-            sentence(Some(FailureKind::Disk), &facts, LINK, HOST, place)
+        let said = |folder, problem, is_kept| {
+            let (facts, place) = (disk(problem), at(folder, is_kept));
+            failure(Some(FailureKind::Disk), &facts, LINK, HOST, place, None)
         };
-        let long = "a name of a folder that goes on and on";
-        let [in_long, is_long] = [
-            format!("/Volumes/a/{long}/Saved"),
-            format!("/Volumes/a/b/{long}"),
-        ];
+        let long = "/Volumes/Films of 2026/Festivals in Accra/Saved";
         for (folder, short) in [
             ("~/Downloads", "~/Downloads"),
             ("~/dev/app/target/qa9/dl2", "~/…/qa9/dl2"),
             (r"C:\Users\ama\Videos\Saved", r"C:\…\Videos\Saved"),
-            // Too long even so.
-            (&in_long, "…/Saved"),
-            (&is_long, "a name of a folder that goe…"),
+            (long, "/Volumes/…/Festivals in Accra/Saved"),
         ] {
-            let text = said(folder, true);
-            let rest = "Make the folder writable, or add the link again.";
-            assert_eq!(text, format!("The download stays in {short}. {rest}"));
+            for (problem, is_kept, before, after) in [
+                (
+                    DiskProblem::NoPermission,
+                    false,
+                    "Can’t write to ",
+                    ". Choose another folder in Settings.",
+                ),
+                (
+                    DiskProblem::NoPermission,
+                    true,
+                    "The download stays in ",
+                    ". Make the folder writable, or add the link again.",
+                ),
+                (
+                    DiskProblem::Away,
+                    true,
+                    "The folder ",
+                    " is gone. Connect its disk, or remove the download to start over.",
+                ),
+            ] {
+                let said = said(folder, problem, is_kept);
+                assert_eq!(said.text(), format!("{before}{short}{after}"));
+                assert_eq!(said.whole(), format!("{before}{folder}{after}"));
+                // Without what to do it is a sentence still.
+                let Said::Folder(said) = said else {
+                    panic!("it names a folder");
+                };
+                let [both, first] = said.ends;
+                assert!(both.starts_with(first) && first.ends_with('.'), "{both}");
+            }
         }
-        // There is more room in the shorter sentence.
-        assert_eq!(
-            said("/Volumes/Films of 2026/Festivals in Accra/Saved", false),
-            "Can’t write to /Volumes/…/Festivals in Accra/Saved. Choose another folder in Settings."
-        );
     }
 
     #[test]
@@ -585,6 +775,7 @@ mod tests {
         for problem in [
             DiskProblem::NoPermission,
             DiskProblem::MissingFolder,
+            DiskProblem::Away,
             DiskProblem::Other,
         ] {
             assert!(is_folder(FailureKind::Disk, disk(problem)));
@@ -629,6 +820,7 @@ mod tests {
                 link,
                 host.as_deref(),
                 at("~/Downloads", false),
+                None,
             );
             for secret in ["bob", "hunter2", "tok3n", "token", "frag", "?", "@", "://"] {
                 assert!(!text.contains(secret), "{text}");
@@ -639,12 +831,10 @@ mod tests {
     #[test]
     fn every_sentence_fits_the_row_and_keeps_the_rules() {
         let host = format!("{}.cdn.example.com", "a".repeat(200));
-        let folder = format!("/Volumes/{}/Downloads", "Müller ".repeat(40));
         for (kind, facts, _) in every_kind() {
             for (host, is_kept) in [(HOST, false), (Some(host.as_str()), true), (None, false)] {
-                let folder = &folder;
-                let place = at(folder, is_kept);
-                let text = sentence(Some(kind), &facts, LINK, host, place);
+                let place = at("~/Downloads", is_kept);
+                let text = sentence(Some(kind), &facts, LINK, host, place, None);
                 assert!(text.chars().count() <= LONGEST, "too long: {text}");
                 assert!(text.ends_with('.'), "{text}");
                 assert!(!text.contains('\'') && !text.contains('!'), "{text}");

@@ -21,12 +21,13 @@ use crate::{
     Ask, Batch, Choice, CoreError, CoreEvent, FailureFacts, FailureKind, Removed,
     caught::{self, Caught},
     choice::{Offer, Offering},
+    fresh::Found,
     list::checked,
     media::parse_selector,
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
-    saved::{FileMark, Finished, Saved},
+    saved::{FileMark, Finished, MadeFolder, Saved},
     torrents::asked::Adding,
 };
 
@@ -51,12 +52,22 @@ impl Actor {
     }
 
     /// Links that belong together, in one batch.
-    pub(super) async fn add_many(&mut self, requests: Vec<Adding>) -> Batch {
+    ///
+    /// `found` are the jobs that wait for one of them, by its place.
+    pub(super) async fn add_many(&mut self, requests: Vec<Adding>, found: &Found) -> Batch {
         let number = self.next_batch;
         // So many events at once would push others out of the channel.
         let is_few = requests.len() <= EVENTS_PER_TICK;
         let mut jobs = Vec::with_capacity(requests.len());
-        for request in requests {
+        let mut go_on = Vec::new();
+        for (index, request) in requests.into_iter().enumerate() {
+            if let Some(waiting) = found.get(&index)
+                && let Some(id) = self.one_goes_on(waiting, &request.request).await
+            {
+                jobs.push(Ok(id));
+                go_on.push(id);
+                continue;
+            }
             jobs.push(self.add_one(request, Some(number), is_few).await);
         }
         if jobs.iter().any(Result::is_ok) {
@@ -64,7 +75,11 @@ impl Actor {
             self.note_more_to_do();
         }
         self.schedule().await;
-        Batch { number, jobs }
+        Batch {
+            number,
+            jobs,
+            go_on,
+        }
     }
 
     /// The caller calls `schedule()` when all are added. Unless they are to
@@ -248,6 +263,8 @@ impl Actor {
             }
             _ => None,
         };
+        // What the file will be, as far as that is known.
+        let mut taken = None;
         match choice {
             Choice::Items { items, selector } => {
                 let Some(count) = list_len else {
@@ -274,15 +291,18 @@ impl Actor {
             Choice::Selector(text) => {
                 let selector = parse_selector(text.trim())?;
                 if let Some(offered) = offered {
-                    offered.pick(&selector).map_err(CoreError::Failed)?;
+                    let pick = offered.pick(&selector).map_err(CoreError::Failed)?;
+                    taken = Some(pick.summary());
                 }
                 entry.meta.selector = Some(text.trim().to_owned());
             }
             Choice::Formats(ids) => {
-                entry.meta.format = Some(match offered {
+                let picked = match offered {
                     Some(offered) => offered.chosen(ids)?,
                     None => ids_alone(ids)?,
-                });
+                };
+                entry.meta.format = Some(picked.clone());
+                taken = Some(picked);
             }
         }
         entry.meta.ask = false;
@@ -290,6 +310,11 @@ impl Actor {
         entry.meta.awaiting_choice = false;
         entry.meta.chosen = true;
         entry.offer = Offer::default();
+        if let (Some(entry), Some(taken)) = (self.jobs.get_mut(&id), taken) {
+            // Where the user was told that it goes ([`Actor::goes_to`]).
+            let name = expected_name(&entry.rec, &entry.meta.with_format(Some(taken)));
+            entry.replace &= !sort(&self.timetable, &entry.meta, &mut entry.rec, &name);
+        }
         self.save_meta(id).await;
         self.set_state(id, JobState::Queued).await;
         self.look_for_network_of(id);
@@ -340,9 +365,11 @@ impl Actor {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
             entry.meta.part = None;
+            entry.meta.part_was = None;
+            entry.meta.home = None;
         }
         let had_parts = old.is_some() && entry.rec.resume.take().is_some();
-        entry.read_ranges();
+        entry.read_saved();
         self.save_meta(id).await;
         if let Some(old) = old.filter(|_| had_parts) {
             self.save(id, Part::Progress).await;
@@ -359,7 +386,7 @@ impl Actor {
     ) -> Result<Removed, CoreError> {
         self.visible_mut(id)?;
         self.row_facts.pictures.forget(id);
-        if self.remove_torrent(id, delete_files) {
+        if self.remove_torrent(id, delete_files).await {
             return Ok(Removed::default());
         }
         let entry = self.visible_mut(id)?;
@@ -374,7 +401,7 @@ impl Actor {
                     // Let the download stop and close its files first; the rest
                     // happens in `finished`.
                     if let Phase::Downloading(control) = &run.phase {
-                        control.pause();
+                        control.cancel();
                     }
                     run.pause_requested = true;
                     entry.removing = Some(delete_files);
@@ -387,7 +414,8 @@ impl Actor {
         Ok(self.purge(id, delete_files, false).await)
     }
 
-    /// Deletes a stopped job from memory, disk and the database.
+    /// Deletes a stopped job from memory, disk and the database. For a torrent
+    /// this only begins, and `torrent_gone` is the end of it.
     ///
     /// `just_completed`: the run that ended a moment ago finished the file.
     /// The saved state doesn't say so, because a job that is being removed
@@ -399,13 +427,16 @@ impl Actor {
         just_completed: bool,
     ) -> Removed {
         let mut removed = Removed::default();
+        if self.is_torrent(id) {
+            // It says itself what stays: see `answer_when_gone`.
+            self.purge_torrent(id, delete_files).await;
+            return removed;
+        }
         let Some(entry) = self.jobs.remove(&id) else {
             return removed;
         };
         self.order.retain(|j| *j != id);
-        if entry.meta.torrent.is_some() {
-            removed.left = self.purge_torrent(&entry, delete_files).await;
-        } else if let Some(dest) = &entry.rec.dest {
+        if let Some(dest) = &entry.rec.dest {
             let work = work_path(dest, id);
             let is_complete = just_completed || entry.rec.state == JobState::Completed;
             let file = if just_completed {
@@ -427,7 +458,7 @@ impl Actor {
             // A job that is complete has none. Of a folder that was copied it
             // stays: there it can't be told from another download's.
             let part = part_path(dest);
-            if !is_complete && entry.may_delete(&part) {
+            if !is_complete && entry.may_delete(&part).await {
                 remove_file_quietly(&part);
             }
             remove_work_folder(work).await;
@@ -438,6 +469,19 @@ impl Actor {
                     removed.left = Some(file);
                 }
                 Some((_, Finished::Nothing)) | None => {}
+            }
+        }
+        // Those with something in them are left to a job that has its file
+        // there, and go with that.
+        for folder in MadeFolder::remove(entry.meta.made_folders) {
+            let is_in = |e: &&mut Entry| {
+                let dest = e.rec.dest.as_deref().filter(|_| !e.meta.released);
+                dest.is_some_and(|dest| folder.has(dest)) && e.meta.torrent.is_none()
+            };
+            if let Some(heir) = self.jobs.values_mut().find(is_in) {
+                heir.meta.made_folders.push(folder);
+                let heir = heir.rec.id;
+                self.save_meta(heir).await;
             }
         }
         self.save(id, Part::Removal).await;
@@ -481,6 +525,8 @@ impl Actor {
                 remove_if_empty(&part_path(&dest));
             }
             entry.meta.part = None;
+            entry.meta.part_was = None;
+            entry.meta.home = None;
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;
             // Says that there is a work folder: see `drop_work`. The app may
@@ -539,7 +585,7 @@ impl Actor {
             entry.rec.total = entry.rec.total.or(total);
             entry.rec.downloaded = saved.downloaded();
             entry.rec.resume = json;
-            entry.read_ranges();
+            entry.read_saved();
             self.save(id, Part::Progress).await;
         }
     }

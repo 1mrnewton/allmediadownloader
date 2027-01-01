@@ -309,9 +309,29 @@ async fn protected_media_is_not_fetched_by_its_caught_link() {
     s.core.shutdown().await.unwrap();
 }
 
+/// A media of YouTube's, which nobody ever asks for by its caught link.
+const STREAM: &str = "http://r1.googlevideo.com/videoplayback";
+
+/// All requests go to a server of this test, which stands in for a proxy. So
+/// none leaves this machine, whoever a link is for.
+async fn on_youtube(name: &str) -> Setup {
+    let mut s = Setup::of(name, "youtube").await;
+    s.cfg.net.proxy = Some(s.server.url_for("/"));
+    s.restart().await;
+    s
+}
+
+/// `link`, caught on the page `on`.
+fn wanted(link: &str, on: &str, wants_link: bool) -> AddRequest {
+    let mut request = caught(link, on);
+    request.page.as_mut().unwrap().wants_link = wants_link;
+    request
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_answer_of_the_youtube_extractor_is_final() {
-    let s = Setup::of("caught-final", "youtube").await;
+    let s = on_youtube("caught-final").await;
+    let page_link = "https://www.youtube.com/watch/1";
     let answers: [(Says, FailureKind); 5] = [
         (
             |_| Err(ExtractError::NotSupported("these videos")),
@@ -334,38 +354,67 @@ async fn the_answer_of_the_youtube_extractor_is_final() {
     for (answer, kind) in answers {
         for wants_link in [false, true] {
             s.site.set(answer);
-            let mut request = s.caught(CAUGHT, "/watch/1");
-            request.page.as_mut().unwrap().wants_link = wants_link;
-            let id = s.add(request).await;
+            let id = s.add(wanted(STREAM, page_link, wants_link)).await;
             expect_failure(&s.core, id, kind).await;
         }
     }
-    s.has_media();
-    let id = s.add(s.caught(CAUGHT, "/watch/1")).await;
-    assert!(read(&s.completes(id).await) == s.body(1));
-    assert_eq!(s.requests_to(CAUGHT), 0);
+    // Short links are the extractor's as well.
+    let id = s
+        .add(wanted(STREAM, "https://youtu.be/watch/1", true))
+        .await;
+    expect_failure(&s.core, id, FailureKind::NoMedia).await;
+
+    let own = "http://r1.googlevideo.com/own/7f3a.mp4";
+    // A proxy is asked for the whole link.
+    s.server.add_body(own, s.body(1), "\"1\"");
+    s.site.set(move |url| {
+        let own = Url::parse(own).unwrap();
+        page(url, "Sunset", vec![mp4("720", 720, own)])
+    });
+    for wants_link in [false, true] {
+        let id = s.add(wanted(STREAM, page_link, wants_link)).await;
+        assert!(read(&s.completes(id).await) == s.body(1));
+    }
+    assert_eq!(s.requests_to(STREAM), 0);
     s.core.shutdown().await.unwrap();
 }
 
-/// All requests go to a server of this test, which stands in for a proxy. So
-/// none leaves this machine, whoever a link is for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_from_elsewhere_that_was_chosen_on_a_youtube_page_is_taken() {
+    let s = on_youtube("caught-elsewhere").await;
+    s.has_media();
+    let page_link = "https://www.youtube.com/watch/1";
+    // Without a word of the user's the name has to say that no player loads
+    // it.
+    for (link, wants_link) in [
+        ("http://files.example/project.zip", true),
+        ("http://files.example/project.zip", false),
+        ("http://files.example/get?id=7", true),
+    ] {
+        s.server.add_body(link, s.body(4), "\"4\"");
+        let id = s.add(wanted(link, page_link, wants_link)).await;
+        let done = s.completes(id).await;
+        assert!(read(&done) == s.body(4), "{link}");
+        if link.ends_with(".zip") {
+            let ext = done.dest.as_ref().unwrap().extension().unwrap();
+            assert_eq!(ext, "zip");
+        }
+    }
+    assert_eq!(s.site.extractions(), 0);
+    assert_eq!(s.requests_to(STREAM), 0);
+    s.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_of_youtube_that_no_extractor_knows_is_no_way_around_it() {
-    let mut s = Setup::of("caught-final-host", "youtube").await;
-    s.cfg.net.proxy = Some(s.server.url_for("/"));
-    s.restart().await;
-    let add = async |link: &str, on: &str, wants_link| {
-        let mut request = caught(link, on);
-        request.page.as_mut().unwrap().wants_link = wants_link;
-        s.add(request).await
-    };
-    let stream = "http://r1.googlevideo.com/videoplayback";
+    let s = on_youtube("caught-final-host").await;
+    let add = async |link: &str, on: &str, wants_link| s.add(wanted(link, on, wants_link)).await;
     for (link, on) in [
-        (stream, "https://www.youtube.com/"),
-        (stream, "https://www.youtube.com/clip/7"),
-        (stream, "https://m.youtube.com/"),
-        (stream, "https://music.youtube.com/library"),
-        (stream, "https://www.youtube-nocookie.com/"),
+        (STREAM, "https://www.youtube.com/"),
+        (STREAM, "https://www.youtube.com/clip/7"),
+        (STREAM, "https://m.youtube.com/"),
+        (STREAM, "https://music.youtube.com/library"),
+        (STREAM, "https://www.youtube-nocookie.com/"),
         ("http://googlevideo.com/videoplayback", "http://youtube.com"),
         (
             "http://www.youtube.com/videoplayback",
@@ -385,8 +434,8 @@ async fn a_page_of_youtube_that_no_extractor_knows_is_no_way_around_it() {
             "http://files.example/videoplayback",
             "https://www.youtube.com/",
         ),
-        (stream, "https://studio.youtube.com/"),
-        (stream, "https://notyoutube.com/"),
+        (STREAM, "https://studio.youtube.com/"),
+        (STREAM, "https://notyoutube.com/"),
         (
             "http://notgooglevideo.com/videoplayback",
             "https://www.youtube.com/",

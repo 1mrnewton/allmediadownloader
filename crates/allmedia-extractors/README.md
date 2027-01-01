@@ -97,6 +97,13 @@ says which video it is, and not where it stands: it is made of the post's id
 and the site's own id of the video, or the path of its file where the site
 gives none. The others may come, go and change places.
 
+## Values that can change
+
+What a site changes now and then (a query id, an address, a word on a page) is
+read from the `PatchSet`, with a default in the source. All these values are
+listed in [`src/names.rs`](src/names.rs), and an extractor can only read with a
+name from there. `patch_names` gives out the list, for whoever writes a patch.
+
 ## Use
 
 ```rust

@@ -61,6 +61,14 @@ test("the app hears of the extension when the browser starts, when it is new, an
   expect(browser.messages("ping")).toEqual([ping(1)]);
   await browser.popup(1, { type: "ping" });
   expect(browser.messages("ping")).toEqual([ping(1), ping(2)]);
+
+  // Switched on again. Older browsers and Firefox don't tell.
+  browser.api.runtime.onEnabled.fire();
+  await browser.settle();
+  expect(browser.messages("ping")).toEqual([ping(1), ping(2), ping(3)]);
+  browser.chrome = false;
+  browser.start();
+  expect(browser.api.runtime.onEnabled).toBeUndefined();
 });
 
 test("the browsers are told apart by what they call themselves", () => {
@@ -74,14 +82,20 @@ test("the browsers are told apart by what they call themselves", () => {
     // The order of the brands changes.
     [brands("Microsoft Edge", "Not_A Brand", "Chromium"), "edge"],
     [brands("Chromium", "Brave", "Not_A Brand"), "other"],
-    [brands("Chromium", "Not_A Brand"), "other"],
+    // Chromium itself has no other name, and the made-up one changes.
+    [brands("Chromium", "Not_A Brand"), "chromium"],
+    [brands("Not)A;Brand", "Chromium"), "chromium"],
+    [brands(" Not A;Brand", "Chromium"), "chromium"],
+    [brands("Chromium", "Not A Brand of Mine"), "other"],
+    [brands("Not_A Brand"), "other"],
     [brands("constructor"), "other"],
     // Without brands the user agent has to do.
     [{ ...agent("Chrome/120.0.0.0 Safari/537.36"), userAgentData: { brands: [] } }, "chrome"],
     [agent("Chrome/120.0.0.0 Safari/537.36"), "chrome"],
     [agent("Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"), "edge"],
     [agent("Chrome/120.0.0.0 Safari/537.36 OPR/106.0.0.0"), "other"],
-    [agent("Ubuntu Chromium/120.0.0.0 Chrome/120.0.0.0 Safari/537.36"), "other"],
+    [agent("Ubuntu Chromium/120.0.0.0 Chrome/120.0.0.0 Safari/537.36"), "chromium"],
+    [agent("Ubuntu Chromium/120.0.0.0 Chrome/120.0.0.0 Safari/537.36 OPR/106.0.0.0"), "other"],
     [agent("Version/17.0 Safari/605.1.15"), "other"],
     [{ userAgent: `${NAVIGATORS.firefox.userAgent} Seamonkey/2.53` }, "other"],
     [{}, "other"],

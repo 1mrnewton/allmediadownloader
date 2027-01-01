@@ -10,7 +10,7 @@ use std::{
 use allmedia_assemble::{AssembleError, Assembly, AssemblyControl, DashStream, HlsStream, Phase};
 use allmedia_engine::{
     DownloadControl, DownloadRequest, Engine, EngineError, FileCheck, Progress, RangeProgress,
-    ResumeState, Segment, Source, SourceRequest, UrlSource,
+    Segment, Source, SourceRequest, UrlSource,
 };
 use allmedia_extract::{ExtractError, Extractor, Generic, types::Playlist};
 use allmedia_media::{Container, MediaError, StreamDesc, StreamKind};
@@ -32,12 +32,13 @@ use crate::{
     choice::Offer,
     cookies::Sent,
     failure::{Data, RunFailure, after_a_look},
+    fresh::Judged,
     list::{became_list, choose_again, empty},
     media::{Download, Facts, Looked, Media, Part, Plan, stream_request},
     naming::{Place, part_path, work_path},
     pick::choice_gone,
     ranges::{held, job_ranges, share},
-    saved::Saved,
+    saved::{Home, Kept, Saved},
     source::{NoFreshLink, PageLinks, PageSource},
     tools::{Kit, PartShape, containers_instead, finish as finish_as},
     torrents::{
@@ -49,6 +50,11 @@ use crate::{
 /// How many names one run tries for its file. Each one but the last was free
 /// when it was chosen, so more than one is rare.
 const MOST_NAMES: usize = 20;
+
+/// How often a run tries again to go on with the job's own partial file, if
+/// something else has it locked, and how long it waits before each try.
+const IN_USE_TRIES: u32 = 10;
+const IN_USE_PAUSE: Duration = Duration::from_millis(500);
 
 /// Messages from download tasks back to the actor.
 pub(crate) enum Internal {
@@ -103,13 +109,18 @@ pub(crate) enum Internal {
         has_parts: bool,
         /// Filenames for it, the best first.
         names: Vec<String>,
-        reply: oneshot::Sender<Option<Place>>,
+        /// What there is of it already.
+        kept: Option<Kept>,
+        reply: oneshot::Sender<Option<Given>>,
     },
     /// Something else has got the destination since it was given out. The
     /// actor finds another one beside it. `None`: this is not the time, stop.
     DestTaken {
         id: JobId,
         generation: u64,
+        /// Another program writes to the partial file there, and what the job
+        /// had of its own is lost with that.
+        is_in_use: bool,
         reply: oneshot::Sender<Result<Option<Place>, Failure>>,
     },
     /// The download runs. It comes again when a run starts its download
@@ -144,9 +155,21 @@ pub(crate) enum Internal {
     Torrent(Event),
     /// From no run of a job: a server has said something to a look at a link.
     Answered,
+    /// From no run of a job: what links lead to that may be for one that waits
+    /// for a fresh link.
+    Fresh(Judged),
     /// From no run of a job: what the database lacked has been written, or
     /// not.
     Tried(Tried),
+}
+
+/// The place that a run gets for its file.
+#[derive(Debug)]
+pub(crate) struct Given {
+    pub(crate) place: Place,
+    /// What was saved is in the partial file there: the run goes on with it,
+    /// and has nothing if it doesn't.
+    pub(crate) goes_on: bool,
 }
 
 /// How a run ended that didn't fail.
@@ -187,6 +210,16 @@ impl RunControl {
         match &self.download {
             Running::File(control) => control.pause(),
             Running::Parts(control) => control.pause(),
+        }
+        self.stop.send_replace(true);
+    }
+
+    /// The same for a job that is removed: nothing is kept, so no disk is
+    /// waited for, not even by a download that was paused before.
+    pub(crate) fn cancel(&self) {
+        match &self.download {
+            Running::File(control) => control.cancel(),
+            Running::Parts(control) => control.cancel(),
         }
         self.stop.send_replace(true);
     }
@@ -317,6 +350,8 @@ pub(crate) struct JobTask {
     /// See [`crate::CoreConfig::save_interval`].
     pub(crate) sync_every: Duration,
     pub(crate) resume: Option<Saved>,
+    /// Where its file was to go in an earlier run.
+    pub(crate) dest: Option<PathBuf>,
 }
 
 /// What a job does whose link turns out to lead to several items.
@@ -384,7 +419,7 @@ impl JobTask {
             && let Some(facts) = &mut facts
         {
             // What the selector would take is not the user's choice.
-            facts.format = None;
+            (facts.format, facts.size) = (None, None);
         }
         // An ordinary file has nothing to tell, and its link is all there
         // is. What was found on a page can be found there again when the
@@ -502,7 +537,8 @@ impl JobTask {
         names: Vec<String>,
         total: Option<u64>,
         has_parts: bool,
-    ) -> Option<Place> {
+        kept: Option<Kept>,
+    ) -> Option<Given> {
         let (reply, answer) = oneshot::channel();
         let asked = self.itx.send(Internal::NeedDest {
             id: self.id,
@@ -510,20 +546,30 @@ impl JobTask {
             total,
             has_parts,
             names,
+            kept,
             reply,
         });
         asked.ok()?;
         answer.await.ok()?
     }
 
+    /// Looks at the partial file of an earlier run.
+    async fn kept(&self) -> Option<Kept> {
+        let (saved, part) = (self.resume.clone()?, part_path(self.dest.as_deref()?));
+        let look = move || Kept::look(&saved, &part);
+        tokio::task::spawn_blocking(look).await.ok().flatten()
+    }
+
     /// Asks the actor for another place, because there is a file at the one
-    /// it gave out. `None`: the job is to stop.
-    async fn other_destination(&self) -> Result<Option<Place>, Failure> {
+    /// it gave out, or the partial file there is in use. `None`: the job is to
+    /// stop.
+    async fn other_destination(&self, is_in_use: bool) -> Result<Option<Place>, Failure> {
         let (reply, answer) = oneshot::channel();
         // An actor that is gone answers nothing.
         let _ = self.itx.send(Internal::DestTaken {
             id: self.id,
             generation: self.generation,
+            is_in_use,
             reply,
         });
         answer.await.unwrap_or(Ok(None))
@@ -565,6 +611,7 @@ impl JobTask {
         is_media: bool,
     ) -> Result<Option<Ended>, RunFailure> {
         let (stop, stopped) = watch::channel(false);
+        let mut ends = stopped.clone();
         let links = again.map(|plan| self.page_links(plan, vec![request.clone()], stopped));
         let source: Arc<dyn Source> = match &links {
             None => Arc::new(UrlSource(request)),
@@ -588,25 +635,62 @@ impl JobTask {
             return Ok(None);
         }
         let names = self.media.names(name, &probe.filename);
-        let Some(Place { dest, replace }) = self.destination(names, probe.total, false).await
-        else {
+        let kept = self.kept().await;
+        let given = self.destination(names, probe.total, false, kept).await;
+        let Some(mut given) = given else {
             return Ok(None);
         };
 
-        let mut request = DownloadRequest::new(source, dest.clone());
-        request.options.connections = self.connections;
-        request.options.sync_every = self.sync_every;
-        request.options.part_path = Some(part_path(&dest));
-        request.options.replace = replace;
-        request.options.check = is_media.then(|| FileCheck::new(not_protected));
-        request.resume = match &self.resume {
-            Some(Saved::File(state)) => kept_in(part_path(&dest), state.clone()).await,
-            Some(Saved::Parts(_)) | None => None,
+        let (mut names_left, mut tries_left) = (MOST_NAMES, IN_USE_TRIES);
+        let ended = loop {
+            let Place { dest, replace } = given.place.clone();
+            let part = part_path(&dest);
+            let mut request = DownloadRequest::new(source.clone(), dest);
+            request.options.connections = self.connections;
+            request.options.sync_every = self.sync_every;
+            request.options.part_path = Some(part);
+            request.options.replace = replace;
+            request.options.check = is_media.then(|| FileCheck::new(not_protected));
+            // Without this the engine begins anew in the file. With it, it
+            // would leave one that has something else by now, and make another
+            // that nobody here knows of.
+            request.resume = match &self.resume {
+                Some(Saved::File(state)) if given.goes_on => Some(state.clone()),
+                _ => None,
+            };
+            request.probe = Some(probe.clone());
+            let resume = request.resume.clone();
+            let handle = self.engine.start(request);
+            self.started(Running::File(handle.control()), stop.clone());
+            let ended = handle.wait().await;
+            let Err(EngineError::PartialInUse(path)) = &ended else {
+                break ended;
+            };
+            let stopped = || Ok(Some(Ended::Paused(resume.clone().map(Saved::File))));
+            // An earlier run of the job itself can still have it, while a slow
+            // disk is busy with it. That is worth a little patience.
+            if given.goes_on && tries_left > 0 {
+                tries_left -= 1;
+                let is_stopped = ends.wait_for(|is_stopped| *is_stopped);
+                if tokio::time::timeout(IN_USE_PAUSE, is_stopped).await.is_ok() {
+                    return stopped();
+                }
+                continue;
+            }
+            if names_left == 0 {
+                break ended;
+            }
+            names_left -= 1;
+            info!(id = %self.id, "another download writes to {}", path.display());
+            let Some(place) = self.other_destination(true).await? else {
+                return stopped();
+            };
+            given = Given {
+                place,
+                goes_on: false,
+            };
         };
-        request.probe = Some(probe);
-        let handle = self.engine.start(request);
-        self.started(Running::File(handle.control()), stop);
-        match handle.wait().await {
+        match ended {
             Ok(allmedia_engine::Outcome::Completed { path, bytes }) => {
                 Ok(Some(Ended::Completed { path, bytes }))
             }
@@ -658,27 +742,24 @@ impl JobTask {
         name: String,
         again: Option<Plan>,
     ) -> Result<Option<Ended>, RunFailure> {
-        let Some(Place { dest, replace }) = self.destination(vec![name], None, true).await else {
+        let kept = self.kept().await;
+        let given = self.destination(vec![name], None, true, kept).await;
+        let Some(Place { dest, replace }) = given.map(|given| given.place) else {
             return Ok(None);
         };
+        let home = Home::of(&dest);
         let kit = self.media.tools().kit().await;
         let (stop, stopped) = watch::channel(false);
         let plan = again.unwrap_or_else(|| self.plan.clone());
         let first = parts.iter().map(|part| part.request.clone()).collect();
         let links = self.page_links(plan, first, stopped);
 
-        let merging = parts.len() > 1;
         let how = finish_as(parts.len(), container);
         let guessed = parts.iter().any(|part| part.shape.is_guess);
         let shapes: Vec<PartShape> = parts.iter().map(|part| part.shape.clone()).collect();
         let kinds = |part: &Part| part.shape.streams.iter().map(StreamDesc::kind).collect();
         let said: Vec<Vec<StreamKind>> = parts.iter().map(kinds).collect();
-        let mut inputs = Vec::with_capacity(parts.len());
-        // The tracks of one manifest are parts that share it.
-        let mut manifests = Vec::new();
-        for (index, part) in parts.into_iter().enumerate() {
-            inputs.push(self.input(kit, &links, index, part, &mut manifests)?);
-        }
+        let inputs = inputs(self.id, kit, &links, parts)?;
         let work = work_path(&dest, self.id);
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.connections = Some(self.connections);
@@ -711,7 +792,7 @@ impl JobTask {
                     names_left -= 1;
                     info!(id = %self.id, "there is a file at {} by now", path.display());
                     let record = control.resume_record();
-                    let Some(Place { dest, replace }) = self.other_destination().await? else {
+                    let Some(Place { dest, replace }) = self.other_destination(false).await? else {
                         return Ok(Some(Ended::Paused(Some(Saved::Parts(record)))));
                     };
                     assembly.dest = dest;
@@ -723,19 +804,18 @@ impl JobTask {
         };
         let why = match &error {
             e if e.is_expired() => links.take_failure(),
-            AssembleError::Unsupported(_) => Some(kit.cannot(merging)),
+            AssembleError::Unsupported(_) => Some(kit.why_not(&shapes)),
             // Found out only from the media: the site had not said, or had
             // said something else.
-            AssembleError::Finish { part, cause }
-                if kit.lacks_ffmpeg
-                    && is_for_another_tool(
-                        cause,
-                        part.map_or(&[], |part| &said[part.index]),
-                        guessed,
-                    ) =>
-            {
-                warn!(id = %self.id, "needs ffmpeg: {cause}");
-                Some(kit.cannot(merging))
+            AssembleError::Finish { part, cause } => {
+                let part = part.map(|part| part.index);
+                let said = part.map_or(&[][..], |part| &said[part]);
+                let holds = for_another_tool(cause, said, guessed);
+                let why = holds.and_then(|holds| kit.why_unfit(&assembly, part, holds));
+                if why.is_some() {
+                    warn!(id = %self.id, "needs ffmpeg: {cause}");
+                }
+                why
             }
             _ => None,
         };
@@ -745,7 +825,8 @@ impl JobTask {
         if let Some(why) = why {
             failed = failed.because(why);
         }
-        if !dest_folder_is_there(&work) {
+        // The work folder is beside the file.
+        if !home.is_some_and(|home| home.is_still(&work)) {
             // On a disk that was pulled out, maybe, with all that is in it.
             // The actor keeps the record for when it is back.
             return Err(failed);
@@ -764,82 +845,81 @@ impl JobTask {
         }
         Err(failed)
     }
-
-    /// Part `index` of the download, with its bytes from `links`.
-    fn input(
-        &self,
-        kit: &Kit,
-        links: &Arc<PageLinks>,
-        index: usize,
-        part: Part,
-        manifests: &mut Vec<(Url, Arc<DashStream>)>,
-    ) -> Result<allmedia_assemble::Part, Failure> {
-        let streams = part.shape.streams;
-        if !part.shape.is_stream {
-            let source = PageSource::new(links.clone(), index);
-            return Ok(allmedia_assemble::Part::file(Arc::new(source), streams));
-        }
-        // Works for any track of a manifest: what it gives is the link of the
-        // manifest.
-        let links = links.clone();
-        let refresh = move || -> BoxFuture<'static, Result<StreamRequest, StreamError>> {
-            let links = links.clone();
-            Box::pin(async move {
-                let fresh = links.refresh(index).await.map(stream_request);
-                fresh.map_err(|NoFreshLink| StreamError::Expired {
-                    piece: None,
-                    status: 403,
-                    answer: None,
-                })
-            })
-        };
-        // The pieces of a stream are known by this and by their names, so
-        // that they still count under a link that was signed anew.
-        let what = format!("job {}, format {}", self.id, part.format);
-        if let Some(track) = part.track {
-            let url = part.request.url.clone();
-            let known = manifests.iter().find(|(of, _)| *of == url);
-            let stream = match known {
-                Some((_, stream)) => stream.clone(),
-                None => {
-                    let request = stream_request(part.request).identity(what);
-                    let mut stream =
-                        DashStream::new(kit.net.clone(), request).refresh_with(refresh);
-                    if let Some(manifest) = track.manifest {
-                        stream = stream.with_manifest(manifest);
-                    }
-                    let stream = Arc::new(stream);
-                    manifests.push((url, stream.clone()));
-                    stream
-                }
-            };
-            let track = stream.track(track.id);
-            return Ok(allmedia_assemble::Part::stream(Arc::new(track), streams));
-        }
-        let request = stream_request(part.request).identity(what);
-        let aes = Aes128::new(kit.net.clone(), &request)?;
-        let stream = HlsStream::new(kit.net.clone(), request)
-            .refresh_with(refresh)
-            .with_bandwidth(part.bandwidth)
-            .decrypt_with(Arc::new(aes));
-        Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
-    }
 }
 
-/// The state to go on from, unless `part` doesn't hold what it says any more.
-/// The place is the job's by now, so a file somebody has written to is made
-/// anew where it is. The engine by itself would leave it and make another,
-/// which only its state would know of.
-async fn kept_in(part: PathBuf, state: ResumeState) -> Option<ResumeState> {
-    let look = move || {
-        // The engine says what is wrong with a file that can't be read.
-        let is_there = state.is_in(&part).unwrap_or(true);
-        if !is_there {
-            warn!(path = %part.display(), "the partial file is not as it was left; starting over");
-        }
-        is_there.then_some(state)
+/// The `parts` of job `id` as an assembly takes them, with their bytes from
+/// `links`.
+pub(crate) fn inputs(
+    id: JobId,
+    kit: &Kit,
+    links: &Arc<PageLinks>,
+    parts: Vec<Part>,
+) -> Result<Vec<allmedia_assemble::Part>, Failure> {
+    // The tracks of one manifest are parts that share it.
+    let mut manifests = Vec::new();
+    let parts = parts.into_iter().enumerate();
+    parts
+        .map(|(index, part)| input(id, kit, links, index, part, &mut manifests))
+        .collect()
+}
+
+/// Part `index` of the download, with its bytes from `links`.
+fn input(
+    id: JobId,
+    kit: &Kit,
+    links: &Arc<PageLinks>,
+    index: usize,
+    part: Part,
+    manifests: &mut Vec<(Url, Arc<DashStream>)>,
+) -> Result<allmedia_assemble::Part, Failure> {
+    let streams = part.shape.streams;
+    if !part.shape.is_stream {
+        let source = PageSource::new(links.clone(), index);
+        return Ok(allmedia_assemble::Part::file(Arc::new(source), streams));
+    }
+    // Works for any track of a manifest: what it gives is the link of the
+    // manifest.
+    let links = links.clone();
+    let refresh = move || -> BoxFuture<'static, Result<StreamRequest, StreamError>> {
+        let links = links.clone();
+        Box::pin(async move {
+            let fresh = links.refresh(index).await.map(stream_request);
+            fresh.map_err(|NoFreshLink| StreamError::Expired {
+                piece: None,
+                status: 403,
+                answer: None,
+            })
+        })
     };
-    tokio::task::spawn_blocking(look).await.ok().flatten()
+    // The pieces of a stream are known by this and by their names, so
+    // that they still count under a link that was signed anew.
+    let what = format!("job {id}, format {}", part.format);
+    if let Some(track) = part.track {
+        let url = part.request.url.clone();
+        let known = manifests.iter().find(|(of, _)| *of == url);
+        let stream = match known {
+            Some((_, stream)) => stream.clone(),
+            None => {
+                let request = stream_request(part.request).identity(what);
+                let mut stream = DashStream::new(kit.net.clone(), request).refresh_with(refresh);
+                if let Some(manifest) = track.manifest {
+                    stream = stream.with_manifest(manifest);
+                }
+                let stream = Arc::new(stream);
+                manifests.push((url, stream.clone()));
+                stream
+            }
+        };
+        let track = stream.track(track.id);
+        return Ok(allmedia_assemble::Part::stream(Arc::new(track), streams));
+    }
+    let request = stream_request(part.request).identity(what);
+    let aes = Aes128::new(kit.net.clone(), &request)?;
+    let stream = HlsStream::new(kit.net.clone(), request)
+        .refresh_with(refresh)
+        .with_bandwidth(part.bandwidth)
+        .decrypt_with(Arc::new(aes));
+    Ok(allmedia_assemble::Part::stream(Arc::new(stream), streams))
 }
 
 /// Looks at a video or audio that is a file as it came, for a page need not
@@ -850,20 +930,22 @@ fn not_protected(file: &Path) -> Result<(), String> {
     allmedia_media_ffmpeg::protection(file).map_or(Ok(()), Err)
 }
 
-/// Whether the folder is there that `work` was made in.
-fn dest_folder_is_there(work: &Path) -> bool {
-    work.parent().is_some_and(Path::is_dir)
-}
-
-/// Whether a tool that knows more formats could do something with the part
-/// this error is about, which was `said` to have these streams. If one of them
-/// is not there at all, none can, unless it was `guessed`.
-fn is_for_another_tool(error: &MediaError, said: &[StreamKind], guessed: bool) -> bool {
+/// What is in the part this error is about, if a tool that knows more formats
+/// may be able to do something with it. The part was `said` to have these
+/// streams. If one of them is not there at all, none can, unless it was
+/// `guessed`.
+fn for_another_tool<'a>(
+    error: &'a MediaError,
+    said: &[StreamKind],
+    guessed: bool,
+) -> Option<&'a [StreamDesc]> {
     let MediaError::InputUnfit { holds, .. } = error else {
-        return false;
+        return None;
     };
     let is_there = |kind: &StreamKind| holds.iter().any(|held| held.kind() == *kind);
-    holds.is_empty() || said.iter().all(is_there) || (guessed && said.iter().any(is_there))
+    let is_worth_a_try =
+        holds.is_empty() || said.iter().all(is_there) || (guessed && said.iter().any(is_there));
+    is_worth_a_try.then_some(holds)
 }
 
 #[cfg(test)]
@@ -878,7 +960,7 @@ mod tests {
         let vp9 = || StreamDesc::video(VideoCodec::Vp9);
         let opus = || StreamDesc::audio(AudioCodec::Opus);
         let helps = |holds: Vec<StreamDesc>, said: &[StreamKind], guessed| {
-            is_for_another_tool(&MediaError::unfit("/v", "odd", holds), said, guessed)
+            for_another_tool(&MediaError::unfit("/v", "odd", holds), said, guessed).is_some()
         };
         assert!(helps(vec![vp9(), opus()], &[video, sound], false));
         assert!(helps(vec![], &[video], false), "nobody looked that far");
@@ -887,6 +969,6 @@ mod tests {
         assert!(helps(vec![opus()], &[video, sound], true));
         assert!(!helps(vec![vp9()], &[sound], true));
         let damaged = MediaError::unreadable("/v", "it is cut short");
-        assert!(!is_for_another_tool(&damaged, &[video], true));
+        assert!(for_another_tool(&damaged, &[video], true).is_none());
     }
 }

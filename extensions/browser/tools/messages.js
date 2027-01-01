@@ -1,12 +1,16 @@
 // Writes the messages that the tests of the native host and of the app begin
-// with, so that these three cannot drift apart: every kind of link, as this
-// extension sends it from a stand-in browser. Run it with `bun run messages`
-// after a change to what is sent; a test compares.
+// with, so that these three cannot drift apart: every kind of link, and the
+// login of a site, as this extension sends them from a stand-in browser. Run it
+// with `bun run messages` after a change to what is sent; a test compares.
 
 import { join } from "node:path";
-import { Browser, NAVIGATORS } from "../tests/browser.js";
+import { Browser, cookie, NAVIGATORS } from "../tests/browser.js";
 
-const TARGET = join(import.meta.dir, "../../../apps/allmedia-native-host/tests/from-extension.json");
+const TESTS = join(import.meta.dir, "../../../apps/allmedia-native-host/tests");
+/** Links of every kind. */
+const LINKS = join(TESTS, "from-extension.json");
+/** The login of one site. */
+const LOGIN = join(TESTS, "cookies-from-extension.json");
 const PAGE = "https://site.test/watch?v=7";
 const TITLE = "A talk: part 1/2";
 /** The tests look for this word where nothing of a link may be. */
@@ -39,7 +43,23 @@ export async function make() {
   await firefox.popup(2, { type: "download", id: (await firefox.rows(2))[0].id });
 
   const lines = [chrome, firefox].flatMap((browser) => browser.messages("add")).map((message) => JSON.stringify(message));
-  return { [TARGET]: `[\n  ${lines.join(",\n  ")}\n]\n` };
+  return { [LINKS]: `[\n  ${lines.join(",\n  ")}\n]\n`, [LOGIN]: await login() };
+}
+
+/** For a page of www.example.com in a browser that has those of others too. */
+async function login() {
+  const edge = new Browser({ navigator: NAVIGATORS.edge });
+  edge.granted.add("cookies");
+  edge.cookies = [
+    cookie(".example.com", "sid", "s3cr3t-sid", { secure: true, session: false, expirationDate: 4102444800.25 }),
+    cookie("www.example.com", "member", "s3cr3t-member"),
+    cookie(".example.com", "part", "s3cr3t-part", { secure: true, partitionKey: { topLevelSite: "https://example.com" } }),
+    cookie("other.org", "sid", "s3cr3t-other"),
+  ];
+  await edge.visit(1, "https://www.example.com/account");
+  await edge.popup(1, { type: "login", site: "example.com" });
+  const [message] = edge.messages("cookies");
+  return `${JSON.stringify(message)}\n`;
 }
 
 if (import.meta.main) {

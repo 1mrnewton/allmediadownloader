@@ -20,6 +20,8 @@ installer for Windows is written, and not built yet.
 | `linux/icon/` | The icon: a drawing, five more for small sizes, and the PNGs made from them |
 | `windows/` | The installer for Windows. [Its README](windows/README.md) has a list of its own |
 | `check-systems.sh` | Checks the code for Windows and Linux on another system |
+| `extension.py` | Puts the browser extension into each of the packages |
+| `test_extension.py` | Its tests: `python3 packaging/test_extension.py` |
 | `licences.py` | Writes the licences of everything in the shipped programs |
 | `test_licences.py` | Its tests: `python3 packaging/test_licences.py` |
 
@@ -54,6 +56,7 @@ Contents/MacOS/allmedia                the app
 Contents/MacOS/allmedia-native-host    started by the browser, finds the app beside it
 Contents/Resources/AllMedia.icns
 Contents/Resources/Licences.txt
+Contents/Resources/browser-extension/  the extension, see below
 ```
 
 - **`amd` is not in it.** Nothing in the app offers the command line tool, and
@@ -70,6 +73,16 @@ Contents/Resources/Licences.txt
   yet. When it can, the name of the part goes into `OPENS` in `package.sh`.
 - **`LSMultipleInstancesProhibited` is not set.** The app finds a running one
   by itself and hands its links over.
+
+### The extension
+
+As long as the extension is in no store, the user shows its folder to the
+browser, and "Set up…" in the settings says how. So every package has that
+folder beside the app: `browser-extension/chromium` for Chrome, Edge and
+Chromium, and `browser-extension/firefox`, whose manifest has other keys.
+`extension.py` writes both. The app looks for them in
+`apps/allmedia-desktop/src/browsers/folder.rs`, and in a build from cargo it
+takes the folder of the repository.
 
 ### The icon
 
@@ -228,6 +241,7 @@ packaging/linux/package.sh target/stand-ins x86_64
 ```text
 /usr/lib/allmediadownloader/allmedia              the app
 /usr/lib/allmediadownloader/allmedia-native-host  started by the browser, finds the app beside it
+/usr/lib/allmediadownloader/browser-extension/    the extension, as on macOS
 /usr/bin/allmedia                                 a link to the app
 /usr/share/applications/<id>.desktop
 /usr/share/icons/hicolor/…/apps/<id>.png, .svg
@@ -297,15 +311,16 @@ extension is in the store, its id goes into a file in
 `/etc/opt/chrome/native-messaging-hosts`,
 `/etc/chromium/native-messaging-hosts` and
 `/etc/opt/edge/native-messaging-hosts`. Until then the host writes it for one
-user:
+user, when the settings of the app tell it to ("Set up…") or by hand:
 
 ```sh
 /usr/lib/allmediadownloader/allmedia-native-host install --browser chrome --id <extension id>
 ```
 
 **An AppImage** lies in another folder each time it runs, and a manifest needs
-a path that stays. So a link to the AppImage with the name of the host is the
-host:
+a path that stays. The same goes for the folder of the extension, so "Set up…"
+says that it can't be done from there. For the host there is a way by hand: a
+link to the AppImage with its name is the host:
 
 ```sh
 ln -s ~/Apps/AllMediaDownloader-….AppImage ~/.local/bin/allmedia-native-host
@@ -336,6 +351,7 @@ upwards, so build on the oldest system that is to be served: Ubuntu 22.04 has
 
    ```sh
    python3 packaging/test_licences.py
+   python3 packaging/test_extension.py
    python3 packaging/linux/test.py
    ```
 

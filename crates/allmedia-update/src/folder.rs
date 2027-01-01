@@ -326,6 +326,7 @@ mod tests {
                 url: link.parse().unwrap(),
                 size: 3,
                 sha256: sum.parse().unwrap(),
+                min_os: None,
             };
             let version = "1.2.3-beta.1".parse().unwrap();
             let path = folder.download(&version, &package);

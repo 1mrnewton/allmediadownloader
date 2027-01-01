@@ -6,7 +6,10 @@ use allmedia_extract::{
     util::{name_from_disposition, query_value},
 };
 
-use crate::folder::{Contents, Folders, MAX_FILES, Root, playlist};
+use crate::{
+    folder::{Contents, Folders, MAX_FILES, Root, playlist},
+    names::gdrive as name,
+};
 
 const ID: &str = "gdrive";
 
@@ -114,7 +117,7 @@ fn from_page(
     page: &str,
     patches: &PatchSet,
 ) -> Result<(Url, Option<String>), ExtractError> {
-    if let Some(form) = element_with_id(page, "form", patches.str(ID, "form_id", FORM_ID)) {
+    if let Some(form) = element_with_id(page, "form", patches.str(ID, name::form_id, FORM_ID)) {
         let action = html::tags(form, "form")
             .first()
             .and_then(|tag| page_url.join(tag.attr("action")?).ok())
@@ -125,8 +128,8 @@ fn from_page(
         ));
     }
     let title = html::title(page).unwrap_or_default();
-    if title.contains(patches.str(ID, "quota_title", QUOTA_TITLE))
-        || page.contains(patches.str(ID, "quota_text", QUOTA_TEXT))
+    if title.contains(patches.str(ID, name::quota_title, QUOTA_TITLE))
+        || page.contains(patches.str(ID, name::quota_text, QUOTA_TEXT))
     {
         return Err(ExtractError::Refused(QUOTA_REASON.into()));
     }
@@ -246,7 +249,7 @@ async fn file(cx: &ExtractCx, url: &Url, shared: Shared) -> Result<Extraction, E
 
 /// The link that downloads the file, or leads to a page saying why not.
 fn download_link(shared: &Shared, patches: &PatchSet) -> Result<Url, ExtractError> {
-    let mut link = Url::parse(patches.str(ID, "download_url", DOWNLOAD_URL))
+    let mut link = Url::parse(patches.str(ID, name::download_url, DOWNLOAD_URL))
         .map_err(|e| ExtractError::parse(ID, format!("download address: {e}")))?;
     link.query_pairs_mut()
         .append_pair("id", &shared.id)
@@ -322,7 +325,7 @@ impl Folders for Pages<'_> {
     ) -> BoxFuture<'a, Result<Contents<Shared>, ExtractError>> {
         Box::pin(async move {
             let cx = self.0;
-            let mut link = Url::parse(cx.patches().str(ID, "folder_url", FOLDER_URL))
+            let mut link = Url::parse(cx.patches().str(ID, name::folder_url, FOLDER_URL))
                 .map_err(|e| ExtractError::parse(ID, format!("folder address: {e}")))?;
             link.query_pairs_mut()
                 .append_pair("id", &folder.id)
@@ -346,7 +349,7 @@ impl Folders for Pages<'_> {
 
 /// Reads a folder's page. No I/O.
 fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, ExtractError> {
-    let class = patches.str(ID, "folder_list", FOLDER_LIST);
+    let class = patches.str(ID, name::folder_list, FOLDER_LIST);
     if !html::tags(page, "div")
         .iter()
         .any(|tag| tag.attr("class") == Some(class))
@@ -357,17 +360,17 @@ fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, 
     // long one only the start is read.
     let mut found = Contents {
         name: html::title(page),
-        cut: !page.contains(patches.str(ID, "folder_end", FOLDER_END)),
+        cut: !page.contains(patches.str(ID, name::folder_end, FOLDER_END)),
         ..Contents::default()
     };
-    let class = patches.str(ID, "folder_entry", FOLDER_ENTRY);
+    let class = patches.str(ID, name::folder_entry, FOLDER_ENTRY);
     let class = format!("class=\"{class}\"");
     let mut entries: Vec<&str> = page.split(&class).skip(1).collect();
     if found.cut {
         // The last one may have lost its link, or a part of it.
         entries.pop();
     }
-    let name_class = patches.str(ID, "folder_entry_name", FOLDER_ENTRY_NAME);
+    let name_class = patches.str(ID, name::folder_entry_name, FOLDER_ENTRY_NAME);
     for entry in entries {
         let link = html::tags(entry, "a")
             .first()
@@ -390,7 +393,7 @@ fn from_folder_page(page: &str, patches: &PatchSet) -> Result<Contents<Shared>, 
 }
 
 fn is_sign_in(url: &Url, patches: &PatchSet) -> bool {
-    url.host_str() == Some(patches.str(ID, "sign_in_host", SIGN_IN_HOST))
+    url.host_str() == Some(patches.str(ID, name::sign_in_host, SIGN_IN_HOST))
 }
 
 /// Gives a refused request its own kind of error where the status says why.

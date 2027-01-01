@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The browser extension, which "Set up..." in the settings shows to the user.
+  Its folders are in allmedia.wxs, and each has a component here, because one
+  can't fill two of them. sources.py puts the files of a folder where the name
+  of its component stands after a dollar sign: those of chromium\lib at
+  ChromiumLib.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="Extension">
+      <Component Id="Chromium" Directory="ChromiumFolder" Guid="1FB7EEF1-73A4-43BC-84AE-2EFC6B5753D5">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="Chromium"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(Chromium)
+        <RemoveFolder Id="RemoveChromiumFolder" Directory="ChromiumFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveExtensionFolder" Directory="ExtensionFolder" On="uninstall" />
+      </Component>
+      <Component Id="ChromiumContent" Directory="ChromiumContentFolder" Guid="DA001F19-9546-46CA-9C6B-5822CCFDA662">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="ChromiumContent"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(ChromiumContent)
+        <RemoveFolder Id="RemoveChromiumContentFolder" Directory="ChromiumContentFolder" On="uninstall" />
+      </Component>
+      <Component Id="ChromiumIcons" Directory="ChromiumIconsFolder" Guid="36A44021-1532-465B-BD36-B585726BC8C2">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="ChromiumIcons"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(ChromiumIcons)
+        <RemoveFolder Id="RemoveChromiumIconsFolder" Directory="ChromiumIconsFolder" On="uninstall" />
+      </Component>
+      <Component Id="ChromiumLib" Directory="ChromiumLibFolder" Guid="211661A6-4851-4661-83CE-FFA3BF643913">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="ChromiumLib"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(ChromiumLib)
+        <RemoveFolder Id="RemoveChromiumLibFolder" Directory="ChromiumLibFolder" On="uninstall" />
+      </Component>
+      <Component Id="Firefox" Directory="FirefoxFolder" Guid="04313B34-8B39-48CF-B0CB-9694190E8212">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="Firefox"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(Firefox)
+        <RemoveFolder Id="RemoveFirefoxFolder" Directory="FirefoxFolder" On="uninstall" />
+      </Component>
+      <Component Id="FirefoxContent" Directory="FirefoxContentFolder" Guid="9A315056-4C58-4D75-96FA-8EC6A206B486">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="FirefoxContent"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(FirefoxContent)
+        <RemoveFolder Id="RemoveFirefoxContentFolder" Directory="FirefoxContentFolder" On="uninstall" />
+      </Component>
+      <Component Id="FirefoxIcons" Directory="FirefoxIconsFolder" Guid="FC150E64-ED7B-4121-90D6-32AF844B88AF">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="FirefoxIcons"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(FirefoxIcons)
+        <RemoveFolder Id="RemoveFirefoxIconsFolder" Directory="FirefoxIconsFolder" On="uninstall" />
+      </Component>
+      <Component Id="FirefoxLib" Directory="FirefoxLibFolder" Guid="0DD41902-6043-4D3C-BB9D-C4E4139404CD">
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Installer" Name="FirefoxLib"
+                       Type="integer" Value="1" KeyPath="yes" />
+        $(FirefoxLib)
+        <RemoveFolder Id="RemoveFirefoxLibFolder" Directory="FirefoxLibFolder" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

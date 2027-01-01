@@ -18,10 +18,13 @@ use std::{
 
 use allmedia_hls::ByteRange;
 use allmedia_net::{NetError, NetResponse, header::IF_RANGE};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit, mpsc},
+    time::Instant,
+};
 
 use crate::{
-    Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError,
+    Cancel, EncryptedPiece, FetchOptions, PieceError, Sizes, StreamError, Taken,
     aes::Aes128Error,
     answer::{Expected, Failure, expect, is_web_page, refused, transport, with_retries},
     disk::{Disk, PartFile},
@@ -76,6 +79,8 @@ pub(crate) struct Job {
     list: Mutex<()>,
     /// Whether it began with something of an earlier one.
     pub(crate) goes_on: bool,
+    /// As many as [`FetchOptions::parallel`] says: see [`Place`].
+    places: Semaphore,
     pub(crate) options: FetchOptions,
     pub(crate) last_may_be_missing: bool,
 }
@@ -118,9 +123,43 @@ impl Job {
             parts: Mutex::new(start.parts),
             listed: Mutex::new(listed),
             list: Mutex::new(()),
+            places: Semaphore::new(options.parallel.clamp(1, Semaphore::MAX_PERMITS)),
             options: options.clone(),
             last_may_be_missing: start.last_may_be_missing,
         }
+    }
+
+    /// How many workers it needs. Those whose piece waits for its key bring
+    /// nothing meanwhile, so there are as many again if pieces have one. More
+    /// are not worth it: what is all there and can't be read piles up on the
+    /// disk, for a key that may never come.
+    pub(crate) fn workers(&self) -> usize {
+        let places = self.options.parallel.max(1);
+        let has_keys = || {
+            self.todo
+                .iter()
+                .any(|index| self.pieces[*index].key.is_some())
+        };
+        let most = match self.todo.len() > places && has_keys() {
+            true => places.saturating_mul(2),
+            false => places,
+        };
+        most.min(self.todo.len())
+    }
+
+    /// Waits until a piece may be asked for.
+    async fn place(&self) -> Result<Place<'_>, Failure> {
+        self.until_halt(async {
+            // Never closed, so there is always one.
+            let own = self.places.acquire().await.ok();
+            let connection = self.options.connection().await;
+            Place {
+                _active: Active::new(&self.active),
+                _connection: connection,
+                _own: own,
+            }
+        })
+        .await
     }
 
     pub(crate) fn sizes(&self) -> MutexGuard<'_, Sizes> {
@@ -287,6 +326,15 @@ async fn fetch_piece(
     }
 }
 
+/// The right to ask for one piece and to receive it: one of the fetch's own
+/// places, and of the connections it shares with others. The key of a piece is
+/// waited for without either: other pieces can be brought meanwhile.
+struct Place<'a> {
+    _active: Active<'a>,
+    _connection: Option<Taken>,
+    _own: Option<SemaphorePermit<'a>>,
+}
+
 /// An answer that is fit to be written.
 struct Answer {
     response: NetResponse,
@@ -305,25 +353,26 @@ async fn try_piece(
     events: &mpsc::UnboundedSender<Event>,
     disk: &Disk,
 ) -> Result<(), Failure> {
-    let connection = job.until_halt(job.options.connection()).await?;
-    let active = Active::new(&job.active);
-
     let path = job.part_path(index);
     let failed = |error: io::Error| Failure::Stop(StreamError::io(&path, error));
-    let is_encrypted = job.pieces[index].key.is_some();
 
+    let whole = job
+        .parts()
+        .get(&index)
+        .filter(|part| part.is_whole())
+        .cloned();
+    if let Some(part) = whole {
+        // It was stopped after its last byte, or its key did not come.
+        let reopened = PartFile::reopen(path.clone(), part.bytes, disk).await;
+        let file = reopened.map_err(failed)?;
+        job.parts().remove(&index);
+        let counted = Counted::resumed(&job.bytes, part.bytes);
+        return finish(job, index, file, counted, events, disk).await;
+    }
+
+    let place = job.place().await?;
     let answer = loop {
         let part = job.parts().get(&index).cloned();
-        if let Some(part) = &part
-            && part.is_whole()
-        {
-            // It was stopped after its last byte, or its key did not come.
-            let reopened = PartFile::reopen(path.clone(), part.bytes, disk).await;
-            let file = reopened.map_err(failed)?;
-            job.parts().remove(&index);
-            let counted = Counted::resumed(&job.bytes, part.bytes);
-            return finish(job, index, file, counted, events, disk).await;
-        }
         match ask(job, index, part).await? {
             Some(answer) => break answer,
             None => job.start_over(index, disk).await?,
@@ -392,10 +441,7 @@ async fn try_piece(
         }
         return Err(failure);
     }
-    if !is_encrypted {
-        // A decryptor may ask the server for the key.
-        drop((active, connection));
-    }
+    drop(place);
     finish(job, index, file, counted, events, disk).await
 }
 

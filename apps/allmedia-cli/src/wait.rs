@@ -5,11 +5,17 @@
 
 use std::time::{Duration, Instant};
 
-use allmedia_core::{JobId, JobProgress, JobState};
+use allmedia_core::{JobId, JobProgress, JobState, JobView, TorrentStage};
 
-use crate::ui::{self, Screen, waited};
+use crate::{
+    torrent,
+    ui::{self, Screen, waited},
+};
 
-const LOOKING: &str = "Looking at the link…";
+/// What is going on while it isn't known yet what will be downloaded.
+pub(crate) const LINK: &str = "Looking at the link…";
+pub(crate) const TORRENT: &str = "Looking at the torrent…";
+pub(crate) const MAGNET: &str = "Asking others what is in the torrent…";
 
 /// Up to here a wait is nothing to talk about.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -18,6 +24,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// time over that, or never answer.
 #[derive(Debug)]
 pub(crate) struct Look {
+    what: &'static str,
     since: Instant,
     /// How long the wait has to be to be told next.
     next: Duration,
@@ -25,9 +32,10 @@ pub(crate) struct Look {
 
 impl Look {
     /// Says at once that there is something going on.
-    pub(crate) fn start(screen: &mut Screen) -> Self {
-        screen.passing(LOOKING);
+    pub(crate) fn start(screen: &mut Screen, what: &'static str) -> Self {
+        screen.passing(what);
         Self {
+            what,
             since: Instant::now(),
             next: PATIENCE,
         }
@@ -37,9 +45,10 @@ impl Look {
     /// elsewhere only a wait that is worth a line.
     pub(crate) fn again(screen: &mut Screen) -> Self {
         if screen.is_live() {
-            screen.passing(LOOKING);
+            screen.passing(LINK);
         }
         Self {
+            what: LINK,
             since: Instant::now(),
             next: PATIENCE,
         }
@@ -52,7 +61,8 @@ impl Look {
 
     pub(crate) fn tell(&mut self, screen: &mut Screen) {
         let time = self.since.elapsed();
-        screen.passing(format!("{LOOKING} still waiting after {}", waited(time)));
+        let (what, time_so_far) = (self.what, waited(time));
+        screen.passing(format!("{what} still waiting after {time_so_far}"));
         self.next = if screen.is_live() {
             time + Duration::from_secs(1)
         } else {
@@ -106,6 +116,16 @@ impl Flow {
 
     /// What to say in place of the speed when nothing arrives any more.
     pub(crate) fn silence(&mut self, p: &JobProgress, now: Instant) -> Option<String> {
+        let time = waited(self.quiet_for(p, now)?);
+        Some(if self.has_moved {
+            format!("server stopped sending {time} ago, still trying")
+        } else {
+            format!("no data from the server for {time}, still trying")
+        })
+    }
+
+    /// For how long nothing has arrived, if that is worth a word.
+    fn quiet_for(&mut self, p: &JobProgress, now: Instant) -> Option<Duration> {
         let since = match self.last {
             Some((downloaded, since)) if downloaded == p.downloaded => since,
             last => {
@@ -116,15 +136,8 @@ impl Flow {
         };
         let time = now.duration_since(since);
         let patience = if self.has_moved { STALL } else { PATIENCE };
-        if p.speed > 0 || time < patience || !self.is_clear {
-            return None;
-        }
-        let time = waited(time);
-        Some(if self.has_moved {
-            format!("server stopped sending {time} ago, still trying")
-        } else {
-            format!("no data from the server for {time}, still trying")
-        })
+        let is_told = p.speed == 0 && time >= patience && self.is_clear;
+        is_told.then_some(time)
     }
 }
 
@@ -154,7 +167,8 @@ impl Meter {
         }
     }
 
-    /// Draws `p`, unless that was done a moment ago. `place` is where the
+    /// Draws `p`, which is the progress of `job` or of what it is about to
+    /// be, unless that was done a moment ago. `place` is where the
     /// download stands among several, or empty; what is said of each of those
     /// at the end is all that has to stay of it.
     pub(crate) fn draw(
@@ -162,13 +176,20 @@ impl Meter {
         screen: &mut Screen,
         place: &str,
         p: &JobProgress,
-        state: &JobState,
+        job: &JobView,
     ) {
         if self.job.replace(p.id) != Some(p.id) {
             self.flow = Flow::new(self.limit);
         }
         let now = Instant::now();
-        let silence = self.flow.silence(p, now);
+        let torrent = job.details.torrent.as_ref();
+        let silence = match torrent {
+            None => self.flow.silence(p, now),
+            Some(torrent) => {
+                let time = self.flow.quiet_for(p, now).map(waited);
+                time.map(|time| torrent::silence(torrent, p, &time))
+            }
+        };
         let every = if screen.is_live() {
             DRAW_LIVE
         } else {
@@ -181,8 +202,12 @@ impl Meter {
             return;
         }
         self.last_draw = Some(now);
-        let amount = ui::amount(p);
-        if *state == JobState::Finalizing {
+        let amount = ui::amount(p, torrent.is_some());
+        if let Some(TorrentStage::Checking { percent, .. }) = torrent.map(|t| t.stage) {
+            screen.passing(format_args!(
+                "{place}{percent:3}%  checking the files that are there…"
+            ));
+        } else if job.state == JobState::Finalizing {
             // Everything is there, so nothing arrives any more.
             screen.passing(format_args!("{place}{amount}  putting the file together…"));
         } else if let Some(silence) = silence {
@@ -194,9 +219,10 @@ impl Meter {
             };
             screen.passing(format_args!("{place}{silence}"));
         } else if place.is_empty() {
-            screen.lasting(ui::status(p));
+            screen.lasting(ui::status(p, torrent.is_some()));
         } else {
-            screen.passing(format_args!("{place}{}", ui::status(p)));
+            let status = ui::status(p, torrent.is_some());
+            screen.passing(format_args!("{place}{status}"));
         }
     }
 }

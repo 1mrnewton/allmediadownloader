@@ -108,12 +108,22 @@ impl Aes128 {
     /// [`StreamError::BadLink`] and [`StreamError::BadHeader`], when the
     /// request cannot be sent as it is.
     pub fn new(net: Net, request: &StreamRequest) -> Result<Self, StreamError> {
-        Ok(Self {
+        Ok(Self::of(Sender::new(&net, request)?))
+    }
+
+    /// The same for a stream whose request is checked already.
+    pub(crate) fn of(sender: Sender) -> Self {
+        Self {
             keys: Arc::new(Keys {
-                sender: Sender::new(&net, request)?,
+                sender,
                 slots: Mutex::default(),
             }),
-        })
+        }
+    }
+
+    /// The key served at `link`.
+    pub(crate) async fn key(&self, link: &Url) -> Result<AesKey, Aes128Error> {
+        self.keys.get(link).await
     }
 }
 

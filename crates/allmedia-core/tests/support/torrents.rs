@@ -4,7 +4,10 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,9 +19,10 @@ use allmedia_torrent::{Info, InfoHash, Metainfo, bencode::Item};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::watch,
 };
 
-use super::{KIB, config, is, wait_for};
+use super::{KIB, LONGEST_WAIT, config, is, wait_for};
 
 pub(crate) const PIECE: usize = 32 * KIB;
 
@@ -31,6 +35,16 @@ pub(crate) struct Torrent {
 impl Torrent {
     /// A folder `name` with these files, whose bytes no other torrent has.
     pub(crate) fn new(name: &str, files: &[(&str, usize)], trackers: &[&str]) -> Self {
+        Self::in_pieces(PIECE, name, files, trackers)
+    }
+
+    /// The same with pieces of another length.
+    pub(crate) fn in_pieces(
+        piece: usize,
+        name: &str,
+        files: &[(&str, usize)],
+        trackers: &[&str],
+    ) -> Self {
         let salt = name.bytes().map(usize::from).sum::<usize>();
         let contents: Vec<Vec<u8>> = files
             .iter()
@@ -39,7 +53,7 @@ impl Torrent {
             .collect();
         let hashes: Vec<u8> = contents
             .concat()
-            .chunks(PIECE)
+            .chunks(piece)
             .flat_map(|piece| *InfoHash::of(piece).as_bytes())
             .collect();
         let entry = |(path, length): &(&str, usize)| {
@@ -51,7 +65,7 @@ impl Torrent {
         let info = Item::dict([
             ("files", Item::list(files.iter().map(entry))),
             ("name", Item::from(name)),
-            ("piece length", Item::from(PIECE as i64)),
+            ("piece length", Item::from(piece as i64)),
             ("pieces", Item::from(hashes)),
         ]);
         let mut bytes = b"d".to_vec();
@@ -87,6 +101,17 @@ impl Torrent {
             metainfo: Metainfo::from_bytes(&bytes).unwrap(),
             files: vec![(name.into(), content)],
         }
+    }
+
+    /// The same torrent, which names a web server that has its files too.
+    pub(crate) fn with_web_seed(mut self, link: &str) -> Self {
+        let mut bytes = self.metainfo.to_bytes();
+        assert_eq!(bytes.pop(), Some(b'e'));
+        bytes.extend(b"8:url-list");
+        bytes.extend(Item::from(link).encode());
+        bytes.push(b'e');
+        self.metainfo = Metainfo::from_bytes(&bytes).unwrap();
+        self
     }
 
     pub(crate) fn info(&self) -> &Info {
@@ -255,6 +280,10 @@ pub(crate) fn files_in(folder: &Path) -> Vec<String> {
 pub(crate) struct Tracker {
     pub(crate) link: String,
     answer: Arc<Mutex<Vec<u8>>>,
+    /// Whoever says goodbye is left waiting for the answer.
+    is_silent_at_the_end: Arc<AtomicBool>,
+    /// The ports of those that have said goodbye.
+    goodbyes: watch::Receiver<Vec<u16>>,
 }
 
 impl Tracker {
@@ -263,12 +292,28 @@ impl Tracker {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let link = format!("http://{}/announce", listener.local_addr().unwrap());
         let answer = Arc::new(Mutex::new(b"d8:intervali60e5:peers0:e".to_vec()));
-        let answers = answer.clone();
+        let is_silent_at_the_end = Arc::new(AtomicBool::new(false));
+        let (goodbye, goodbyes) = watch::channel(Vec::new());
+        let (answers, is_silent) = (answer.clone(), is_silent_at_the_end.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let answer = answers.lock().unwrap().clone();
+                let (goodbye, is_silent) = (goodbye.clone(), is_silent.clone());
                 tokio::spawn(async move {
-                    let _ = stream.read(&mut [0; 4096]).await;
+                    let mut request = [0; 4096];
+                    let length = stream.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..length]);
+                    if request.contains("event=stopped") {
+                        let port = request.split(['?', '&', ' ']);
+                        let port = port.filter_map(|part| part.strip_prefix("port="));
+                        let ports = port.map(|port| port.parse::<u16>().unwrap());
+                        goodbye.send_modify(|goodbyes| goodbyes.extend(ports));
+                        if is_silent.load(Ordering::Relaxed) {
+                            // Until the other side has had enough of it.
+                            let _ = stream.read(&mut [0; 1]).await;
+                            return;
+                        }
+                    }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         answer.len()
@@ -278,7 +323,25 @@ impl Tracker {
                 });
             }
         });
-        Self { link, answer }
+        Self {
+            link,
+            answer,
+            is_silent_at_the_end,
+            goodbyes,
+        }
+    }
+
+    /// Who says goodbye gets no answer from now on.
+    pub(crate) fn is_silent_at_the_end(&self) {
+        self.is_silent_at_the_end.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits until this one says goodbye.
+    pub(crate) async fn hears_goodbye_of(&self, peer: SocketAddr) {
+        let mut goodbyes = self.goodbyes.clone();
+        let heard = goodbyes.wait_for(|ports| ports.contains(&peer.port()));
+        let heard = tokio::time::timeout(LONGEST_WAIT, heard).await;
+        heard.expect("it says goodbye").unwrap();
     }
 
     pub(crate) fn names(&self, peer: SocketAddr) {

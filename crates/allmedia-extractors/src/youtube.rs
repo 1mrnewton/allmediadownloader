@@ -10,6 +10,8 @@ use allmedia_extract::{
 };
 use serde_json::Value;
 
+use crate::names::youtube as name;
+
 const ID: &str = "youtube";
 
 /// Defaults for values kept in the [`PatchSet`].
@@ -125,7 +127,7 @@ impl Extractor for YouTube {
                 .get_text(&request, &request_headers(patches))
                 .await
                 .map_err(explain)?;
-            let marker = patches.str(ID, "player_marker", PLAYER_MARKER);
+            let marker = patches.str(ID, name::player_marker, PLAYER_MARKER);
             let reply = player_data(&page, marker).ok_or_else(|| {
                 let host = landed.host_str().unwrap_or_default();
                 ExtractError::parse(ID, format!("no player data in the page from {host}"))
@@ -137,7 +139,7 @@ impl Extractor for YouTube {
 
 /// The watch page of a video. Whatever form the link had, this is asked.
 fn watch_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
-    let mut url = Url::parse(patches.str(ID, "watch_url", WATCH_URL))
+    let mut url = Url::parse(patches.str(ID, name::watch_url, WATCH_URL))
         .map_err(|e| ExtractError::parse(ID, format!("watch_url: {e}")))?;
     url.query_pairs_mut().append_pair("v", id);
     Ok(url)
@@ -146,7 +148,7 @@ fn watch_request(id: &str, patches: &PatchSet) -> Result<Url, ExtractError> {
 /// The language, and nothing about who asks: no cookie, and the client's own
 /// user agent.
 fn request_headers(patches: &PatchSet) -> [(&'static str, &str); 1] {
-    [("Accept-Language", patches.str(ID, "language", LANGUAGE))]
+    [("Accept-Language", patches.str(ID, name::language, LANGUAGE))]
 }
 
 fn explain(e: ExtractError) -> ExtractError {

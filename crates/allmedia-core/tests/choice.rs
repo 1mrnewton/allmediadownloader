@@ -9,7 +9,8 @@ use std::sync::{Arc, atomic::Ordering};
 
 use allmedia_core::{
     AddRequest, Ask, AskQuality, Change, Choice, Core, CoreConfig, CoreError, CoreEvent,
-    CoreHandle, FailureKind, Inspection, JobId, JobState, JobView, Offers, Quality,
+    CoreHandle, Failure, FailureFacts, FailureKind, Inspection, JobId, JobState, JobView, Offers,
+    Quality,
 };
 use allmedia_extract::{
     ExtractError, Extraction,
@@ -494,6 +495,55 @@ async fn a_waiting_job_whose_page_cannot_be_read_any_more_fails() {
         completes(&core, id, &s.small).await;
     }
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_that_nobody_can_make_is_given_up() {
+    let s = setup("choice-given-up").await;
+    let (id, other) = (s.waiting().await, s.waiting().await);
+    let mut facts = FailureFacts::default();
+    facts.status = Some(451);
+    let why = Failure {
+        kind: FailureKind::FormatGone,
+        message: "nothing at https://a:b@site.example/v?key=1 can be had".into(),
+        facts,
+    };
+    s.core.give_up(id, why.clone()).await.unwrap();
+    let given_up = |j: &JobView| {
+        let words = expect_words(j);
+        assert!(!words.contains("key") && !words.contains("a:b"), "{words}");
+        assert_eq!(j.details.failure, Some(FailureKind::FormatGone));
+        assert_eq!(j.details.facts, why.facts);
+        assert!(!j.details.awaiting_choice && !j.details.waits_for_network);
+    };
+    given_up(&job(&s.core, id).await);
+    // It does not wait any more, and the other one still does.
+    for id in [id, JobId::new()] {
+        let again = s.core.give_up(id, why.clone()).await;
+        let refused = matches!(
+            again,
+            Err(CoreError::NotAllowed(_) | CoreError::NoSuchJob(_))
+        );
+        assert!(refused, "{again:?}");
+    }
+    assert!(waits(&job(&s.core, other).await));
+
+    s.core.shutdown().await.unwrap();
+    let core = Core::spawn(s.cfg.clone()).await.unwrap();
+    given_up(&job(&core, id).await);
+    // The next try asks again.
+    core.resume(id).await.unwrap();
+    wait_for(&core, id, "the question", waits).await;
+    core.choose(id, formats(&["360"])).await.unwrap();
+    completes(&core, id, &s.small).await;
+    core.shutdown().await.unwrap();
+}
+
+fn expect_words(j: &JobView) -> &str {
+    match &j.state {
+        JobState::Failed { reason } => reason,
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

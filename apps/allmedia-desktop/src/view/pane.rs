@@ -43,31 +43,45 @@ pub(super) struct Pane {
     pub(super) left: f32,
     /// Around all of its controls.
     pub(super) focus: FocusHandle,
-    _changes: [Subscription; 2],
+    /// While its edge is dragged the list has what it leaves.
+    _changed: Subscription,
+    /// What it asks of the window it is in.
+    _heard: Subscription,
 }
 
 impl Pane {
     pub(super) fn new(window: &mut Window, cx: &mut Context<MainView>) -> Self {
         let view = cx.new(|cx| DetailsPane::new(window, cx));
-        let changes = [
-            cx.subscribe_in(&view, window, |this, _, event, window, cx| {
-                this.hear_details(*event, window, cx);
-            }),
-            // While its edge is dragged the list has what it leaves.
-            cx.observe(&view, |this, view, cx| {
-                if this.pane.is_open && this.pane.left != view.read(cx).height() {
-                    this.content.update(cx, |_, cx| cx.notify());
-                }
-            }),
-        ];
+        let changed = cx.observe(&view, |this, view, cx| {
+            if this.pane.is_open && this.pane.left != view.read(cx).height() {
+                this.content.update(cx, |_, cx| cx.notify());
+            }
+        });
         Self {
+            _heard: Self::hear(&view, window, cx),
             view,
             is_open: false,
             given: None,
             left: 0.,
             focus: cx.focus_handle(),
-            _changes: changes,
+            _changed: changed,
         }
+    }
+
+    fn hear(
+        view: &Entity<DetailsPane>,
+        window: &mut Window,
+        cx: &mut Context<MainView>,
+    ) -> Subscription {
+        cx.subscribe_in(view, window, |this, _, event, window, cx| {
+            this.hear_details(*event, window, cx);
+        })
+    }
+
+    /// It is in this window from now on.
+    pub(super) fn enter(&mut self, window: &mut Window, cx: &mut Context<MainView>) {
+        self._heard = Self::hear(&self.view, window, cx);
+        self.view.update(cx, |view, cx| view.enter(window, cx));
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -118,9 +132,10 @@ impl MainView {
     }
 
     /// Gives the pane what there is to say now. It is drawn again only if
-    /// that is not what it says already. While it is closed this is nothing.
+    /// that is not what it says already. While it is closed, or there is no
+    /// window, this is nothing.
     pub(super) fn refresh_details(&mut self, cx: &mut Context<Self>) {
-        if !self.pane.is_open {
+        if !self.pane.is_open || self.window.is_none() {
             return;
         }
         let details = self.details();
@@ -248,6 +263,7 @@ impl MainView {
 /// a list: each is a download of its own.
 fn download_of(row: &Row, around: &Surroundings) -> Download {
     let (job, details) = (&row.job, &row.job.details);
+    let failure = row.failure(around);
     let ranges = row.ranges().map(|(ranges, _)| {
         let on_disk = ranges.iter().map(bar_range).map(|range| DiskRange {
             start: range.start,
@@ -265,7 +281,8 @@ fn download_of(row: &Row, around: &Surroundings) -> Download {
         id: job.id.as_uuid().as_u128(),
         name: row.name().into_owned().into(),
         state: shown(row.state()),
-        message: row.failure_message(around).map(Into::into),
+        message: failure.as_ref().map(|said| said.text().into()),
+        whole_message: failure.map(|said| said.whole().into()),
         connections: row.connections.into(),
         done: job.downloaded,
         total: job.total,

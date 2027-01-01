@@ -48,9 +48,11 @@ The payload is JSON in an envelope of
 }
 ```
 
-- `patches`: by the id of the extractor, then by the name of the value. Both are
-  in the source of the extractor, where it asks for the value. A name that none
-  asks for changes nothing. A file replaces the one before it as a whole; what
+- `patches`: by the id of the extractor, then by the name of the value. All of
+  them are listed in `names.rs` of
+  [`allmedia-extractors`](../allmedia-extractors/README.md). A name that no
+  extractor reads changes nothing, and the app says nothing about it;
+  `allmedia-sign` warns of it. A file replaces the one before it as a whole; what
   it leaves out has its default again. `{"patches": {}}` takes everything back.
 - `app`, optional: the first version the file is for, and the first one that is
   too new for it. One of the two is enough. Other versions of the app keep what

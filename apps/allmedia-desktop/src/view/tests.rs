@@ -15,16 +15,20 @@ use tokio::runtime::Runtime;
 
 use super::{model::Area, *};
 mod choosing;
+mod closed;
 mod copied;
 mod crashed;
 mod details;
 mod facts;
+mod fresh;
+mod hand_over;
 mod logins;
 mod offers;
 mod pictures;
 mod settings;
 mod torrent_rows;
 mod torrents;
+mod tray;
 
 use crate::{
     do_for_others, input,
@@ -1084,8 +1088,8 @@ fn a_refused_text_is_told_in_the_same_words_by_all_four_ways(cx: &mut TestAppCon
     };
     let core = screen.read(|view| view.core.clone());
     let (_reception, tasks) = claimed.serve(core.clone());
-    let window = screen.cx.window_handle().downcast::<MainView>().unwrap();
-    screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
+    screen.keep(|_| {});
+    screen.cx.update(|_, cx| do_for_others(tasks, cx));
     // The newest toast. Another one is shown before each of the ways.
     let told = |screen: &mut Screen| screen.told().pop().unwrap();
     let next = |screen: &mut Screen| {
@@ -1186,8 +1190,8 @@ fn links_of_a_second_start_that_are_refused_are_told_in_a_toast(cx: &mut TestApp
         panic!("not the app");
     };
     let (_reception, tasks) = claimed.serve(screen.read(|view| view.core.clone()));
-    let window = screen.cx.window_handle().downcast::<MainView>().unwrap();
-    screen.cx.update(|_, cx| do_for_others(window, tasks, cx));
+    screen.keep(|_| {});
+    screen.cx.update(|_, cx| do_for_others(tasks, cx));
 
     let good = screen.server.url().to_string();
     let links = ["magnet:?xt=urn:btih:abc", &good, "notalink"].map(Link::new);
@@ -1434,12 +1438,14 @@ fn a_folder_that_cannot_be_written_to_has_a_banner_until_it_can(cx: &mut TestApp
     };
     job.details.failure = Some(FailureKind::Disk);
     screen.change(CoreEvent::Changed(job));
-    screen.until("the banner", |view| view.folder_blocked);
+    screen.until("the banner", |view| view.blocked_folder().is_some());
     screen.place("banner");
 
     std::fs::remove_file(&folder).unwrap();
     screen.cx.executor().advance_clock(Duration::from_secs(6));
-    screen.until("the end of the banner", |view| !view.folder_blocked);
+    screen.until("the end of the banner", |view| {
+        view.blocked_folder().is_none()
+    });
 }
 
 // ---- the list from the core ---------------------------------------------------

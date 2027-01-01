@@ -88,11 +88,14 @@ name = "allmedia-cli"
 version = "0.1.0"
 dependencies = [
  "allmedia-core",
+ "allmedia-engine",
  "allmedia-extract",
  "allmedia-extractors",
  "allmedia-log",
  "allmedia-net",
+ "allmedia-store",
  "allmedia-testkit",
+ "allmedia-torrent",
  "rustix 1.1.6",
  "tokio",
  "tracing",
@@ -134,6 +137,7 @@ dependencies = [
  "cutlass-isobmff",
  "idna",
  "percent-encoding",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -158,6 +162,7 @@ dependencies = [
  "allmedia-log",
  "allmedia-testkit",
  "allmedia-torrent",
+ "allmedia-tray",
  "embed-resource",
  "gpui",
  "image",
@@ -167,6 +172,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]
@@ -382,6 +388,7 @@ dependencies = [
 name = "allmedia-sign"
 version = "0.1.0"
 dependencies = [
+ "allmedia-extractors",
  "allmedia-net",
  "allmedia-patches",
  "allmedia-scripts",

@@ -13,19 +13,27 @@ pub const MAX_VERSION: usize = 32;
 pub enum Browser {
     Chrome,
     Edge,
+    Chromium,
     Firefox,
-    /// Any other, such as one made from Chromium.
+    /// Any other, such as one made from Chromium under a name of its own.
     Other,
 }
 
 impl Browser {
-    pub const ALL: [Self; 4] = [Self::Chrome, Self::Edge, Self::Firefox, Self::Other];
+    pub const ALL: [Self; 5] = [
+        Self::Chrome,
+        Self::Edge,
+        Self::Chromium,
+        Self::Firefox,
+        Self::Other,
+    ];
 
     /// The word for it in messages.
     pub fn name(self) -> &'static str {
         match self {
             Self::Chrome => "chrome",
             Self::Edge => "edge",
+            Self::Chromium => "chromium",
             Self::Firefox => "firefox",
             Self::Other => "other",
         }

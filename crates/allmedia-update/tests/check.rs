@@ -9,7 +9,7 @@ use std::{env, fs, process::Command, time::Duration};
 use allmedia_net::Url;
 use allmedia_signed::{Kind, MAX_LEN, SigningKey};
 use allmedia_testkit::{ServerConfig, serve};
-use allmedia_update::{Check, Error, Refusal, System, Updates};
+use allmedia_update::{Check, Error, OsVersion, Refusal, System, Unfit, Updates};
 use support::{FILE, Site, available, config, sign, test_key};
 
 #[tokio::test]
@@ -47,7 +47,7 @@ async fn a_version_without_a_way_there_is_told_all_the_same() {
     for system in [Some(System::LinuxX86_64), None] {
         config.system = system;
         let check = Updates::new(config.clone()).check().await.unwrap();
-        let Check::NotForThisSystem(news) = check else {
+        let Check::NotForThisSystem(news, Unfit::NoFile) = check else {
             panic!("{check:?}");
         };
         assert_eq!(news.version.to_string(), "0.2.0");
@@ -64,6 +64,67 @@ async fn a_version_without_a_way_there_is_told_all_the_same() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_version_that_does_not_run_here_is_not_offered() {
+    let site = Site::new("min-os", 10).await;
+    let os = |text: &str| Some(text.parse::<OsVersion>().unwrap());
+    let check = async |this| {
+        let mut config = site.config();
+        config.os = this;
+        Updates::new(config).check().await.unwrap()
+    };
+    // As every manifest before: nothing is asked of the system.
+    for this in [os("13.2.1"), None] {
+        available(Ok(check(this).await));
+    }
+
+    // This version could not go there directly either. But by hand it would
+    // not run, so that is what counts.
+    let json = site.manifest_with(r#""min_os": "13.3""#);
+    let old = json.replacen('{', r#"{"direct_from": "0.1.1", "#, 1);
+    for (serial, json) in [(2, &json), (3, &old)] {
+        site.publishes_json(serial, json);
+        for (this, why) in [
+            (
+                os("13.2.1"),
+                "it needs version 13.3 of the system, and this is 13.2.1",
+            ),
+            (
+                os("10.15.7"),
+                "it needs version 13.3 of the system, and this is 10.15.7",
+            ),
+            (
+                None,
+                "it needs version 13.3 of the system, and which one this is can't be told",
+            ),
+        ] {
+            let check = check(this).await;
+            let Check::NotForThisSystem(news, unfit) = check else {
+                panic!("{check:?}");
+            };
+            assert_eq!(news.version.to_string(), "0.2.0");
+            assert_eq!(unfit.to_string(), why);
+        }
+    }
+    site.publishes_json(4, &json);
+    for this in ["13.3", "13.3.1", "26.0"] {
+        available(Ok(check(os(this)).await));
+    }
+
+    // What was downloaded is not ready on a system that it does not run on.
+    site.download().await.unwrap();
+    let mut config = site.config();
+    assert!(
+        Updates::new(config.clone())
+            .ready()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    config.os = os("13.2");
+    assert_eq!(Updates::new(config).ready().await.unwrap(), None);
 }
 
 #[tokio::test]

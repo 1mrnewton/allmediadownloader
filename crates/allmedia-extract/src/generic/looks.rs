@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use allmedia_net::NetError;
+use allmedia_net::{NetError, shown};
 use allmedia_types::{Format, Protocol};
 use tracing::debug;
 use url::{Origin, Url};
@@ -63,7 +63,7 @@ impl Looks {
         while let Some(url) = self.next(&best, video) {
             let is_dead = self.look(cx, headers, &url).await;
             if is_dead {
-                debug!(%url, "a file that is not there, so not offered");
+                debug!(url = %shown(&url), "a file that is not there, so not offered");
                 video.formats.retain(|format| format.url != url);
             }
             self.is_dead.insert(url, is_dead);

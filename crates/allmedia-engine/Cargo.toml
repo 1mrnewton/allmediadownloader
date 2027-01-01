@@ -11,6 +11,11 @@ readme = "README.md"
 keywords = ["download", "accelerator", "http", "resume", "segmented"]
 categories = ["network-programming", "web-programming::http-client"]
 
+[features]
+# For tests, of the crates that use this one too: `slow_disk`, which holds up
+# what is asked of a disk. Only dev-dependencies switch it on.
+slow-disk = []
+
 [dependencies]
 allmedia-net.workspace = true
 # Undoes the %XX in the names and logins of links and in `filename*`. Already

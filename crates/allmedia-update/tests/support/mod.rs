@@ -70,6 +70,12 @@ impl Site {
         self.manifest_for(version, &self.server.url_for(FILE), &self.file)
     }
 
+    /// The same with one more field for the file.
+    pub fn manifest_with(&self, field: &str) -> String {
+        let json = self.manifest("0.2.0");
+        json.replacen(r#""size":"#, &format!(r#"{field}, "size":"#), 1)
+    }
+
     pub fn manifest_for(&self, version: &str, url: &Url, file: &[u8]) -> String {
         let (size, sum) = (file.len(), sum(file, &self.folder));
         format!(
@@ -93,7 +99,7 @@ impl Site {
         self.server.add_body(MANIFEST, bytes, "\"m\"");
     }
 
-    /// Version 0.1.0 of the app on a Mac, as it starts.
+    /// Version 0.1.0 of the app on a Mac with macOS 26, as it starts.
     pub fn app(&self) -> Updates {
         Updates::new(self.config())
     }
@@ -135,6 +141,7 @@ pub fn config(folder: &Path, source: &Url, key: &SigningKey) -> Config {
     config.sources = vec![source.clone()];
     config.keys = vec![key.public()];
     config.system = Some(System::MacosAarch64);
+    config.os = Some("26.0".parse().expect("the version of a system"));
     config
 }
 

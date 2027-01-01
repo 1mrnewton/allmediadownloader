@@ -43,12 +43,14 @@ if ($env:OPENS) { $Opens = $env:OPENS }
 
 $Triple = 'x86_64-pc-windows-msvc'
 $Programs = @('allmedia', 'allmedia-native-host')
-# What allmedia.wxs takes. test.py checks that it names these and no others.
+# What the .wxs files take, the last one with all that is in it. test.py checks
+# that they name these and no others.
 $Installed = @(
     'allmedia.exe'
     'allmedia-native-host.exe'
     'Licences.txt'
     'AllMedia.ico'
+    'browser-extension'
 )
 
 function Write-Step([string]$Text) {
@@ -169,6 +171,9 @@ $version = Invoke-Tool 'the sources of the installer could not be written; the l
     python packaging\windows\sources.py $sources @parts
 }
 Copy-Item packaging\windows\icon\AllMedia.ico $stage
+Invoke-Tool 'the browser extension could not be copied; the lines above say why' {
+    python packaging\extension.py "$stage\browser-extension"
+}
 
 Write-Step 'Licences'
 # By way of cmd, because PowerShell 5.1 would write the file as UTF-16.

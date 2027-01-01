@@ -7,7 +7,6 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process,
-    time::Duration,
 };
 
 use allmedia_core::{CoreError, FailureKind, JobId};
@@ -18,6 +17,7 @@ use super::{MainView, each, failures, model::Question, words};
 use crate::{
     refused::Refused,
     settings::{PathKind, save_to},
+    settings_window,
     ui::{Dialog, DialogEvent, DialogText, Toast, ToastKind},
 };
 
@@ -206,11 +206,11 @@ impl MainView {
             // Whatever was found before.
             self.has_ffmpeg = false;
         }
-        if row.needs_login() {
+        if row.is_about_login() {
             self.logins.seen.has_failed(id);
         }
-        if of_folder && self.folder_watch.is_none() {
-            self.watch_folder(cx);
+        if of_folder {
+            self.watch_folders_of(id, cx);
         }
     }
 
@@ -226,33 +226,6 @@ impl MainView {
             }
         })
         .detach();
-    }
-
-    /// Looks whether files can be saved, until they can.
-    pub(super) fn watch_folder(&mut self, cx: &mut Context<Self>) {
-        let folder = self.folder.clone();
-        self.folder_watch = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let folder = folder.clone();
-                let looked = cx
-                    .background_executor()
-                    .spawn(async move { can_write(&folder) });
-                let is_blocked = !looked.await;
-                let told = this.update(cx, |this, cx| {
-                    if this.folder_blocked != is_blocked {
-                        this.folder_blocked = is_blocked;
-                        cx.notify();
-                    }
-                    if !is_blocked {
-                        this.folder_watch = None;
-                    }
-                });
-                if told.is_err() || !is_blocked {
-                    return;
-                }
-                cx.background_executor().timer(LOOK_AGAIN).await;
-            }
-        }));
     }
 
     /// Asks for a folder with the system's picker, and does `then` with the
@@ -281,6 +254,7 @@ impl MainView {
         let set = |this: &mut Self, folder, cx: &mut Context<Self>| {
             this.picking = None;
             if let Some(folder) = folder {
+                settings_window::folder_chosen_elsewhere(cx);
                 let change = save_to(folder, &this.downloads.system);
                 this.run(cx, async move |core| core.change_setting(change).await);
             }
@@ -288,9 +262,6 @@ impl MainView {
         self.picking = Some(self.pick_folder(set, window, cx));
     }
 }
-
-/// How long the banner waits before it looks whether its problem is over.
-const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 /// Whether a new file can be made in the folder. The way to know is to make
 /// one: rights, a full table of files and a disk that was pulled out all look

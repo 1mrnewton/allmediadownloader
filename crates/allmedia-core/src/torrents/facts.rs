@@ -6,14 +6,18 @@ use allmedia_torrent::{
     Info, Metainfo,
     peer::Bitfield,
     session::{
-        DetailsSearch, PeerFinder, PeerInfo, TorrentState, TorrentStats, TrackerInfo, TrackerState,
+        DetailsSearch, PeerFinder, PeerInfo, PeerSource, TorrentState, TorrentStats, TrackerInfo,
+        TrackerState,
     },
     storage::Layout,
     tracker::TrackerName,
 };
 use serde::{Deserialize, Serialize};
 
-use super::record::{Marks, Seeding, TorrentMeta};
+use super::{
+    limits::{LimitsInForce, TorrentLimits},
+    record::{Marks, Seeding, TorrentMeta},
+};
 use crate::{JobRange, ranges::close_gaps};
 
 /// What is in a torrent, before anything of it is downloaded
@@ -129,9 +133,11 @@ pub enum TorrentStage {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SeedingEnd {
-    /// It has sent as much as [`crate::settings::Values::seed_ratio`] says.
+    /// It has sent as much as [`crate::settings::Values::seed_ratio`] says, or
+    /// its own limit ([`TorrentLimits::seeding`]).
     Ratio,
-    /// It has sent for as long as [`crate::settings::Values::seed_time`] says.
+    /// It has sent for as long as [`crate::settings::Values::seed_time`] says,
+    /// or its own limit.
     Time,
     /// The user has ended it.
     Stopped,
@@ -298,6 +304,11 @@ pub struct TorrentDetails {
     /// Where others can connect to this app, while a torrent has run. The
     /// port is another than that in the settings if that was taken.
     pub listens_at: Option<SocketAddr>,
+    /// What is set for this torrent alone. Where that is `None` the general
+    /// limit counts alone.
+    pub limits: TorrentLimits,
+    /// What comes of that and the general limits, for now.
+    pub in_force: LimitsInForce,
 }
 
 /// How far a file of a torrent is.
@@ -317,10 +328,14 @@ pub struct TorrentFileState {
 #[non_exhaustive]
 pub struct TorrentPeer {
     pub address: SocketAddr,
+    /// Who named it.
+    pub source: PeerSource,
     /// The program it uses, if it says so.
     pub client: Option<String>,
     /// How much of the torrent it has.
     pub percent: u8,
+    /// Bytes of the files that have come from it since it is connected.
+    pub downloaded: u64,
     /// Bytes per second that come from it.
     pub down_speed: u64,
     /// Bytes per second that go to it.
@@ -404,6 +419,8 @@ impl TorrentDetails {
     pub(crate) fn met(&mut self, peers: Vec<PeerInfo>, trackers: Vec<TrackerInfo>, pieces: u32) {
         let peer = |peer: PeerInfo| TorrentPeer {
             address: peer.address,
+            source: peer.source,
+            downloaded: peer.downloaded,
             percent: match peer.is_seed {
                 true => 100,
                 false => u8::try_from(u64::from(peer.pieces) * 100 / u64::from(pieces.max(1)))

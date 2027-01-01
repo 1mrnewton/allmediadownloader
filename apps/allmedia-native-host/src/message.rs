@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use allmedia_ipc::{Extension, Header, LeftOut, Link, MAX_FILE_NAME, MAX_TITLE, Request};
+use allmedia_ipc::{Cookie, Extension, Header, LeftOut, Link, MAX_FILE_NAME, MAX_TITLE, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -55,6 +55,10 @@ struct Parts<'a> {
     from: Option<&'a RawValue>,
     #[serde(borrow)]
     links: Option<&'a RawValue>,
+    #[serde(borrow)]
+    site: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cookies: Option<&'a RawValue>,
 }
 
 /// A link as the extension writes it. It has the fields of [`Link`], except
@@ -110,8 +114,21 @@ fn request(parts: &Parts) -> Result<Request, &'static str> {
             let links = links.into_iter().map(link).collect();
             Ok(Request::Add { links })
         }
+        Some("cookies") => cookies(parts),
         _ => Err("This kind of message is not known."),
     }
+}
+
+/// The cookies of a site. Unlike links they are taken as a whole or not at all,
+/// and only from an extension that says which one it is.
+fn cookies(parts: &Parts) -> Result<Request, &'static str> {
+    if parse::<Extension>(parts.from).is_none() {
+        return Err("The message does not say which browser it comes from.");
+    }
+    Ok(Request::Cookies {
+        site: parse(parts.site).ok_or("The site is not valid.")?,
+        cookies: parse::<Vec<Cookie>>(parts.cookies).ok_or("The cookies are not valid.")?,
+    })
 }
 
 /// `None` if it is missing or something else. The parser's own message is
@@ -566,6 +583,69 @@ mod tests {
         let nuls = format!("\"{}\"", r"\u0000".repeat(MAX_TITLE));
         let title = one_link("page_title", &nuls).page_title;
         assert_eq!(title, Some("\u{fffd}".repeat(MAX_TITLE / 3)));
+    }
+
+    const COOKIE: &str = r#"{"name":"s3cr3t","value":"s3cr3t","domain":".a.example",
+        "hostOnly":false,"path":"/","secure":true,"httpOnly":true,"session":true}"#;
+
+    fn handed_over(from: &str, site: &str, cookies: &str) -> Incoming {
+        let message =
+            format!(r#"{{"v":1,"id":5,"type":"cookies","site":{site},"cookies":{cookies}{from}}}"#);
+        read(message.as_bytes())
+    }
+
+    const EDGE: &str = r#","from":{"browser":"edge","version":"0.1.0"}"#;
+
+    #[test]
+    fn cookies_go_on_as_the_browser_gives_them() {
+        let more = COOKIE.replacen('{', r#"{"sameSite":"lax","storeId":"0","new":[],"#, 1);
+        let incoming = handed_over(EDGE, r#""a.example""#, &format!("[{COOKIE},{more}]"));
+        let cookie: Cookie = serde_json::from_str(COOKIE).unwrap();
+        let request = Request::Cookies {
+            site: "a.example".into(),
+            cookies: vec![cookie.clone(), cookie],
+        };
+        assert!(!format!("{incoming:?}").contains("s3cr3t"));
+        assert_eq!(incoming.request, Ok(request));
+    }
+
+    #[test]
+    fn cookies_that_are_none_are_refused_as_a_whole() {
+        let refused = |from: &str, site: &str, cookies: &str| {
+            let incoming = handed_over(from, site, cookies);
+            assert_eq!(incoming.id, Some(5));
+            let problem = incoming.request.unwrap_err();
+            assert!(!problem.contains("s3cr3t"), "{problem}");
+            problem
+        };
+        let (site, good) = (r#""a.example""#, format!("[{COOKIE}]"));
+        for from in ["", r#","from":"edge""#, r#","from":{"browser":"edge"}"#] {
+            assert_eq!(
+                refused(from, site, &good),
+                "The message does not say which browser it comes from."
+            );
+        }
+        for site in ["null", "7", r#""\ud83d""#] {
+            assert_eq!(refused(EDGE, site, &good), "The site is not valid.");
+        }
+        for (part, broken) in [
+            (r#""value":"s3cr3t""#, r#""value":7"#),
+            (r#""value":"s3cr3t""#, r#""value":"s3cr3t\ud83d""#),
+            (r#""value":"s3cr3t","#, ""),
+            (r#""secure":true"#, r#""secure":"yes""#),
+            (
+                r#""session":true"#,
+                r#""session":false,"expirationDate":"s3cr3t""#,
+            ),
+        ] {
+            let broken = COOKIE.replacen(part, broken, 1);
+            assert_ne!(broken, COOKIE);
+            let list = format!("[{COOKIE},{broken}]");
+            assert_eq!(refused(EDGE, site, &list), "The cookies are not valid.");
+        }
+        for list in ["null", "{}", r#""s3cr3t""#, r#"["s3cr3t"]"#] {
+            assert_eq!(refused(EDGE, site, list), "The cookies are not valid.");
+        }
     }
 
     /// Whether it is refused or goes on: neither what is said about a message

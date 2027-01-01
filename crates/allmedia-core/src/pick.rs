@@ -219,7 +219,7 @@ pub(crate) struct Offered<'a, 'k> {
     playlists: &'k Playlists,
     /// What the backends said, because a page can offer hundreds of pairs
     /// and a handful of kinds of them.
-    asked: RefCell<HashMap<Vec<PartShape>, Option<Container>>>,
+    asked: RefCell<HashMap<Vec<PartShape>, Result<Container, Failure>>>,
 }
 
 impl<'a, 'k> Offered<'a, 'k> {
@@ -302,11 +302,14 @@ impl<'a, 'k> Offered<'a, 'k> {
         }
         let container = match shapes.as_slice() {
             [one] if !one.is_stream => None,
-            _ => {
-                let merging = shapes.len() > 1;
-                let found = self.ask(shapes).or_else(|| self.ask(hopeful));
-                Some(found.ok_or_else(|| self.kit.cannot(merging))?)
-            }
+            _ => Some(self.ask(shapes).or_else(|why| {
+                let hoped = self.ask(hopeful);
+                // The one that can be helped is told.
+                hoped.map_err(|e| match e.kind {
+                    FailureKind::NeedsFfmpeg => e,
+                    _ => why,
+                })
+            })?),
         };
         Ok(Pick { formats, container })
     }
@@ -332,18 +335,20 @@ impl<'a, 'k> Offered<'a, 'k> {
             };
             shapes.push(PartShape::of(format, container));
         }
-        self.ask(shapes).is_none().then_some(*first)
+        self.ask(shapes).is_err().then_some(*first)
     }
 
-    fn ask(&self, mut shapes: Vec<PartShape>) -> Option<Container> {
+    /// The container that these become one file in, or why there is none.
+    fn ask(&self, mut shapes: Vec<PartShape>) -> Result<Container, Failure> {
         for stream in shapes.iter_mut().flat_map(|shape| &mut shape.streams) {
             stream.language = None;
         }
-        *self
-            .asked
-            .borrow_mut()
-            .entry(shapes)
-            .or_insert_with_key(|shapes| self.kit.container_for(shapes).ok())
+        let answer = |shapes: &Vec<PartShape>| {
+            let container = self.kit.container_for(shapes);
+            container.map_err(|_| self.kit.why_not(shapes))
+        };
+        let mut asked = self.asked.borrow_mut();
+        asked.entry(shapes).or_insert_with_key(answer).clone()
     }
 
     /// The formats with these ids, as the page offers them now, the picture
@@ -459,11 +464,15 @@ impl<'a, 'k> Offered<'a, 'k> {
     ///   cannot be had. A selector that asks for the picture alone (`bv`)
     ///   still gets it.
     /// - When nothing is left, the failure is why the first choice could not
-    ///   be had: [`FailureKind::NeedsFfmpeg`] where ffmpeg would do it.
+    ///   be had, or [`FailureKind::NeedsFfmpeg`] where that would get one.
     /// - What can't be had only for now, a live stream or one whose server
     ///   doesn't answer, is a failure. Another format would be for good.
     pub(crate) fn pick(&self, selector: &Selector) -> Result<Pick<'a>, Failure> {
-        self.can_choose()?;
+        match self.can_choose() {
+            // Of those that the selector asks for, that is told below.
+            Err(e) if e.kind != FailureKind::NeedsFfmpeg => return Err(e),
+            _ => {}
+        }
         let offered = &self.info.formats;
         let duration = self.info.duration_ms;
         let has_sound = offered.iter().any(|f| f.kind.has_audio());
@@ -480,7 +489,7 @@ impl<'a, 'k> Offered<'a, 'k> {
             .filter(|f| !is_whole_manifest(f))
             .cloned()
             .collect();
-        let mut why = None;
+        let mut why: Option<Failure> = None;
         let pick = loop {
             let mut ids = selected(selector, &left, duration);
             if ids.is_none() && !(has_sound && has_video) {
@@ -492,6 +501,9 @@ impl<'a, 'k> Offered<'a, 'k> {
             match self.join(formats.clone()) {
                 Ok(pick) => break Some(pick),
                 Err(no) => {
+                    // The first, or one that can be helped.
+                    let can_be_helped = |e: &Failure| e.kind == FailureKind::NeedsFfmpeg;
+                    why = why.filter(|why| can_be_helped(why) || !can_be_helped(&no));
                     why.get_or_insert(no);
                     self.leave_out(&mut left, &formats);
                 }
@@ -734,6 +746,7 @@ mod tests {
             http_headers: Headers::new(),
             drm: false,
             is_live: false,
+            left_out: vec![],
         }
     }
 
@@ -746,6 +759,9 @@ mod tests {
         }
         format
     }
+
+    /// Nobody but ffmpeg copies it out of an MP4 file.
+    const VP9: &str = "vp09.00.50.08";
 
     fn hls(id: &str, kind: FormatKind, height: Option<u32>) -> Format {
         format(id, kind, Protocol::Hls, height)
@@ -798,42 +814,42 @@ mod tests {
 
     #[test]
     fn what_no_backend_can_join_gives_way_to_the_next_best() {
-        // The first pair is one that only ffmpeg reads.
-        let theora = || codec(video("theora", 2160), "ogv", "theora");
+        // The first pair is one that only ffmpeg reads from MP4.
+        let vp9 = || codec(video("vp9", 2160), "mp4", VP9);
         let h264 = || codec(video("h264", 1080), "mp4", "avc1.640028");
-        let vorbis = || Format {
+        let opus = || Format {
             tbr_kbps: Some(160),
-            ..codec(sound("vorbis"), "ogg", "vorbis")
+            ..codec(sound("opus"), "m4a", "opus")
         };
         let aac = || Format {
             tbr_kbps: Some(128),
             ..codec(sound("aac"), "m4a", "mp4a.40.2")
         };
-        let page = info(vec![file("360", 360), h264(), theora(), aac(), vorbis()]);
+        let page = info(vec![file("360", 360), h264(), vp9(), aac(), opus()]);
         let none = Playlists::default();
         assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "h264+aac");
         assert_eq!(
             picked_with(&page, DEFAULT_FORMAT, true, &none).unwrap(),
-            "theora+vorbis"
+            "vp9+opus"
         );
         // The selector's limits count each time.
         let at_most_720 = Preset::MaxHeight(720).selector();
         assert_eq!(picked(&page, &at_most_720).unwrap(), "360");
 
         // No pair at all: the best single file.
-        let page = info(vec![file("360", 360), theora(), vorbis()]);
+        let page = info(vec![file("360", 360), vp9(), opus()]);
         assert_eq!(picked(&page, DEFAULT_FORMAT).unwrap(), "360");
 
         // Nothing but what needs ffmpeg.
-        let page = info(vec![theora(), vorbis()]);
-        for selector in [DEFAULT_FORMAT, DEFAULT_SELECTOR, "theora+vorbis"] {
+        let page = info(vec![vp9(), opus()]);
+        for selector in [DEFAULT_FORMAT, DEFAULT_SELECTOR, "vp9+opus"] {
             let failure = why(&page, selector);
             assert_eq!(failure.kind, FailureKind::NeedsFfmpeg, "{selector}");
             assert!(failure.message.contains("ffmpeg"), "{}", failure.message);
         }
         // The parts by themselves are files like any other.
-        assert_eq!(picked(&page, "bv").unwrap(), "theora");
-        assert_eq!(picked(&page, "ba").unwrap(), "vorbis");
+        assert_eq!(picked(&page, "bv").unwrap(), "vp9");
+        assert_eq!(picked(&page, "ba").unwrap(), "opus");
 
         // WebM needs nobody.
         let vp9 = codec(video("vp9", 2160), "webm", "vp09.00.50.08");
@@ -867,8 +883,8 @@ mod tests {
     /// The core's default and the preset "Best" are two texts, and one choice.
     #[test]
     fn the_best_is_the_same_by_either_name() {
-        let theora = |id: &str, height| codec(video(id, height), "ogv", "theora");
-        let vorbis = |id: &str| codec(sound(id), "ogg", "vorbis");
+        let vp9 = |id: &str, height| codec(video(id, height), "mp4", VP9);
+        let opus = |id: &str| codec(sound(id), "m4a", "opus");
         let stream = |id: &str, height| hls(id, FormatKind::Muxed, Some(height));
         let silent = |id: &str, height| hls(id, FormatKind::VideoOnly, Some(height));
         let track = |id: &str, kind, height| Format {
@@ -897,13 +913,13 @@ mod tests {
             ),
             (
                 "a pair for ffmpeg and a file",
-                info(vec![file("360", 360), theora("v", 1080), vorbis("a")]),
+                info(vec![file("360", 360), vp9("v", 1080), opus("a")]),
                 Ok("360"),
                 Ok("v+a"),
             ),
             (
                 "a pair for ffmpeg",
-                info(vec![theora("v", 1080), vorbis("a")]),
+                info(vec![vp9("v", 1080), opus("a")]),
                 needs,
                 Ok("v+a"),
             ),
@@ -1029,17 +1045,17 @@ mod tests {
         let mp4 = Pieces::In(Some(Container::Mp4));
         let ts = Pieces::In(Some(Container::Ts));
         let webm = Pieces::In(Some(Container::WebM));
-        let ogg = Pieces::In(Some(Container::Ogg));
+        let bare = Pieces::In(None);
         let protected = Pieces::No(ExtractError::Drm.into());
         for (pieces, ffmpeg, expected) in [
             (vec![(1, mp4)], false, "high"),
             (vec![(1, ts.clone())], false, "high"),
             (vec![(1, ts)], true, "high"),
             (vec![(1, webm)], false, "high"),
-            (vec![(1, ogg.clone())], true, "high"),
-            // Ogg is for ffmpeg.
-            (vec![(1, ogg.clone())], false, "low"),
-            (vec![(1, ogg.clone()), (0, ogg.clone())], false, "240"),
+            (vec![(1, bare.clone())], true, "high"),
+            // What is in no container is for ffmpeg.
+            (vec![(1, bare.clone())], false, "low"),
+            (vec![(1, bare.clone()), (0, bare.clone())], false, "240"),
             // What is not protected is there for everybody.
             (vec![(1, protected.clone()), (0, protected)], true, "240"),
         ] {
@@ -1049,7 +1065,7 @@ mod tests {
         }
 
         let only = info(vec![hls("high", FormatKind::Muxed, Some(720))]);
-        let playlists = read(&[(1, ogg)]);
+        let playlists = read(&[(1, bare)]);
         let selector = Selector::parse(DEFAULT_FORMAT).unwrap();
         let offered = Offered::new(&only, &kit, &playlists);
         let failure = offered.pick(&selector).unwrap_err();
@@ -1160,6 +1176,10 @@ mod tests {
         let failure = why(&page, DEFAULT_FORMAT);
         assert_eq!(failure.kind, FailureKind::NeedsFfmpeg);
         assert!(failure.message.contains("ffmpeg"), "{}", failure.message);
+        // This sound alone is for nobody, and ffmpeg is not to blame for it.
+        let failure = why(&page, "ba");
+        assert_eq!(failure.kind, FailureKind::Unsupported);
+        assert!(!failure.message.contains("ffmpeg"), "{}", failure.message);
         // WebM needs nobody.
         let vp9 = codec(track("vp9", picture, Some(2160)), "webm", "vp09.00.50.08");
         let opus = codec(track("opus", voice, None), "webm", "opus");
@@ -1233,6 +1253,7 @@ mod tests {
     #[test]
     fn a_stream_chosen_by_its_id_says_why_whatever_else_there_is() {
         let kit = Kit::of_test(false);
+        let bare = Pieces::In(None);
         let ogg = Pieces::In(Some(Container::Ogg));
         let drm = Pieces::No(ExtractError::Drm.into());
         let live = Pieces::No(Failure::new(FailureKind::Unsupported, "a live stream"));
@@ -1240,13 +1261,19 @@ mod tests {
         for (stream, pieces, kind) in [
             (
                 stream(FormatKind::Muxed),
-                Some(&ogg),
+                Some(&bare),
                 FailureKind::NeedsFfmpeg,
             ),
             (
                 stream(FormatKind::VideoOnly),
-                Some(&ogg),
+                Some(&bare),
                 FailureKind::NeedsFfmpeg,
+            ),
+            // No ffmpeg finds these two in there.
+            (
+                stream(FormatKind::Muxed),
+                Some(&ogg),
+                FailureKind::Unsupported,
             ),
             (stream(FormatKind::Muxed), Some(&drm), FailureKind::Drm),
             (
@@ -1330,7 +1357,7 @@ mod tests {
             video("v", 1080),
             video("w", 480),
             sound("a"),
-            codec(video("theora", 2160), "ogv", "theora"),
+            codec(video("vp9", 2160), "mp4", VP9),
         ]);
         let chosen = |ids: &[&str]| {
             Offered::new(&page, &kit, &none).chosen(ids.iter().map(|id| id.to_string()).collect())
@@ -1365,7 +1392,7 @@ mod tests {
                 "{ids:?}"
             );
         }
-        let Err(CoreError::Failed(failure)) = chosen(&["theora", "a"]) else {
+        let Err(CoreError::Failed(failure)) = chosen(&["vp9", "a"]) else {
             panic!("needs ffmpeg");
         };
         assert_eq!(failure.kind, FailureKind::NeedsFfmpeg);

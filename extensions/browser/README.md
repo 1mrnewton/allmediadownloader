@@ -26,6 +26,10 @@ documentation, and has to be checked by hand.
   refused as well, and before anything is sent the page's players are looked
   at once more. Keys and licence requests
   are never looked at.
+- **Hands over the login of a site** when the user clicks "Send this site's
+  login to the app" in the popup, for posts that only a member can see. The app
+  then asks whether to keep it; until the user says Import there, nothing is
+  saved. See [The login of a site](#the-login-of-a-site).
 - **Off** per site or everywhere, in the popup.
 - **Says so where the click was** if the app did not take a link: "Not added: "
   and the app's reason, in the button's place or in the row of the popup.
@@ -45,6 +49,7 @@ the app's business: it gets the link of the page and the caught link.
 | `storage` | The switches of the popup, and the tabs' lists while the browser runs |
 | `http://*/*` | Videos can be on any site. Also gives the title and address of the tab |
 | `https://*/*` | The same |
+| `cookies` (optional) | The login of a site, when the user hands it over. Not there after the installation: it is asked for at the first click on that button |
 
 ## What is kept, and what is sent
 
@@ -53,6 +58,9 @@ the app's business: it gets the link of the page and the caught link.
 - `Referer`, `Origin` and `User-Agent` go along with a link. `Cookie` and
   `Authorization` go along only for a video the user has clicked, and only
   those of that very request.
+- The cookies of a site are read at the click on its button, sent, and
+  forgotten. They are never in storage, in a log or on the screen, and neither
+  are their names.
 - The lists of the tabs, and the links that were sent without an answer, are in
   `storage.session`, which is not written to disk.
   Only the switches are in `storage.local`.
@@ -62,6 +70,43 @@ the app's business: it gets the link of the page and the caught link.
 - Everything goes to the app on this computer and nowhere else.
 - In a private window the extension does nothing unless the user has allowed it
   there in the browser's own settings.
+
+## The login of a site
+
+One click hands over the cookies of the site in the current tab, once. There is
+no list of sites, nothing is sent again later, and another site needs another
+click.
+
+- **Which cookies.** Those that the browser would send with the page itself,
+  which includes those that `example.com` has for `www.example.com`, and those
+  of the page's host and of the hosts below it. The browser matches them and
+  knows where a site ends. On a page of `www.example.com` that leaves out what
+  belongs to `api.example.com` alone. Cookies that a site keeps in a part of
+  its own (`Partitioned`) come along where the browser can name the part of a
+  tab: Chrome and Edge since 132.
+- **From which window.** From the tab's own cookie store, so a private window
+  or a container of Firefox gives its own and no others. In a private window
+  the popup says that they stay in the app after it is closed.
+- **The way.** To the native host, which looks at the form and passes them on,
+  and from there to the running app. The app is not started for it. It answers
+  as soon as it asks the user, and that question is in the app. At most 400
+  cookies go in one message, of at most 4 KiB each (name and value) and
+  900,000 bytes together. More, or a line break in one, and nothing is sent.
+- **The permission.** `cookies` is optional in both manifests and asked for in
+  the click. Firefox grants it without a question, by its documentation, and
+  Chrome's list of permissions names no warning for it, so there may be no
+  question there either. The line below the button, which names the site and
+  where its cookies go, is there for that reason. A browser keeps a permission
+  that was granted; it changes nothing about the click that each site needs. If
+  it is refused, the popup says that nothing was sent, and asks again only when
+  the button is clicked again.
+- **What it protects against, and what not.** A page can't ask for it: only the
+  popup is heard. The app takes such a message from this extension's native host
+  only, not from a second start of the app or another tool that talks to it, and
+  saves nothing without the user. But the app goes by what the message says of
+  itself. A program that runs as the same user could say the same, and make the
+  app ask about cookies of its own. It would gain nothing by it, and such a
+  program can read the browser's files anyway. Nothing here can prevent that.
 
 ## Messages
 
@@ -74,9 +119,14 @@ To `app.allmedia.host`, each to a host process of its own:
  "page_url":"https://…","page_title":"…","file_name":"…",
  "headers":[{"name":"Referer","value":"…"}]}],
  "from":{"browser":"edge","version":"0.1.0"}}
+{"v":1,"id":10,"type":"cookies","site":"www.example.com","cookies":[{"name":"…",
+ "value":"…","domain":".example.com","hostOnly":false,"path":"/","secure":true,
+ "httpOnly":true,"session":false,"expirationDate":1999999999.5}],
+ "from":{"browser":"edge","version":"0.1.0"}}
 ```
 
-`kind` says how the extension came by a link, because the app can't see it from
+The cookies have the fields of the browser's own `cookies` interface, and
+`partitionKey` where there is one. `kind` says how the extension came by a link, because the app can't see it from
 the link:
 
 | `kind` | What it is | What the app does |
@@ -89,11 +139,12 @@ Without a `kind`, as from the first builds of this extension, the app takes a
 link with a page and no page title for a `download` and every other one for
 `caught`.
 
-`from` is the browser (`chrome`, `edge`, `firefox`, or `other` for any other,
-such as Brave or Opera) and the version in this extension's manifest. The app
+`from` is the browser (`chrome`, `edge`, `chromium`, `firefox`, or `other` for
+any other, such as Brave or Opera) and the version in this extension's manifest. The app
 keeps when it last heard from each. So that it does, the extension sends a
-ping when the browser starts, when it was installed or updated, and when the
-popup opens, and never by a timer. A ping does not start the app, so an app
+ping when the browser starts, when it was installed or updated, when it was
+switched on again (Chrome says so since version 155), and when the popup opens,
+and never by a timer. A ping does not start the app, so an app
 that was closed then hears of the browser with the next message.
 
 Back come `{"id":9,"ok":true}`, for a ping also `running` and `version`, or
@@ -133,6 +184,18 @@ First the app and its native host, from the repository's folder:
 ```text
 cargo build -p allmedia-desktop -p allmedia-native-host
 ```
+
+The app says how to do the rest: Settings, Browser, "Set up…" beside the
+browser. It shows this folder and puts the host's manifest in place. For
+Firefox do step 1 below first, because this folder is not the add-on for it.
+The line says "Connected" once the browser was heard, for which the popup has
+to be opened once.
+
+With `ALLMEDIA_BROWSER_ROOT` set to a folder, the app looks for browsers in
+there and writes manifests below it, and leaves the real ones alone. That is
+for trying the settings, and no browser reads what they write.
+
+The same without the app's help:
 
 ### Chrome and Edge
 
@@ -181,6 +244,13 @@ Reload pages that were open before.
    the background script (`chrome://extensions` then says "inactive"), and
    open the popup: the video is still listed.
 10. A private window: nothing happens there until it is allowed.
+11. "Send this site's login to the app", on a site where you are signed in with
+    an account for tests. See whether the browser asks for the permission, and
+    whether the first click then goes through or the popup closes. The app comes
+    forward and asks; Cancel, and Settings, Cookies lists nothing. Click once
+    more while the app still asks: the popup says to finish that first. Import,
+    and a post that needs the login downloads. The same in a private window, and
+    with the app closed.
 
 Worth a closer look, because the documentation leaves it open:
 
@@ -204,6 +274,10 @@ Worth a closer look, because the documentation leaves it open:
 - After a protected video a page that only changes its address stays protected
   while its player keeps the keys, even if the next video is free. Loading the
   page anew clears that.
+- The login of a site whose pages are on one host and whose files on another
+  one beside it, `www.example.com` and `api.example.com`, lacks the cookies that
+  belong to the second host alone. Firefox gives no `Partitioned` cookies, and
+  none at all where its setting for "first-party isolation" is on.
 - Playlists are not read, only watched, so which one belongs to which master is
   a guess from place, name and time. The layouts where the guess fails are
   [listed below](#layouts-that-are-not-told-apart).
@@ -396,10 +470,27 @@ Read on 2026-12-25.
   The manifest does not name it yet.
 - The names of the browsers, read on 2026-12-30: Microsoft on
   [detecting Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/user-agent-guidance),
-  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands)
+  MDN on [brands](https://developer.mozilla.org/en-US/docs/Web/API/NavigatorUAData/brands),
+  the [made-up brand](https://wicg.github.io/ua-client-hints/#create-arbitrary-brand-section)
   and [user agents](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Browser_detection_using_the_user_agent).
   When an extension hears that the browser starts:
-  [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup).
+  [onStartup](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onStartup)
+  and [onEnabled](https://developer.chrome.com/docs/extensions/reference/api/runtime#event-onEnabled),
+  which [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime)
+  does not have.
+- The login of a site, read on 2026-12-30. Chrome:
+  [cookies](https://developer.chrome.com/docs/extensions/reference/api/cookies),
+  [permissions](https://developer.chrome.com/docs/extensions/reference/api/permissions)
+  on what may be optional and that it is asked for in a click, and
+  [the list of permissions](https://developer.chrome.com/docs/extensions/reference/permissions-list)
+  with their warnings. Edge:
+  [declaring permissions](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/declare-permissions).
+  Firefox:
+  [optional_permissions](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/optional_permissions),
+  which names those granted without a question,
+  [permissions.request](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request),
+  [cookies](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/cookies) and
+  [cookies.getAll](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/cookies/getAll).
 
 Part of [All Media Downloader](https://github.com/1mrnewton/allmediadownloader).
 Licensed under MIT or Apache-2.0, at your option.

@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc};
 
+use allmedia_net::shown;
 use tracing::debug;
 use url::Url;
 
@@ -100,7 +101,7 @@ impl Registry {
             let extractor = self
                 .find(&current)
                 .ok_or_else(|| explain(ExtractError::Unsupported(current.clone()), &current))?;
-            debug!(extractor = extractor.id(), url = %current, "extracting");
+            debug!(extractor = extractor.id(), url = %shown(&current), "extracting");
             let answer = extractor.extract(cx, &current).await;
             match answer.map_err(|error| explain(error, &current))? {
                 Extraction::Redirect(next) => {

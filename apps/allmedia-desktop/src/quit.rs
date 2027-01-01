@@ -1,10 +1,12 @@
 //! Leaving the app without losing a download.
 //!
-//! There are three ways out: the Quit action, the window's close button, and
-//! a quit that comes from the system (the Dock, logging out). All of them
-//! save through one [`LastSave`], and only the first one does the work.
+//! There are four ways out: the Quit action, the window's close button, a
+//! quit that comes from the system (the Dock, logging out), and a signal
+//! ([`signals`]). All of them save through one [`LastSave`], and only the
+//! first one does the work.
 
 use std::{
+    io,
     pin::pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll, Wake, Waker},
@@ -13,6 +15,10 @@ use std::{
 };
 
 use allmedia_core::{CoreError, CoreHandle};
+use tokio::{
+    runtime::Builder,
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
 use tracing::{error, info};
 
 use crate::instance::Reception;
@@ -89,6 +95,82 @@ impl LastSave {
     }
 }
 
+/// Listens for the signals that ask the process to end: a logout on Linux and
+/// `kill` send one, and Ctrl+C in the terminal it was started from. Without
+/// this they would end it on the spot. They keep coming for as long as the
+/// process runs, so one that comes while the app saves does not cut that
+/// short.
+///
+/// On a thread of its own: whoever gets them may be busy for a while.
+pub(crate) fn signals() -> io::Result<UnboundedReceiver<Signal>> {
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    let (told, signals) = mpsc::unbounded_channel();
+    let asked = {
+        let _inside = runtime.enter();
+        Asked::listen()?
+    };
+    thread::Builder::new()
+        .name("allmedia-signals".into())
+        .spawn(move || runtime.block_on(asked.tell(told)))?;
+    Ok(signals)
+}
+
+/// What the signal was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// Ctrl+C in the terminal.
+    Interrupt,
+    #[cfg(unix)]
+    Terminate,
+}
+
+#[cfg(unix)]
+struct Asked {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Asked {
+    fn listen() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn tell(mut self, told: UnboundedSender<Signal>) {
+        loop {
+            let signal = tokio::select! {
+                Some(()) = self.interrupt.recv() => Signal::Interrupt,
+                Some(()) = self.terminate.recv() => Signal::Terminate,
+                else => return,
+            };
+            // Nobody listens any more once the app is about to end.
+            let _ = told.send(signal);
+        }
+    }
+}
+
+/// Windows sends none to an app without a terminal. This is for one that was
+/// started from there.
+#[cfg(windows)]
+struct Asked(tokio::signal::windows::CtrlC);
+
+#[cfg(windows)]
+impl Asked {
+    fn listen() -> io::Result<Self> {
+        tokio::signal::windows::ctrl_c().map(Self)
+    }
+
+    async fn tell(mut self, told: UnboundedSender<Signal>) {
+        while self.0.recv().await.is_some() {
+            let _ = told.send(Signal::Interrupt);
+        }
+    }
+}
+
 /// Polls a future on this thread until it is done, or gives up on it after
 /// `wait`. Good for futures that need no runtime under them, like the answers
 /// of the core, which runs on threads of its own.
@@ -130,13 +212,28 @@ mod tests {
 
     use allmedia_core::{AddRequest, Core, CoreConfig, CoreEvent, JobState, Registry};
     use allmedia_extract::{BoxFuture, ExtractCx, ExtractError, Extraction, Extractor, Url};
-    use allmedia_testkit::{ServerConfig, serve};
+    use allmedia_testkit::{Server, ServerConfig, serve};
     use tokio::runtime::Runtime;
 
     use super::*;
+    #[cfg(unix)]
+    use crate::{
+        Start,
+        instance::{self, Place},
+        paths::Paths,
+    };
     use crate::{
         start_core,
         testing::{Folders, PATIENCE, only_job, wait_until},
+    };
+    #[cfg(unix)]
+    use allmedia_ipc::{Endpoint, Link};
+    #[cfg(unix)]
+    use std::{
+        env,
+        io::{BufRead, BufReader},
+        path::PathBuf,
+        process::{Child, Command, Stdio},
     };
 
     const MIB: usize = 1024 * 1024;
@@ -219,7 +316,14 @@ mod tests {
         assert!(run_again(last_save));
         drop(core);
 
-        // The app starts again.
+        goes_on(&server, &folders, seen);
+    }
+
+    /// Starts the app again after a way out in the middle of a download of the
+    /// server's file, of which at least `seen` bytes were there. It has to go
+    /// on where it was.
+    fn goes_on(server: &Server, folders: &Folders, seen: u64) {
+        let len = server.body.len();
         server.state.chunk_delay_ms.store(0, Ordering::SeqCst);
         let ranges_before = server.state.range_log.lock().unwrap().len();
         let core = start_core(&folders.0.paths()).unwrap();
@@ -227,7 +331,7 @@ mod tests {
         assert!(!matches!(found.state, JobState::Paused), "{found:?}");
         let kept = usize::try_from(found.downloaded).unwrap();
         assert!(found.downloaded >= seen, "{kept} kept of {seen}");
-        assert!(kept < LEN, "it was done before the quit");
+        assert!(kept < len, "it was done before the quit");
 
         wait_until("the download to end", || {
             let job = only_job(&core);
@@ -246,8 +350,122 @@ mod tests {
             .filter(|range| *range != "bytes=0-0")
             .map(|range| asked(range))
             .collect();
-        assert_eq!(covered(ranges.clone()), LEN - kept, "{ranges:?}");
+        assert_eq!(covered(ranges.clone()), len - kept, "{ranges:?}");
         assert!(LastSave::new(core, PATIENCE).run());
+    }
+
+    /// The link for [`the_app_in_a_process_of_its_own`].
+    #[cfg(unix)]
+    const LINK: &str = "ALLMEDIA_TEST_LINK";
+
+    /// Killed with the test that started it.
+    #[cfg(unix)]
+    struct Process(Child);
+
+    #[cfg(unix)]
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The app as `main` starts it, without a window, until a signal ends it.
+    /// Not a test: the next one runs it in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "it is the app for the test of the signals"]
+    fn the_app_in_a_process_of_its_own() {
+        let Ok(link) = env::var(LINK) else {
+            return;
+        };
+        let paths = Paths::detect();
+        let start = Start::new(&paths, vec![Link::new(link)]).unwrap();
+        let mut signals = start.signals.unwrap();
+        let running = start.app.unwrap().serve(&paths);
+        wait_for(instance::add_each(&running.core, running.links), PATIENCE).unwrap();
+        let mut events = running.core.subscribe();
+        loop {
+            let event = wait_for(events.recv(), PATIENCE).unwrap().unwrap();
+            if let CoreEvent::Progress(jobs) = event
+                && let Some(job) = jobs.iter().find(|job| job.downloaded >= MIB as u64)
+            {
+                println!("\nhas {}", job.downloaded);
+                break;
+            }
+        }
+        let signal = wait_for(signals.recv(), PATIENCE).unwrap().unwrap();
+        println!("\ntold {signal:?}");
+        assert!(running.last_save.run());
+    }
+
+    /// What is in the folder where the processes of the app meet.
+    #[cfg(unix)]
+    fn meeting_point(folders: &Folders) -> Vec<PathBuf> {
+        let folder = folders.0.data.join("ipc");
+        let mut names: Vec<_> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_in_the_middle_of_a_download_saves_like_a_quit() {
+        const LEN: usize = 16 * MIB;
+        const APP: &str = "quit::tests::the_app_in_a_process_of_its_own";
+        // What a clean quit leaves behind.
+        let quit = Folders::new("clean");
+        let start = Endpoint::make_data_folder(&quit.0.data)
+            .map(|()| instance::take_place(&quit.0.data, &[]));
+        let Ok(Place::App(Ok(claimed))) = start else {
+            panic!("not the app");
+        };
+        let core = start_core(&quit.0.paths()).unwrap();
+        let (reception, _tasks) = claimed.serve(core.clone());
+        assert!(LastSave::new(core, PATIENCE).closing(Some(reception)).run());
+        let clean = meeting_point(&quit);
+
+        let server_runtime = Runtime::new().unwrap();
+        for (signal, name) in [("TERM", "Terminate"), ("INT", "Interrupt")] {
+            let server = server_runtime.block_on(serve(ServerConfig {
+                chunk_delay: Duration::from_millis(50),
+                ..ServerConfig::new(LEN)
+            }));
+            let folders = Folders::new(&format!("sig{signal}"));
+            let app = Command::new(env::current_exe().unwrap())
+                .args([APP, "--exact", "--ignored", "--nocapture"])
+                // On the main thread, like the app.
+                .arg("--test-threads=1")
+                .env(LINK, server.url().as_str())
+                .env("ALLMEDIA_DATA_DIR", &folders.0.data)
+                .env("ALLMEDIA_DOWNLOAD_DIR", &folders.0.downloads)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut app = Process(app);
+            let mut said = BufReader::new(app.0.stdout.take().unwrap()).lines();
+            let mut says = |what: &str| {
+                let line = said.by_ref().map(Result::unwrap);
+                line.filter_map(|line| line.strip_prefix(what).map(str::to_owned))
+                    .next()
+                    .unwrap_or_else(|| panic!("the app ended before it said {what:?}"))
+            };
+            let seen = says("has ").parse().unwrap();
+            assert_ne!(meeting_point(&folders), clean, "nobody can reach the app");
+            let pid = app.0.id().to_string();
+            let sent = Command::new("kill").args(["-s", signal, &pid]).status();
+            assert!(sent.unwrap().success());
+            assert_eq!(says("told "), name);
+            // By itself and with a success, not by the signal.
+            assert!(app.0.wait().unwrap().success());
+            assert_eq!(meeting_point(&folders), clean);
+            goes_on(&server, &folders, seen);
+        }
     }
 
     /// Stands in for a core that hangs: it holds on to the thread it is

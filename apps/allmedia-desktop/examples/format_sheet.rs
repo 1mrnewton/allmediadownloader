@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use allmedia_core::GoesTo;
 use gpui::{
     App, AppContext, Application, Bounds, Context, DismissEvent, Entity, FocusHandle, Keystroke,
     Render, SharedString, Subscription, Window, WindowBounds, WindowHandle, WindowOptions, div,
@@ -91,12 +92,18 @@ impl Gallery {
     }
 
     fn open(&mut self, sample: &'static Sample, window: &mut Window, cx: &mut Context<Self>) {
-        let options = Options {
-            folder: self.folder.clone(),
-            preset: Preset::Best,
-        };
         let begun = Instant::now();
         let offer = (sample.offer)();
+        // The items of a list can be of several kinds.
+        let goes_to = if offer.is_for_several() {
+            GoesTo::Sorted(self.folder.clone())
+        } else {
+            GoesTo::Folder(self.folder.join("Video"))
+        };
+        let options = Options {
+            goes_to: Some(goes_to),
+            preset: Preset::Best,
+        };
         let offered = begun.elapsed();
         let sheet = cx.new(|cx| {
             let mut sheet = FormatSheet::new(offer, options, window, cx);

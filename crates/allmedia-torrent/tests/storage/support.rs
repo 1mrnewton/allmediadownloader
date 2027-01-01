@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use allmedia_torrent::bencode::Item;
 use allmedia_torrent::peer::{BLOCK_SIZE, Bitfield, Block};
-use allmedia_torrent::storage::{CheckProgress, Error, Storage};
+use allmedia_torrent::storage::{CheckProgress, DiskStorage, Error, Storage};
 use allmedia_torrent::{Info, InfoHash};
 
 use crate::common::Random;
@@ -224,4 +224,11 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.outer);
     }
+}
+
+/// The files that were left unfinished in a saved state.
+pub(crate) fn left_in_part(storage: &DiskStorage, saved: &[u8]) -> Vec<usize> {
+    let since = storage.since(saved).unwrap();
+    let left = since.map(|since| since.left_in_part(|piece| storage.verify(piece)).unwrap());
+    left.unwrap_or_default()
 }

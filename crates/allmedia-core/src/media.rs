@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use allmedia_engine::{Engine, SourceRequest, UrlSource};
 use allmedia_extract::{
     ExtractCx, ExtractError, Extraction, Selector,
-    types::{FileInfo, Format, MediaInfo, Playlist, PlaylistEntry, Protocol},
+    types::{FileInfo, Format, LeftOut, MediaInfo, Playlist, Protocol},
 };
 use allmedia_media::Container;
 use allmedia_net::{NetError, StatusCode, Url};
@@ -19,10 +19,10 @@ use tracing::debug;
 use crate::{
     CoreError, Failure, FailureKind, FormatPick, caught,
     cookies::Sent,
-    failure::after_a_look,
+    failure::{after_a_look, shorten_links},
     list::{Item, item_gone, not_expanded},
     live::Sites,
-    naming::{name_from_path, stem_from_title},
+    naming::name_of_media,
     pick::{ENOUGH, Offered, Pick, Pieces, Playlists, format_gone, unlisted_stream},
     tools::{Kit, PartShape, Tools},
     torrents::TorrentInfo,
@@ -234,19 +234,52 @@ pub(crate) struct Facts {
     /// `None` for a file a site shares, where there is nothing to choose,
     /// and for a media no format of which can be downloaded.
     pub(crate) format: Option<FormatPick>,
+    /// Of that format, or of the picture and the sound together.
+    pub(crate) size: Option<ExpectedSize>,
+    /// The others on its page that could not be had. Their words have lost
+    /// what is secret in a link: they are saved.
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 impl Facts {
     /// What is known of `info` before a format is chosen.
     pub(crate) fn of(info: &MediaInfo) -> Self {
         let title = info.title.trim();
+        let mut left_out = info.left_out.clone();
+        for other in &mut left_out {
+            other.message = shorten_links(&other.message);
+        }
         Self {
             title: (!title.is_empty()).then(|| title.to_owned()),
             site: info.extractor.clone(),
             thumbnail: info.best_thumbnail().map(|t| t.url.to_string()),
             duration_ms: info.duration_ms,
             format: None,
+            size: None,
+            left_out,
         }
+    }
+}
+
+/// What the site says the size of a download will be
+/// ([`crate::JobDetails::expected_size`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExpectedSize {
+    pub bytes: u64,
+    /// Worked out from what the site says of the quality and the length.
+    pub is_estimate: bool,
+}
+
+impl ExpectedSize {
+    /// Of these formats together. `None` if nothing is known of one of them.
+    fn of(formats: &[&Format], duration_ms: Option<u64>) -> Option<Self> {
+        let sizes = formats.iter().map(|f| f.estimated_size(duration_ms));
+        let bytes = sizes.reduce(|sum, size| sum?.checked_add(size?))??;
+        Some(Self {
+            bytes,
+            is_estimate: formats.iter().any(|f| f.filesize.is_none()),
+        })
     }
 }
 
@@ -354,8 +387,7 @@ impl Media {
         let looked = match self.extract_patiently(&watched).await {
             Ok(Extraction::Media(info)) => {
                 let info = match &plan.item {
-                    // A post can lose items until a single one is left.
-                    Some(item) => item.find(vec![PlaylistEntry::Media(info)], &[]),
+                    Some(item) => item.find_beside(info),
                     None => Ok(info),
                 };
                 return match info {
@@ -430,6 +462,7 @@ impl Media {
         let download = chosen.and_then(|chosen| {
             let pick = Offered::new(&info, kit, &playlists).same(&chosen)?;
             facts.format = Some(chosen);
+            facts.size = ExpectedSize::of(&pick.formats, info.duration_ms);
             Ok(download(&info, &pick, &playlists, link))
         });
         Looked {
@@ -533,8 +566,10 @@ impl Media {
         link: &SourceRequest,
         most: usize,
     ) -> Result<Option<Vec<u8>>, Failure> {
-        let cx = self.sites.cx(link);
-        let mut response = cx.get(&link.url, &[]).await.map_err(Failure::from)?;
+        let (watched, sent) = Sent::of_look(link);
+        let cx = self.sites.cx(&watched);
+        let response = cx.get(&watched.url, &[]).await;
+        let mut response = response.map_err(|e| sent.failed(e))?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(Failure::from)? {
             body.extend_from_slice(&chunk);
@@ -908,12 +943,11 @@ fn download(
     playlists: &Playlists,
     link: &SourceRequest,
 ) -> Download {
-    let title = stem_from_title(&info.title);
     if let (None, [format]) = (pick.container, pick.formats.as_slice()) {
         // A link straight to a file: the server's filename is better than
         // one made up from the URL.
         let is_the_link = format.url == info.webpage_url;
-        let name = (!is_the_link && !title.is_empty()).then(|| format!("{title}.{}", format.ext));
+        let name = (!is_the_link).then(|| name_of_media(info, &format.ext));
         return Download::File {
             request: format_request(info, format, link),
             name,
@@ -933,21 +967,11 @@ fn download(
             }),
     });
     let container = pick.container.unwrap_or(Container::Mp4);
-    // No server names what is made of parts. A page without a title is
-    // called by the end of its link.
-    let stem = if title.is_empty() {
-        let name = name_from_path(&info.webpage_url).unwrap_or_else(|| info.extractor.clone());
-        match name.rsplit_once('.') {
-            Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
-            _ => name,
-        }
-    } else {
-        title
-    };
     Download::Parts {
         parts: parts.collect(),
         container,
-        name: format!("{stem}.{}", container.extension()),
+        // No server names what is made of parts.
+        name: name_of_media(info, container.extension()),
     }
 }
 
@@ -956,6 +980,40 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn the_expected_size_is_that_of_all_formats_together() {
+        let format = |filesize, tbr_kbps| Format {
+            id: "1".into(),
+            kind: allmedia_extract::types::FormatKind::VideoOnly,
+            protocol: Protocol::Dash,
+            url: Url::parse("https://site.example/film.mpd").unwrap(),
+            track: None,
+            ext: "mp4".into(),
+            vcodec: None,
+            acodec: None,
+            width: None,
+            height: None,
+            fps: None,
+            tbr_kbps,
+            filesize,
+            language: None,
+            note: None,
+            http_headers: Default::default(),
+        };
+        let of = |formats: &[Format]| {
+            let size = ExpectedSize::of(&formats.iter().collect::<Vec<_>>(), Some(8000));
+            size.map(|size| (size.bytes, size.is_estimate))
+        };
+        let (known, worked_out) = (format(Some(5000), Some(9)), format(None, Some(3)));
+        assert_eq!(of(&[known.clone(), known.clone()]), Some((10_000, false)));
+        let one_is = [known.clone(), worked_out];
+        assert_eq!(of(&one_is), Some((8000, true)));
+        assert_eq!(of(&[known, format(None, None)]), None, "a part is no size");
+        let past_counting = format(Some(u64::MAX), None);
+        assert_eq!(of(&[past_counting.clone(), past_counting]), None);
+        assert_eq!(of(&[]), None);
+    }
 
     #[test]
     fn link_headers_join_a_request_to_the_links_origin() {

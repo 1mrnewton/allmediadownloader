@@ -16,12 +16,19 @@ path = "src/main.rs"
 
 [dependencies]
 allmedia-core.workspace = true
+# For the room on a disk that got full in the middle of a download.
+allmedia-engine.workspace = true
 # For its `Selector`: a bad `-f` is refused before anything is written. And
 # with `allmedia-net` for the type of a file, which the core doesn't tell.
 allmedia-extract.workspace = true
 # The log file. By path: only the apps use it.
 allmedia-log = { path = "../../crates/allmedia-log" }
 allmedia-net.workspace = true
+# To tell what is wrong with a record, and to keep what is beside it private.
+allmedia-store.workspace = true
+# What a magnet link and a torrent file say themselves, before the core has
+# anything to do with them.
+allmedia-torrent = { path = "../../crates/allmedia-torrent" }
 tokio = { workspace = true, features = ["signal"] }
 # The tool's own lines in the log.
 tracing.workspace = true

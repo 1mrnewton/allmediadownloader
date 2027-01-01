@@ -154,7 +154,12 @@ pub(crate) struct Day(i64);
 impl Day {
     /// `None` if the system can't say what time it is here.
     pub(crate) fn today() -> Option<Self> {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        Self::of(SystemTime::now())
+    }
+
+    /// The day of a moment. `None` as above.
+    pub(crate) fn of(moment: SystemTime) -> Option<Self> {
+        let since = moment.duration_since(UNIX_EPOCH).ok()?;
         let (day, _) = local(i64::try_from(since.as_secs()).ok()?)?;
         Some(day)
     }

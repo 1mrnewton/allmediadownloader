@@ -16,9 +16,11 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 > Instagram and Bluesky; shared files on Google Drive, Dropbox, OneDrive,
 > MediaFire and GitHub or GitLab releases; playlists, a choice of quality, and
 > HLS and DASH streams as one file. Settings, a schedule and folders by kind of
-> file have their window. Torrents
-> run in the window. The browser extension is built and not yet tried in a real
-> browser. Tried on macOS only. See [ROADMAP.md](ROADMAP.md).
+> file have their window. Torrents run in the window. The app goes on in the
+> menu bar when its window is closed, can take cookies for posts that need a
+> login, and offers links you copy if you want that. The browser extension is
+> built and not yet tried in a real browser. Tried on macOS only. See
+> [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -39,7 +41,7 @@ From the creator of the All Media Downloader iOS Shortcut (1MrNewton on RoutineH
 | `crates/allmedia-update` | Finds, downloads and checks a new version of the app, and puts it in place |
 | `crates/allmedia-js` | Small JavaScript sandbox for a site's own player code |
 | `crates/allmedia-media` | Media operations as data, the backend trait and the router |
-| `crates/allmedia-media-cutlass` | Media backend in pure Rust: MP4 merge, join and audio extraction |
+| `crates/allmedia-media-cutlass` | Media backend in pure Rust: merges, joins and converts MP4, MPEG-TS, WebM, MKV, AAC and MP3 |
 | `crates/allmedia-media-ffmpeg` | Media backend that runs the ffmpeg you have installed, for what the other can't do yet |
 | `crates/allmedia-media-parity` | Test suite: the same jobs through both media backends, outputs compared |
 | `crates/allmedia-torrent` | BitTorrent: `.torrent` files, magnet links, trackers, the peer protocol, pieces on disk |
