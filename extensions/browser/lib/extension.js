@@ -2,7 +2,7 @@
 // browser can wake the background script for is registered here at once,
 // before anything is waited for; otherwise the event would be lost.
 
-import { siteOf, web } from "./hosts.js";
+import { isProtectedService, siteOf, web } from "./hosts.js";
 import { HeaderBook } from "./headers.js";
 import { Host } from "./host.js";
 import { loginOf } from "./login.js";
@@ -265,6 +265,8 @@ export function start(api, navigator) {
       return {
         site: siteOf(tab?.url),
         siteOn: settings.siteOn(tab?.url),
+        // Nothing can be downloaded there, so a login would help nobody.
+        loginSite: isProtectedService(tab?.url) ? null : siteOf(tab?.url),
         ...settings.all,
         rows: on ? tabs.rowsOf(tab, shown?.title) : [],
       };
@@ -285,6 +287,8 @@ export function start(api, navigator) {
     async login({ tabId, site }) {
       const tab = await api.tabs.get(tabId).catch(() => null);
       if (!site || siteOf(tab?.url) !== site) return { state: "moved" };
+      // The popup has no button there. This is for a message that comes anyway.
+      if (isProtectedService(tab.url)) return { state: "protected" };
       const login = await loginOf(api, tab);
       if (login.state) return login;
       const answer = await host.login(login);
