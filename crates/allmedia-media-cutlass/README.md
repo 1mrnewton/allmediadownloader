@@ -610,7 +610,8 @@ input alone.
 
 **A list may come from anybody.** One that is broken, or has more than 4096 items,
 is left out, and the file is copied without it. A text goes up to 256 KiB and a
-cover to 16 MB. A cover that is larger, or neither JPEG nor PNG by its first bytes,
+cover to 16 MB. In an Ogg file all words share one page, 65,025 bytes with their
+names, and what goes beyond that is cut off, the comment first. A cover that is larger, or neither JPEG nor PNG by its first bytes,
 is refused by name.
 
 **Left to another backend:** an MP4 with its words in the list that has names of
