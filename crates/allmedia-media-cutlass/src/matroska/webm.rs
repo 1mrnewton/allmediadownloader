@@ -274,7 +274,7 @@ pub(super) fn open<'a>(
     let path = paths.first().cloned().unwrap_or_default();
 
     let in_pieces = input.paths.len() > 1;
-    let (outline, first, clusters) = {
+    let (outline, first, clusters, said) = {
         let mut file = Stitched::open(Vec::new(), &path, watch.control)?;
         let len = file.len();
         let outline = Outline::read(&mut file, len);
@@ -285,7 +285,9 @@ pub(super) fn open<'a>(
             let checked = outline.check(&mut file, len, None, watch.control);
             checked.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?
         };
-        (outline, len, clusters)
+        let said = outline.said(&mut file, len, &clusters);
+        let said = said.map_err(|trouble| stopped(watch.control, trouble.of(&path)))?;
+        (outline, len, clusters, said)
     };
     let Some(described) = &outline.tracks else {
         return Err(if outline.has_media() {
@@ -411,6 +413,7 @@ pub(super) fn open<'a>(
     Ok(Opened {
         blocks: Box::new(webm),
         tracks,
+        said,
     })
 }
 

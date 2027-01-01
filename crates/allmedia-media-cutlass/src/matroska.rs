@@ -61,6 +61,7 @@ use crate::{
     files::{Pieces, Scratch, Watch},
     input::{Input, Known, Stop},
     job::Control,
+    tags::{Said, elements},
     ts::Place,
 };
 
@@ -138,6 +139,8 @@ struct Track {
 struct Opened<'a> {
     blocks: Box<dyn Blocks + 'a>,
     tracks: Vec<Track>,
+    /// What the input says about itself.
+    said: Said,
 }
 
 fn starts_again(path: &Path) -> MediaError {
@@ -260,14 +263,15 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
     let out = job.out.container;
     let mut feeds: Vec<Feed> = Vec::new();
     let mut tracks: Vec<Track> = Vec::new();
-    let mut said = 0;
+    let (mut long, mut said) = (0, Vec::new());
     for input in &job.inputs {
         let mut opened = open(input, out, known, watch)?;
+        said.push(std::mem::take(&mut opened.said));
         for track in &mut opened.tracks {
             track.params = room::told(&track.params, &mut track.elements);
-            said += track.params.extradata().len();
+            long += track.params.extradata().len();
         }
-        if said > room::MOST {
+        if long > room::MOST {
             let reason = "there is more to say about its tracks than a file should begin with";
             return Err(MediaError::unfit(opened.blocks.path(), reason, Vec::new()).into());
         }
@@ -277,6 +281,10 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
             next: None,
         });
         tracks.extend(opened.tracks);
+    }
+    let words = elements::element(&Said::pick(said));
+    if let Some(first) = tracks.first_mut() {
+        first.params = room::longer(&first.params, words.len());
     }
     watch.expect(feeds.iter().map(|feed| feed.blocks.len()).sum());
 
@@ -322,7 +330,11 @@ fn attempt(job: &Job, known: Known, watch: &Watch<'_>) -> Result<MediaOutput, St
         }
     }
     let first = job.inputs.first().and_then(|input| input.paths.first());
-    let streams = writer.finish(settings, first.map_or(Path::new(""), PathBuf::as_path))?;
+    let streams = writer.finish(
+        settings,
+        &words,
+        first.map_or(Path::new(""), PathBuf::as_path),
+    )?;
     // The inputs are closed before the output takes its name: it may be one
     // of them.
     drop(feeds);
@@ -462,11 +474,13 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes what is still held, the index, and the true description.
-    /// `settings` are those of tracks that turned out to be others, and `input`
+    /// `settings` are those of tracks that turned out to be others, `words` is
+    /// the element that says what the file is, if anything does, and `input`
     /// is the file to name when something of all inputs together is wrong.
     fn finish(
         mut self,
         settings: Vec<(usize, Vec<u8>)>,
+        words: &[u8],
         input: &Path,
     ) -> Result<Vec<StreamDesc>, Stop> {
         let has_grown = !settings.is_empty();
@@ -510,7 +524,7 @@ impl<'a> Writer<'a> {
             .into_iter()
             .map(|lane| (lane.entry, lane.wrote))
             .unzip();
-        room::rewrite(&mut file, &entries).map_err(|trouble| match trouble {
+        room::rewrite(&mut file, &entries, words).map_err(|trouble| match trouble {
             room::Trouble::Io(error) => Stop::Failed(failed(error)),
             room::Trouble::Full if has_grown => Stop::SetsChange,
             room::Trouble::Full => MediaError::backend(

@@ -8,12 +8,15 @@
 //! - MP4 and M4A, and QuickTime's MOV: a list of items in the description of
 //!   the movie ([`list`]), which is changed in a file that is finished
 //!   ([`edit`]).
+//! - WebM and Matroska: a list of elements before the media ([`elements`]),
+//!   which a copy gets and a finished file does not.
 //!
 //! **What an input says may come from anybody.** It is a few words that are
 //! nice to have, so nothing of it can cost the file: what is broken, too long or
 //! too much is left out without a word, and the copy goes on.
 
 pub(crate) mod edit;
+pub(crate) mod elements;
 pub(crate) mod list;
 
 use std::{

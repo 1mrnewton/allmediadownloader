@@ -213,6 +213,7 @@ pub(super) fn open<'a>(
     Ok(Opened {
         blocks: Box::new(movie),
         tracks,
+        said: opened.said,
     })
 }
 

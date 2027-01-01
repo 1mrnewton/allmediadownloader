@@ -60,6 +60,18 @@ pub(super) fn told(params: &StreamParams, elements: &mut Elements) -> StreamPara
     let sizes = elements.iter().map(|(_, contents)| contents.len() + HEADER);
     let mut settings = params.extradata().to_vec();
     settings.resize(settings.len().max(sizes.sum()) + SPARE, 0);
+    with(params, codec, settings)
+}
+
+/// A track as [`told`], with settings that are so much longer once more, for
+/// what is said of the whole file.
+pub(super) fn longer(params: &StreamParams, more: usize) -> StreamParams {
+    let mut settings = params.extradata().to_vec();
+    settings.resize(settings.len() + more, 0);
+    with(params, params.codec().clone(), settings)
+}
+
+fn with(params: &StreamParams, codec: StreamCodec, settings: Vec<u8>) -> StreamParams {
     match (params.size(), params.sample_rate(), params.channels()) {
         (Some(size), ..) => StreamParams::video(codec, size, settings),
         (None, Some(rate), Some(channels)) => {
@@ -96,10 +108,11 @@ impl From<io::Error> for Trouble {
 }
 
 /// Puts these entries, in the order of the tracks, into a file that Cutlass
-/// has finished.
+/// has finished, and the element `words` behind them.
 pub(super) fn rewrite(
     file: &mut (impl Read + Write + Seek),
     entries: &[Entry],
+    words: &[u8],
 ) -> Result<(), Trouble> {
     let len = file.seek(SeekFrom::End(0))?;
     let outline = Outline::read(file, len).map_err(|trouble| match trouble {
@@ -116,16 +129,16 @@ pub(super) fn rewrite(
         put_bytes(&mut all, ids::TRACK_ENTRY, &entry.over(written.data));
     }
     let place = usize::try_from(tracks.size).map_err(|_| Trouble::Unexpected)?;
-    let out = filled(&all, place).ok_or(Trouble::Full)?;
+    let out = filled(&all, words, place).ok_or(Trouble::Full)?;
     file.seek(SeekFrom::Start(tracks.at))?;
     file.write_all(&out)?;
     file.flush()?;
     Ok(())
 }
 
-/// The element that describes the tracks and free space behind it, `place`
-/// bytes together. `None` when it takes more.
-fn filled(entries: &[u8], place: usize) -> Option<Vec<u8>> {
+/// The element that describes the tracks, `words`, and free space behind them,
+/// `place` bytes together. `None` when it takes more.
+fn filled(entries: &[u8], words: &[u8], place: usize) -> Option<Vec<u8>> {
     // Free space has at least two bytes. Where one is left over, the size of
     // the element is written a byte longer.
     let shortest = size_width(size(entries));
@@ -134,6 +147,7 @@ fn filled(entries: &[u8], place: usize) -> Option<Vec<u8>> {
         put_id(&mut out, ids::TRACKS);
         put_size_width(&mut out, size(entries), width);
         out.extend(entries);
+        out.extend(words);
         let left = place.checked_sub(out.len())?;
         // Between these, free space of one size can't be written.
         if left == 1 {
@@ -177,9 +191,13 @@ mod tests {
         for entries in [3usize, 126, 127, 300] {
             let entries = vec![0x80; entries];
             let least = 4 + size_width(size(&entries)) + entries.len();
-            assert_eq!(filled(&entries, least - 1), None);
+            assert_eq!(filled(&entries, &[], least - 1), None);
+            let words = [0x12, 0x54, 0xC3, 0x67, 0x80];
+            let out = filled(&entries, &words, least + 5).expect("there is room");
+            assert!(out.ends_with(&words));
+            assert_eq!(filled(&entries, &words, least + 4), None);
             for place in least..least + 400 {
-                let out = filled(&entries, place);
+                let out = filled(&entries, &[], place);
                 let out = out.unwrap_or_else(|| panic!("{} in {place}", entries.len()));
                 assert_eq!(out.len(), place);
                 let parts: Vec<_> = Children::new(&out)

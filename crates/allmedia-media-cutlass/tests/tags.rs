@@ -9,14 +9,20 @@ use std::{
 };
 
 use allmedia_media::{
-    CancelToken, Container, Input, MediaBackend as _, MediaError, MediaOp, MediaOutput, Output,
-    Progress, StreamDesc, Tags,
+    AudioCodec, CancelToken, Container, Input, MediaBackend as _, MediaError, MediaOp, MediaOutput,
+    Output, Progress, StreamDesc, Tags, VideoCodec,
 };
 use allmedia_media_cutlass::CutlassBackend;
+
+use cutlass_matroska::{
+    ebml::{Children, put_bytes, put_master},
+    ids,
+};
 
 use support::{
     aac, fixture, h264, read,
     tags::{boxed, front, item, items, listed, text, with},
+    webm::{self, Segment},
 };
 
 /// Everything that can be said, with accents and in several scripts.
@@ -438,4 +444,109 @@ fn a_broken_list_in_an_input_costs_nothing_but_the_tags() {
         assert_eq!(items(&output), []);
         assert_eq!(read(&output).expect("read").tracks.len(), 2);
     }
+}
+
+/// An element with the words of a WebM: names and values.
+fn elements(words: &[(&str, &str)]) -> Vec<u8> {
+    let (mut tag, mut out) = (Vec::new(), Vec::new());
+    for (name, text) in words {
+        let mut simple = Vec::new();
+        put_bytes(&mut simple, 0x45A3, name.as_bytes());
+        put_bytes(&mut simple, 0x4487, text.as_bytes());
+        put_master(&mut tag, 0x67C8, &simple);
+    }
+    put_master(&mut out, 0x7373, &tag);
+    out
+}
+
+/// The same read from a file.
+fn words_of(path: &Path) -> Vec<(String, String)> {
+    let segment = Segment::of(&fs::read(path).expect("read"));
+    let tags = segment.parts.iter().filter(|(id, _)| *id == ids::TAGS);
+    let inside = |bytes: &[u8], wanted: u32| -> Vec<Vec<u8>> {
+        let parts = Children::new(bytes).map(|part| part.expect("whole"));
+        let parts = parts.filter(|part| part.id == wanted);
+        parts.map(|part| part.data.to_vec()).collect()
+    };
+    let text = |bytes: &[u8], id| {
+        let found = inside(bytes, id).pop().expect("there");
+        String::from_utf8(found).expect("text")
+    };
+    tags.flat_map(|(_, tags)| inside(tags, 0x7373))
+        .flat_map(|tag| inside(&tag, 0x67C8))
+        .map(|simple| (text(&simple, 0x45A3), text(&simple, 0x4487)))
+        .collect()
+}
+
+fn in_webm() -> Vec<StreamDesc> {
+    let webm = Container::WebM;
+    vec![
+        StreamDesc::video(VideoCodec::Vp9).in_container(webm),
+        StreamDesc::audio(AudioCodec::Opus).in_container(webm),
+    ]
+}
+
+#[test]
+fn words_in_a_webm_go_into_webm_and_mkv() {
+    let dir = support::scratch("tags-webm");
+    let long = "é ".repeat(40_000);
+    let words = [("TITLE", "Zoë 東京"), ("ARTIST", "A"), ("COMMENT", &long)];
+    let segment = Segment::fixture("webm/av.webm");
+    let media = segment.parts.iter().position(|(id, _)| *id == ids::CLUSTER);
+    // In front of the media, and behind it, where some programs have them.
+    for place in [media.expect("media"), segment.parts.len()] {
+        let mut segment = segment.clone();
+        segment.parts.insert(place, (ids::TAGS, elements(&words)));
+        let mut inside = Vec::new();
+        for (id, contents) in &segment.parts {
+            if matches!(*id, ids::INFO | ids::TRACKS | ids::CLUSTER | ids::TAGS) {
+                put_bytes(&mut inside, *id, contents);
+            }
+        }
+        let start = segment.init().len();
+        let head = segment.init();
+        let head = &head[..start - inside_of(&segment)];
+        let path = dir.join("in.webm");
+        fs::write(&path, [head, &inside].concat()).expect("write");
+        let before = webm::read(&path);
+        for out in [Container::WebM, Container::Mkv] {
+            let output = support::run(MediaOp::Remux {
+                input: Input::new(&path, in_webm()),
+                out: Output::new(dir.join("out"), out),
+            });
+            let output = output.expect("copied").path;
+            let got = words_of(&output);
+            let got: Vec<_> = got.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            assert_eq!(got, words);
+            let after = webm::read(&output);
+            assert_eq!(after.len(), before.len());
+            for (after, before) in after.iter().zip(&before) {
+                assert_eq!(after.blocks.len(), before.blocks.len());
+            }
+        }
+    }
+}
+
+/// How long the description and the unit of the times of a segment are.
+fn inside_of(segment: &Segment) -> usize {
+    let mut inside = Vec::new();
+    for (id, contents) in &segment.parts {
+        if matches!(*id, ids::INFO | ids::TRACKS) {
+            put_bytes(&mut inside, *id, contents);
+        }
+    }
+    inside.len()
+}
+
+#[test]
+fn a_title_goes_from_an_mp4_into_an_mkv() {
+    let dir = support::scratch("tags-mkv");
+    let whole = worded(&dir, "av.mp4", &words());
+    let output = support::run(MediaOp::Remux {
+        input: Input::new(&whole, streams("av.mp4")),
+        out: Output::new(dir.join("out.mkv"), Container::Mkv),
+    });
+    let words = words_of(&output.expect("copied").path);
+    let expected = [("TITLE", "Zoë 東京"), ("ARTIST", "someone")];
+    assert_eq!(words, expected.map(|(a, b)| (a.into(), b.into())));
 }

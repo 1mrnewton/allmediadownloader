@@ -27,7 +27,10 @@ use cutlass_matroska::{
     ids,
 };
 
-use crate::job::Control;
+use crate::{
+    job::Control,
+    tags::{Said, elements},
+};
 
 /// How a Matroska or WebM file starts.
 pub(super) const MAGIC: [u8; 4] = ids::EBML.to_be_bytes();
@@ -58,6 +61,9 @@ pub(super) struct Outline {
     /// What is in the element with the unit of the times.
     info: Option<Vec<u8>>,
     pub(super) tracks: Option<Tracks>,
+    /// What is in the elements with words about the file that come before the
+    /// media, one after the other.
+    tags: Vec<u8>,
     first_cluster: Option<u64>,
 }
 
@@ -168,6 +174,29 @@ pub(super) fn contents(
     Ok(all)
 }
 
+/// Adds what is in an element with words about the file to `all`. One that is
+/// not whole is left out, and so is one that is more than can be said.
+fn add_words(
+    file: &mut (impl Read + Seek),
+    element: &Element,
+    len: u64,
+    all: &mut Vec<u8>,
+) -> Result<(), Trouble> {
+    let held = u64::try_from(all.len()).unwrap_or(u64::MAX);
+    if element
+        .size
+        .is_none_or(|size| size > LONGEST - held.min(LONGEST))
+    {
+        return Ok(());
+    }
+    match contents(file, element, len) {
+        Ok(words) => all.extend(words),
+        Err(Trouble::Io(error)) => return Err(Trouble::Io(error)),
+        Err(_) => {}
+    }
+    Ok(())
+}
+
 impl Outline {
     /// Reads a file of `len` bytes up to its first cluster.
     pub(super) fn read(file: &mut (impl Read + Seek), len: u64) -> Result<Self, Trouble> {
@@ -196,6 +225,7 @@ impl Outline {
             end: segment.end(),
             info: None,
             tracks: None,
+            tags: Vec::new(),
             first_cluster: None,
         };
         at = segment.data;
@@ -221,6 +251,8 @@ impl Outline {
                         entries: contents(file, &next, len)?,
                     });
                 }
+                // Nothing that is wrong with it costs the file.
+                ids::TAGS => add_words(file, &next, len, &mut outline.tags)?,
                 _ => {}
             }
             let Some(end) = next.end() else {
@@ -244,6 +276,34 @@ impl Outline {
             put_bytes(&mut start, ids::TRACKS, &tracks.entries);
         }
         start
+    }
+
+    /// What the file says about itself. Some programs put that at its end, so
+    /// it is looked for behind the last of `clusters` as well.
+    pub(super) fn said(
+        &self,
+        file: &mut (impl Read + Seek),
+        len: u64,
+        clusters: &Clusters,
+    ) -> Result<Said, Trouble> {
+        let mut tags = self.tags.clone();
+        let mut at = clusters.front().map_or(len, |(_, end)| *end);
+        for _ in 0..MOST {
+            let next = match element(file, at, len) {
+                Err(Trouble::Io(error)) => return Err(Trouble::Io(error)),
+                Ok(Some(next)) => next,
+                _ => break,
+            };
+            if next.id == ids::TAGS {
+                add_words(file, &next, len, &mut tags)?;
+            }
+            let Some(end) = next.end() else { break };
+            at = end;
+        }
+        Ok(elements::read(
+            self.info.as_deref().unwrap_or_default(),
+            &tags,
+        ))
     }
 
     pub(super) fn has_media(&self) -> bool {
