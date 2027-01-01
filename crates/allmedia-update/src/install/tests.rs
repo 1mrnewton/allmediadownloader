@@ -736,6 +736,22 @@ fn a_plan_says_no_before_anything_is_done() {
     mac.is_untouched();
 }
 
+/// What an app asks before it looks for updates.
+#[test]
+fn whether_it_can_be_replaced_is_known_before_there_is_an_update() {
+    let mac = Mac::new("asked-before");
+    let mut running = mac.running();
+    running.can_be_replaced().unwrap();
+    running.program = env::current_exe().unwrap();
+    let error = running.can_be_replaced().unwrap_err();
+    assert!(matches!(error, InstallError::NotInstalled(_)), "{error:?}");
+    running.system = Some(System::LinuxX86_64);
+    running.program = "/usr/lib/allmediadownloader/allmedia".into();
+    let error = running.can_be_replaced().unwrap_err();
+    assert!(matches!(error, InstallError::PackageManager), "{error:?}");
+    mac.is_untouched();
+}
+
 /// Has something happen to the folder of the app between the two renames.
 fn between(mac: &Mac, happens: impl Fn(&Path) + Send + Sync + 'static) -> StandIn {
     let apps = mac.0.join("apps");

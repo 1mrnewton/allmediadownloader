@@ -63,6 +63,17 @@ impl Running {
         })
     }
 
+    /// Whether an update could take the place of this app at all, or why not.
+    /// For before there is one: [`Install::plan`](super::Install::plan) says it
+    /// again, of a file. Reads a few facts about files, and changes nothing.
+    ///
+    /// With [`InstallError::PackageManager`] the app has nothing to do with
+    /// updates, and need not look for any. With every other error its user can
+    /// still be told of them.
+    pub fn can_be_replaced(&self) -> Result<(), InstallError> {
+        self.place()?.check(&self.version)
+    }
+
     /// What an update would replace, whether that is allowed or not.
     pub(crate) fn place(&self) -> Result<Place, InstallError> {
         let program = real(&self.program);

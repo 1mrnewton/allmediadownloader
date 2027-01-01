@@ -206,7 +206,8 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`plan` changes nothing. It says what will be replaced, or why nothing can be:
+Before there is an update, `Running::can_be_replaced` tells whether one could be
+put in place. `plan` changes nothing. It says what will be replaced, or why nothing can be:
 
 | Refused | When |
 |---|---|
