@@ -30,6 +30,8 @@
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>package.sh</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>This shuts down the computer when everything has finished, if you have chosen that in the settings.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

@@ -245,7 +245,9 @@ sign() {
     fi
 }
 sign --identifier "$identifier.native-host" "$app/Contents/MacOS/allmedia-native-host"
-sign "$app"
+# Under these rules an app may ask another one for something only with this. It
+# asks System Events to shut down the computer. codesign wants no comments in it.
+sign --entitlements packaging/macos/app.entitlements "$app"
 
 ln -s /Applications "$shown/Applications"
 

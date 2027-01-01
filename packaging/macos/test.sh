@@ -203,6 +203,16 @@ found="$(says CFBundleDocumentTypes.0.LSHandlerRank) $(says CFBundleDocumentType
 found="$found $(says CFBundleURLTypes.0.CFBundleTypeRole) $(says CFBundleURLTypes.1.CFBundleTypeRole)"
 if [ "$found" = "Alternate Viewer Viewer Viewer" ]; then ok; else wrong "it has $found"; fi
 
+# Without both of these macOS refuses what shuts down the computer.
+what="the app may ask System Events, and says why"
+may=$(codesign -d --entitlements - --xml "$result/All Media Downloader.app" 2>/dev/null |
+    plutil -extract 'com\.apple\.security\.automation\.apple-events' raw -o - - 2>/dev/null)
+if [ "$may" = true ] && [ -n "$(says NSAppleEventsUsageDescription)" ]; then
+    ok
+else
+    wrong "it may not: '$may'"
+fi
+
 # "Set up..." in the settings starts the native host, and that one the app:
 # each looks for the other in its own folder.
 what="the native host beside the app"

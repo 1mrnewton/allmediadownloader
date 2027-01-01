@@ -67,7 +67,8 @@ fn call(end: End, on: On) -> Option<Call> {
         // Down the computer"). As with the item in the Apple menu, an app with
         // something unsaved can stop it. macOS asks the user once whether the
         // app may control System Events, with the words in
-        // `packaging/macos/Info.plist`:
+        // `packaging/macos/Info.plist`, and lets a signed app ask only with what
+        // is in `packaging/macos/app.entitlements`:
         // https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription
         (On::Mac, End::ShutDown) => (
             "/usr/bin/osascript".into(),
