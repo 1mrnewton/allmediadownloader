@@ -607,7 +607,8 @@ async fn a_file_that_has_come_is_used_while_the_other_is_held() {
     publish_patches(&server, &key, 2, &version("2"));
     let scripts = server.hold(SCRIPTS, 0);
     assert!(is_understood(&core, &page_of(&server)).await);
-    assert_eq!(scripts.held(), 1);
+    // The page needs only the values, and may be done before this is asked for.
+    scripts.holds(1).await;
     assert_eq!(in_use(&core), (Some(2), Some(1)));
     core.shutdown().await.unwrap();
 
