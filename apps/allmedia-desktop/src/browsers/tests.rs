@@ -724,11 +724,15 @@ fn manifests(folder: &Path) -> Vec<PathBuf> {
 /// extension, with one message. This is its answer.
 fn speak(manifest: &Value, data: &Path, message: &Value) -> Value {
     let caller = match &manifest["allowed_origins"][0] {
-        Value::String(origin) => origin.clone(),
-        _ => manifest["allowed_extensions"][0].as_str().unwrap().into(),
+        Value::String(origin) => vec![origin.as_str()],
+        // Firefox names the manifest first.
+        _ => vec![
+            "/app.allmedia.host.json",
+            manifest["allowed_extensions"][0].as_str().unwrap(),
+        ],
     };
     let mut host = Command::new(manifest["path"].as_str().unwrap())
-        .arg(caller)
+        .args(caller)
         .env("ALLMEDIA_DATA_DIR", data)
         // It must not start the app that is installed here.
         .env("ALLMEDIA_APP", data.join("no-such-app"))
@@ -799,13 +803,14 @@ fn a_message_through_the_real_host_connects_the_browser(cx: &mut TestAppContext)
     assert_eq!(standing(allmedia_ipc::Browser::Chrome), Standing::NotSetUp);
 
     // A program that does not say what it is counts for no browser.
-    let answer = speak(&manifest, &data, &json!({"v": 1, "id": 1, "type": "ping"}));
-    assert_eq!(answer["ok"], true);
-    let message = json!({
-        "v": 1, "id": 2, "type": "ping",
-        "from": {"browser": "firefox", "version": "0.1.0"},
+    let ping = json!({"v": 1, "id": 1, "type": "ping"});
+    assert_eq!(speak(&manifest, &data, &ping)["ok"], true);
+    // But for Firefox, whose add-on is known by how the host is started.
+    let for_firefox = json!({
+        "path": manifest["path"],
+        "allowed_extensions": ["allmedia@1mrnewton.github.io"],
     });
-    assert_eq!(speak(&manifest, &data, &message)["ok"], true);
+    assert_eq!(speak(&for_firefox, &data, &ping)["ok"], true);
     stage.until("Firefox", |stage| {
         stage.lines().unwrap()[1][1] == "Connected"
     });

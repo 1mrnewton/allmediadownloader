@@ -57,10 +57,17 @@ pub(super) fn host() -> &'static Path {
     })
 }
 
-/// Gives the host one message as a browser does. Its answer.
+/// Gives the host one message as a browser does. Its answer. Only the add-on
+/// for Firefox does not say which browser it is in, and Firefox starts the
+/// host with other arguments.
 fn through_the_host(data: &Path, message: &str) -> Value {
+    let named = message.contains(r#""from":"#);
+    let arguments: &[&str] = match named {
+        true => &["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"],
+        false => &["/app.allmedia.host.json", "allmedia@1mrnewton.github.io"],
+    };
     let mut child = Command::new(host())
-        .arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
+        .args(arguments)
         .env("ALLMEDIA_DATA_DIR", data)
         // It must not start the app of this computer, whatever happens.
         .env("ALLMEDIA_APP", data.join("no-such-app"))
@@ -188,6 +195,23 @@ fn a_login_goes_from_the_click_into_a_download(cx: &mut TestAppContext) {
     let mut screen = open("hand-over", cx);
     let said = from_click_to_download(&mut screen);
     assert!(!said.join("\n").contains(SECRET));
+}
+
+/// The add-on for Firefox sends the same without a word about itself.
+#[gpui::test]
+fn a_login_from_firefox_reaches_the_question(cx: &mut TestAppContext) {
+    let mut screen = open("hand-over-firefox", cx);
+    let reception = screen.serve_others();
+    let mut message: Value = serde_json::from_str(FROM_EXTENSION).unwrap();
+    message.as_object_mut().unwrap().remove("from").unwrap();
+    assert_eq!(screen.send_login(&message.to_string()), None);
+    assert!(screen.is_asking());
+    assert_eq!(screen.until_asked()[0], "Import cookies for example.com?");
+    let known = reception.browsers().known();
+    let browsers: Vec<_> = known.iter().map(|one| one.from.browser()).collect();
+    assert_eq!(browsers, [allmedia_ipc::Browser::Firefox]);
+    screen.keys("escape");
+    reception.close();
 }
 
 #[gpui::test]
