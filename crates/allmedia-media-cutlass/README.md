@@ -596,31 +596,35 @@ artist, album, date and comment, and a cover:
 
 **In a finished file** everything else stays: other items of the list, the note
 for gapless playing, every byte of the media. A second time replaces and does not
-double. A field that is set to nothing is taken away. In a file with several lists
-the old words go from all of them, and the new ones into the first. The old words in the last
-128 bytes of an MP3 (ID3v1) move into its tag where that has none of their kind.
-The new file is written beside the old one and takes its place at the end, like
-every output.
+double. A field that is set to nothing is taken away. In a file with several
+lists the old words go from all of them, and the new ones into the first. The old
+words in the last 128 bytes of an MP3 (ID3v1) move into its tag where that has
+none of their kind. The new file is written beside the old one and takes its
+place at the end, like every output.
 
 **Where the media moves** because the description in front of it grows, every
 table that says where it is is corrected: `stco`, `co64`, and in fragmented files
-`tfhd` and `tfra`. A `stco` whose places get too large for it becomes a `co64`. Free
-space behind the description is used first, and then nothing moves.
+`tfhd` and `tfra`. A `stco` whose places get too large for it becomes a `co64`.
+Free space behind the description is used first, and then nothing moves.
 
 **What an input says goes into the copy**, from the first input that has a title,
 or if none has one, from the first that says anything. ffmpeg asks the first
-input alone.
+input alone. The list that has names of any length (`mdta`) is read for this as
+well, under the names ffmpeg gives the five fields. Those of Apple's programs
+(`com.apple.quicktime.title`) are not, and ffmpeg's copy of an MP4 drops them
+too.
 
-**A list may come from anybody.** One that is broken, or has more than 4096 items,
-is left out, and the file is copied without it. A text goes up to 256 KiB and a
-cover to 16 MB. In an Ogg file all words share one page, 65,025 bytes with their
-names, and what goes beyond that is cut off, the comment first. A cover that is larger, or neither JPEG nor PNG by its first bytes,
-is refused by name.
+**A list may come from anybody.** One that is broken, or has more than 4096
+items, is left out, and the file is copied without it. A text goes up to 256 KiB
+and a cover to 16 MB. In an Ogg file all words share one page, 65,025 bytes with
+their names, and what goes beyond that is cut off, the comment first. A cover
+that is larger, or neither JPEG nor PNG by its first bytes, is refused by name.
 
-**Left to another backend:** an MP4 with its words in the list that has names of
-any length (`mdta`), and an MP3 with a tag of version 2.2 or one that is packed. Some programs wrote
-the size of a frame of 2.4 like one of 2.3: what follows it says which it is, and
-where neither leads to another frame, that file is left as well.
+**`Tag` leaves to another backend:** an MP4 with its words in the list that has
+names of any length (`mdta`), and an MP3 with a tag of version 2.2 or one that is
+packed. Some programs wrote the size of a frame of 2.4 like one of 2.3: what
+follows it says which it is, and where neither leads to another frame, that file
+is left as well.
 
 ### WebM and Matroska
 

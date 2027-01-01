@@ -412,6 +412,36 @@ fn a_title_in_the_input_goes_into_the_copy() {
 }
 
 #[test]
+fn a_title_under_a_long_name_goes_into_the_copy() {
+    let dir = support::scratch("tags-keys");
+    let key = |name: &[u8]| boxed(b"mdta", name);
+    let keys = [&[0; 8][..], &key(b"encoder"), &key(b"title")].concat();
+    let list = [item(&[0, 0, 0, 1], "x"), item(&[0, 0, 0, 2], "Zoë 東京")];
+    let kind = b"\0\0\0\0\0\0\0\0mdta\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let meta = [
+        &[0; 4][..],
+        &boxed(b"hdlr", kind),
+        &boxed(b"keys", &keys),
+        &boxed(b"ilst", &list.concat()),
+    ];
+    let words = boxed(b"udta", &boxed(b"meta", &meta.concat()));
+    let path = dir.join("in.mp4");
+    fs::write(&path, with(&bytes("av.mp4"), &words)).expect("write");
+    let copy = |name, container| {
+        let output = support::run(MediaOp::Remux {
+            input: Input::new(&path, streams("av.mp4")),
+            out: Output::new(dir.join(name), container),
+        });
+        output.expect("copied").path
+    };
+    let mp4 = copy("out.mp4", Container::Mp4);
+    assert_eq!(names(&mp4), ["©nam"]);
+    assert_eq!(text(&mp4, "©nam").as_deref(), Some("Zoë 東京"));
+    let mkv = copy("out.mkv", Container::Mkv);
+    assert_eq!(words_of(&mkv), [("TITLE".into(), "Zoë 東京".into())]);
+}
+
+#[test]
 fn a_title_in_the_first_piece_goes_into_the_whole() {
     let dir = support::scratch("tags-joined");
     let piece = |name: &str| support::place(name, &dir).expect("place");
@@ -876,6 +906,33 @@ mod ffmpeg {
             }
         }
     }
+
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe"]
+    fn words_that_ffmpeg_wrote_under_long_names_go_into_the_copy() {
+        let dir = support::scratch("tags-ffmpeg-keys");
+        let path = dir.join("in.mp4");
+        let input = fixture("av.mp4");
+        let mut args = vec!["-c", "copy", "-movflags", "use_metadata_tags"];
+        args.extend(["-metadata", "title=Zoë", "-metadata", "artist=someone"]);
+        args.extend(["-metadata", "date=2024-05-17", "-metadata", "comment=words"]);
+        args.push(path.to_str().expect("a plain path"));
+        said("ffmpeg", &args, &input);
+        let output = support::run(MediaOp::Remux {
+            input: Input::new(&path, streams("av.mp4")),
+            out: Output::new(dir.join("out.mp4"), Container::Mp4),
+        });
+        let output = output.expect("copied").path;
+        for (name, value) in [
+            ("©nam", "Zoë"),
+            ("©ART", "someone"),
+            ("©day", "2024-05-17"),
+            ("©cmt", "words"),
+        ] {
+            assert_eq!(text(&output, name).as_deref(), Some(value));
+        }
+    }
+
     #[test]
     #[ignore = "needs ffmpeg and ffprobe"]
     fn ffprobe_reads_the_words_and_the_cover_of_an_mp3() {

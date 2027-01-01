@@ -11,6 +11,10 @@
 //! is read where there is no list, and taken out when the list gets the same
 //! word, or a file would say two things.
 //!
+//! A third way has names of any length, which are in a list of their own, `keys`,
+//! and the items have numbers. Some programs write their words like that when
+//! asked to. They are read, so that a copy keeps them, and not changed.
+//!
 //! Everything here works on the contents of a `moov` in memory.
 
 use crate::{
@@ -22,6 +26,8 @@ use crate::{
 /// The names of the fields, in the order of [`fields`].
 const NAMES: [&[u8; 4]; 5] = [b"\xA9nam", b"\xA9ART", b"\xA9alb", b"\xA9day", b"\xA9cmt"];
 const COVER: &[u8; 4] = b"covr";
+/// The same fields where names may have any length.
+const KEYS: [&[u8]; 5] = [b"title", b"artist", b"album", b"date", b"comment"];
 
 /// The most items a list may have. Those of real files have a few dozen. A
 /// list with more is taken for a broken one.
@@ -67,12 +73,13 @@ pub(crate) fn read(movie: &[u8]) -> Said {
 
 /// Adds what a list says to what is known.
 fn listed(meta: &Meta<'_>, said: &mut Said) {
+    let names = meta.names();
     for item in &meta.items {
         if item.kind == *COVER && said.cover.is_none() {
             said.cover = values(item).find_map(|(_, bytes)| Cover::of(bytes));
         }
-        for (name, field) in NAMES.into_iter().zip(fields_mut(&mut said.text)) {
-            if item.kind == *name && field.is_none() {
+        for (name, field) in names.into_iter().zip(fields_mut(&mut said.text)) {
+            if Some(item.kind) == name && field.is_none() {
                 *field = text(item);
             }
         }
@@ -266,6 +273,26 @@ impl<'a> Meta<'a> {
             meta.items.clear();
         }
         Some(meta)
+    }
+
+    /// What its items are called that say one of [`fields`]. Where the names are
+    /// in `keys`, that is their number there, counted from one.
+    fn names(&self) -> [Option<[u8; 4]>; 5] {
+        let Some(keys) = self.others.iter().find(|part| part.kind == *b"keys") else {
+            return NAMES.map(|name| Some(*name));
+        };
+        let mut names = [None; 5];
+        // Its version and how many there are come first. Each has the form of a
+        // box, whose kind says what sort of name it is.
+        let keys = Boxes::of(keys.contents.get(8..).unwrap_or_default());
+        for (number, key) in (1u32..).zip(keys.map_while(Result::ok)) {
+            for (wanted, name) in KEYS.into_iter().zip(&mut names) {
+                if key.kind == *b"mdta" && key.contents == wanted && name.is_none() {
+                    *name = Some(number.to_be_bytes());
+                }
+            }
+        }
+        names
     }
 }
 
@@ -563,17 +590,53 @@ mod tests {
         assert_eq!(read(&out).text.artist.as_deref(), Some("A"));
     }
 
-    #[test]
-    fn a_list_of_another_kind_is_left_alone() {
-        let kind = b"\0\0\0\0\0\0\0\0mdta\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    /// A movie with its words under names of any length.
+    fn keyed(keys: &[u8], list: &[u8]) -> Vec<u8> {
+        let kind = b"\0\0\0\0\0\0\0\0mdta\0\0\0\0\0\0\0\0\0\0\0\0\0";
         let meta = [
             &[0; 4][..],
             &boxed(b"hdlr", kind),
-            &boxed(b"keys", b"\0\0\0\0\0\0\0\x01\0\0\0\x0Dmdtatitle"),
-            &boxed(b"ilst", &item(&[0, 0, 0, 1], "t")),
+            &boxed(b"keys", &[&[0; 8], keys].concat()),
+            &boxed(b"ilst", list),
         ];
-        let old = movie(&boxed(b"meta", &meta.concat()));
-        assert_eq!(read(&old), Said::default());
+        movie(&boxed(b"meta", &meta.concat()))
+    }
+
+    #[test]
+    fn a_list_with_long_names_is_read_and_not_changed() {
+        let key = |name: &[u8]| boxed(b"mdta", name);
+        let keys = [
+            key(b"major_brand"),
+            key(b"title"),
+            boxed(b"udta", b"artist"),
+            key(b"artist"),
+            key(b"com.apple.quicktime.album"),
+            key(b"date"),
+        ];
+        let number = |number: u8, text| item(&[0, 0, 0, number], text);
+        let list = [
+            number(1, "isom"),
+            number(4, "someone"),
+            number(3, "no one"),
+            number(2, "Zoë 東京"),
+            number(5, "an album"),
+            number(6, "2024"),
+            number(9, "nothing"),
+        ];
+        let old = keyed(&keys.concat(), &list.concat());
+        let mut expected = titled("Zoë 東京");
+        expected.text.artist = Some("someone".into());
+        expected.text.date = Some("2024".into());
+        assert_eq!(read(&old), expected);
         assert_eq!(change(&old, &titled("t")), Err(Trouble::OtherKind));
+    }
+
+    #[test]
+    fn names_that_are_broken_say_nothing() {
+        let list = item(&[0, 0, 0, 1], "t");
+        let many = boxed(b"mdta", b"").repeat(100_000);
+        for keys in [&b""[..], b"\xFF\xFF\xFF\xFFmdtatitle", b"\0\0", &many] {
+            assert_eq!(read(&keyed(keys, &list)), Said::default());
+        }
     }
 }
