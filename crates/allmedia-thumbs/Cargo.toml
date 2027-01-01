@@ -12,6 +12,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+# Who may see the pictures, and renames that wait for a virus scanner.
+allmedia-files = { path = "../allmedia-files", version = "0.1.0" }
 allmedia-net.workspace = true
 # SHA-256 for the names of the files.
 ring.workspace = true

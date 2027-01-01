@@ -12,7 +12,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -22,6 +22,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use allmedia_files::{
+    private::{close_to_others, for_owner_only, make_folder},
+    replace,
+};
 use tracing::debug;
 
 use crate::{
@@ -230,8 +234,7 @@ impl Folder {
     fn write(&self, path: &Path, picture: &[u8]) -> io::Result<()> {
         let mut options = File::options();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
+        let options = for_owner_only(&mut options);
         let create = || options.open(path);
         let mut file = match create() {
             // The user has emptied the caches of the app while it runs.
@@ -256,7 +259,7 @@ impl Folder {
         let mut files = self.files();
         let used = files.use_at(now);
         note_use(unfinished, used)?;
-        fs::rename(unfinished, self.path.join(named.file_name()))?;
+        replace::rename(unfinished, &self.path.join(named.file_name()))?;
         let old = files.add(Kept {
             named,
             bytes,
@@ -293,8 +296,11 @@ impl Folder {
                 Ok(about) if about.is_file() => about,
                 _ => continue,
             };
-            #[cfg(unix)]
-            close_to_others(&self.path.join(&name), &about);
+            // One of a version of the app that let others see it. If it cannot
+            // be closed, it is still a picture.
+            if let Err(e) = close_to_others(&self.path.join(&name)) {
+                debug!(error = %e, "can't close a picture to others");
+            }
             // A clock that was wrong once must not keep a file for ever.
             let noted = about.modified().map_or(now, |time| time.min(now));
             let used = match known.get(&named.key) {
@@ -378,7 +384,8 @@ impl Folder {
             .collect()
     }
 
-    /// Removes a file, which may be gone already. `what` is for the log.
+    /// Removes a file, which may be gone already. `what` is for the log. Once
+    /// only: there can be a thousand of them, and what stays goes next time.
     fn remove(&self, name: &str, what: &str) -> io::Result<()> {
         match fs::remove_file(self.path.join(name)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -401,40 +408,6 @@ impl Folder {
     fn files(&self) -> MutexGuard<'_, Files> {
         // Nothing in here is left half done by a panic that matters.
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Read and write for the file's owner. A picture says what somebody
-/// downloads.
-#[cfg(unix)]
-const OWNER_ONLY: u32 = 0o600;
-
-/// For a picture of a version of the app that let others see it. If it cannot
-/// be done, it is still a picture.
-#[cfg(unix)]
-fn close_to_others(path: &Path, about: &fs::Metadata) {
-    use std::os::unix::fs::PermissionsExt;
-
-    if about.permissions().mode() & 0o077 != 0
-        && let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(OWNER_ONLY))
-    {
-        debug!(error = %e, "can't close a picture to others");
-    }
-}
-
-/// Makes the folder of the pictures for its owner only, if there is none. The
-/// folders above it are made as the system makes them. One that is there stays
-/// as it is: the user may have let somebody in.
-fn make_folder(folder: &Path) -> io::Result<()> {
-    if let Some(above) = folder.parent() {
-        fs::create_dir_all(above)?;
-    }
-    let builder = &mut DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    match builder.create(folder) {
-        Err(_) if folder.is_dir() => Ok(()),
-        made => made,
     }
 }
 
@@ -717,6 +690,18 @@ mod tests {
         assert_eq!((mode(&path), mode(&other)), (0o600, 0o644));
         assert_eq!(folder.find(&key(1), at(3)).unwrap().path, path);
         assert_eq!(folder.files().latest, Some(at(3)), "that is no use of it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_pictures_go_through_a_link_in_place_of_the_folder() {
+        let (temp, other) = (TempFolder::new("folder-link"), TempFolder::new("other"));
+        fs::create_dir_all(other.path()).unwrap();
+        std::os::unix::fs::symlink(other.path(), temp.path()).unwrap();
+        let (bytes, files) = PLENTY;
+        let opened = Folder::open(temp.path().to_owned(), bytes, files, at(0));
+        fs::remove_file(temp.path()).unwrap();
+        assert!(opened.is_err());
     }
 
     #[cfg(unix)]

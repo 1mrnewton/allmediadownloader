@@ -78,6 +78,9 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Removes a file. It is fine if it is gone already.
+///
+/// For one that has to go now. Whoever clears a folder of many files and comes
+/// by again should not wait a second for each of them.
 pub fn remove(path: &Path) -> io::Result<()> {
     match patiently(|| fs::remove_file(path)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
