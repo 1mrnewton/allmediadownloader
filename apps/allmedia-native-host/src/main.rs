@@ -24,7 +24,7 @@ use crate::{
     command::Command,
     frame::Frame,
     message::{Answer, Code},
-    relay::{Relay, report},
+    relay::{Limits, Relay, report},
 };
 
 fn main() -> ExitCode {
@@ -71,6 +71,7 @@ fn serve() -> io::Result<()> {
     let relay = Relay {
         data: paths::data(),
         app: app::find(),
+        limits: Limits::find(),
     };
     let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
     loop {

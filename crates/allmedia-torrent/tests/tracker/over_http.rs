@@ -1,6 +1,6 @@
 //! HTTP trackers.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,8 @@ use allmedia_torrent::tracker::{Error, Swarm};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant, timeout};
 
 use crate::servers::{HttpTracker, parameter, read_target};
 use crate::{INFO_HASH, LIMIT, PEER_ID, UNFINISHED, announcer};
@@ -161,18 +162,33 @@ async fn a_small_reply_that_unpacks_to_a_huge_one_is_cut_off() {
     assert_cut_off(head.leak(), pack(&piece), 1_000).await;
 }
 
-#[tokio::test]
+/// The clock stands still until the tracker has been asked: it never moves by
+/// itself while a thread of the runtime is at work. Then nothing is left to
+/// wait for but time, and it goes on to where the next timer ends.
+#[tokio::test(start_paused = true)]
 async fn a_tracker_that_says_nothing_is_left_in_time() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let limit = Duration::from_millis(200);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let silent = format!("http://{}/announce", listener.local_addr().unwrap());
-    let started = std::time::Instant::now();
+    let asked = spawn_blocking(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+        let first = lines.next().unwrap().unwrap();
+        while !lines.next().unwrap().unwrap().is_empty() {}
+        // The connection stays open.
+        (first, socket)
+    });
+
+    let started = Instant::now();
     let mut announcer = announcer(&[&[silent]]);
-    let result = announcer
-        .announce(UNFINISHED, Duration::from_millis(200))
-        .await;
+    let (result, asked) = tokio::join!(announcer.announce(UNFINISHED, limit), asked);
+    let took = started.elapsed();
+    let (request, _open) = asked.unwrap();
+    assert!(request.starts_with("GET /announce?"), "{request}");
     let Err(Error::AllFailed(errors)) = result else {
         panic!("nobody answered");
     };
     assert_eq!(errors[0].1, Error::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // A timer ends on a whole millisecond.
+    assert_eq!(took.as_millis(), limit.as_millis());
 }
