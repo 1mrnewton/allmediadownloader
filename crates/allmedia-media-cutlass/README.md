@@ -171,12 +171,48 @@ what is played. Apple's encoder says it in a note among the tags (`iTunSMPB`)
 and writes no edit. In an M4A with that sound alone the note is written again as
 it was, still with no edit, so every player does with it what it did with the
 input. In an MP4 it becomes an edit, because Apple's reader does not take from a
-note there where the sound ends. Wherever an edit leaves out the start of the
-sound, also one of the input, the samples are marked as needing the one before
-them (a group of the kind `roll`). Without that Apple's reader leaves out 2112
-samples whatever the edit says, and plays the filling (`src/gapless.rs`; seen
-with `afinfo` and `afconvert`). In Matroska it is `CodecDelay` and
+note there where the sound ends. In Matroska it is `CodecDelay` and
 `DiscardPadding`.
+
+**Apple's players need to be told twice** (`src/gapless.rs`). Of AAC in an MP4
+they leave out the first 2112 samples, as many as Apple's encoder puts there. Most
+others put 1024. An edit does not change that, unless the samples are also marked
+as needing the one before them (the boxes `sgpd` and `sbgp`, of the kind `roll`,
+with a distance of -1). So every copy that has an edit for its AAC has the marks,
+also when the input had the edit without them.
+
+Sound that has no edit gets one beside a picture, for all of it. Nothing in a
+transport stream or in many fragmented files says what of the sound is played, and
+without the edit it came 48 ms before its picture. Sound on its own that says
+nothing is copied as it is, and every player does with the copy what it does with
+the input.
+
+This is the place of a click in files made for it, in samples at 44.1 kHz. The
+click is sample 17640 of what was encoded. Measured on macOS 27 on 2027-01-01 with
+ffmpeg 8.1.1, with `avconvert`, which plays a file the way Apple's players do, and
+with `afconvert`, which reads the sound alone:
+
+| Input | Output | ffmpeg, always | Apple, without marks: `avconvert`, `afconvert` | Apple, now: both | The flash of the picture |
+|---|---|---|---|---|---|
+| ffmpeg's encoder, with an edit | M4A | 17640 | 15528, 16552 | 17640 | |
+| the same | MP4 with a picture | 17640 | 15528, 16552 | 17640 | 17640 |
+| `afconvert`, with a note | M4A | 17640 | 17640, 17640 | 17640 | |
+| the same | MP4 | 17640 | 15528, 17640 | 17640 | |
+| the same | MP4 with a picture | 17640 | 15528, 17640 | 17640 | 17640 |
+| fragments that say nothing | M4A | 18664 | 16552, 16552 | 16552, as the input | |
+| the same | MP4 with a picture | 18664 | 16552, 16552 | 18664 | 17640 |
+| MPEG-TS with a picture | MP4 | 18664 | 16552, 16552 | 18664 | 18664 |
+
+The 1024 samples more in the last three rows are the silence of the encoder. The
+fragments don't say that it is none of the sound, and in the transport stream the
+picture waits for it. `tests/start.rs` of `allmedia-media-parity` asks all three
+tools again and allows 32 samples.
+
+The marks are right for AAC-LC with 1, 2, 4, 6 and 8 channels, for HE-AAC and
+HE-AAC v2, and for AAC-LD and AAC-ELD: merged with a picture, the click of each was
+where its input has it in Apple's players, and 256 to 4224 samples too early
+without them. xHE-AAC, Main, LTP and the rest were not measured. They get no marks
+and no edit that the input did not ask for.
 
 **Picture and sound that were shown together in an input are shown together
 in the output**, within one frame or one packet of sound, however many

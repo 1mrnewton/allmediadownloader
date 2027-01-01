@@ -633,3 +633,73 @@ fn a_transport_stream_keeps_the_shape_its_pictures_say() {
         }
     }
 }
+
+/// The sample of its sound that a file plays first, if an edit says so, and
+/// whether its samples are marked as needing the one before them.
+fn starts(out: &Path) -> (Option<i64>, bool) {
+    let got = read(out).expect("read back");
+    let sound = got.audio();
+    let edit = sound.edits.last().and_then(|edit| edit.media_time);
+    let bytes = fs::read(out).expect("read");
+    let count = u32::try_from(sound.samples.len()).expect("few");
+    let group = inside(&bytes, b"sgpd").map(|at| &bytes[at..]);
+    let run = inside(&bytes, b"sbgp").map(|at| &bytes[at..]);
+    let wanted = [&b"\0\0\0\0roll\0\0\0\x01"[..], &count.to_be_bytes()].concat();
+    assert_eq!(group.is_some(), run.is_some());
+    if let (Some(group), Some(run)) = (group, run) {
+        assert!(group.starts_with(b"\x01\0\0\0roll\0\0\0\x02\0\0\0\x01\xFF\xFF"));
+        assert!(run.starts_with(&wanted));
+    }
+    (edit, group.is_some())
+}
+
+/// Apple's players go by an edit only when the samples are marked, and without
+/// either they leave out more than there is to leave out.
+#[test]
+fn aac_says_where_it_starts_so_that_apples_players_heed_it() {
+    let dir = support::scratch("fidelity-start");
+    let edited = fixture("click/edited.m4a");
+    // The same sound as another kind of AAC, which was not measured: Main.
+    let main = dir.join("main.m4a");
+    let mut bytes = fs::read(&edited).expect("read");
+    let settings = b"\x05\x80\x80\x80\x05\x12\x08";
+    let at = bytes.windows(7).position(|window| window == settings);
+    bytes[at.expect("the settings") + 5] = 0x0A;
+    fs::write(&main, bytes).expect("write");
+
+    let sound = |from: &Path| Input::new(from, vec![aac(MP4)]);
+    let fragments = fixture("click/fragments.mp4");
+    for (name, from, alone, beside) in [
+        ("edited", &edited, (Some(1024), true), (Some(1024), true)),
+        ("fragments", &fragments, (None, false), (Some(0), true)),
+        ("main", &main, (Some(1024), false), (Some(1024), false)),
+    ] {
+        let out = dir.join(format!("{name}.m4a"));
+        support::run(MediaOp::Remux {
+            input: sound(from),
+            out: Output::new(&out, Container::M4a),
+        })
+        .expect("copied");
+        assert_eq!(starts(&out), alone, "{name}");
+
+        let both = dir.join(format!("{name}.mp4"));
+        support::run(MediaOp::Merge {
+            video: Input::new(fixture("click/flash.mp4"), vec![h264(MP4)]),
+            audio: vec![sound(from)],
+            subtitles: vec![],
+            out: Output::new(&both, MP4),
+        })
+        .expect("merged");
+        assert_eq!(starts(&both), beside, "{name}");
+
+        // Taken out again, it still says what it was told to.
+        let again = dir.join(format!("{name}-again.m4a"));
+        support::run(MediaOp::ExtractAudio {
+            input: Input::new(&both, vec![h264(MP4), aac(MP4)]),
+            out: Output::new(&again, Container::M4a),
+            convert: None,
+        })
+        .expect("taken out");
+        assert_eq!(starts(&again), beside, "{name}");
+    }
+}

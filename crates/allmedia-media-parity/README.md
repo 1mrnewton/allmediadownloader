@@ -129,8 +129,8 @@ does not show. One is known, and the job "merge CMAF H.264" goes around it.
 
 ## Sound
 
-`src/audio.rs` and `tests/audio.rs` hold sound against sound, with ffmpeg as
-the decoder. A file on which it gives a warning fails.
+`src/audio.rs`, `tests/audio.rs` and `tests/start.rs` hold sound against sound,
+with ffmpeg as the decoder but where something else is said. A file on which it gives a warning fails.
 
 - **Raw AAC** has the frames of its input, by size and MD5, from an MP4, a
   fragmented MP4, an MPEG-TS and a raw file.
@@ -144,6 +144,12 @@ the decoder. A file on which it gives a warning fails.
 - **A copied M4A** of Apple's encoder or of ffmpeg's has as many samples to play
   as before, by ffmpeg and by `afinfo`, and so does a copy of the copy, M4A or
   MP4. On a Mac only.
+- **A copied click** (`tests/start.rs`) is where its input has it, within 32
+  samples of a frame of 1024: for ffmpeg, for Apple's decoder (`afconvert`) and for
+  Apple's player (`avconvert`). That goes for sound with an edit, with Apple's note,
+  in fragments that say nothing and out of MPEG-TS, alone and beside a picture with
+  a flash, whose place is looked at too. The files are fixtures, so it needs no
+  ffmpeg. Without Apple's tools the boxes that speak to them are still looked at.
 - **What Cutlass refuses on looking at the file** (5.1 for MP3, AAC Main,
   HE-AAC) leaves no file and is then done by ffmpeg. HE-AAC is made with Apple's
   encoder and left out where there is none.
