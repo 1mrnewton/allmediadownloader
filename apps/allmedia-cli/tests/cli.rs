@@ -1266,6 +1266,29 @@ async fn the_folder_overrides_are_honoured() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_file_keeps_both_endings_of_a_packed_archive() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let sandbox = Sandbox::new("second-archive");
+    let longest = format!("{}.tar.gz", "n".repeat(233));
+    for name in ["same.tar.gz", "a.b.zip", &longest] {
+        server.add_body(&format!("/f/{name}"), vec![7; 100], "\"file\"");
+    }
+    for (name, second) in [
+        ("same.tar.gz", "same (1).tar.gz"),
+        ("a.b.zip", "a.b (1).zip"),
+        // It gives way to the number.
+        (&longest, &format!("{} (1).tar.gz", "n".repeat(229))),
+    ] {
+        let link = server.url_for(&format!("/f/{name}")).to_string();
+        for _ in 0..2 {
+            sandbox.run(&["get", &link]).ok();
+        }
+        assert_eq!(sandbox.files("out"), [second, name]);
+        std::fs::remove_dir_all(sandbox.path("out")).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failure_with_nothing_saved_leaves_nothing_and_can_be_retried() {
     let server = serve(ServerConfig::new(300 * KIB)).await;
     let sandbox = Sandbox::new("retry");
