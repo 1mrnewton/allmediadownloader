@@ -42,6 +42,7 @@ offset shows up as wrong content.
 | `header_delay_ms` | Delay before the headers of any response longer than one byte |
 | `max_conns` | Range requests beyond this many transfers in flight are refused. The 1-byte probe is always let in, but takes a place |
 | `cap_status` | The status `max_conns` refuses with: 429 (default), or 503 or 403, which servers use for it too |
+| `retry_after` | What such a refusal asks for in `Retry-After`, in seconds or as a date. Empty (default) for no such header |
 
 `chunk_delay_ms` throttles each connection on its own: with 20 ms a
 connection carries about 0.8 MiB/s, and a file fetched on eight connections
@@ -63,6 +64,7 @@ arrives eight times as fast as on one.
 | `hold_first(path, after)` | The same for transfers that start at the first byte: one connection slower than the others |
 | `replace_file(len, etag)` | A new version of the main file on the same path: other length, ETag and bytes. Cuts the transfers in flight. Returns the new content |
 | `count_ended(refusals)` | The server allows a single connection and notices late that it is over: after each answer it refuses that many requests with `cap_status`. Counted and not timed, so a test knows how many there are. 0 turns it off |
+| `answer_only(requests)` | So many more requests get something. All after that are refused with `cap_status` and `retry_after`, like by a server that counts requests. `None` takes it back |
 | `cut_connections()` | Cuts every transfer in flight at its next chunk, so the client reconnects and sees changed knobs |
 | `url()`, `url_for(path)` | The main file's URL; any path on this server |
 
@@ -93,7 +95,7 @@ A gate that is not opened holds its transfers until the test ends.
 | `bytes_served` | Body bytes written |
 | `active`, `max_active` | Transfers in flight now, and the most at once |
 | `active_on(path)`, `max_active_on(path)`, `bytes_served_on(path)` | The same per path: how many connections a client holds to one file, and what that file was sent. A closed connection leaves the count at the server's next write |
-| `rejected` | Requests refused by `max_conns` or `count_ended`, whatever the status |
+| `rejected` | Requests refused by `max_conns`, `count_ended` or `answer_only`, whatever the status |
 | `unauthorized` | Requests refused with 401 by `require_basic_auth` |
 
 Two servers give two hosts (same address, different ports), which is how
