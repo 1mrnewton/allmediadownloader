@@ -223,7 +223,11 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 old app is at its place, whole, and what was begun is removed. On disks that
 can't exchange two names there are [two exceptions](#if-it-is-cut-off), with
 errors of their own, `NotPutBack` and `PlaceTaken`. An app that is moved away
-meanwhile is not followed: that is `Gone` as well.
+meanwhile is not followed: that is `Gone` as well. So is an app of somebody else
+at its place, which is never replaced. What tells is the identifier in the update.
+If it is not that of the app at the place, and the version or the program that
+runs is not there either, then the app at the place is the wrong one. Otherwise
+the update is, and the error is `OtherApp`.
 
 The text of an `InstallError` is for people and can be shown as it is: what
 happened, and what to do. What `codesign`, `hdiutil` or the system said is not in

@@ -32,12 +32,8 @@ pub(super) struct About {
 
 impl About {
     pub(super) fn read(app: &Path) -> Result<Self, InstallError> {
-        let path = app.join("Contents/Info.plist");
         let read = || {
-            let mut text = String::new();
-            let mut file = File::open(&path).ok()?.take(MAX_PLIST);
-            file.read_to_string(&mut text).ok()?;
-            let mut strings = strings(&text)?;
+            let mut strings = list_of(app)?;
             let program = strings.remove("CFBundleExecutable")?;
             // A name, and not a way out of the folder.
             let mut parts = Path::new(&program).components();
@@ -75,6 +71,20 @@ impl About {
     pub(super) fn program(&self, app: &Path) -> PathBuf {
         app.join("Contents/MacOS").join(&self.program)
     }
+}
+
+/// The bundle identifier of an app, if only that can be read: the version of
+/// another app can be one that this crate does not know, such as `16.9`.
+pub(super) fn id_of(app: &Path) -> Option<String> {
+    list_of(app)?.remove("CFBundleIdentifier")
+}
+
+/// The texts in the `Info.plist` of an app.
+fn list_of(app: &Path) -> Option<BTreeMap<String, String>> {
+    let mut text = String::new();
+    let file = File::open(app.join("Contents/Info.plist")).ok()?;
+    file.take(MAX_PLIST).read_to_string(&mut text).ok()?;
+    strings(&text)
 }
 
 /// The team whose certificate signed an app. `None` if it is not signed, or

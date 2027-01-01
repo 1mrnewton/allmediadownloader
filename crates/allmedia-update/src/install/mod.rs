@@ -51,6 +51,8 @@ use crate::{
 pub struct Install {
     ready: Ready,
     running: Version,
+    /// The program that runs, where it was when it was started.
+    program: PathBuf,
     place: Place,
     tools: Arc<dyn Tools>,
 }
@@ -94,6 +96,7 @@ impl Install {
         Ok(Self {
             ready: ready.clone(),
             running: running.version.clone(),
+            program: running.program.clone(),
             place,
             tools,
         })
@@ -175,14 +178,23 @@ impl Install {
         app: &Path,
     ) -> Result<PathBuf, InstallError> {
         let tools = &*self.tools;
-        let ours = About::read(app)?;
-        self.is_no_step_back(&ours)?;
-        let team = bundle::team_of(tools, app)?;
+        // What is wrong with it is said later: it can be the app of somebody
+        // else, and the update tells.
+        let (there, id) = (About::read(app), bundle::id_of(app));
+        let team = bundle::team_of(tools, app);
         let new = place::new_beside(app)?;
         let work = || {
             let image = Image::attach(tools, file, folder)?;
             tools.reached(Step::Attached);
             let theirs = image.app()?;
+            let update = about_update(&theirs)?;
+            let is_other = id.is_some_and(|id| id != update.id);
+            if is_other && !there.as_ref().is_ok_and(|app| self.is_what_runs(app)) {
+                return Err(gone(app));
+            }
+            let ours = there?;
+            self.is_no_step_back(&ours)?;
+            let team = team?;
             self.check(&theirs, &ours, team.as_deref())?;
             tools.reached(Step::Checked);
             tools::copy(tools, &theirs, &new)?;
@@ -200,10 +212,7 @@ impl Install {
             let there = About::read(app)?;
             if there.id != ours.id {
                 // It belongs to somebody else, and ours is not there.
-                return Err(InstallError::Gone {
-                    app: app.to_owned(),
-                    old: None,
-                });
+                return Err(gone(app));
             }
             self.is_no_step_back(&there)?;
             place::swap(tools, app, &new)?;
@@ -216,6 +225,14 @@ impl Install {
                 let _ = tools.remove(&new);
             }
         })
+    }
+
+    /// Whether the app at the place, `there`, is the one that runs, as far as
+    /// that can be told: it has the version, and the program. The app that runs
+    /// does not know its own identifier. If that of the update is another one,
+    /// this tells which of the two is not ours.
+    fn is_what_runs(&self, there: &About) -> bool {
+        there.version == self.running.without_pre() && self.program.is_file()
     }
 
     /// Whether the app at the place, `ours`, is no newer than the update. It
@@ -234,10 +251,7 @@ impl Install {
 
     /// Whether the app at `path`, out of the update, is the one to take the place of `ours`.
     fn check(&self, path: &Path, ours: &About, team: Option<&str>) -> Result<About, InstallError> {
-        let about = About::read(path).map_err(|_| {
-            // Nobody can look there: the image is detached by then.
-            InstallError::UpdateUnreadable("no Info.plist that can be read".to_owned())
-        })?;
+        let about = about_update(path)?;
         if about.id != ours.id {
             return Err(InstallError::OtherApp(about.id));
         }
@@ -348,6 +362,22 @@ impl Updates {
             tidy(&Real, folder.path(), &place)
         })
         .await
+    }
+}
+
+/// What the app at `path`, out of the update, says of itself.
+fn about_update(path: &Path) -> Result<About, InstallError> {
+    About::read(path).map_err(|_| {
+        // Nobody can look there: the image is detached by then.
+        InstallError::UpdateUnreadable("no Info.plist that can be read".to_owned())
+    })
+}
+
+/// The app is not at its place `app`, and no copy of it is known.
+fn gone(app: &Path) -> InstallError {
+    InstallError::Gone {
+        app: app.to_owned(),
+        old: None,
     }
 }
 

@@ -480,11 +480,11 @@ fn a_newer_app_at_the_place_stays() {
         assert_eq!(program, b"program 0.9.0");
         tools
     };
-    // Before the update came, and then nothing is attached either.
+    // Before the update came, and then nothing is copied either.
     let mac = Mac::new("newer-there");
     make_app(&mac.app(), ID, "0.9.0", Some("whole not set"));
     let tools = is_refused(&mac, mac.tools());
-    assert!(tools.log.lock().unwrap().is_empty());
+    assert!(tools.calls(tools::DITTO).is_empty());
 
     // While it is put in place.
     let mac = Mac::new("newer-comes");
@@ -524,6 +524,40 @@ fn a_newer_app_at_the_place_stays() {
         make_app(&mac.app(), ID, version, Some("whole not set"));
         let _ = mac.install(mac.tools()).0.unwrap();
         assert!(content(&mac.app()) == content(&mac.theirs()));
+    }
+}
+
+/// Ours was moved away while it runs. Nothing is known of it but its version
+/// and its program.
+#[test]
+fn an_app_of_somebody_else_at_the_place_means_that_ours_is_gone() {
+    // Newer than the update, older than what runs, between the two, the same
+    // as the update, the same as what runs, and one of another kind.
+    for version in ["3.0.0", "0.0.5", "0.1.5", "0.2.0", "0.1.0", "16.9"] {
+        let mac = Mac::new(&format!("foreign-{version}"));
+        fs::rename(mac.app(), mac.0.join("Moved.app")).unwrap();
+        // Nor does it matter who signed it, even if that can't be told.
+        let signature = Some("whole A\" or \"");
+        make_app(&mac.app(), "com.other.editor", version, signature);
+        if version == "0.1.0" {
+            let programs = mac.app().join("Contents/MacOS");
+            fs::rename(programs.join("run"), programs.join("edit")).unwrap();
+            let list = mac.app().join("Contents/Info.plist");
+            let text = fs::read_to_string(&list).unwrap();
+            fs::write(&list, text.replace(">run<", ">edit<")).unwrap();
+        }
+        let foreign = content(&mac.app());
+        let (result, tools) = mac.install(mac.tools());
+        let error = result.unwrap_err();
+        let place = mac.app().canonicalize().unwrap();
+        assert!(
+            matches!(&error, InstallError::Gone { app, old: None } if *app == place),
+            "{version}: {error:?}"
+        );
+        assert!(tools.calls(tools::DITTO).is_empty(), "nothing was copied");
+        assert_eq!(names(&mac.0.join("apps")), [APP]);
+        assert_eq!(names(&mac.updates()), ["update-0.2.0-x.dmg"]);
+        assert!(content(&mac.app()) == foreign);
     }
 }
 
@@ -1141,30 +1175,35 @@ fn an_app_that_was_moved_while_it_runs_has_a_reason_of_its_own() {
     }
 
     // While the new one is made, and with the folder it was in.
-    for with_folder in [false, true] {
-        for old_disk in [false, true] {
-            let mac = Mac::new(&format!("moved-late-{with_folder}-{old_disk}"));
-            let old = content(&mac.app());
-            let place = mac.app().canonicalize().unwrap();
-            let moved = mac.0.join("moved");
-            let (from, to) = match with_folder {
-                true => (mac.0.join("apps"), moved.clone()),
-                false => (mac.app(), moved.join(APP)),
-            };
-            let moves = move || {
-                fs::create_dir_all(to.parent().unwrap()).unwrap();
-                fs::rename(&from, &to).unwrap();
-            };
-            let tools = StandIn {
-                old_disk,
-                at: Some((Step::CopyChecked, Box::new(moves))),
-                ..mac.tools()
-            };
-            is_gone(mac.install(tools).0.unwrap_err(), &place);
-            assert!(content(&moved.join(APP)) == old);
-            if !with_folder {
-                assert_eq!(names(&mac.0.join("apps")), [""; 0]);
-            }
+    for (with_folder, old_disk, step) in [
+        (false, false, Step::Attached),
+        (false, false, Step::CopyChecked),
+        (false, true, Step::CopyChecked),
+        (true, false, Step::CopyChecked),
+        (true, true, Step::CopyChecked),
+    ] {
+        let name = format!("moved-late-{with_folder}-{old_disk}-{step:?}");
+        let mac = Mac::new(&name);
+        let old = content(&mac.app());
+        let place = mac.app().canonicalize().unwrap();
+        let moved = mac.0.join("moved");
+        let (from, to) = match with_folder {
+            true => (mac.0.join("apps"), moved.clone()),
+            false => (mac.app(), moved.join(APP)),
+        };
+        let moves = move || {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::rename(&from, &to).unwrap();
+        };
+        let tools = StandIn {
+            old_disk,
+            at: Some((step, Box::new(moves))),
+            ..mac.tools()
+        };
+        is_gone(mac.install(tools).0.unwrap_err(), &place);
+        assert!(content(&moved.join(APP)) == old);
+        if !with_folder {
+            assert_eq!(names(&mac.0.join("apps")), [""; 0]);
         }
     }
 
