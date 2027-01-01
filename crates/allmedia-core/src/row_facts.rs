@@ -44,6 +44,21 @@ pub struct Conditions {
     /// downloads, once it is known: see [`DiskSpace::is_for_new`]. A disk that
     /// doesn't answer is as it was told last, or missing.
     pub disks: Vec<DiskSpace>,
+    /// The port of the settings could not be had when the first torrent ran,
+    /// and another took its place until the core stops.
+    pub taken_port: Option<TakenPort>,
+}
+
+/// A port for torrents that somebody else has ([`Conditions::taken_port`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TakenPort {
+    /// What the settings said ([`crate::settings::Values::torrent_port`]).
+    pub wanted: u16,
+    /// Where peers can connect instead.
+    pub used: u16,
+    /// Another program has it. If not, the system does not let it go.
+    pub is_in_use: bool,
 }
 
 impl Conditions {

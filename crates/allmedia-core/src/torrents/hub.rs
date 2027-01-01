@@ -18,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tracing::{info, warn};
 
 use super::{TorrentConfig, failures, kept::Kept, limits::OwnLimits, run::Event};
-use crate::{Failure, FailureKind, task::Internal};
+use crate::{Failure, FailureKind, TakenPort, task::Internal};
 
 /// How many ports are tried before the system may name one.
 const TRIES: usize = 20;
@@ -131,11 +131,17 @@ impl Hub {
                 Ok(session) => return Ok(session),
                 Err(e) => {
                     let session = open(any(0)).await?;
+                    let used = session.local_addr().port();
                     warn!(
-                        "port {port} can't be used for torrents ({e}); port {} takes its place \
-                         until the next start",
-                        session.local_addr().port()
+                        "port {port} can't be used for torrents ({e}); port {used} takes its \
+                         place until the next start"
                     );
+                    let taken = TakenPort {
+                        wanted: port,
+                        used,
+                        is_in_use: e.kind() == io::ErrorKind::AddrInUse,
+                    };
+                    let _ = self.itx.send(Internal::Torrent(Event::PortTaken(taken)));
                     return Ok(session);
                 }
             }

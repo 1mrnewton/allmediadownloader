@@ -1709,6 +1709,7 @@ async fn the_port_is_chosen_once() {
     let port = core.settings().await.unwrap().torrent_port.unwrap();
     let address = core.torrent(id).await.unwrap().listens_at.unwrap();
     assert_eq!((address.port(), address.ip().is_loopback()), (port, true));
+    assert_eq!(core.conditions().await.unwrap().taken_port, None);
     core.shutdown().await.unwrap();
     drop(core);
 
@@ -1719,6 +1720,10 @@ async fn the_port_is_chosen_once() {
     assert_eq!(core.settings().await.unwrap().torrent_port, Some(port));
     let address = core.torrent(id).await.unwrap().listens_at.unwrap();
     assert_ne!(address.port(), port);
+    // Whoever shows the settings is told of both.
+    let told = core.conditions().await.unwrap().taken_port.unwrap();
+    assert_eq!((told.wanted, told.used), (port, address.port()));
+    assert!(told.is_in_use);
     core.shutdown().await.unwrap();
     drop(taken);
 }

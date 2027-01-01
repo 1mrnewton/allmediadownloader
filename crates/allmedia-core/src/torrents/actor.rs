@@ -1047,6 +1047,9 @@ impl Actor {
                 }
                 return;
             }
+            Event::PortTaken(taken) => {
+                return self.tell_conditions(|now| now.taken_port = Some(taken));
+            }
             Event::Looked(id, choice, looked) => return self.looked(id, choice, looked).await,
             Event::Gone(id) => return self.torrent_gone(id).await,
             Event::Run {

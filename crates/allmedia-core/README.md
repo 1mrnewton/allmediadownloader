@@ -142,7 +142,8 @@ runs.
   is resumed is switched off for this torrent.
 - **`CoreHandle::torrent` tells both**: `TorrentDetails::limits` is what is set
   for this torrent alone, `None` where nothing is, and `TorrentDetails::in_force`
-  what it keeps to, with the general limits.
+  what it keeps to, with the general limits. `TorrentFacts::limits` has the
+  first of them for a list.
 
 ## Settings that are kept but do nothing yet
 
@@ -160,7 +161,8 @@ Of those for torrents, the upload limit, the seed limits and the upload slots
 count at once, also for torrents that run. With fewer slots some peers lose
 theirs. The port and the search for peers without a tracker count from the first
 torrent that runs, until the core stops: a change after that is for the next
-start.
+start. If somebody else has the port by then, another takes its place, and
+`Conditions::taken_port` names both.
 
 These are stored, and nothing in the core acts on them:
 

@@ -195,6 +195,8 @@ pub struct TorrentFacts {
     pub trouble: Option<TorrentTrouble>,
     /// Its pieces are downloaded in the order of the files.
     pub is_sequential: bool,
+    /// What is set for it alone ([`crate::CoreHandle::set_torrent_limits`]).
+    pub limits: TorrentLimits,
 }
 
 impl TorrentFacts {
@@ -228,6 +230,7 @@ impl TorrentFacts {
                 _ => None,
             },
             is_sequential: meta.sequential,
+            limits: TorrentLimits::of(meta),
             ..live
         }
     }

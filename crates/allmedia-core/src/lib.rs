@@ -273,7 +273,7 @@ pub use media::{ExpectedSize, FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
-pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, Watch};
+pub use row_facts::{Conditions, DiskLook, DiskSpace, LookAtDisk, TakenPort, Watch};
 use source::raised;
 pub use timetable::{Clock, SystemClock, category_folder};
 use tokio::{
