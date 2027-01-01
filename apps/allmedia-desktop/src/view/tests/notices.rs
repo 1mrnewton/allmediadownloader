@@ -907,14 +907,46 @@ fn a_link_that_the_core_has_in_time_keeps_it_going(cx: &mut TestAppContext) {
     screen.until_done(&system, &["saved", "ShutDown", "quit"]);
 }
 
+/// The same, but the window does not hear the core's word at all. So the core
+/// itself is asked, and that before it is stopped.
+#[gpui::test]
+fn a_link_that_only_the_core_knows_of_keeps_it_going(cx: &mut TestAppContext) {
+    let (mut screen, system) = ended("end-unheard", WhenAllDone::ShutDown, cx);
+    screen.hears_nothing();
+    let gate = screen.hold("/more.bin");
+    let link = screen.server.url_for("/more.bin");
+    wait_for(screen.core().add(AddRequest::new(link)), PATIENCE)
+        .unwrap()
+        .unwrap();
+    screen.passes(SECOND * 60);
+    let end = Instant::now() + PATIENCE;
+    while screen.app(|cx| notices::counts_down(cx)) {
+        assert!(Instant::now() < end, "timed out waiting for the answer");
+        thread::sleep(Duration::from_millis(5));
+    }
+    screen.a_while();
+    assert!(system.done().is_empty() && !screen.has_stopped());
+    drop(gate);
+}
+
 /// Nobody could do more for it: the core has stopped by then.
-const STAYS_ON: &str = "There is something new to do, so the computer stays on.";
+const SOMETHING_NEW: &str = "There is something new to do, so the computer stays on.";
+const CHANGED: &str =
+    "The setting “When everything has finished” was changed, so the computer stays on.";
 
 impl Screen<'_> {
-    /// The app says that the computer stays on, and can only be left.
-    fn stays_on(&mut self, system: &StandIn) {
+    /// From now on the core's word does not get through to the window, as when
+    /// it has not had its turn yet.
+    fn hears_nothing(&mut self) {
+        self.view
+            .update(self.cx, |view, _| view._events = Task::ready(()));
+    }
+
+    /// The app says why the computer stays on, and can only be left.
+    fn stays_on(&mut self, system: &StandIn, why: &str) {
         self.until_done(system, &["saved"]);
-        assert!(self.told().iter().any(|told| told.starts_with(STAYS_ON)));
+        let told = self.told();
+        assert!(told.iter().any(|told| told.starts_with(why)), "{told:?}");
         assert_eq!(system.awake.get()[0], 0);
         self.passes(SECOND * 600);
         assert!(system.done().is_empty() && self.asks_about_the_end().is_none());
@@ -926,18 +958,60 @@ impl Screen<'_> {
     }
 }
 
-#[gpui::test]
-fn a_link_that_comes_during_the_save_keeps_the_computer_on(cx: &mut TestAppContext) {
-    let (mut screen, system) = ended("end-saving", WhenAllDone::ShutDown, cx);
-    let _gate = screen.hold("/more.bin");
+/// The app at the end of its countdown. This is done to the core once the save
+/// is asked for, before the core stops for it.
+fn during_the_save<'a>(
+    name: &str,
+    hears: bool,
+    what: impl AsyncFnOnce(CoreHandle, String) + 'static,
+    cx: &'a mut TestAppContext,
+) -> (Screen<'a>, Rc<StandIn>, Gate) {
+    let (mut screen, system) = ended(name, WhenAllDone::ShutDown, cx);
+    if !hears {
+        screen.hears_nothing();
+    }
+    let gate = screen.hold("/more.bin");
     let (core, link) = (screen.core(), screen.server.url_for("/more.bin"));
     *system.before_save.borrow_mut() = Some(Box::new(move || {
-        wait_for(core.add(AddRequest::new(link)), PATIENCE)
-            .unwrap()
-            .unwrap();
+        wait_for(what(core, link.into()), PATIENCE).unwrap();
     }));
     screen.passes(SECOND * 60);
-    screen.stays_on(&system);
+    (screen, system, gate)
+}
+
+async fn adds(core: CoreHandle, link: String) {
+    core.add(AddRequest::new(link)).await.unwrap();
+}
+
+async fn wants_nothing(core: CoreHandle, _: String) {
+    let nothing = Change::WhenAllDone(WhenAllDone::Nothing);
+    core.change_setting(nothing).await.unwrap();
+}
+
+#[gpui::test]
+fn a_link_that_comes_during_the_save_keeps_the_computer_on(cx: &mut TestAppContext) {
+    let (mut screen, system, _gate) = during_the_save("end-saving", true, adds, cx);
+    screen.stays_on(&system, SOMETHING_NEW);
+}
+
+/// What the core has told is looked for right before the act, whether or not
+/// the window has heard it by then.
+#[gpui::test]
+fn a_link_during_the_save_counts_also_unheard(cx: &mut TestAppContext) {
+    let (mut screen, system, _gate) = during_the_save("end-deaf", false, adds, cx);
+    screen.stays_on(&system, SOMETHING_NEW);
+}
+
+#[gpui::test]
+fn another_wish_during_the_save_keeps_the_computer_on(cx: &mut TestAppContext) {
+    let (mut screen, system, _gate) = during_the_save("end-wish", true, wants_nothing, cx);
+    screen.stays_on(&system, CHANGED);
+}
+
+#[gpui::test]
+fn another_wish_during_the_save_counts_also_unheard(cx: &mut TestAppContext) {
+    let (mut screen, system, _gate) = during_the_save("end-wish-deaf", false, wants_nothing, cx);
+    screen.stays_on(&system, CHANGED);
 }
 
 #[gpui::test]
@@ -955,7 +1029,7 @@ fn what_the_user_does_during_the_save_keeps_the_computer_on(cx: &mut TestAppCont
     view.update(screen.cx, |view, cx| view.add_from_clipboard(cx));
     saved.send(()).unwrap();
     screen.cx.run_until_parked();
-    screen.stays_on(&system);
+    screen.stays_on(&system, SOMETHING_NEW);
 }
 
 #[gpui::test]

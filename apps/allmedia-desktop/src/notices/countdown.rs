@@ -388,3 +388,80 @@ fn complain(why: String, cx: &mut App) {
     let toast = Toast::new(ToastKind::Error, why).action(quit_label(), |_, cx| quit(cx));
     view.update(cx, |view, cx| view.show_toast(toast, cx));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use allmedia_core::{JobDetails, JobId, Settings, settings::Change};
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    #[test]
+    fn there_is_more_as_long_as_one_has_something_to_do() {
+        type Set = fn(&mut JobDetails);
+        let failed = || JobState::Failed {
+            reason: "x".to_owned(),
+        };
+        let table: [(JobState, Set, bool); 10] = [
+            (JobState::Queued, |_| {}, true),
+            (JobState::Queued, |it| it.scheduled = true, true),
+            (JobState::Probing, |_| {}, true),
+            (JobState::Downloading, |_| {}, true),
+            (JobState::Finalizing, |_| {}, true),
+            (JobState::Paused, |_| {}, false),
+            (JobState::Paused, |it| it.awaiting_choice = true, true),
+            (JobState::Completed, |_| {}, false),
+            (failed(), |_| {}, false),
+            (failed(), |it| it.waits_for_network = true, true),
+        ];
+        for (state, set, more) in table {
+            let mut details = JobDetails::default();
+            set(&mut details);
+            let job = JobView {
+                id: JobId::new(),
+                url: String::new(),
+                name: String::new(),
+                dest: None,
+                state,
+                total: None,
+                downloaded: 0,
+                created_at: 0,
+                details,
+            };
+            assert_eq!(has_more(&job), more, "{job:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_core_told_since_is_heard_before_the_act() {
+        // Every system can do this one.
+        let (wanted, end) = (WhenAllDone::ShutDown, End::ShutDown);
+        let settings = |then| {
+            let mut now = Settings::default();
+            now.apply(Change::WhenAllDone(then)).unwrap();
+            CoreEvent::Settings(Arc::new(now))
+        };
+        let gone = || CoreEvent::Removed(JobId::new());
+        let heard = |events: Vec<CoreEvent>| {
+            let (core, mut heard) = broadcast::channel(4);
+            for event in events {
+                core.send(event).unwrap();
+            }
+            let open = takes_it_back(&mut heard, end);
+            // The core has stopped: nothing more can come.
+            drop(core);
+            assert_eq!(takes_it_back(&mut heard, end), None);
+            open
+        };
+        assert_eq!(heard(vec![]), None);
+        assert_eq!(heard(vec![gone(), settings(wanted), gone()]), None);
+        let more = Some(StaysOn::MoreToDo);
+        assert_eq!(heard(vec![gone(), CoreEvent::MoreToDo]), more);
+        let other = Some(StaysOn::OtherWish);
+        assert_eq!(heard(vec![gone(), settings(WhenAllDone::Nothing)]), other);
+        // More than it could keep.
+        assert_eq!(heard((0..5).map(|_| gone()).collect()), more);
+    }
+}
