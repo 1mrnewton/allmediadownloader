@@ -227,7 +227,9 @@ meanwhile is not followed: that is `Gone` as well.
 
 The text of an `InstallError` is for people and can be shown as it is: what
 happened, and what to do. What `codesign`, `hdiutil` or the system said is not in
-it. `{:?}` has that, for a log.
+it. `{:?}` has that, for a log. The text has at most 100 characters, but for those
+that name a hidden copy of the app or a file with its whole path: give these room
+for about 150.
 
 On a Mac the app at the place need not be the one that runs: somebody can put a
 newer one there by hand and not start it yet. Then `carry_out` fails with

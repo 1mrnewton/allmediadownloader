@@ -49,7 +49,9 @@ pub enum Error {
 
 /// [`Error::Busy`] and [`Error::Folder`] also stop an install, and are sentences
 /// to be shown as they are, as those of [`InstallError`](crate::InstallError).
-/// The others are about a check or a download, and for a log.
+/// The others are about a check or a download, and for a log. That of
+/// [`Error::Folder`] has the whole path, and with a long one more than 100
+/// characters.
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -79,7 +81,7 @@ impl fmt::Display for Error {
             }
             Self::Folder { path, .. } => write!(
                 f,
-                "Couldn’t read or write {}. Check its disk and who may change it, then try again.",
+                "Can’t read or write {}. Check its disk and rights, then retry.",
                 path.display()
             ),
         }

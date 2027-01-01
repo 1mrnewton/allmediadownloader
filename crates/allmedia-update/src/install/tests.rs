@@ -824,8 +824,8 @@ fn what_somebody_puts_at_the_place_between_is_left_alone() {
             assert_eq!([&app, &aside], [&apps.join(APP), &apps.join(&hidden)]);
             assert_eq!(is_app, is_an_app, "{name}");
             let expected = match is_an_app {
-                true => "nother copy of the app",
-                false => "omething else",
+                true => "Another copy of",
+                false => "Something else is at the app’s place",
             };
             assert!(said.contains(expected), "{said}");
             assert_eq!(said.contains(&hidden), !is_an_app, "{said}");
@@ -1105,7 +1105,7 @@ fn an_app_that_was_moved_while_it_runs_has_a_reason_of_its_own() {
             matches!(&error, InstallError::Gone { app, old: None } if app == place),
             "{error:?}"
         );
-        assert!(said.contains("no longer at"), "{said}");
+        assert!(said.contains("no longer at its place"), "{said}");
     };
     // Before the plan, or between it and the work.
     for planned in [false, true] {
