@@ -4,9 +4,9 @@ use tokio::task::JoinSet;
 use tracing::{debug, info};
 
 use super::{
-    Ctx,
     link::connection,
     segment::{SegmentEnd, drive_segment},
+    segmented::Ctx,
     shared::Signal,
     waits::{nothing_to_claim, stopped},
 };

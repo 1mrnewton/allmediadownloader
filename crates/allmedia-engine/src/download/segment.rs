@@ -7,9 +7,9 @@ use allmedia_net::{StatusCode, header};
 use tracing::{debug, info, warn};
 
 use super::{
-    Ctx,
     answer::Answer,
     link::{Slot, connection, refresh, send, without_if_range},
+    segmented::Ctx,
     shared::Shared,
     waits::{asked_wait, asking_for_a_link, retry_wait, stopped, wait_or_stop},
 };

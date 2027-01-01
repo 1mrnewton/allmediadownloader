@@ -7,13 +7,13 @@ use allmedia_net::{
 use tokio::sync::watch;
 use tracing::info;
 
+#[cfg(doc)]
+use super::{segment::FetchError, workers::worker};
 use super::{
-    Ctx,
+    segmented::Ctx,
     shared::Signal,
     waits::{changed, stopped},
 };
-#[cfg(doc)]
-use super::{segment::FetchError, workers::worker};
 use crate::{EngineError, SourceRequest};
 #[cfg(doc)]
 use crate::{ProbeInfo, traffic::Traffic};
