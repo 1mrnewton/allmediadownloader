@@ -339,6 +339,49 @@ async fn a_server_that_still_counts_the_connection_before_a_pause() {
     core.shutdown().await.unwrap();
 }
 
+/// The pause before a request is repeated is the one that the core was given.
+/// Nothing is timed: another core, with the pause that an app has, repeats its
+/// own requests three times in the meantime.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_asked_for_again_after_the_pause_that_was_set() {
+    let server = serve(ServerConfig::new(2048 * KIB)).await;
+    server.add_file("/other.bin", 2048 * KIB, "\"other\"");
+    hold_back(&server);
+    let repeats = |path: &str| {
+        let asked = server.state.requests_to(path);
+        let ranges = asked.iter().filter_map(|request| request.header("range"));
+        ranges.filter(|range| range_start(range) > 0).count()
+    };
+    let start = async |name: &str, path: &str, retry| {
+        let dir = temp_dir(name);
+        let mut cfg = config(&dir);
+        cfg.connections = Some(1);
+        cfg.waits.retry = retry;
+        let core = Core::spawn(cfg).await.unwrap();
+        let link = server.url_for(path);
+        let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+        wait_for(&core, id, "some of it", |j| j.downloaded > 0).await;
+        (dir, core, id)
+    };
+
+    let hour = Some(Duration::from_secs(3600));
+    let (_dir, patient, id) = start("fail-patient", "/file.bin", hour).await;
+    let is_cut = || server.state.active_on("/file.bin") == 0;
+    wait_until("the cut", is_cut).await;
+    let (_other_dir, usual, _) = start("fail-usual", "/other.bin", None).await;
+    wait_until("three repeats", || repeats("/other.bin") >= 3).await;
+
+    assert_eq!(
+        repeats("/file.bin"),
+        0,
+        "it did not wait as long as it was told"
+    );
+    let state = job(&patient, id).await.state;
+    assert_eq!(state, JobState::Downloading);
+    patient.shutdown().await.unwrap();
+    usual.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_replaced_during_the_download() {
     let server = serve(ServerConfig::new(2048 * KIB)).await;
