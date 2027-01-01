@@ -1,3 +1,5 @@
+//! When a download waits for the disk, and for how long.
+
 use std::{
     io,
     sync::Arc,

@@ -1,3 +1,6 @@
+//! What the connections of a download and those who hold its remote have in
+//! common.
+
 use std::sync::{Mutex, MutexGuard, atomic::AtomicU64};
 
 use tokio::sync::watch;

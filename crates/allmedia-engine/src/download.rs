@@ -1,3 +1,9 @@
+//! The engine, and a download from the first look at its file to its end.
+//!
+//! [`run`] looks at the file and at what an earlier run has left of it, and
+//! hands over to one of two: [`segmented`] for a server that sends ranges, and
+//! [`single`] for one that doesn't.
+
 mod answer;
 mod control;
 mod disk;

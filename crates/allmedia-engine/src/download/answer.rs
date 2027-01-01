@@ -1,3 +1,7 @@
+//! What the answers of a server say about the file: whether it is still the
+//! one that the download began with, and whether they bring the range that was
+//! asked for.
+
 use allmedia_net::{NetResponse, StatusCode, header};
 use tracing::info;
 

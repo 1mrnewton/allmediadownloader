@@ -1,3 +1,6 @@
+//! A download over a single connection, from a server that sends no ranges or
+//! doesn't say how long the file is.
+
 use std::{
     path::Path,
     sync::{Arc, atomic::Ordering},

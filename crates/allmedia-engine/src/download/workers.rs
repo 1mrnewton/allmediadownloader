@@ -1,3 +1,6 @@
+//! The connections of a download: how many there are, and which range each of
+//! them takes next.
+
 use std::{io, sync::Arc};
 
 use tokio::task::JoinSet;

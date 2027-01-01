@@ -1,3 +1,5 @@
+//! Where a download writes to, and what is there of it as it begins.
+
 use std::{
     io,
     path::{Path, PathBuf},

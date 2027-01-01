@@ -1,3 +1,5 @@
+//! What is kept of a download that was stopped.
+
 use std::{
     io,
     path::{Path, PathBuf},

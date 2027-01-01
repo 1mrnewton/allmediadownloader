@@ -1,3 +1,6 @@
+//! The work of one connection on one range: it asks for the range, checks the
+//! answer, writes what comes in, and knows what to do when nothing does.
+
 use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},

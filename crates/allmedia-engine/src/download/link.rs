@@ -1,3 +1,6 @@
+//! The link a download uses at the moment, its place on the host of that link,
+//! and the fresh link that follows when it has expired.
+
 use std::sync::Arc;
 
 use allmedia_net::{

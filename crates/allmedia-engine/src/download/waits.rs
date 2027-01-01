@@ -1,3 +1,5 @@
+//! What connections wait for, and for how long.
+
 use std::time::Duration;
 
 use tokio::sync::watch;

@@ -1,3 +1,5 @@
+//! The end of a download: the complete file is checked and gets its name.
+
 use std::path::PathBuf;
 
 #[cfg(doc)]

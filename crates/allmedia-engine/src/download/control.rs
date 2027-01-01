@@ -1,3 +1,6 @@
+//! What the one who started a download holds of it: progress, resume state,
+//! and the two ways to stop.
+
 use std::{
     io,
     sync::{Arc, atomic::Ordering},

@@ -1,3 +1,5 @@
+//! What a download is asked for, and how it can end.
+
 use std::{
     fmt,
     path::{Path, PathBuf},

@@ -1,3 +1,6 @@
+//! Whole downloads, where a test needs to hold something inside of them. The
+//! others are in the crate's `tests` folder.
+
 use std::{io, path::Path, sync::Arc, time::Duration};
 
 use allmedia_net::Net;

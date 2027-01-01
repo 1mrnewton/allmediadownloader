@@ -1,3 +1,5 @@
+//! A download over several connections, from a server that sends ranges.
+
 use std::sync::{Arc, atomic::Ordering};
 
 #[cfg(doc)]
