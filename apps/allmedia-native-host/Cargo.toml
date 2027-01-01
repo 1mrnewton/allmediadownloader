@@ -11,6 +11,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+# Where the app keeps its data.
+allmedia-files = { path = "../../crates/allmedia-files", version = "0.1.0" }
 # The way to the running app. By path: only the apps use it.
 allmedia-ipc = { path = "../../crates/allmedia-ipc" }
 serde.workspace = true

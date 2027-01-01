@@ -52,6 +52,8 @@ tracing.workspace = true
 [dev-dependencies]
 # No test looks for live fixes where the real ones are.
 allmedia-core = { workspace = true, features = ["stand-in"] }
+# What the browser's helper takes its folders from: a test compares them.
+allmedia-files = { path = "../../crates/allmedia-files", version = "0.1.0" }
 # A core that hangs, for the test of the way out: its extractor never answers.
 allmedia-extract.workspace = true
 # A server to download from while the app quits.
