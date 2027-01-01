@@ -508,9 +508,9 @@ fn quit(last_save: Arc<LastSave>, cx: &mut App) {
     .detach();
 }
 
-/// Pauses and saves every download, and stops the core: see [`LastSave::run`],
-/// which says whether it worked. The wait is on another thread, so the window
-/// stays alive meanwhile.
+/// Pauses and saves every download, and stops the core: see [`LastSave::run`].
+/// Says whether everything is saved ([`LastSave::saves_everything`]). The wait
+/// is on another thread, so the window stays alive meanwhile.
 fn save(last_save: Arc<LastSave>, cx: &mut App) -> Task<bool> {
     // Later, for the way out may begin inside of the window that is to be
     // closed. After that the core has what was typed there.
@@ -518,7 +518,8 @@ fn save(last_save: Arc<LastSave>, cx: &mut App) -> Task<bool> {
         if cx.update(settings_window::close).is_err() {
             return false;
         }
-        cx.background_spawn(async move { last_save.run() }).await
+        cx.background_spawn(async move { last_save.saves_everything() })
+            .await
     })
 }
 

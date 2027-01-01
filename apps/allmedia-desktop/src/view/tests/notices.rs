@@ -24,7 +24,7 @@ use super::{
 use crate::{
     notices::{self, End, Setup, System},
     open_links,
-    quit::{LastSave, QUIT_WAIT},
+    quit::{LastSave, QUIT_WAIT, tests::REFUSES_CHANGES},
     ui::DialogEvent,
 };
 
@@ -675,7 +675,10 @@ impl StandIn {
 
 /// The app as it is when it runs, so that its window can go and come back.
 fn app<'a>(name: &str, cx: &'a mut TestAppContext) -> (Screen<'a>, Rc<StandIn>) {
-    let ground = Ground::new(name);
+    app_on(Ground::new(name), cx)
+}
+
+fn app_on(ground: Ground, cx: &mut TestAppContext) -> (Screen<'_>, Rc<StandIn>) {
     let config = config(&ground);
     let mut screen = start(ground, config, cx).screen;
     screen.keep(|_| {});
@@ -689,7 +692,15 @@ fn ended<'a>(
     then: WhenAllDone,
     cx: &'a mut TestAppContext,
 ) -> (Screen<'a>, Rc<StandIn>) {
-    let (mut screen, system) = app(name, cx);
+    ended_on(Ground::new(name), then, cx)
+}
+
+fn ended_on(
+    ground: Ground,
+    then: WhenAllDone,
+    cx: &mut TestAppContext,
+) -> (Screen<'_>, Rc<StandIn>) {
+    let (mut screen, system) = app_on(ground, cx);
     screen.when_all_done(then);
     screen.download("/last.bin", 2000, JobState::Completed);
     screen.until_the_end_is_asked();
@@ -1038,12 +1049,29 @@ fn a_system_that_refuses_is_quoted(cx: &mut TestAppContext) {
     assert_eq!(system.done(), ["quit"]);
 }
 
+const NOT_SAVED: &str = "Couldn’t save every download, so the computer stays on.";
+
+/// The core does not answer.
 #[gpui::test]
 fn without_the_save_the_computer_stays_on(cx: &mut TestAppContext) {
     let (mut screen, system) = ended("end-unsaved", WhenAllDone::ShutDown, cx);
     system.cant_save.set(true);
     screen.passes(SECOND * 60);
     screen.until_done(&system, &["saved"]);
-    let why = "Couldn’t save every download, so the computer stays on.";
-    assert_eq!(screen.told(), [why]);
+    assert_eq!(screen.told(), [NOT_SAVED]);
+}
+
+/// The core stops as it should, and says that it could not save everything.
+#[gpui::test]
+fn on_a_full_disk_the_computer_stays_on(cx: &mut TestAppContext) {
+    let ground = Ground::new("end-full-disk");
+    std::fs::write(config(&ground).database.unwrap(), REFUSES_CHANGES).unwrap();
+    let (mut screen, system) = ended_on(ground, WhenAllDone::Sleep, cx);
+    screen.passes(SECOND * 60);
+    screen.until_done(&system, &["saved"]);
+    assert!(screen.has_stopped());
+    assert!(screen.told().iter().any(|told| told == NOT_SAVED));
+    assert_eq!(system.awake.get()[0], 0);
+    screen.passes(SECOND * 600);
+    assert!(system.done().is_empty());
 }
