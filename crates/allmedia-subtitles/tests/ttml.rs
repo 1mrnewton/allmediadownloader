@@ -811,6 +811,15 @@ fn damage_that_is_not_undone() {
                 0,
             ),
             (
+                "the end of metadata in another language, and cues without times",
+                &body(
+                    "<div begin='1s' end='2s'><metadata xmlns='x'>x\u{fffd}/metadata>\
+                     <p>a</p><p>b</p></div><div begin='2s' end='3s'><p>c</p></div>",
+                ),
+                &["2000-3000 c"],
+                1,
+            ),
+            (
                 "the end of a part that only says when it begins",
                 &body(
                     "<div begin='10s'><p begin='0s' end='1s'>a</p></di\u{fffd}>\

@@ -154,6 +154,7 @@ it:
 | The name of a time, like `b?gin`, on a `body`, a `div`, or a `p` whose spans are the cues. Or the beginning of a `body` or `div` with times, like `?div` | It is passed over, and the cues inside count from the wrong moment |
 | A `body` or `div` with times has lost a quote or its `>`, or the root with its frame rate | The times of the cues in it cannot be known. All of them are left out, and counted |
 | The start tag of a `p` that says when it begins, and whose spans are the cues | The same: its spans are left out, and counted |
+| The end of metadata that has an `xmlns` of another language, when the cues behind it have no times of their own | The cues are taken for metadata up to the end of the element around them, and count once |
 | The `<` of a span's end tag, when the next span begins before this one is over | The words of the next are shown with this one |
 | The end tag of a `div` with times, when what comes next could be inside it: a `p`, a `div` that begins before the other is over, or any when it has no end or stands in a `seq` | What follows counts from the beginning of that `div`, and is left out where that ends |
 | The end of a comment between two cues, when words further on have a bare `-->` and no other comment is in between | The cues up to there are taken for the comment |
@@ -161,7 +162,7 @@ it:
 | `<p` or `</p` in a comment or a CDATA section in a cue, or `<` in a `<?...?>` | The comment, the section or the instruction ends there |
 | The beginning of a `div` inside a `div` with times | The end of the inner one is taken for that of the outer, and what follows counts from the wrong moment |
 | The number of an SRT cue, when no empty line is in front of it, or when a line break is in it | What is left of it is shown with the cue before |
-| In SRT without numbers, a line break in the middle of the times | What is in front of it is shown with the cue before. If it is in the arrow, the words are too, and the cue is not counted |
+| In SRT, a line break in the middle of the times, when the cues have no numbers or numbers that do not count on one by one, or in a first cue whose number is not 1 | What is in front of it is shown with the cue before. If it is in the arrow, the words are too, and the cue is not counted. In the first cue they are shown nowhere |
 | A word, or a mark that is still a mark | It is shown as it is |
 
 ## What is refused, and what is left out
