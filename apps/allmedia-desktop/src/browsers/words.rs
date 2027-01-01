@@ -115,23 +115,21 @@ pub(super) const CHOOSE: Option<&str> = if cfg!(target_os = "macos") {
 pub(super) const PASTE_ID: &str = "Copy the ID that the extension has there, and paste it here:";
 pub(super) const PRESS_CONNECT: &str = "Press Connect.";
 
-/// When the native host has done its part.
-pub(super) fn open_popup(browser: Browser) -> String {
-    format!(
-        "{name} may talk to the app now. Open the extension in {name} once, from the toolbar or \
-         its Extensions button.",
-        name = browser.name()
-    )
+/// When the native host has done its part. Of a browser that is shut in nobody
+/// knows whether that was enough: [`SHUT_IN`] stands below this.
+pub(super) fn open_popup(browser: Browser, is_shut_in: bool) -> String {
+    let name = browser.name();
+    let what =
+        format!("Open the extension in {name} once, from the toolbar or its Extensions button.");
+    if is_shut_in {
+        what
+    } else {
+        format!("{name} may talk to the app now. {what}")
+    }
 }
 
 /// Said of a Snap and a Flatpak.
-pub(super) fn shut_in(browser: Browser) -> String {
-    format!(
-        "This {} was installed as a Snap or a Flatpak, and may not be allowed to talk to other \
-         apps.",
-        browser.name()
-    )
-}
+pub(super) const SHUT_IN: &str = "A Snap or Flatpak may not be allowed to talk to other apps.";
 
 /// Why nothing can be set up from where the app is now.
 pub(super) fn passing(why: Passing) -> &'static str {
@@ -176,6 +174,9 @@ pub(super) fn id_problem(id: &str) -> Option<String> {
     })
 }
 
+/// The entry itself stands after it.
+pub(super) const TAKEN: &str = "Another program has this entry, left as it is: ";
+
 /// Why the native host did not do what `what` says.
 pub(crate) fn failure(failure: &Failure, what: Wanted, browser: Browser) -> SharedString {
     let what = match what {
@@ -187,9 +188,7 @@ pub(crate) fn failure(failure: &Failure, what: Wanted, browser: Browser) -> Shar
         Failure::Missing => {
             "A part of the app is missing. Install All Media Downloader again.".into()
         }
-        Failure::Taken(entry) => {
-            format!("Another program has this entry, and it was left as it is: {entry}").into()
-        }
+        Failure::Taken(entry) => format!("{TAKEN}{entry}").into(),
         Failure::Silent => {
             format!("Couldn’t {what} {browser}: there was no answer in time. Try again.").into()
         }

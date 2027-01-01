@@ -16,7 +16,7 @@ use std::{
 use allmedia_core::{Core, CoreConfig, Settings};
 use allmedia_ipc::Extension as Speaker;
 use gpui::{
-    Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton, Task, TestAppContext,
+    AppContext as _, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton, Task, TestAppContext,
     VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
@@ -30,9 +30,9 @@ use crate::{
     input,
     instance::{Place, take_place},
     paths::SaveFolder,
-    settings::{Facts, Ffmpeg, NO_UPDATES, Options, Row, SettingsView},
+    settings::{Facts, Ffmpeg, NO_UPDATES, Options, Row, SettingsView, parts::ReturnHeld},
     testing::{self, PATIENCE},
-    theme::{KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, Theme},
+    theme::{KeyboardNav, ReduceMotion, SETTINGS_DEFAULT, SETTINGS_MIN, SP_8, TEXT_MD, Theme},
 };
 
 const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
@@ -396,7 +396,7 @@ fn a_host_that_does_not_do_it_gives_one_sentence(cx: &mut TestAppContext) {
         ),
         (
             "echo /home/x/app.allmedia.host.json; echo no >&2; exit 3",
-            "Another program has this entry, and it was left as it is: \
+            "Another program has this entry, left as it is: \
              /home/x/app.allmedia.host.json",
         ),
     ] {
@@ -444,7 +444,7 @@ fn a_browser_is_disconnected_by_the_host(cx: &mut TestAppContext) {
             .read_with(stage.cx, |view, _| view.extension_refusal())
     };
     stage.until("the answer", |stage| refusal(stage).is_some());
-    let said = "Another program has this entry, and it was left as it is: /x/theirs.json";
+    let said = "Another program has this entry, left as it is: /x/theirs.json";
     assert_eq!(refusal(&mut stage).unwrap().as_ref(), said);
     assert_eq!(stage.standing(), "Connected");
 
@@ -509,6 +509,196 @@ fn from_a_place_that_does_not_last_nothing_is_set_up(cx: &mut TestAppContext) {
     stage.keys("enter");
     assert!(stage.panel().is_none());
     assert_eq!(stage.arguments(), [""; 0], "the host was started");
+}
+
+// ---- while the native host is at work --------------------------------------------
+
+impl Stage<'_> {
+    /// Presses these keys at once, one after the other: nothing that the first
+    /// one asks for is done before the last one.
+    fn keys_at_once(&mut self, keys: &[&str]) {
+        for key in keys {
+            let key = Keystroke::parse(key).unwrap();
+            self.cx
+                .update(|window, cx| window.dispatch_keystroke(key, cx));
+        }
+    }
+
+    fn is_connecting(&mut self) -> bool {
+        // Not by way of `panel`, which lets everything go on.
+        let panel = self.view.read_with(self.cx, |view, _| view.browser_panel());
+        panel.is_some_and(|panel| panel.read_with(self.cx, |panel, _| panel.is_connecting()))
+    }
+
+    /// The list behind the panel that is open.
+    fn list(&mut self) -> Entity<List> {
+        let panel = self.panel().expect("the panel");
+        panel.read_with(self.cx, |panel, _| panel.list())
+    }
+
+    /// Until the line's button can be pressed again.
+    fn until_idle(&mut self, list: &Entity<List>) {
+        self.until("the native host", |stage| {
+            list.read_with(stage.cx, |list, _| {
+                Browser::ALL
+                    .iter()
+                    .all(|browser| !list.is_working(*browser))
+            })
+        });
+    }
+}
+
+#[gpui::test]
+fn what_is_cancelled_at_work_is_taken_back(cx: &mut TestAppContext) {
+    let here = [Browser::Chrome, Browser::Firefox];
+    let mut stage = open("cancelled", &here, cx);
+    stage.click("set up Chrome");
+    let list = stage.list();
+    stage.type_in(ID);
+    stage.keys_at_once(&["enter"]);
+    assert!(stage.is_connecting());
+    stage.keys_at_once(&["escape"]);
+    assert!(stage.panel().is_none());
+    stage.until_idle(&list);
+    let root = stage.root();
+    let root = root.to_str().unwrap();
+    let back = ["uninstall", "--browser", "chrome", "--root", root];
+    assert_eq!(stage.arguments(), back);
+    assert_eq!(stage.standing(), "Not set up");
+
+    // It can be set up again, and is then.
+    stage.click("set up Chrome");
+    stage.type_in(ID);
+    stage.keys("enter");
+    assert_eq!(stage.failure(), None);
+    assert_eq!(stage.arguments()[0], "install");
+    stage.keys("escape");
+    stage.until_idle(&list);
+    assert_eq!(stage.arguments()[0], "install");
+
+    // One that did not do it has left nothing to take back.
+    stage.host_does("exit 1");
+    stage.click("set up Firefox");
+    stage.keys_at_once(&["enter", "escape"]);
+    stage.until_idle(&list);
+    assert_eq!(stage.arguments()[..3], ["install", "--browser", "firefox"]);
+    assert!(stage.panel().is_none());
+}
+
+/// It has had its entry since it was heard, and still has one.
+#[gpui::test]
+fn a_browser_that_was_heard_before_stays_set_up(cx: &mut TestAppContext) {
+    let mut stage = open("cancelled-again", &[Browser::Chrome], cx);
+    stage.hear(Browser::Chrome);
+    stage.ahead.set(31 * DAY);
+    stage.view.update(stage.cx, |_, cx| cx.notify());
+    stage.click("set up Chrome");
+    let list = stage.list();
+    stage.type_in(ID);
+    stage.keys_at_once(&["enter", "escape"]);
+    stage.until_idle(&list);
+    assert_eq!(stage.arguments()[0], "install");
+}
+
+/// An error that comes or goes between the press and its end would take the
+/// button away from under it.
+#[gpui::test]
+fn no_error_moves_the_buttons(cx: &mut TestAppContext) {
+    const PLACES: [&str; 3] = ["panel", "set up cancel", "set up action"];
+    let mut stage = open("still", &[Browser::Chrome, Browser::Firefox], cx);
+    for (width, height) in [SETTINGS_DEFAULT, SETTINGS_MIN] {
+        stage.cx.simulate_resize(size(px(width), px(height)));
+        for (set_up, has_id) in [("set up Chrome", true), ("set up Firefox", false)] {
+            stage.click(set_up);
+            let places = |stage: &mut Stage| {
+                stage.cx.run_until_parked();
+                PLACES.map(|name| stage.cx.debug_bounds(name).expect(name))
+            };
+            let still = places(&mut stage);
+            if has_id {
+                stage.type_in("abc");
+                assert_eq!(places(&mut stage), still);
+                // The field loses the focus with the press, and says so.
+                let at = still[2].center();
+                let (left, none) = (MouseButton::Left, Modifiers::none());
+                stage.cx.simulate_mouse_down(at, left, none);
+                assert!(stage.id_error().is_some());
+                assert_eq!(places(&mut stage), still);
+                stage.cx.simulate_mouse_up(at, left, none);
+                let error = stage.cx.debug_bounds("id error").unwrap();
+                assert!(error.bottom() <= still[2].top() && error.left() > still[0].left());
+                stage.keys("secondary-a");
+                stage.type_in(ID);
+            }
+            for then in [
+                "exit 1",
+                "echo /home/x/.config/a-browser/NativeMessagingHosts/a.json; exit 3",
+            ] {
+                stage.host_does(then);
+                stage.click("set up action");
+                assert!(stage.failure().is_some());
+                assert_eq!(places(&mut stage), still, "{then}");
+                let line = stage.cx.debug_bounds("failure").unwrap();
+                assert!(line.bottom() <= still[2].top() && line.right() <= still[0].right());
+            }
+            // The path is as long as there is room for.
+            let cut = "problem: Another program has this entry, left as it is: \
+                       …/a.json";
+            assert!(stage.cx.debug_bounds(cut).is_some());
+            stage.keys("escape");
+        }
+    }
+}
+
+// ---- a Snap or a Flatpak ---------------------------------------------------------
+
+/// None of them is on a Mac, so the panel is told here what was found.
+#[gpui::test]
+fn of_a_browser_that_is_shut_in_one_sentence_says_so(cx: &mut TestAppContext) {
+    let mut setup = None;
+    let keep = |it: Setup| {
+        setup = Some(it.clone());
+        it
+    };
+    let _stage = open_with("shut-in", &[], Theme::dark(), keep, cx);
+    let found = Found {
+        browser: Browser::Chromium,
+        is_shut_in: true,
+    };
+    let (panel, cx) = cx.add_window_view(|window, cx| {
+        let list = cx.new(|cx| List::new(setup.unwrap(), cx));
+        Panel::open(list, found, ReturnHeld::default(), window, cx)
+    });
+    let (width, height) = SETTINGS_MIN;
+    cx.simulate_resize(size(px(width), px(height)));
+    let warning = "A Snap or Flatpak may not be allowed to talk to other apps.";
+    let look = |cx: &mut VisualTestContext, controls: &[&'static str]| {
+        cx.run_until_parked();
+        let texts = panel.read_with(cx, |panel, cx| panel.texts(cx));
+        let about = |text: &&String| text.contains("Snap") || text.contains("may talk");
+        assert_eq!(texts.iter().filter(about).collect::<Vec<_>>(), [warning]);
+        let line = cx.debug_bounds("shut in").unwrap();
+        assert_eq!(line.size.height, px(TEXT_MD.line + 2. * SP_8), "one line");
+        let whole = cx.debug_bounds("panel").unwrap();
+        assert!(whole.top() >= px(0.) && whole.bottom() <= px(height));
+        for name in controls {
+            let control = cx.debug_bounds(name).expect(name);
+            assert!(whole.contains(&control.origin) && whole.contains(&control.bottom_right()));
+        }
+        texts
+    };
+    look(cx, &["copy page", "set up cancel", "set up action"]);
+    cx.simulate_input(ID);
+    cx.simulate_keystrokes("enter");
+    let end = Instant::now() + PATIENCE;
+    while panel.read_with(cx, |panel, _| panel.is_connecting()) {
+        assert!(Instant::now() < end, "the native host doesn't end");
+        cx.run_until_parked();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let texts = look(cx, &["set up action"]);
+    let open = "Open the extension in Chromium once, from the toolbar or its Extensions button.";
+    assert_eq!(texts[1], open);
 }
 
 // ---- the keyboard ----------------------------------------------------------------
@@ -646,7 +836,7 @@ fn the_panel_fits_into_the_smallest_window(cx: &mut TestAppContext) {
     let button = stage.cx.debug_bounds("set up Chromium").unwrap();
     assert!(button.right() <= content.right(), "{button:?}");
 
-    stage.host_does("echo \"/home/x/$(printf 'long/%.0s' 1 2 3 4 5 6 7 8 9)/a.json\"; exit 3");
+    stage.host_does("echo /home/x/.config/a-browser/NativeMessagingHosts/a.json; exit 3");
     for set_up in ["set up Chromium", "set up Firefox"] {
         stage.click(set_up);
         assert_fits(&mut stage, &CONTROLS);

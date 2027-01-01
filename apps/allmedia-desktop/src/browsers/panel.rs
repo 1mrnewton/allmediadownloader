@@ -5,13 +5,14 @@
 //! shows that it works.
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, DismissEvent, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, SharedString, Window, div,
+    AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context, DismissEvent, Div, Entity,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, Window, div,
     prelude::*, px,
 };
 
 use super::{
-    Browser, Extension, Found, List, Standing,
+    Browser, Extension, Failure, Found, List, Standing,
+    host::Stop,
     words::{self, Wanted},
 };
 use crate::{
@@ -22,11 +23,11 @@ use crate::{
     },
     theme::{
         BUTTON_MIN_W, CONTROL_MD, FeaturesExt, SHEET_W, SP_4, SP_8, SP_12, SP_16, SP_20, TEXT_LG,
-        TEXT_MD, TEXT_SM, TextExt, Theme, features_data,
+        TEXT_MD, TEXT_SM, TextExt, Theme, features_data, features_name,
     },
     ui::{
-        Button, ButtonKind, ButtonSize, Field, FieldEvent, FieldLook, cycle_focus, focus_keeper_in,
-        mark, message, path_line, tab_direction, whole_text,
+        Button, ButtonKind, ButtonSize, Field, FieldEvent, FieldLook, cut_text, cycle_focus,
+        focus_keeper_in, mark, message, path_line, path_sentence, tab_direction, whole_text,
     },
 };
 
@@ -63,7 +64,9 @@ pub(crate) struct Panel {
     id: Option<Entity<Field>>,
     copied: Option<Copied>,
     /// Why the native host did not do it.
-    failure: Option<SharedString>,
+    failure: Option<Failure>,
+    /// Ends the wait for the native host.
+    stop: Stop,
     return_held: ReturnHeld,
     copy_page: FocusHandle,
     show: FocusHandle,
@@ -115,6 +118,7 @@ impl Panel {
             id,
             copied: None,
             failure: None,
+            stop: Stop::default(),
             return_held,
             copy_page: cx.focus_handle(),
             show: cx.focus_handle(),
@@ -179,15 +183,21 @@ impl Panel {
         self.stage = Stage::Connecting;
         self.failure = None;
         cx.notify();
-        let browser = self.browser;
-        let done = (self.list).update(cx, |list, cx| list.connect(browser, id, cx));
+        let (browser, list, stop) = (self.browser, self.list.clone(), self.stop.clone());
+        let done = list.update(cx, |list, cx| list.connect(browser, id, stop.clone(), cx));
         cx.spawn_in(window, async move |panel, cx| {
             let done = done.await;
-            // The panel may be gone by now. What was asked for is done.
+            if stop.is_raised() {
+                // The window may be gone as well, which `cx` itself needs.
+                let app: &mut AsyncApp = cx;
+                let _ = list.update(app, |list, cx| list.take_back(browser, &done, cx));
+                return;
+            }
+            // The panel may have gone with its window. What was asked for is
+            // done.
             let _ = panel.update_in(cx, |panel, window, cx| {
                 cx.notify();
                 if let Err(failure) = done {
-                    let failure = words::failure(&failure, Wanted::Connect, browser);
                     panel.failure = Some(failure);
                     panel.stage = Stage::Steps;
                     return;
@@ -201,7 +211,11 @@ impl Panel {
         .detach();
     }
 
+    /// Leaves everything as it was, also while the native host is at work.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stage == Stage::Connecting {
+            self.stop.raise();
+        }
         self.overlay.close(window, cx);
     }
 
@@ -271,17 +285,13 @@ impl Panel {
         let on_page = line(t).child(words::on_page(browser));
         steps.push(on_page.into_any_element());
         steps.push(self.folder(t, cx).into_any_element());
-        steps.push(match &self.id {
-            Some(field) => {
-                let error = field.read(cx).error().cloned();
-                part()
-                    .child(line(t).child(words::PASTE_ID))
-                    .child(field.clone())
-                    .children(error.map(|error| note(error, t.state_failed)))
-                    .into_any_element()
-            }
-            None => line(t).child(words::PRESS_CONNECT).into_any_element(),
-        });
+        let last = match &self.id {
+            Some(field) => part()
+                .child(line(t).child(words::PASTE_ID))
+                .child(field.clone()),
+            None => part().child(line(t).child(words::PRESS_CONNECT)),
+        };
+        steps.push(last.child(self.problem(t, cx)).into_any_element());
         let steps = steps.into_iter().enumerate().map(|(ix, step)| {
             let number = div()
                 .flex()
@@ -304,6 +314,34 @@ impl Panel {
             .mt(px(SP_12))
             .gap(px(SP_4))
             .children(steps)
+    }
+
+    /// What is wrong with the ID, or why the native host did not do it. There
+    /// is always room for its one line: the panel is in the middle of the
+    /// window, and the buttons would move away from under a press if it grew.
+    fn problem(&self, t: &Theme, cx: &App) -> Div {
+        let error = self.id.as_ref().and_then(|id| id.read(cx).error());
+        let text: Option<AnyElement> = match (error, &self.failure) {
+            (Some(error), _) => Some(cut_text("problem", error.clone(), 1).into_any_element()),
+            (None, Some(Failure::Taken(entry))) => {
+                let said = path_sentence("problem", words::TAKEN, entry.clone(), &[]);
+                Some(said.into_any_element())
+            }
+            (None, Some(failure)) => {
+                let text = words::failure(failure, Wanted::Connect, self.browser);
+                Some(cut_text("problem", text, 1).into_any_element())
+            }
+            (None, None) => None,
+        };
+        let name = match error {
+            Some(_) => "id error",
+            None => "failure",
+        };
+        let text = text.map(|text| {
+            let text = div().debug_selector(move || name.into()).child(text);
+            note(text, t.state_failed).features(features_name())
+        });
+        div().flex_none().h(px(SP_4 + TEXT_SM.line)).children(text)
     }
 
     /// The step in which the folder of the extension is chosen.
@@ -379,7 +417,7 @@ impl Panel {
     fn body(&self) -> String {
         match (self.stage, &self.extension) {
             (_, Extension::Passing(why)) => words::passing(*why).to_owned(),
-            (Stage::Waiting, _) => words::open_popup(self.browser),
+            (Stage::Waiting, _) => words::open_popup(self.browser, self.is_shut_in),
             _ => words::body(self.browser),
         }
     }
@@ -472,14 +510,10 @@ impl Render for Panel {
             Stage::Waiting => Some(self.state(&t, cx).into_any_element()),
         };
         let warning = (self.is_shut_in && self.stage != Stage::Stuck).then(|| {
-            let text = words::shut_in(self.browser);
-            div().mt(px(SP_12)).child(message(false, text, &t))
-        });
-        let failure = self.failure.clone().map(|text| {
             div()
-                .debug_selector(|| "failure".into())
+                .debug_selector(|| "shut in".into())
                 .mt(px(SP_12))
-                .child(message(true, text, &t))
+                .child(message(false, words::SHUT_IN, &t))
         });
         let panel = self
             .overlay
@@ -501,7 +535,6 @@ impl Render for Panel {
             )
             .children(warning)
             .children(below)
-            .children(failure)
             .child(self.buttons(cx))
             .child(focus_keeper_in(self.overlay.panel(), &self.action, {
                 let panel = cx.weak_entity();
@@ -522,7 +555,7 @@ impl Panel {
     pub(crate) fn texts(&self, cx: &App) -> Vec<String> {
         let mut texts = vec![words::title(self.browser), self.body()];
         if self.is_shut_in && self.stage != Stage::Stuck {
-            texts.push(words::shut_in(self.browser));
+            texts.push(words::SHUT_IN.to_owned());
         }
         if matches!(self.stage, Stage::Steps | Stage::Connecting) {
             texts.push(words::open_page(self.browser));
@@ -547,19 +580,24 @@ impl Panel {
             };
             texts.push(state.to_owned());
         }
-        texts.extend(self.failure.iter().map(ToString::to_string));
+        texts.extend(self.failure());
         texts.push(self.action().to_owned());
         texts
     }
 
     pub(crate) fn failure(&self) -> Option<String> {
-        self.failure.as_ref().map(ToString::to_string)
+        let failure = self.failure.as_ref()?;
+        Some(words::failure(failure, Wanted::Connect, self.browser).to_string())
     }
 
     /// What is said to be wrong with the ID.
     pub(crate) fn id_error(&self, cx: &App) -> Option<String> {
         let error = self.id.as_ref()?.read(cx).error();
         error.map(ToString::to_string)
+    }
+
+    pub(super) fn list(&self) -> Entity<List> {
+        self.list.clone()
     }
 
     pub(crate) fn is_connecting(&self) -> bool {

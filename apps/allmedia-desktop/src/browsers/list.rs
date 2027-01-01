@@ -4,7 +4,7 @@
 
 use gpui::{Context, Task, prelude::*};
 
-use super::{Browser, Extension, Failure, Found, Setup, Standing, WithPath};
+use super::{Browser, Extension, Failure, Found, Setup, Standing, WithPath, host::Stop};
 use crate::format::Day;
 
 pub(crate) struct List {
@@ -76,16 +76,39 @@ impl List {
         self.setup.show.clone()
     }
 
-    /// Lets the extension with this ID talk to the app.
+    /// Lets the extension with this ID talk to the app. Whoever raises `stop`
+    /// sees to it that it is taken back ([`Self::take_back`]).
     pub(super) fn connect(
         &mut self,
         browser: Browser,
         id: String,
+        stop: Stop,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), Failure>> {
         let host = self.setup.host.clone();
-        let done = cx.background_spawn(async move { host.install(browser, &id) });
+        let done = cx.background_spawn(async move { host.install(browser, &id, &stop) });
         self.work(browser, done, cx)
+    }
+
+    /// The user has changed their mind while the native host was at it, and
+    /// this has come of it. One that was silent may have done it all the same.
+    ///
+    /// A browser that was heard before has had its entry since then, and keeps
+    /// it: nobody has asked to disconnect that one.
+    pub(super) fn take_back(
+        &mut self,
+        browser: Browser,
+        done: &Result<(), Failure>,
+        cx: &mut Context<Self>,
+    ) {
+        let may_be_there = matches!(done, Ok(()) | Err(Failure::Silent));
+        if !may_be_there || self.standing(browser) != Standing::NotSetUp {
+            return;
+        }
+        let host = self.setup.host.clone();
+        // The log has why not.
+        let done = cx.background_spawn(async move { host.take_back(browser) });
+        self.work(browser, done, cx).detach();
     }
 
     /// Takes that back. The browser counts as not set up then, until it is

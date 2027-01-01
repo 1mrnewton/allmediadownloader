@@ -6,7 +6,11 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,6 +27,9 @@ const PROGRAM: &str = if cfg!(windows) {
 };
 /// How long it may take. It writes one small file.
 const LIMIT: Duration = Duration::from_secs(10);
+/// How long it may still take once nobody wants it any more. It is not stopped
+/// at once: in the middle of its work it would leave a part of a file.
+const LAST: Duration = Duration::from_secs(1);
 /// Its exit code when an entry of another program is in the way.
 const TAKEN: i32 = 3;
 /// More of its words than this nobody wants to know.
@@ -39,6 +46,20 @@ pub(crate) enum Failure {
     Silent,
     /// Anything else. The log has what it said.
     Failed,
+}
+
+/// Tells the native host's work that nobody waits for it any more.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub(crate) fn raise(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_raised(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// How the native host is started.
@@ -62,24 +83,37 @@ impl Host {
     }
 
     /// Lets this extension of a browser start the native host. Takes as long
-    /// as the program does.
-    pub(crate) fn install(&self, browser: Browser, id: &str) -> Result<(), Failure> {
-        self.run("install", browser, &["--id", id])
+    /// as the program does, or not much longer than until `stop`.
+    pub(crate) fn install(&self, browser: Browser, id: &str, stop: &Stop) -> Result<(), Failure> {
+        self.run("install", browser, &["--id", id], stop)
     }
 
     /// Takes that back.
     pub(crate) fn uninstall(&self, browser: Browser) -> Result<(), Failure> {
-        self.run("uninstall", browser, &[])
+        self.run("uninstall", browser, &[], &Stop::default())
     }
 
-    fn run(&self, command: &str, browser: Browser, more: &[&str]) -> Result<(), Failure> {
+    /// The same for somebody who does not wait for it.
+    pub(crate) fn take_back(&self, browser: Browser) -> Result<(), Failure> {
+        let stop = Stop::default();
+        stop.raise();
+        self.run("uninstall", browser, &[], &stop)
+    }
+
+    fn run(
+        &self,
+        command: &str,
+        browser: Browser,
+        more: &[&str],
+        stop: &Stop,
+    ) -> Result<(), Failure> {
         let mut args: Vec<OsString> = vec![command.into(), "--browser".into()];
         args.push(browser.word().into());
         args.extend(more.iter().map(OsString::from));
         if let Some(root) = &self.root {
             args.extend(["--root".into(), root.into()]);
         }
-        let done = self.answer(&args);
+        let done = self.answer(&args, stop);
         match &done {
             Ok(()) => info!(command, browser = browser.word(), "the native host did it"),
             Err(failure) => {
@@ -94,11 +128,11 @@ impl Host {
         done
     }
 
-    fn answer(&self, args: &[OsString]) -> Result<(), Failure> {
+    fn answer(&self, args: &[OsString], stop: &Stop) -> Result<(), Failure> {
         if !self.program.is_file() {
             return Err(Failure::Missing);
         }
-        let output = match output(&self.program, args, self.limit) {
+        let output = match output(&self.program, args, self.limit, stop) {
             Ok(Some(output)) => output,
             Ok(None) => return Err(Failure::Silent),
             Err(e) => {
@@ -124,14 +158,16 @@ struct Output {
     problem: String,
 }
 
-/// Runs a program to its end. `None` if that takes longer than `limit`: then
-/// it is stopped.
+/// Runs a program to its end. `None` if that takes longer than `limit`, or
+/// than [`LAST`] after `stop`: then it is stopped.
 fn output(
     program: &Path,
     args: &[impl AsRef<OsStr>],
     limit: Duration,
+    stop: &Stop,
 ) -> io::Result<Option<Output>> {
-    let until = Instant::now() + limit;
+    let mut until = Instant::now() + limit;
+    let mut is_last = false;
     let mut command = Command::new(program);
     command
         .args(args)
@@ -161,6 +197,10 @@ fn output(
                 said: words(said),
                 problem: words(problem),
             }));
+        }
+        if stop.is_raised() && !is_last {
+            is_last = true;
+            until = until.min(Instant::now() + LAST);
         }
         if Instant::now() >= until {
             // It may end by itself just now.
@@ -236,7 +276,7 @@ pub(crate) mod tests {
         stand_in(&programs, "exit 0");
         let host = Host::beside(&programs, None).within(testing::PATIENCE);
         for browser in Browser::ALL {
-            host.install(browser, ID).unwrap();
+            host.install(browser, ID, &Stop::default()).unwrap();
             let expected = ["install", "--browser", browser.word(), "--id", ID];
             assert_eq!(arguments(&programs), expected);
             host.uninstall(browser).unwrap();
@@ -256,7 +296,10 @@ pub(crate) mod tests {
     fn each_way_to_fail_is_told_apart() {
         let (_folders, programs) = folders();
         let host = Host::beside(&programs, None).within(testing::PATIENCE);
-        let fails = |host: &Host| host.install(Browser::Chrome, ID).unwrap_err();
+        let fails = |host: &Host| {
+            host.install(Browser::Chrome, ID, &Stop::default())
+                .unwrap_err()
+        };
         assert_eq!(fails(&host), Failure::Missing);
         for (then, failure) in [
             ("echo no >&2; exit 1", Failure::Failed),
@@ -281,7 +324,7 @@ pub(crate) mod tests {
             "i=0; while [ $i -lt 3000 ]; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; \
              i=$((i + 1)); done",
         );
-        host.install(Browser::Chrome, ID).unwrap();
+        host.install(Browser::Chrome, ID, &Stop::default()).unwrap();
     }
 
     #[test]
@@ -299,5 +342,35 @@ pub(crate) mod tests {
             let alive = alive.status().unwrap();
             assert!(!alive.success());
         }
+    }
+
+    #[test]
+    fn one_that_nobody_waits_for_any_more_is_soon_over() {
+        let (_folders, programs) = folders();
+        let limit = 2 * testing::PATIENCE;
+        let host = Host::beside(&programs, None).within(limit);
+        let start = Instant::now();
+        stand_in(&programs, "exec sleep 600");
+        let stop = Stop::default();
+        let raises = thread::spawn({
+            let (stop, programs) = (stop.clone(), programs.clone());
+            move || {
+                // It is at work.
+                while arguments(&programs).is_empty() && start.elapsed() < testing::PATIENCE {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                stop.raise();
+            }
+        });
+        let failure = host.install(Browser::Chrome, ID, &stop).unwrap_err();
+        raises.join().unwrap();
+        assert_eq!(failure, Failure::Silent);
+        assert_eq!(host.take_back(Browser::Chrome), Err(Failure::Silent));
+        assert!(start.elapsed() < limit);
+
+        // What it has begun it may end: no half of a file is left.
+        stand_in(&programs, "sleep 0.05; echo done >\"$0.done\"");
+        host.install(Browser::Chrome, ID, &stop).unwrap();
+        assert!(programs.join(format!("{PROGRAM}.done")).is_file());
     }
 }
