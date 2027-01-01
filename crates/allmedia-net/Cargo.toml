@@ -37,7 +37,9 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["net", "io-util"] }
+# `test-util` stops the runtime's clock, so that a test about a wait does not
+# depend on how fast the machine is.
+tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 
 [lints]
 workspace = true

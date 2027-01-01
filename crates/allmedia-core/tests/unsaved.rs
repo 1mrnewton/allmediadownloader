@@ -23,6 +23,10 @@ const REFUSES_CHANGES: &[u8] = include_bytes!("fixtures/refuses-changes.sqlite3"
 fn with_database(dir: &TestDir) -> CoreConfig {
     let mut cfg = config(dir);
     cfg.database = Some(dir.join("amd.sqlite3"));
+    // Which writes fail is up to the lock and the trigger, and not to how long
+    // the core has patience.
+    cfg.waits.lock = Duration::from_millis(50);
+    cfg.waits.unsaved = Duration::from_millis(20);
     cfg
 }
 
@@ -54,10 +58,10 @@ fn row(db: &Connection, id: JobId) -> Option<Row> {
     .unwrap()
 }
 
-/// Polls the database until it says `want` of the job. The core waits for a
-/// lock for 5 s, and up to a minute between two tries.
+/// Polls the database until it says `want` of the job, or panics after
+/// [`LONGEST_WAIT`].
 async fn wait_for_row(db: &Connection, id: JobId, want: Option<Row>) {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + LONGEST_WAIT;
     loop {
         let row = row(db, id);
         if row == want {
@@ -213,11 +217,7 @@ async fn a_name_that_could_not_be_given_back_is_given_back_later() {
             core.shutdown().await.unwrap();
             assert!(!part.exists());
         } else {
-            let deadline = Instant::now() + Duration::from_secs(90);
-            while part.exists() {
-                assert!(Instant::now() < deadline, "it is still there");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_until("the name given back", || !part.exists()).await;
             core.shutdown().await.unwrap();
         }
         drop(core);

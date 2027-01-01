@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use rusqlite::Connection;
@@ -159,12 +160,17 @@ impl Db {
     }
 }
 
+/// How long a write waits for the lock of another program that has the
+/// database open. Then it fails ([`StoreError::is_locked`]).
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// SQLite's name for a database without a file.
 const IN_MEMORY: &str = ":memory:";
 
 /// Opens the database and brings its schema up to date.
 fn connect(path: &Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
+    conn.busy_timeout(LOCK_WAIT)?;
     // WAL: readers never block the writer, and a crash mid-write can't
     // corrupt the file. NORMAL sync is safe with WAL and much faster.
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -172,4 +178,30 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     crate::migrations::run(&mut conn, path)?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::Store;
+
+    /// How long SQLite itself says that a write waits for a lock, in
+    /// milliseconds.
+    async fn lock_wait(store: &Store) -> i64 {
+        let asked = |c: &mut Connection| Ok(c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?);
+        store.db.call(asked).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_write_waits_five_seconds_for_a_lock_unless_told_otherwise() {
+        let store = Store::in_memory().unwrap();
+        assert_eq!(lock_wait(&store).await, 5000);
+        store
+            .set_lock_wait(Duration::from_millis(40))
+            .await
+            .unwrap();
+        assert_eq!(lock_wait(&store).await, 40);
+    }
 }

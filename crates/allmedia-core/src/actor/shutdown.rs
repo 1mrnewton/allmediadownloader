@@ -11,7 +11,7 @@ use crate::{CoreError, task::Ended};
 
 /// How long shutdown waits for downloads to flush before giving up. The
 /// engine needs up to four seconds to tell a slow disk from one that is gone.
-pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// A shutdown that has begun.
 pub(super) struct Closing {

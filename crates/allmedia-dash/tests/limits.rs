@@ -2,7 +2,12 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::time::{Duration, Instant};
+use std::{
+    panic::resume_unwind,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+    time::Duration,
+};
 
 use allmedia_dash::{
     AdaptationSet, DashError, Limits, Manifest, Representation, Url, parse, parse_with,
@@ -32,14 +37,20 @@ fn count(manifest: &Manifest) -> usize {
     encoding.segments().unwrap().len()
 }
 
-/// Every refusal for size must come at once. What it is held against would
-/// take hours, so a busy machine has all the time it needs.
-fn quickly<T>(work: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let result = work();
-    let took = start.elapsed();
-    assert!(took < Duration::from_secs(60), "took {took:?}");
-    result
+/// For what must not do as much work as a text asks for: that would take hours.
+/// So the work has a thread of its own, and a minute only ends a hang.
+fn in_no_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = mpsc::channel();
+    let thread = thread::spawn(move || done.send(work()).is_ok());
+    match result.recv_timeout(Duration::from_secs(60)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => panic!("not done after 60 s: it hangs"),
+        // It ended without a result.
+        Err(RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(panic) => resume_unwind(panic),
+            Ok(_) => unreachable!("it sent something"),
+        },
+    }
 }
 
 #[test]
@@ -71,7 +82,7 @@ fn a_million_million_segments_from_one_attribute() {
     ] {
         let text = long(&description);
         assert_eq!(
-            quickly(|| parse(&text, &address())),
+            in_no_time(move || parse(&text, &address())),
             refused,
             "{description}"
         );
@@ -87,11 +98,14 @@ fn a_limit_as_high_as_it_goes_still_builds_nothing() {
         ..Limits::default()
     };
     let text = long("<SegmentTemplate timescale='100' duration='1' media='$Number$'/>");
-    let manifest = quickly(|| parse_with(&text, &address(), &limits)).unwrap();
-    assert_eq!(count(&manifest), 1_000_000_000_000);
-    let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
-    let first = encoding.segments().unwrap().next().unwrap().unwrap();
-    assert_eq!(first.url.as_str(), "https://media.example/a/1");
+    let (segments, first) = in_no_time(move || {
+        let manifest = parse_with(&text, &address(), &limits).unwrap();
+        let encoding = &manifest.periods[0].adaptation_sets[0].representations[0];
+        let first = encoding.segments().unwrap().next().unwrap().unwrap();
+        (count(&manifest), first.url)
+    });
+    assert_eq!(segments, 1_000_000_000_000);
+    assert_eq!(first.as_str(), "https://media.example/a/1");
 }
 
 #[test]
@@ -225,7 +239,7 @@ fn a_doctype_with_nested_entities_is_refused() {
     }
     text.push_str("]>\n<MPD><Period id='&a59;'/></MPD>");
     assert_eq!(
-        quickly(|| parse(&text, &address())),
+        in_no_time(move || parse(&text, &address())),
         Err(DashError::Doctype { line: 2 })
     );
 }
@@ -241,16 +255,16 @@ fn elements_nested_very_deep() {
     };
     for name in ["a", "Period", "AdaptationSet"] {
         let text = deep(100_000, name);
-        assert_eq!(
-            quickly(|| parse(&text, &address())),
-            Err(DashError::TooDeep { limit: 64 })
-        );
         // The depth itself is harmless: nothing here calls itself.
         let limits = Limits {
             max_depth: usize::MAX,
             ..Limits::default()
         };
         assert!(parse_with(&text, &address(), &limits).is_ok());
+        assert_eq!(
+            in_no_time(move || parse(&text, &address())),
+            Err(DashError::TooDeep { limit: 64 })
+        );
     }
     let unclosed = "<MPD>".repeat(100_000);
     assert_eq!(

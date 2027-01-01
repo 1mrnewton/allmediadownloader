@@ -130,14 +130,12 @@ pub struct State {
     /// The status of a request refused because of `max_conns`: 429 (at
     /// start), 503 and 403 are what servers use.
     pub cap_status: AtomicU16,
-    /// If set, `max_conns` counts every request for the file, whatever its
-    /// range, and goes on counting it for so long after it has ended: a server
-    /// that notices late that a client is gone.
-    pub cap_linger_ms: AtomicU64,
+    /// See [`Server::count_ended`].
+    ended: tokio::sync::Mutex<Ended>,
     /// Transfers `max_conns` counts. A request is counted from the moment it
     /// is let in, so two that arrive together never both get the last place.
     admitted: AtomicUsize,
-    /// Requests refused because of `max_conns`.
+    /// Requests refused because of `max_conns` or [`Server::count_ended`].
     pub rejected: AtomicUsize,
     /// Every request received, in order, with its headers: lets a test
     /// assert which headers reached this server (cookies after a redirect,
@@ -489,6 +487,18 @@ impl Server {
         body
     }
 
+    /// From now on the server allows a single connection and goes on counting
+    /// one that is over until it has refused `refusals` others, with
+    /// `cap_status`: like one that notices late that a client is gone. What it
+    /// has sent so far counts as well. A request that comes while a file is
+    /// being sent is looked at after that. 0 turns it off.
+    pub async fn count_ended(&self, refusals: usize) {
+        *self.state.ended.lock().await = Ended {
+            refusals,
+            owed: refusals,
+        };
+    }
+
     /// Cuts every transfer in flight at its next 16 KiB chunk. Later requests
     /// are served normally. Use it after changing a knob such as `etag` or
     /// `last_modified`, to make the client reconnect and see the change.
@@ -668,11 +678,17 @@ async fn handle(
     } else {
         usize::MAX
     };
-    let limit = match state.cap_linger_ms.load(Ordering::SeqCst) {
-        0 => limit,
-        _ if cap > 0 => cap,
-        _ => usize::MAX,
-    };
+    let mut ended = state.ended.lock().await;
+    if ended.owed > 0 {
+        ended.owed -= 1;
+        drop(ended);
+        state.rejected.fetch_add(1, Ordering::SeqCst);
+        return refuse(&mut socket, state.cap_status.load(Ordering::SeqCst)).await;
+    }
+    ended.owed = ended.refusals;
+    // Held until the transfer is over too, so that the next request is looked
+    // at after it.
+    let _turn = (ended.refusals > 0).then_some(ended);
     // Held until the transfer is over, however it ends.
     let Some(_place) = Place::take(&state, limit) else {
         state.rejected.fetch_add(1, Ordering::SeqCst);
@@ -771,6 +787,15 @@ async fn refuse(socket: &mut TcpStream, status: u16) -> std::io::Result<()> {
     socket.write_all(resp.as_bytes()).await
 }
 
+/// What a server that notices late that a client is gone has still to refuse.
+#[derive(Default)]
+struct Ended {
+    /// How many requests each one costs that was answered.
+    refusals: usize,
+    /// How many are left of that.
+    owed: usize,
+}
+
 /// One of the transfers a server with `max_conns` allows at once.
 struct Place(Arc<State>);
 
@@ -791,16 +816,7 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let state = self.0.clone();
-        let linger = state.cap_linger_ms.load(Ordering::SeqCst);
-        if linger == 0 {
-            state.admitted.fetch_sub(1, Ordering::SeqCst);
-            return;
-        }
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(linger)).await;
-            state.admitted.fetch_sub(1, Ordering::SeqCst);
-        });
+        self.0.admitted.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
