@@ -16,14 +16,17 @@ use std::{
 
 use allmedia_media::{
     AudioCodec, AudioTarget, Container, Input, MediaBackend, MediaOp, MediaOutput, Output,
-    StreamDesc, VideoCodec,
+    StreamDesc, Tags, VideoCodec,
     conformance::{self, Case, Outcome},
 };
 use allmedia_media_cutlass::CutlassBackend;
 
 use support::{
-    INIT, Movie, SEGMENTS, Track, aac, fixture, h264, place, read, read_pieces,
+    INIT, Movie, SEGMENTS, Track, aac, fixture, h264,
+    ogg::heard,
+    place, read, read_pieces,
     sound::{Mp3, unframed},
+    tags::text,
     ts::{self, Pieces},
     webm::{self, Segment},
 };
@@ -195,6 +198,34 @@ fn in_webm(output: &MediaOutput, names: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// The output has the packets and the samples of this fixture.
+fn is_heard(output: &MediaOutput, name: &str) -> Result<(), String> {
+    let same = heard(&output.path) == heard(&fixture(name));
+    same.then_some(())
+        .ok_or_else(|| "the sound is another".into())
+}
+
+/// A file with nothing but Opus into another kind of file.
+fn opus(name: &str, input: &'static str, out: Container) -> Case {
+    Case::new(name, move |dir| {
+        let stream = StreamDesc::audio(AudioCodec::Opus);
+        let (path, out) = (place(input, dir)?, Output::new(dir.join("out"), out));
+        Ok(if input.ends_with("ogg") {
+            MediaOp::Remux {
+                input: Input::new(path, vec![stream.in_container(Container::Ogg)]),
+                out,
+            }
+        } else {
+            MediaOp::ExtractAudio {
+                input: Input::new(path, vec![stream.in_container(Container::WebM)]),
+                out,
+                convert: None,
+            }
+        })
+    })
+    .check(move |output| is_heard(output, input))
+}
+
 fn cases() -> Vec<Case> {
     let mp4 = Container::Mp4;
     let m4a = Container::M4a;
@@ -351,6 +382,47 @@ fn cases() -> Vec<Case> {
             })
         })
         .check(|output| in_webm(output, &["av.webm"])),
+        opus(
+            "extract Opus audio from WebM into Ogg",
+            "webm/opus.webm",
+            Container::Ogg,
+        ),
+        opus(
+            "remux Opus in Ogg into WebM",
+            "ogg/opus.ogg",
+            Container::WebM,
+        ),
+        opus("remux Opus in Ogg into MP4", "ogg/opus.ogg", mp4),
+        Case::new("merge H.264 + Opus into MP4", move |dir| {
+            let sound = place("webm/opus.webm", dir)?;
+            Ok(MediaOp::Merge {
+                video: Input::new(place("h264.mp4", dir)?, vec![h264(mp4)]),
+                audio: vec![Input::new(sound, webm_streams()[1..].to_vec())],
+                subtitles: vec![],
+                out: Output::new(dir.join("out.mp4"), mp4),
+            })
+        })
+        .check(|output| is_heard(output, "webm/opus.webm")),
+        Case::new("write a title and a cover into MP4", move |dir| {
+            let mut tags = Tags::default();
+            tags.title = Some("東京".into());
+            Ok(MediaOp::Tag {
+                input: Input::new(place("av.mp4", dir)?, vec![h264(mp4), aac(mp4)]),
+                out: Output::new(dir.join("out.mp4"), mp4),
+                tags,
+                cover: Some(place("cover.png", dir)?),
+            })
+        })
+        .check(|output| {
+            if text(&output.path, "©nam").as_deref() != Some("東京") {
+                return Err("the title is another".into());
+            }
+            holds(
+                output,
+                b"isom",
+                &[From::Video("av.mp4"), From::Audio("av.mp4")],
+            )
+        }),
         // What the backend does not do. The files are never opened: the
         // harness asks `supports` first and shows the reason in its table.
         Case::new("merge VP9 + Opus into MP4", |dir| {
@@ -417,7 +489,7 @@ fn the_backend_passes_the_conformance_harness() {
     }
     assert_eq!(
         cases.len() - refused.len(),
-        21,
-        "twenty-one cases are run for real"
+        26,
+        "twenty-six cases are run for real"
     );
 }

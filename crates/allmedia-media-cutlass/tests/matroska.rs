@@ -836,7 +836,7 @@ fn a_bad_input_is_named_and_leaves_nothing() {
             true,
             "neither",
         ),
-        ("ogg", b"OggS\0\x02 and more of it here", false, "neither"),
+        ("ogg", b"OggS\0\x02 and more of it here", true, "cut short"),
     ] {
         let error = refused(&dir, name, bytes);
         let unreadable = matches!(error, MediaError::InputUnreadable { .. });
