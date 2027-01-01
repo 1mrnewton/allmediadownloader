@@ -6,6 +6,9 @@ use url::Url;
 /// enough to recognise it, without the parts that can hold secrets (user name,
 /// password, query, fragment).
 ///
+/// Some servers want the signature in the path. A part of the path that holds
+/// one is shown as `...`.
+///
 /// Every message of [`NetError`](crate::NetError) names links this way. Use it
 /// for messages of your own.
 ///
@@ -14,6 +17,9 @@ use url::Url;
 ///
 /// let link = Url::parse("https://me:pass@cdn.example/a.mp4?sig=abc#t=1").unwrap();
 /// assert_eq!(shown(&link), "https://cdn.example/a.mp4");
+///
+/// let link = Url::parse("https://cdn.example/exp=17~acl=%2F*~hmac=9f/a.mp4").unwrap();
+/// assert_eq!(shown(&link), "https://cdn.example/.../a.mp4");
 /// ```
 pub fn shown(url: &Url) -> String {
     ShortUrl(url).to_string()
@@ -24,6 +30,43 @@ pub(crate) fn remove_login(url: &mut Url) {
     // These fail only for links that can't have one.
     let _ = url.set_username("");
     let _ = url.set_password(None);
+}
+
+/// What stands for a part of a path that is left out. It can be in a path as
+/// it is, without `%`.
+const LEFT_OUT: &str = "...";
+
+/// A path without the parts that hold a signature. `None` if there are none.
+pub(crate) fn unsigned(path: &str) -> Option<String> {
+    if !path.split('/').any(is_signed) {
+        return None;
+    }
+    let parts = path.split('/');
+    let parts = parts.map(|part| if is_signed(part) { LEFT_OUT } else { part });
+    Some(parts.collect::<Vec<_>>().join("/"))
+}
+
+/// Whether this part of a path lets somebody in: `exp=17~acl=%2F*~hmac=9f`,
+/// `hdntl=exp=17~...`, `token=9f`, `file;Signature=9f`. An `=` alone is nothing
+/// unusual (`size=large`).
+fn is_signed(part: &str) -> bool {
+    // Most have none, and then there is nothing to copy.
+    if !part.contains(['=', '%']) {
+        return false;
+    }
+    let part = part.to_ascii_lowercase();
+    let part = part.replace("%3d", "=").replace("%7e", "~");
+    let has = |name: &str| part.contains(name);
+    // Not the end of a word: `design=dark`.
+    let has_word = |name: &str| {
+        let mut places = part.match_indices(name);
+        places.any(|(at, _)| !part[..at].ends_with(|c: char| c.is_alphanumeric()))
+    };
+    ["hmac=", "token=", "signature=", "policy="]
+        .into_iter()
+        .any(has)
+        || has_word("sig=")
+        || (has_word("exp=") && has("~"))
 }
 
 /// Prints a link as [`shown`] does, also as `Debug`.
@@ -59,12 +102,16 @@ impl fmt::Display for ShortUrl<'_> {
             // `me:pass@host/file`, typed without `https://`, is read as a link
             // of the scheme `me`.
             if let Some((_, rest)) = url.path().rsplit_once('@') {
-                return write!(f, "…@{rest}");
+                f.write_str("…@")?;
+                return write_path(f, rest);
             }
             write!(f, "{}:", url.scheme())?;
             return match url.path().char_indices().nth(MAX_OPAQUE) {
-                Some((end, _)) => write!(f, "{}…", &url.path()[..end]),
-                None => f.write_str(url.path()),
+                Some((end, _)) => {
+                    write_path(f, &url.path()[..end])?;
+                    f.write_str("…")
+                }
+                None => write_path(f, url.path()),
             };
         }
         // `https://me:12#ss@host/` is read as the host `me` and the port 12.
@@ -84,7 +131,14 @@ impl fmt::Display for ShortUrl<'_> {
             Some(port) => write!(f, ":{port}")?,
             None => {}
         }
-        f.write_str(url.path())
+        write_path(f, url.path())
+    }
+}
+
+fn write_path(f: &mut fmt::Formatter<'_>, path: &str) -> fmt::Result {
+    match unsigned(path) {
+        Some(path) => f.write_str(&path),
+        None => f.write_str(path),
     }
 }
 
@@ -113,6 +167,66 @@ mod tests {
             short("magnet:?xt=urn:btih:1&tr=http://t/?passkey=2"),
             "magnet:"
         );
+    }
+
+    #[test]
+    fn a_signature_in_the_path_is_left_out() {
+        for (path, want) in [
+            (
+                "/exp=1798761600~acl=%2Ffilm%2F%2A~hmac=9f8e7d/film/v2/a.m3u8",
+                "/.../film/v2/a.m3u8",
+            ),
+            // The list of what it opens has slashes of its own.
+            (
+                "/exp=17~acl=/film/*~hmac=9f8e7d/a.mp4",
+                "/.../film/.../a.mp4",
+            ),
+            (
+                "/film/hdntl=exp=17~data=x~hmac=9f8e7d/a.ts",
+                "/film/.../a.ts",
+            ),
+            ("/hdnts=st=1~exp=17~id=9f8e7d/a.ts", "/.../a.ts"),
+            ("/EXP=17~id=9f8e7d/a.ts", "/.../a.ts"),
+            ("/hmac=9f8e7d/a.ts", "/.../a.ts"),
+            ("/exp%3D17%7Ehmac%3d9f8e7d/a.ts", "/.../a.ts"),
+            ("/token=9f8e7d/a.mp4", "/.../a.mp4"),
+            ("/access_token=9f8e7d/a.mp4", "/.../a.mp4"),
+            ("/v/sig=9f8e7d/a.mp4", "/v/.../a.mp4"),
+            ("/v/e=17,sig=9f8e7d/a.mp4", "/v/.../a.mp4"),
+            ("/Policy=9f8e/Signature=7d/a.mp4", "/.../.../a.mp4"),
+            ("/v/a.mp4;signature=9f8e7d", "/v/..."),
+            ("/token=9f8e7d/", "/.../"),
+        ] {
+            let link = format!("https://cdn.example{path}?k=1");
+            assert_eq!(short(&link), format!("https://cdn.example{want}"));
+        }
+        // Without a scheme, and where the link is cut short.
+        assert_eq!(short("cdn.example:80/hmac=9f/a"), "cdn.example:80/.../a");
+        assert_eq!(
+            short("me:pass@cdn.example/hmac=9f/a"),
+            "…@cdn.example/.../a"
+        );
+        let long = short(&format!("x:a/exp=17~hmac={}", "9f".repeat(50)));
+        assert_eq!(long, "x:a/...…");
+    }
+
+    #[test]
+    fn a_path_with_an_equals_sign_is_shown() {
+        for path in [
+            "/size=large/a.mp4",
+            "/id=7/quality=1080/a.mp4",
+            "/design=dark/a.css",
+            "/w=640,h=360/a=b.jpg",
+            "/exp=7/a.mp4",
+            "/sexp=7~8/a.mp4",
+            "/~ama/a.mp4",
+            "/token/sig/hmac/policy/a.mp4",
+            "/caf%C3%A9=7/%3D/a.mp4",
+            "/",
+        ] {
+            let link = format!("https://cdn.example{path}");
+            assert_eq!(short(&link), link);
+        }
     }
 
     #[test]

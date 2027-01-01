@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::{
     ProxyFailure,
-    link::{ShortUrl, remove_login, shown},
+    link::{ShortUrl, remove_login, shown, unsigned},
     proxy::TunnelError,
 };
 
@@ -297,6 +297,9 @@ impl From<reqwest::Error> for NetError {
             url.set_query(None);
             url.set_fragment(None);
             remove_login(url);
+            if let Some(path) = unsigned(url.path()) {
+                url.set_path(&path);
+            }
         }
         Self::Transport(e)
     }
@@ -607,11 +610,14 @@ mod tests {
     /// put there by hand: not even `From` had a chance to cut it.
     #[test]
     fn no_variant_prints_a_secret_of_its_link() {
-        let link =
-            Url::parse("https://someone:hunter2@files.example/v.mp4?Signature=s3cr3t#fr4gment")
-                .unwrap();
-        let headless = Url::parse("someone:hunter2@files.example/v.mp4?Signature=s3cr3t#fr4gment")
-            .expect("a link of the scheme `someone`");
+        let link = Url::parse(
+            "https://someone:hunter2@files.example/exp=17~hmac=k3y/v.mp4?Signature=s3cr3t#fr4gment",
+        )
+        .unwrap();
+        let headless = Url::parse(
+            "someone:hunter2@files.example/exp=17~hmac=k3y/v.mp4?Signature=s3cr3t#fr4gment",
+        )
+        .expect("a link of the scheme `someone`");
         let reply = http::Response::builder().status(404).body("").unwrap();
         // One that has words of ours, and one that is left to `reqwest`.
         let ours = || {
@@ -646,11 +652,23 @@ mod tests {
         ] {
             for text in [e.to_string(), format!("{e:?}"), format!("{e:#?}")] {
                 assert!(text.contains("files.example"), "{text}");
-                for secret in ["someone", "hunter2", "Signature", "s3cr3t", "fr4gment"] {
+                assert!(text.contains("/.../v.mp4") || matches!(e, NetError::Proxy { .. }));
+                for secret in [
+                    "someone",
+                    "hunter2",
+                    "Signature",
+                    "s3cr3t",
+                    "fr4gment",
+                    "k3y",
+                ] {
                     assert!(!text.contains(secret), "{secret} in {text}");
                 }
             }
         }
+        // What is below it is an error of `reqwest`, which others may print.
+        let below = NetError::from(ours());
+        let below = below.source().expect("the cause").to_string();
+        assert!(below.contains("https://files.example/.../v.mp4"), "{below}");
     }
 
     #[test]
