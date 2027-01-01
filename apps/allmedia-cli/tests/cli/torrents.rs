@@ -557,6 +557,15 @@ async fn a_torrent_goes_on_with_other_headers_too() {
     assert!((0..4).all(|at| torrent.is_in(&out, at)), "{}", ran.err);
     assert_eq!(std::fs::read(mine).unwrap(), b"a note");
     assert_eq!(sandbox.files("out").len(), 5, "{:?}", sandbox.files("out"));
+    // Nor is there a folder with nothing in it.
+    let names = |folder: &Path| {
+        let found = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = found.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&out), ["Album"]);
+    assert_eq!(names(&out.join("Album/sub")), ["deep", "mine.txt"]);
     assert_eq!(sandbox.files("data"), [""; 0]);
     assert_eq!(seeder.sent().await, 200 * KIB as u64 + 7);
     seeder.stop().await;
