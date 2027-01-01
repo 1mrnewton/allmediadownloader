@@ -80,13 +80,14 @@ pub enum InstallError {
     /// The old app was moved aside, and before the new one could be put in its
     /// place, somebody else put something there. That was left alone. The old
     /// app is whole at `old`, under a hidden name. Only on a disk that can't
-    /// exchange two names.
+    /// exchange two names. Every later try says the same as long as it is so.
     PlaceTaken {
         app: PathBuf,
-        /// As long as no app is at `app`, nothing deletes it. Otherwise the
-        /// next install or [`clean_after`](crate::Updates::clean_after) does.
+        /// Nothing deletes it if `is_app` is false. Otherwise the next install
+        /// or [`clean_after`](crate::Updates::clean_after) does.
         old: PathBuf,
-        /// Whether it is an app that is at `app` now.
+        /// Whether it is this app that is at `app` now, in whatever version.
+        /// An app of somebody else is not, nor is a link or a file.
         is_app: bool,
     },
     /// [`Error::Busy`], or a file that could not be read or written.
@@ -204,7 +205,7 @@ impl fmt::Display for InstallError {
                 app, is_app: true, ..
             } => write!(
                 f,
-                "Another app was put at {} during the update, and was left there. Quit this \
+                "Another copy of the app was put at {} during the update, and was left there. Quit this \
                  one, then open that one.",
                 app.display()
             ),

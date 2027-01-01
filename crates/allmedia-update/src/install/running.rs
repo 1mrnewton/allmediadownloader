@@ -108,6 +108,8 @@ impl Place {
     }
 
     /// Whether the app is still there, and whether this user may replace it.
+    /// If an install was cut off between two renames, something else can be
+    /// there by now.
     pub(crate) fn check(&self) -> Result<(), InstallError> {
         let Some(path) = self.path() else {
             return Ok(());
@@ -124,6 +126,16 @@ impl Place {
             },
             _ => InstallError::NotWritable(path.to_owned()),
         })?;
+        if matches!(self, Self::Bundle(_))
+            && !place::holds_bundle(path)
+            && let Some(old) = place::old_beside(path)
+        {
+            return Err(InstallError::PlaceTaken {
+                app: path.to_owned(),
+                old,
+                is_app: false,
+            });
+        }
         let is_right = match self {
             Self::AppImage(_) => about.is_file(),
             _ => about.is_dir(),

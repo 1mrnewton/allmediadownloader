@@ -136,11 +136,11 @@ impl Install {
         self.place.check()?;
         let program = match &self.place {
             Place::Bundle(app) => {
-                self.make_room(folder.path(), app)?;
+                self.make_room(folder.path())?;
                 Some(self.replace_bundle(&file, folder.path(), app)?)
             }
             Place::AppImage(app) => {
-                self.make_room(folder.path(), app)?;
+                self.make_room(folder.path())?;
                 self.replace_appimage(&file, app)?;
                 Some(app.clone())
             }
@@ -158,10 +158,10 @@ impl Install {
 
     /// Removes what an install before this one left over. An image that is
     /// still attached is in the way of the next one. What can't be deleted
-    /// beside `app` is not: the new one gets another name.
-    fn make_room(&self, folder: &Path, app: &Path) -> Result<(), Error> {
+    /// beside the app is not: the new one gets another name.
+    fn make_room(&self, folder: &Path) -> Result<(), Error> {
         image::tidy(&*self.tools, folder)?;
-        if let Err(e) = place::tidy(&*self.tools, app) {
+        if let Err(e) = place::tidy(&*self.tools, &self.place) {
             warn!(error = ?e, "what an update left over can't be deleted");
         }
         Ok(())
@@ -335,17 +335,17 @@ impl Updates {
                 true => Some(folder.hold_downloads()?.ok_or(Error::Busy)?),
                 false => None,
             };
-            tidy(&Real, folder.path(), place.path())
+            tidy(&Real, folder.path(), &place)
         })
         .await
     }
 }
 
 /// Removes what an install that was cut off left in the folder of the
-/// downloads and beside `app`. The caller holds the lock on the downloads.
-fn tidy(tools: &dyn Tools, folder: &Path, app: Option<&Path>) -> Result<(), Error> {
+/// downloads and beside the app. The caller holds the lock on the downloads.
+fn tidy(tools: &dyn Tools, folder: &Path, place: &Place) -> Result<(), Error> {
     image::tidy(tools, folder)?;
-    app.map_or(Ok(()), |app| place::tidy(tools, app))
+    place::tidy(tools, place)
 }
 
 /// Gives `new` the rights that `old` has, and that of its user to run it.

@@ -280,7 +280,7 @@ fn a_real_crash_at_any_step_leaves_a_whole_app() {
         let expected = if swapped { &new } else { &old };
         assert!(content(&mac.0.app()) == *expected, "{step:?}");
 
-        tidy(&Real, &mac.0.updates(), Some(&mac.0.app())).unwrap();
+        tidy(&Real, &mac.0.updates(), &mac.0.place()).unwrap();
         assert!(!mac.is_attached(), "{step:?}");
         assert_eq!(names(&mac.0.updates()), [IMAGE], "{step:?}");
         assert_eq!(names(&mac.0.0.join("apps")), [APP], "{step:?}");

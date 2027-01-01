@@ -216,6 +216,7 @@ async fn started(updates: &Updates) -> Result<(), Box<dyn std::error::Error>> {
 | `NotWritable` | the user can't change the folder the app is in. That includes an app that runs from the image it came in, or that macOS runs from a hidden place because it was never moved after the download |
 | `NotOurs` | the app belongs to another user, or `$APPIMAGE` is a link |
 | `Gone` | the app was moved, renamed or deleted since it was started. It names the hidden copy beside that place, if there is one |
+| `PlaceTaken` | an install was [cut off](#if-it-is-cut-off), and something else is at the place of the app now. It names the hidden copy |
 | `NotNewer` | that version or a later one runs already |
 
 `carry_out` takes a few seconds and reads the file once more. If it fails, the
@@ -291,8 +292,11 @@ has to rename one of them.
 
 Between those two renames somebody else can put something at the place. It is
 left alone, and the error is `PlaceTaken`. The old version is beside it then, as
-`.<name>.update-old`. If it is an app that came, the old version is deleted like
-any other. If it is anything else, such as an empty folder, it stays.
+`.<name>.update-old`. If this app came there, in whatever version, the old one is
+deleted like any other. If it is anything else, such as a file, an empty folder,
+a link or an app with another bundle identifier, nothing deletes the old one, and
+every later `plan` is refused with `PlaceTaken` until the user has moved the
+other thing away and renamed the old one.
 
 One app goes with one folder of updates. Two that share an app and not the
 folder do not see each other's locks.

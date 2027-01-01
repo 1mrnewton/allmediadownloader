@@ -12,6 +12,8 @@ use tracing::warn;
 
 use super::{
     InstallError,
+    bundle::About,
+    running::Place,
     tools::{Step, Tools},
 };
 use crate::{Error, folder::failed};
@@ -57,11 +59,19 @@ fn free_beside(path: &Path, end: &str) -> Result<PathBuf, Error> {
     free.ok_or_else(|| failed(path)(io::ErrorKind::AlreadyExists.into()))
 }
 
-/// Removes what installs left beside `path`: the version before, or a copy
+/// Removes what installs left beside a place: the version before, or a copy
 /// that was never finished. What can't be removed keeps nothing else from it,
 /// and is the error.
-pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
-    if !holds_app(path) {
+pub(super) fn tidy(tools: &dyn Tools, place: &Place) -> Result<(), Error> {
+    let (path, is_there) = match place {
+        Place::Bundle(path) => (path, holds_bundle(path)),
+        Place::AppImage(path) => {
+            let about = path.symlink_metadata();
+            (path, about.is_ok_and(|about| about.is_file()))
+        }
+        Place::Installer => return Ok(()),
+    };
+    if !is_there {
         // Cut off in the middle of `swap_in_two`: what is beside it is all
         // there is of the app.
         warn!(path = %path.display(), "the app is not at its place");
@@ -72,16 +82,29 @@ pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
     removed.into_iter().collect()
 }
 
-/// An old app under one of the hidden names beside `path`, the last of them. It
+/// The old apps under the hidden names beside the bundle at `path`. One of them
 /// can be all there is of the app: see `swap_in_two`.
-pub(super) fn old_beside(path: &Path) -> Option<PathBuf> {
-    beside(path, OLD).filter(|old| holds_app(old)).last()
+fn olds_beside(path: &Path) -> impl Iterator<Item = (PathBuf, About)> {
+    beside(path, OLD).filter_map(|old| bundle_at(&old).map(|about| (old, about)))
 }
 
-/// Whether an app is at `path`, and not nothing or something else. An AppImage
-/// is a file.
-fn holds_app(path: &Path) -> bool {
-    path.is_file() || path.join("Contents/Info.plist").is_file()
+/// The last of them.
+pub(super) fn old_beside(path: &Path) -> Option<PathBuf> {
+    olds_beside(path).last().map(|(old, _)| old)
+}
+
+/// What the bundle at `path` says of itself. `None` if there is nothing or
+/// something else, which includes a link to one.
+fn bundle_at(path: &Path) -> Option<About> {
+    let about = path.symlink_metadata().ok()?;
+    about.is_dir().then(|| About::read(path).ok())?
+}
+
+/// Whether the app is at `path`, in whatever version, and not nothing,
+/// something else or the app of somebody else. What was moved aside from there
+/// tells which one it is.
+pub(super) fn holds_bundle(path: &Path) -> bool {
+    bundle_at(path).is_some_and(|here| olds_beside(path).all(|(_, old)| old.id == here.id))
 }
 
 /// Deletes a file or a folder with all that is in it, if it is there. A link
@@ -176,7 +199,7 @@ fn swap_in_two(tools: &dyn Tools, path: &Path, new: &Path, old: &Path) -> Result
         return Err(InstallError::PlaceTaken {
             app: path.to_owned(),
             old: old.to_owned(),
-            is_app: holds_app(path),
+            is_app: holds_bundle(path),
         });
     }
     Err(InstallError::NotPutBack {
