@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    io::{self, BufRead, SeekFrom},
+    io::{self, BufRead},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -10,13 +10,7 @@ use std::{
 
 use allmedia_hls::Playlist;
 use allmedia_net::Net;
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, AsyncSeekExt},
-    sync::mpsc,
-    task::JoinSet,
-    time::MissedTickBehavior,
-};
+use tokio::{sync::mpsc, task::JoinSet, time::MissedTickBehavior};
 
 use crate::{
     Cancel, Connections, Decryptor, Limits, NoRoom, PieceId, Progress, ProgressFn, Room, Sizes,
@@ -551,12 +545,12 @@ async fn bring(
     let (Some(first), false) = (init.as_ref().or(segments.first()), segments.is_empty()) else {
         return Err(StreamError::NoSegments);
     };
-    let head = read_head(first)
-        .await
-        .map_err(|error| StreamError::io(first, error))?;
+    let piece = first.clone();
+    let container =
+        aside(move |_| kind_of(&piece).map_err(|error| StreamError::io(&piece, error))).await?;
     let spare = inits.min(1)..inits;
     Ok(Fetched {
-        container: container::sniff(&head),
+        container,
         init,
         segments,
         duration,
@@ -845,22 +839,10 @@ impl Report<'_> {
     }
 }
 
-/// The first bytes of a piece, for telling what it is. A tag in front of it
-/// says nothing about that, and is passed over.
-async fn read_head(path: &Path) -> io::Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(container::HEAD_BYTES);
-    let mut file = File::open(path).await?;
-    let mut read = async |at: u64, head: &mut Vec<u8>| {
-        head.clear();
-        file.seek(SeekFrom::Start(at)).await?;
-        let mut start = (&mut file).take(container::HEAD_BYTES as u64);
-        start.read_to_end(head).await
-    };
-    read(0, &mut head).await?;
-    if let Some(len) = packed::tag(&head) {
-        read(len, &mut head).await?;
-    }
-    Ok(head)
+/// What a piece is, by its first bytes. Blocks.
+fn kind_of(piece: &Path) -> io::Result<Container> {
+    let (_, head) = packed::behind_tags(&mut std::fs::File::open(piece)?)?;
+    Ok(container::sniff(&head))
 }
 
 #[cfg(test)]

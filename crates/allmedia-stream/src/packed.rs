@@ -6,6 +6,8 @@ use std::{
     ops::Range,
 };
 
+use crate::container::HEAD_BYTES;
+
 /// How many tags are passed over in front of the first frame. One is what a
 /// segment has.
 const MOST_TAGS: usize = 8;
@@ -13,9 +15,21 @@ const MOST_TAGS: usize = 8;
 /// The length of the tag that MP3 files of old have at their end.
 const OLD_TAG: u64 = 128;
 
+/// The beginning of what is behind the tags in front of a piece, and where that
+/// is. A tag says nothing about what the piece is. Blocks.
+pub(crate) fn behind_tags(piece: &mut (impl Read + Seek)) -> io::Result<(u64, Vec<u8>)> {
+    let (mut start, mut head) = (0, Vec::new());
+    for _ in 0..=MOST_TAGS {
+        read_at(piece, start, HEAD_BYTES as u64, &mut head)?;
+        let Some(len) = tag(&head) else { break };
+        start += len;
+    }
+    Ok((start, head))
+}
+
 /// How long the ID3 tag is that `head` begins with. `None` when it begins with
 /// something else.
-pub(crate) fn tag(head: &[u8]) -> Option<u64> {
+fn tag(head: &[u8]) -> Option<u64> {
     let [b'I', b'D', b'3', _, _, flags, size @ ..] = head else {
         return None;
     };
@@ -93,15 +107,9 @@ fn is_index(head: &[u8]) -> bool {
 /// Those of reading.
 pub fn sound_in(segment: &mut (impl Read + Seek)) -> io::Result<Range<u64>> {
     let mut end = segment.seek(SeekFrom::End(0))?;
-    let mut start = 0;
-    let mut head = Vec::new();
-    for _ in 0..MOST_TAGS {
-        read_at(segment, start, 2048, &mut head)?;
-        match tag(&head) {
-            Some(len) => start = (start + len).min(end),
-            None => break,
-        }
-    }
+    let (start, mut head) = behind_tags(segment)?;
+    // One that is cut short ends before its tag does.
+    let mut start = start.min(end);
     if let Some(len) = mp3_frame(&head).filter(|_| is_index(&head)) {
         start = (start + len as u64).min(end);
     }
@@ -125,6 +133,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::container::{Container, sniff};
 
     /// An ID3 tag that holds `len` bytes.
     fn id3(len: u8) -> Vec<u8> {
@@ -165,6 +174,18 @@ mod tests {
         );
         assert_eq!(aac_frame(&[0xFF, 0xF1, 0x7C, 0x80, 0x19, 0x1F, 0xFC]), None);
         assert_eq!(aac_frame(&[0xFF, 0xF1, 0x50]), None);
+    }
+
+    /// A cover, and then the time at which the piece plays.
+    #[test]
+    fn a_piece_is_known_behind_all_its_tags() {
+        let cover = [&b"ID3\x04\0\0\0\0\x40\0"[..], &vec![0xFF; 64 << 7]].concat();
+        for tags in [vec![], id3(63), cover.clone(), [cover, id3(63)].concat()] {
+            let piece = [&tags[..], &mp3(b"").repeat(2)].concat();
+            let (start, head) = behind_tags(&mut Cursor::new(piece)).expect("read");
+            assert_eq!(start, tags.len() as u64);
+            assert_eq!(sniff(&head), Container::Mp3);
+        }
     }
 
     #[test]
