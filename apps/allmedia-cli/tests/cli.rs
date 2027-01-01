@@ -2565,6 +2565,28 @@ mod waiting {
         }
     }
 
+    /// Nobody waits until the time is over: that it is told is what counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_asks_for_a_wait() {
+        for status in [429, 503] {
+            let server = serve(ServerConfig::new(MIB)).await;
+            server.state.cap_status.store(status, Ordering::SeqCst);
+            *server.state.retry_after.lock().unwrap() = "29".into();
+            server.answer_only(0);
+            let sandbox = Sandbox::new(&format!("limited-{status}"));
+            let run = Watched::start(sandbox.command(&["get", server.url().as_str()]), false);
+            let why = match status {
+                429 => "127.0.0.1 is limiting downloads, waiting 2",
+                _ => "127.0.0.1 is too busy for now, waiting 2",
+            };
+            run.until(why).await;
+            let lines = run.stop().await;
+            assert!(lines[1].contains(why), "{lines:?}");
+            assert!(!lines.concat().contains("still waiting"), "{lines:?}");
+            assert_eq!(server.state.rejected.load(Ordering::SeqCst), 1);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_that_stops_sending() {
         let mut runs = Vec::new();
@@ -2603,6 +2625,46 @@ mod waiting {
             assert!(lines.last().unwrap().starts_with("Paused at "), "{lines:?}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_asks_for_an_hour_is_named_with_the_time() {
+    let server = serve(ServerConfig::new(4 * MIB)).await;
+    let gate = server.hold("/file.bin", MIB as u64);
+    let sandbox = Sandbox::new("rate-limited");
+    let link = server.url();
+    let args = ["get", link.as_str(), "-c", "1"];
+    *server.state.retry_after.lock().unwrap() = "3600".into();
+    let child = sandbox.command(&args).spawn().unwrap();
+    gate.holds(1).await;
+    server.answer_only(0);
+    server.cut_connections();
+    gate.open();
+    let ran = finish(child).fails_with("127.0.0.1 is limiting downloads\nTry again after ");
+    let (_, next) = ran.err.split_once("Try again after ").unwrap();
+    let (time, next) = next.split_at(5);
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    assert!(digits(&time[..2]) && &time[2..3] == ":" && digits(&time[3..]));
+    let next = next.trim_start_matches(" UTC");
+    let goes_on = ". The same command goes on from what is saved (";
+    assert!(next.starts_with(goes_on), "{}", ran.err);
+    assert_eq!(server.state.rejected.load(Ordering::SeqCst), 1);
+
+    // One that comes too early is told the same, and loses nothing.
+    let ran = sandbox.run(&args).fails_with(" is limiting downloads\n");
+    assert!(ran.err.contains(goes_on), "{}", ran.err);
+
+    server.answer_only(None);
+    let before = server.state.range_log.lock().unwrap().len();
+    sandbox.run(&args).ok();
+    let asked = server.state.range_log.lock().unwrap()[before..].to_vec();
+    assert!(
+        asked
+            .iter()
+            .all(|range| !range.starts_with("bytes=0-") || range == "bytes=0-0"),
+        "{asked:?}"
+    );
+    assert!(std::fs::read(sandbox.path("out/file.bin")).unwrap() == *server.body);
 }
 
 #[cfg(unix)]

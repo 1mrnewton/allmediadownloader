@@ -531,7 +531,9 @@ impl<'a, 'f> Several<'a, 'f> {
             n => format!("{} of {n}  ", done.count() + 1),
         };
         let job = &self.rows[at].job;
-        self.meter.draw(self.session.screen(), &place, p, job);
+        let by = self.session.core.limited();
+        self.meter
+            .draw(self.session.screen(), by.as_ref(), &place, p, job);
     }
 
     /// The core tells of the jobs for a list a moment after it has made them.
@@ -675,6 +677,11 @@ impl<'a, 'f> Several<'a, 'f> {
                     format!("{next}{}", if_missing(&rows, folder))
                 }
             });
+        }
+        // Of several, the last one is when all of them can be had.
+        let facts = rows.iter().map(|row| &row.job.details.facts);
+        if let Some(after) = failure::retry_after(facts.filter_map(|facts| facts.retry_at).max()) {
+            stop = stop.with_first(format!("{after}."));
         }
         // Another format is one for each of the items. So which one would do
         // is not looked up.

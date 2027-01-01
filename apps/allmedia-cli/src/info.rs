@@ -69,7 +69,7 @@ async fn of_link(url: Url, args: InfoArgs) -> Result<String> {
     let core = Core::spawn(config).await?;
     let answer = look_at(&core, net, &url, args.headers.clone());
     let found = tokio::select! {
-        found = look.wait_for(&mut screen, answer) => found,
+        found = look.wait_for(&mut screen, &core, answer) => found,
         // Nothing is lost, so there is nothing to say.
         Some(()) = interrupts.recv() => return Err(Stop::Interrupted),
     };
@@ -84,7 +84,7 @@ async fn of_link(url: Url, args: InfoArgs) -> Result<String> {
         link.headers = args.headers;
         let advice = ffmpeg::advice(link, None, &[]);
         tokio::select! {
-            advice = look.wait_for(&mut screen, advice) => text = format!("{text}{advice}\n"),
+            advice = look.wait_for(&mut screen, &core, advice) => text = format!("{text}{advice}\n"),
             Some(()) = interrupts.recv() => return Err(Stop::Interrupted),
         }
     }

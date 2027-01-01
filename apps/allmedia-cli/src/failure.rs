@@ -10,9 +10,12 @@ use std::{
     fs::{File, Metadata},
     io::{ErrorKind, Write},
     path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_core::{CoreError, DiskFull, DiskProblem, FailureKind, JobState, JobView};
+use allmedia_core::{
+    CoreError, DiskFull, DiskProblem, FailureKind, JobState, JobView, local_offset,
+};
 use allmedia_engine::free_space;
 
 use crate::{
@@ -186,6 +189,33 @@ pub(crate) fn finished_away(jobs: &[JobView], folder: &Path) -> Option<Stop> {
     Some(Stop::failed(why).with_next(next))
 }
 
+/// When to try again, as the start of a sentence, if a server asked to be left
+/// alone until `retry_at`, in Unix seconds. `None` when that is over.
+pub(crate) fn retry_after(retry_at: Option<i64>) -> Option<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = i64::try_from(now.as_secs()).ok()?;
+    retry_after_at(retry_at?, now, local_offset)
+}
+
+/// The same at `now`, with clocks that are `offset` ahead of UTC.
+fn retry_after_at(at: i64, now: i64, offset: impl Fn(i64) -> Option<i32>) -> Option<String> {
+    const DAY: i64 = 24 * 60 * 60;
+    let wait = at.checked_sub(now).filter(|wait| *wait > 0)?;
+    if wait > DAY {
+        return Some("Try again in more than 24 hours, as the server asks".to_owned());
+    }
+    // To the next full minute: a minute later does no harm, and one too early
+    // is refused again.
+    let at = at.saturating_add(59);
+    let (offset, zone) = match offset(at) {
+        Some(offset) => (offset, ""),
+        None => (0, " UTC"),
+    };
+    let minutes = at.saturating_add(offset.into()).rem_euclid(DAY) / 60;
+    let (hour, minute) = (minutes / 60, minutes % 60);
+    Some(format!("Try again after {hour:02}:{minute:02}{zone}"))
+}
+
 /// Explains why `job` failed. `reason` is what the core says, `had_data`
 /// whether there were any bytes at some time, now or from an earlier run,
 /// `folder` where the file was to go, and `unsaved` why the progress couldn't
@@ -213,6 +243,7 @@ pub(crate) fn explain(
                     `--items 1,3-5`, say, or take them all with `--items all`.";
         return failed(format!("this link holds {holds}"), Some(next.into()), false);
     }
+    let after = retry_after(job.details.facts.retry_at);
     let left = Left::of(job, folder);
     // The core gives a job its place when the folder is there, or was made.
     let was_there = job.dest.is_some();
@@ -241,8 +272,16 @@ pub(crate) fn explain(
         Left::There => {}
         Left::Away => return failed(why, Some(away(job, folder, unsaved)), true),
         Left::Nothing => {
-            let next = had_data
-                .then(|| "Nothing could be kept, so the same command starts over.".to_owned());
+            let next = match (had_data, after) {
+                (false, None) => None,
+                (true, None) => {
+                    Some("Nothing could be kept, so the same command starts over.".to_owned())
+                }
+                (false, Some(after)) => Some(format!("{after} with the same command.")),
+                (true, Some(after)) => Some(format!(
+                    "{after}. Nothing could be kept, so the same command starts over."
+                )),
+            };
             return failed(why, next, false);
         }
     }
@@ -257,6 +296,13 @@ pub(crate) fn explain(
         (_, Some(FailureKind::LinkExpired)) => format!(
             "Progress kept ({kept}) for this link. Run the same command to retry; \
              a new link starts over."
+        ),
+        _ if let Some(after) = after => {
+            format!("{after}. The same command goes on from what is saved ({kept}).")
+        }
+        (_, Some(FailureKind::RateLimited)) => format!(
+            "Progress kept ({kept}). Give the server some time, then run the same command to \
+             go on."
         ),
         _ => format!("Progress kept ({kept}). Run the same command to retry."),
     };
@@ -457,6 +503,28 @@ mod tests {
             downloaded: 0,
             created_at: 0,
             details,
+        }
+    }
+
+    #[test]
+    fn the_time_to_try_again_is_told_by_the_clock_on_the_wall() {
+        // 1 January 2026, 13:04:10 in UTC.
+        const NOW: i64 = 1_767_272_650;
+        let told = |wait: i64, offset| retry_after_at(NOW.saturating_add(wait), NOW, |_| offset);
+        let after = |time: &str| Some(format!("Try again after {time}"));
+        assert_eq!(told(50, Some(0)), after("13:05"));
+        assert_eq!(told(51, Some(0)), after("13:06"));
+        assert_eq!(told(3600, Some(-18_000)), after("09:05"));
+        assert_eq!(told(3600, None), after("14:05 UTC"));
+        // After midnight.
+        assert_eq!(told(11 * 3600, Some(0)), after("00:05"));
+        assert_eq!(told(86_400, Some(0)), after("13:05"));
+        let long = "Try again in more than 24 hours, as the server asks";
+        for wait in [86_401, 9 * 86_400, i64::MAX] {
+            assert_eq!(told(wait, Some(0)).as_deref(), Some(long));
+        }
+        for over in [0, -1, i64::MIN] {
+            assert_eq!(told(over, Some(0)), None);
         }
     }
 
