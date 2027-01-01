@@ -490,3 +490,263 @@ fn wait(trun: &[u8], lasts: i128) -> Option<i128> {
     }
     first
 }
+
+#[cfg(test)]
+mod tests {
+    use allmedia_media::{AudioCodec, StreamDesc, VideoCodec};
+
+    use super::*;
+    use crate::pieces::Period;
+
+    /// Files of `beside/` among the fixtures of the core, which are pieces of a
+    /// picture.
+    fn pieces(init: Option<&str>, segments: &[&str]) -> Pieces {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../allmedia-core/tests/fixtures/sound/beside");
+        Pieces {
+            init: init.map(|name| folder.join(name)),
+            segments: segments.iter().map(|name| folder.join(name)).collect(),
+            container: Some(match init {
+                Some(_) => Container::Mp4,
+                None => Container::Ts,
+            }),
+            ..Pieces::default()
+        }
+    }
+
+    fn picture(pieces: Pieces) -> Ready {
+        Ready::Stream {
+            pieces,
+            joined: "picture".into(),
+            input: vec![StreamDesc::video(VideoCodec::H264)],
+        }
+    }
+
+    fn raw(name: &str) -> Ready {
+        Ready::Raw {
+            path: "raw".into(),
+            joined: name.into(),
+            input: vec![StreamDesc::audio(AudioCodec::Aac)],
+        }
+    }
+
+    #[test]
+    fn the_clock_goes_round() {
+        let last = (1 << 33) - 1;
+        for (one, other, after) in [
+            (10, 4, 6),
+            (4, 10, -6),
+            (3, last, 4),
+            (last, 3, -4),
+            // What is above the clock is left out.
+            ((1 << 33) + 7, 5, 2),
+            (u64::MAX, last, 0),
+        ] {
+            assert_eq!(Moment::of(one).since(Moment::of(other)), after);
+        }
+        assert_eq!(Moment::of(3).earlier_by(5), Moment::of(last - 1));
+        assert_eq!(Moment::of(3).earlier_by(i64::MAX).0.signum(), 1);
+    }
+
+    #[test]
+    fn a_picture_says_when_it_starts() {
+        for (pieces, ticks) in [
+            (pieces(None, &["h264-0.ts", "h264-1.ts"]), 1_026_000),
+            (pieces(None, &["wraps-0.ts"]), (1 << 33) - 28_592),
+            // A second and eight hundredths later in the middle.
+            (pieces(None, &["h264-1.ts"]), 1_116_000),
+            (pieces(Some("init.mp4"), &["h264-0.m4s"]), 900_000),
+            (pieces(Some("init.mp4"), &["h264-2.m4s"]), 1_080_000),
+        ] {
+            assert_eq!(of_picture(&pieces), Some(Moment::of(ticks)), "{pieces:?}");
+        }
+        // Sound, a file that is not there, and no description of the track.
+        for none in [
+            pieces(None, &["1.aac"]),
+            pieces(None, &["none.ts"]),
+            pieces(None, &[]),
+            Pieces {
+                container: Some(Container::Mp4),
+                ..pieces(None, &["h264-0.m4s", "h264-1.m4s"])
+            },
+            Pieces {
+                container: None,
+                ..pieces(None, &["h264-0.ts"])
+            },
+        ] {
+            assert_eq!(of_picture(&none), None, "{none:?}");
+        }
+    }
+
+    /// One packet of a transport stream.
+    fn packet(start: bool, adaptation: &[u8], pes: &[u8]) -> Vec<u8> {
+        let mut packet = vec![SYNC, u8::from(start) << 6, 1, 0x10];
+        let space = PACKET - 4 - pes.len();
+        if !adaptation.is_empty() {
+            packet[3] |= 0x20;
+            packet.push((space - 1) as u8);
+            packet.extend(adaptation);
+            packet.resize(PACKET - pes.len(), 0xFF);
+        }
+        packet.extend(pes);
+        packet.resize(PACKET, 0);
+        packet
+    }
+
+    /// The start of a PES packet that is shown at a time.
+    fn pes(kind: u8, ticks: u64, payload: &[u8]) -> Vec<u8> {
+        let time = [
+            0x21 | (ticks >> 29) as u8 & 0x0E,
+            (ticks >> 22) as u8,
+            (ticks >> 14) as u8 | 1,
+            (ticks >> 7) as u8,
+            (ticks << 1) as u8 | 1,
+        ];
+        let head = [0, 0, 1, kind, 0, 0, 0x80, 0x80, 5];
+        [&head[..], &time, payload].concat()
+    }
+
+    fn seen(packets: &[Vec<u8>]) -> Seen {
+        let mut seen = Seen::default();
+        packets.iter().for_each(|packet| seen.take(packet));
+        seen
+    }
+
+    #[test]
+    fn a_stream_begins_with_its_first_key_picture() {
+        let after = |ticks| packet(true, &[], &pes(0xE0, ticks, &[0, 0, 1, 0x41]));
+        let before = after(3000);
+        let marked = packet(true, &[0x40], &pes(0xE0, 9000, &[0, 0, 1, 0x28]));
+        let settings = packet(
+            true,
+            &[],
+            &pes(0xE0, 9000, &[0, 0, 1, 9, 16, 0, 0, 1, 0x67]),
+        );
+        for key in [marked, settings] {
+            let sound = packet(true, &[], &pes(0xC0, 5000, &[]));
+            let seen = seen(&[before.clone(), key, sound, after(15_000), after(8500)]);
+            assert_eq!(seen.any, Some(Moment::of(3000)));
+            // One that is decoded after it is shown before.
+            assert_eq!(seen.shown, Some(Moment::of(8500)));
+            assert_eq!((seen.count, seen.sound), (3, Some(Moment::of(5000))));
+        }
+    }
+
+    #[test]
+    fn odd_packets_are_passed_over() {
+        let good = packet(true, &[], &pes(0xE0, 9000, &[0, 0, 1, 0x65]));
+        let changed = |at: usize, to: u8| {
+            let mut packet = good.clone();
+            packet[at] = to;
+            packet
+        };
+        // An error, no start, scrambled, no payload, an adaptation longer than
+        // the packet, no PES packet, and one without a time.
+        let long = {
+            let mut packet = changed(3, 0x30);
+            packet[4] = 255;
+            packet
+        };
+        for odd in [
+            changed(1, 0xC0),
+            changed(1, 0),
+            changed(3, 0x90),
+            changed(3, 0x20),
+            long,
+            changed(6, 2),
+            changed(11, 0),
+            vec![SYNC; PACKET],
+            vec![0xFF; PACKET],
+        ] {
+            let seen = seen(&[odd]);
+            assert_eq!((seen.any, seen.sound), (None, None));
+        }
+        assert!(seen(&[good]).shown.is_some());
+    }
+
+    #[test]
+    fn who_starts_later_is_held_back() {
+        let ticks = 1_026_000;
+        let parts = [
+            picture(pieces(None, &["h264-0.ts"])),
+            raw("one"),
+            raw("two"),
+        ];
+        let delays = |one: Option<i64>, two: Option<i64>| {
+            let start = |after: i64| Moment::of((ticks + after) as u64);
+            let starts = [None, one.map(start), two.map(start)];
+            let delays = delays(&parts, &starts).into_iter();
+            let named =
+                delays.map(|delay| (delay.path.to_string_lossy().into_owned(), delay.ticks));
+            named.collect::<Vec<_>>()
+        };
+        let delay = |name: &str, ticks| (name.to_owned(), ticks);
+        assert_eq!(delays(Some(0), None), []);
+        assert_eq!(delays(Some(45_000), Some(0)), [delay("one", 45_000)]);
+        // The sound is first, and what says nothing keeps to the picture.
+        assert_eq!(
+            delays(Some(-1920), None),
+            [delay("picture", 1920), delay("two", 1920)]
+        );
+        // Another clock.
+        assert_eq!(delays(Some(FAR + 1), Some(90)), [delay("two", 90)]);
+        assert_eq!(delays(Some(-FAR - 1), None), []);
+
+        // Nothing is known of a picture of DASH, or of one that is a file.
+        let mut of_dash = pieces(None, &["h264-0.ts"]);
+        of_dash.periods = vec![Period {
+            first: 0,
+            start: None,
+            shift: None,
+            end: None,
+        }];
+        let file = Ready::File {
+            path: "file".into(),
+            input: Vec::new(),
+        };
+        for first in [picture(of_dash), file, picture(pieces(None, &["1.aac"]))] {
+            let starts = [None, Some(Moment::of(5))];
+            assert_eq!(super::delays(&[first, raw("one")], &starts), []);
+        }
+    }
+
+    #[test]
+    fn numbers_that_no_file_has_do_no_harm() {
+        let whole = |kind: &[u8; 4], content: &[u8]| {
+            let size = content.len() as u32 + 8;
+            [&size.to_be_bytes()[..], kind, content].concat()
+        };
+        let track = Track {
+            id: 1,
+            timescale: 1,
+            moved: i128::from(i64::MIN),
+            lasts: i128::from(u32::MAX),
+        };
+        // The latest time there is, and a run that claims more than it has.
+        let head = whole(b"tfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+        let time = whole(b"tfdt", &[&[1, 0, 0, 0][..], &[0xFF; 8]].concat());
+        let run = |bytes: &[u8]| whole(b"trun", bytes);
+        let runs = [
+            run(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]),
+            run(&[0, 0, 8, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+            run(&[1, 0, 8, 0, 0, 0, 0, 2, 0x80, 0, 0, 0]),
+            run(&[0, 0, 8, 0, 0, 0, 0, 2]),
+            run(&[0, 0, 0, 0, 0, 0, 0, 0]),
+            run(&[0xFF]),
+        ];
+        for run in runs {
+            let moof = whole(b"traf", &[&head[..], &time, &run].concat());
+            let first = first_shown(&moof, &[track]).expect("boxes");
+            assert!(first.is_none_or(|first| first > 0));
+        }
+        assert!(first_shown(&[0xFF; 9], &[track]).is_err());
+        assert!(read_tracks(&[0, 0, 0, 2, 0, 0, 0, 0]).is_err());
+        for short in [
+            &b""[..],
+            &[1, 0, 0],
+            &[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 9],
+        ] {
+            assert_eq!(edits(short), []);
+        }
+    }
+}
