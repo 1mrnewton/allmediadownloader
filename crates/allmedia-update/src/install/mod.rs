@@ -132,6 +132,8 @@ impl Install {
         if is_intact(&file, &self.ready.package)? != Some(true) {
             return Err(InstallError::Changed);
         }
+        // Since the plan was made, and before anything beside it is deleted.
+        self.place.check()?;
         let program = match &self.place {
             Place::Bundle(app) => {
                 self.make_room(folder.path(), app)?;
@@ -193,8 +195,9 @@ impl Install {
             let about = self.check(&new, &ours, team.as_deref())?;
             place::sync_all(&new).map_err(failed(&new))?;
             tools.reached(Step::CopyChecked);
-            // All this took some seconds, in which the user can have put
-            // another app there.
+            // All this took some seconds, in which the user can have moved
+            // the app or put another one there.
+            self.place.check()?;
             self.is_no_step_back(&About::read(app)?)?;
             place::swap(tools, app, &new)?;
             Ok(about.program(app))
@@ -264,6 +267,8 @@ impl Install {
             if is_intact(&new, &self.ready.package)? != Some(true) {
                 return Err(InstallError::Changed);
             }
+            // Not where the user has taken it away from meanwhile.
+            self.place.check()?;
             make_program(&new, app).map_err(failed(&new))?;
             tools.reached(Step::CopyChecked);
             fs::rename(&new, app).map_err(failed(app))?;

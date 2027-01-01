@@ -107,21 +107,28 @@ impl Place {
         }
     }
 
-    /// Whether this user may replace what is there.
+    /// Whether the app is still there, and whether this user may replace it.
     pub(crate) fn check(&self) -> Result<(), InstallError> {
         let Some(path) = self.path() else {
             return Ok(());
         };
         // The app on a Mac was looked for at the end of all links. The path of
         // an AppImage is what somebody wrote into a variable.
-        let is_right = match (self, path.symlink_metadata()) {
-            (_, Err(_)) => false,
-            (Self::AppImage(_), Ok(about)) => {
-                path.is_absolute() && about.is_file() && place::is_ours(&about)
-            }
-            (_, Ok(about)) => about.is_dir() && place::is_ours(&about),
+        if !path.is_absolute() {
+            return Err(InstallError::NotOurs(path.to_owned()));
+        }
+        let about = path.symlink_metadata().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => InstallError::Gone {
+                app: path.to_owned(),
+                old: place::old_beside(path),
+            },
+            _ => InstallError::NotWritable(path.to_owned()),
+        })?;
+        let is_right = match self {
+            Self::AppImage(_) => about.is_file(),
+            _ => about.is_dir(),
         };
-        if !is_right {
+        if !is_right || !place::is_ours(&about) {
             return Err(InstallError::NotOurs(path.to_owned()));
         }
         match path.parent() {

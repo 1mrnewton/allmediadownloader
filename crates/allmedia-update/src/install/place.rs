@@ -72,6 +72,12 @@ pub(super) fn tidy(tools: &dyn Tools, path: &Path) -> Result<(), Error> {
     removed.into_iter().collect()
 }
 
+/// An old app under one of the hidden names beside `path`, the last of them. It
+/// can be all there is of the app: see `swap_in_two`.
+pub(super) fn old_beside(path: &Path) -> Option<PathBuf> {
+    beside(path, OLD).filter(|old| holds_app(old)).last()
+}
+
 /// Whether an app is at `path`, and not nothing or something else. An AppImage
 /// is a file.
 fn holds_app(path: &Path) -> bool {

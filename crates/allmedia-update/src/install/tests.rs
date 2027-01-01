@@ -880,8 +880,7 @@ fn an_appimage_that_is_not_ours_is_left_alone() {
     let foreign = Path::new("/etc/hosts").canonicalize().unwrap();
     let folder = linux.0.0.join("apps");
     let relative = Path::new("All.AppImage");
-    let nothing = folder.join("nothing");
-    for file in [&*link, &foreign, &folder, relative, &nothing] {
+    for file in [&*link, &foreign, &folder, relative] {
         let error = linux.plan(&linux.running(file), StandIn::default());
         let error = error.unwrap_err();
         assert!(
@@ -897,6 +896,88 @@ fn an_appimage_that_is_not_ours_is_left_alone() {
     let error = error.unwrap_err();
     assert!(matches!(error, InstallError::NotWritable(_)), "{error:?}");
     assert_eq!(fs::read(linux.app()).unwrap(), b"program 0.1.0");
+}
+
+/// Before the plan, after it, and while the new one is made.
+#[test]
+fn an_app_that_was_moved_while_it_runs_has_a_reason_of_its_own() {
+    let is_gone = |error: InstallError, place: &Path| {
+        let said = error.to_string();
+        assert!(
+            matches!(&error, InstallError::Gone { app, old: None } if app == place),
+            "{error:?}"
+        );
+        assert!(said.contains("no longer at"), "{said}");
+    };
+    // Before the plan, or between it and the work.
+    for planned in [false, true] {
+        let mac = Mac::new(&format!("moved-{planned}"));
+        let old = content(&mac.app());
+        let moved = mac.0.join("Moved.app");
+        let tools = Arc::new(mac.tools());
+        let plan = || Install::plan_with(&mac.ready(), &mac.running(), tools.clone());
+        let early = planned.then(|| plan().unwrap());
+        let place = match &early {
+            // By now there are no links in it.
+            Some(plan) => plan.replaces().unwrap().to_owned(),
+            None => mac.app(),
+        };
+        fs::rename(mac.app(), &moved).unwrap();
+        let error = match early {
+            Some(plan) => plan.work().unwrap_err(),
+            None => plan().unwrap_err(),
+        };
+        is_gone(error, &place);
+        assert!(tools.log.lock().unwrap().is_empty());
+        assert_eq!(names(&mac.0.join("apps")), [""; 0]);
+        assert!(content(&moved) == old);
+    }
+
+    // While the new one is made, and with the folder it was in.
+    for with_folder in [false, true] {
+        for old_disk in [false, true] {
+            let mac = Mac::new(&format!("moved-late-{with_folder}-{old_disk}"));
+            let old = content(&mac.app());
+            let place = mac.app().canonicalize().unwrap();
+            let moved = mac.0.join("moved");
+            let (from, to) = match with_folder {
+                true => (mac.0.join("apps"), moved.clone()),
+                false => (mac.app(), moved.join(APP)),
+            };
+            let moves = move || {
+                fs::create_dir_all(to.parent().unwrap()).unwrap();
+                fs::rename(&from, &to).unwrap();
+            };
+            let tools = StandIn {
+                old_disk,
+                at: Some((Step::CopyChecked, Box::new(moves))),
+                ..mac.tools()
+            };
+            is_gone(mac.install(tools).0.unwrap_err(), &place);
+            assert!(content(&moved.join(APP)) == old);
+            if !with_folder {
+                assert_eq!(names(&mac.0.join("apps")), [""; 0]);
+            }
+        }
+    }
+
+    let linux = Linux::new("moved-appimage");
+    let app = linux.app();
+    let moved = linux.0.0.join("Moved.AppImage");
+    let (from, to) = (app.clone(), moved.clone());
+    let tools = StandIn {
+        at: Some((
+            Step::Copied,
+            Box::new(move || fs::rename(&from, &to).unwrap()),
+        )),
+        ..StandIn::default()
+    };
+    let plan = linux.plan(&linux.running(&app), tools).unwrap();
+    is_gone(plan.work().unwrap_err(), &app);
+    assert_eq!(names(&linux.0.0.join("apps")), [""; 0]);
+    assert_eq!(fs::read(&moved).unwrap(), b"program 0.1.0");
+    let error = linux.plan(&linux.running(&app), StandIn::default());
+    is_gone(error.unwrap_err(), &app);
 }
 
 /// As far as it goes without Windows: the command line.
@@ -1026,8 +1107,16 @@ fn both_are_beside_the_place(mac: &Mac, old: &Content, new: &Content) {
     whole();
     tidy(&mac.tools(), &mac.updates(), Some(&mac.app())).unwrap();
     whole();
+    // The one that still runs is asked again, and says where it is.
     let error = mac.install(mac.tools()).0.unwrap_err();
-    assert!(matches!(error, InstallError::NotOurs(_)), "{error:?}");
+    let apps = mac.0.join("apps");
+    let aside = apps.join(format!(".{APP}.update-old"));
+    assert!(
+        matches!(&error, InstallError::Gone { app, old }
+            if *app == mac.app() && old.as_ref() == Some(&aside)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains(aside.to_str().unwrap()));
     whole();
 }
 

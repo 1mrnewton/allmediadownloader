@@ -280,3 +280,37 @@ fn a_real_crash_at_any_step_leaves_a_whole_app() {
         }
     }
 }
+
+const MOVED: &str = "ALLMEDIA_UPDATE_TEST_MOVED_FOLDER";
+
+/// Not a test of its own: the app that runs while it is moved, for the next
+/// one.
+#[test]
+fn ask_after_being_moved() {
+    let Some(folder) = env::var_os(MOVED) else {
+        return;
+    };
+    let mac = std::mem::ManuallyDrop::new(Mac(folder.into()));
+    fs::rename(mac.app(), mac.0.join("Moved.app")).unwrap();
+    let running = Running::this("0.1.0".parse().unwrap()).unwrap();
+    let error = Install::plan(&mac.ready(), &running).unwrap_err();
+    assert!(
+        matches!(&error, InstallError::Gone { app, old: None } if app.ends_with(APP)),
+        "{error:?}"
+    );
+    println!("it knows that it was moved");
+}
+
+/// A program is told by the system where it was started, and not where it is
+/// by now.
+#[test]
+fn a_real_app_that_is_moved_while_it_runs_says_so() {
+    let mac = Mac::new("real-moved");
+    let program = mac.app().join("Contents/MacOS/run");
+    fs::copy(env::current_exe().unwrap(), &program).unwrap();
+    let said = run(Command::new(&program)
+        .args(["--exact", "install::real_tests::ask_after_being_moved"])
+        .arg("--nocapture")
+        .env(MOVED, &mac.0));
+    assert!(said.contains("it knows that it was moved"), "{said}");
+}

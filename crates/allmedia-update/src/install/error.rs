@@ -6,7 +6,7 @@ use crate::{Error, System, Version};
 /// there and complete, but after [`InstallError::NotPutBack`] and
 /// [`InstallError::PlaceTaken`] not at its place.
 ///
-/// The first five say that this copy of the app never can or never may
+/// The first six say that this copy of the app never can or never may
 /// replace itself, or not where it is now. The user has to update it another
 /// way.
 #[derive(Debug)]
@@ -23,6 +23,14 @@ pub enum InstallError {
     NotWritable(PathBuf),
     /// What would be replaced is a link, or belongs to somebody else.
     NotOurs(PathBuf),
+    /// The app was moved, renamed or deleted since it was started.
+    Gone {
+        /// Where it was started from.
+        app: PathBuf,
+        /// An old version of it under a hidden name beside that, if there is
+        /// one. After [`InstallError::NotPutBack`] it is the one that runs.
+        old: Option<PathBuf>,
+    },
     /// The file has changed since [`Updates::ready`](crate::Updates::ready)
     /// gave it out, or is gone.
     Changed,
@@ -91,6 +99,20 @@ impl fmt::Display for InstallError {
                 f,
                 "{} is a link or belongs to another user, and is not replaced",
                 path.display()
+            ),
+            Self::Gone { app, old: None } => write!(
+                f,
+                "the app is no longer at {}. Open it from where it is now",
+                app.display()
+            ),
+            Self::Gone {
+                app,
+                old: Some(old),
+            } => write!(
+                f,
+                "the app is no longer at {}. There is a copy at {}",
+                app.display(),
+                old.display()
             ),
             Self::Changed => f.write_str("the downloaded update has changed or is gone"),
             Self::NotNewer { found, running } => {
