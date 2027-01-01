@@ -311,8 +311,35 @@ fn a_damaged_byte_anywhere_in_a_cue() {
             "<span begin='{b}s' end='{e}s'>line {n}</span> ",
             "</p>",
         ),
+        (
+            "<div>",
+            "<p begin='{b}s' end='{e}s'><![CDATA[line {n}]]></p>\n",
+            "</div>",
+        ),
+        (
+            "<div>",
+            "<p begin='{b}s' end='{e}s'>line {n}<!-- x --></p>\n",
+            "</div>",
+        ),
+        (
+            "<div>",
+            "<p begin='{b}s' end='{e}s'><!-- x -->line <?x y?><![CDATA[{n}]]></p><!-- z -->\n",
+            "</div>",
+        ),
+        (
+            "<p>",
+            "<span begin='{b}s' end='{e}s'><!-- x --><![CDATA[line {n}]]></span> ",
+            "</p>",
+        ),
+        // Each in a part of its own.
+        (
+            "",
+            "<div begin='{b}s' end='{e}s'><p>line {n}</p></div>\n",
+            "",
+        ),
     ] {
-        let is_in_spans = pattern.contains("<span begin");
+        // Whether there is more to a cue than its paragraph.
+        let has_more = !(pattern.starts_with("<p ") && pattern.trim_end().ends_with("</p>"));
         let written: Vec<String> = (0..10)
             .map(|number| {
                 pattern
@@ -331,7 +358,10 @@ fn a_damaged_byte_anywhere_in_a_cue() {
 
         let cue = &written[DAMAGED];
         for at in 0..cue.trim_end().len() {
-            for damage in ["\u{fffd}", "", "x", " ", "<", ">", "/", "'", "&", "0"] {
+            for damage in [
+                "\u{fffd}", "", "x", " ", "<", ">", "/", "'", "\"", "&", "0", "?", "!", "-", "[",
+                "]", "=", ":",
+            ] {
                 let mut written = written.clone();
                 written[DAMAGED] = format!("{}{damage}{}", &cue[..at], &cue[at + 1..]);
                 let what = &written[DAMAGED];
@@ -342,14 +372,15 @@ fn a_damaged_byte_anywhere_in_a_cue() {
                 let left = read(&written).track.cues;
                 let left = left.iter().find(|cue| !others.contains(cue));
                 // It is there, perhaps with other words, or it is counted.
-                // What is left of a tag can be words of a paragraph that has
-                // no time of its own, which then counts as well.
+                // What is left of a tag can be words of no cue, or of a
+                // paragraph that has no time of its own. They count as well.
                 let wanted = usize::from(left.is_none());
-                let most = wanted + usize::from(is_in_spans);
+                let most = wanted + usize::from(has_more);
                 assert!((wanted..=most).contains(&damaged.left_out), "{what}");
                 // A byte that is no UTF-8 is known for one, so it does not
-                // lead to a wrong time.
-                if let Some(left) = left.filter(|_| damage == "\u{fffd}") {
+                // lead to a wrong time, but for one on an element around it.
+                let is_own = damage == "\u{fffd}" && !pattern.starts_with("<div");
+                if let Some(left) = left.filter(|_| is_own) {
                     assert_eq!((left.start, left.end), (own.start, own.end), "{what}");
                 }
             }

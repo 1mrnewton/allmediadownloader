@@ -129,6 +129,8 @@ struct Open<'a> {
     /// When it begins, and none if neither it nor an element around it says.
     begin: Option<Micros>,
     end: Option<Micros>,
+    /// Whether the end is its own, and not that of an element around it.
+    has_own_end: bool,
     /// Whether a time on it or around it cannot be read.
     is_damaged: bool,
     /// Whether its children come one after the other and not all at once.
@@ -282,7 +284,13 @@ impl<'a> Reader<'a, '_> {
             (_, kind) => kind,
         };
         if tag.is_broken {
-            self.lose_words_of_cue();
+            // Without its `>`, a `<p>` has the words in its name.
+            let own = tag.name.strip_prefix(self.prefix).unwrap_or_default();
+            if matches!(kind, Kind::Unknown | Kind::Foreign) && own.starts_with('p') {
+                self.lose_words();
+            } else {
+                self.lose_words_of_cue();
+            }
         }
         if name == "br" {
             if let Some(cue) = self.cues.last_mut().filter(|_| parent_kind.is_shown()) {
@@ -332,7 +340,10 @@ impl<'a> Reader<'a, '_> {
         // The same is true of a part of the document inside another.
         if is_timed_inside
             && name == "div"
-            && let Some(last) = self.open.iter().rposition(|open| local(open.name) == name)
+            && let Some(last) = self
+                .open
+                .iter()
+                .rposition(|open| local(open.name) == name && open.has_own_end)
             && self.open[last]
                 .end
                 .is_some_and(|end| element.begin >= Some(end))
@@ -411,6 +422,7 @@ impl<'a> Reader<'a, '_> {
             kind,
             begin,
             end: ends.into_iter().flatten().min(),
+            has_own_end: wanted.end.or(wanted.duration).is_some(),
             is_damaged,
             in_sequence: wanted.container.map(str::trim) == Some("seq"),
             reached: begin.unwrap_or(0),
