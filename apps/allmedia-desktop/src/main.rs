@@ -26,6 +26,7 @@ mod testing;
 mod theme;
 mod title_bar;
 mod torrents;
+mod tray;
 mod ui;
 mod view;
 
@@ -42,9 +43,9 @@ use allmedia_ipc::{Endpoint, Link};
 use allmedia_log::crash::Report;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowOptions, actions, point, px, size,
+    WindowBounds, WindowOptions, actions, point, px, size,
 };
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -53,7 +54,7 @@ use crate::{
     crash::Watch,
     instance::{Claimed, Place, WindowTask},
     paths::Paths,
-    quit::{LastSave, QUIT_WAIT},
+    quit::{LastSave, QUIT_WAIT, Signal},
     startup::{Cause, Failure},
     theme::{TRAFFIC_LIGHTS, ThemeChoice, WINDOW_DEFAULT, WINDOW_MIN},
     view::MainView,
@@ -89,13 +90,18 @@ fn main() {
     let Some(start) = Start::new(&paths, links) else {
         return;
     };
-    Application::new()
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
-            cx.set_global(title_bar::SystemLook::new());
-            cx.set_global(clipboard::Clipboard::of_system());
-            start.open(&paths, cx);
+    let app = Application::new().with_assets(assets::Assets);
+    // A click on the icon in the Dock while there is no window.
+    app.on_reopen(|cx| {
+        cx.defer(|cx| {
+            tray::show(cx);
         });
+    });
+    app.run(move |cx: &mut App| {
+        cx.set_global(title_bar::SystemLook::new());
+        cx.set_global(clipboard::Clipboard::of_system());
+        start.open(&paths, cx);
+    });
 }
 
 /// A start of the app, before there is a window.
@@ -104,6 +110,8 @@ struct Start {
     /// `None` where another process is the app, or there is no folder for
     /// anything.
     watch: Option<Watch>,
+    /// `None` where nothing is to be saved, or they can't be heard.
+    signals: Option<UnboundedReceiver<Signal>>,
     app: Result<Started, Failure>,
 }
 
@@ -124,6 +132,7 @@ impl Start {
                 return Some(Self {
                     log_file: None,
                     watch: None,
+                    signals: None,
                     app: Err(failure),
                 });
             }
@@ -136,6 +145,11 @@ impl Start {
             system = std::env::consts::OS,
             "app starting"
         );
+        // Before there is anything to save. One that comes while the app
+        // starts is heard once it has.
+        let signals = quit::signals()
+            .inspect_err(|e| warn!("a signal will end the app without a save: {e}"))
+            .ok();
         let report = watch.look_back();
         let claimed = claimed
             .inspect_err(|e| warn!("other processes can't hand links to this one: {e}"))
@@ -143,6 +157,7 @@ impl Start {
         Some(Self {
             log_file,
             watch: Some(watch),
+            signals,
             app: Started::new(claimed, links, report, paths),
         })
     }
@@ -156,9 +171,20 @@ impl Start {
         let forced = ThemeChoice::from_env();
         settings_window::follow_look(&Settings::default(), forced, cx);
         cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
-        match self.app {
-            Ok(started) => open_main(started, paths, font, forced, cx),
-            Err(failure) => startup::open(failure, font, cx),
+        let last_save = match self.app {
+            Ok(started) => {
+                let running = started.serve(paths);
+                let last_save = running.last_save.clone();
+                open_main(running, paths, font, forced, cx);
+                Some(last_save)
+            }
+            Err(failure) => {
+                startup::open(failure, font, cx);
+                None
+            }
+        };
+        if let Some(signals) = self.signals {
+            quit_on_signals(signals, last_save, cx);
         }
         // A start that failed was no crash, either. Last, so that the save on
         // the way out is still watched.
@@ -201,6 +227,39 @@ impl Started {
             }
         }
     }
+
+    /// Begins to answer other processes. From here on there is something to
+    /// save.
+    fn serve(self, paths: &Paths) -> Running {
+        let core = self.core;
+        let served = self.claimed.map(|claimed| claimed.serve(core.clone()));
+        let (reception, tasks) = served.unzip();
+        let browsers = match &reception {
+            Some(reception) => reception.browsers(),
+            // Nobody can speak to this app, but it knows who did before.
+            None => Browsers::of(&paths.data),
+        };
+        Running {
+            last_save: Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception)),
+            core,
+            browsers,
+            tasks,
+            links: self.links,
+            report: self.report,
+        }
+    }
+}
+
+/// The app at work, still without its window.
+struct Running {
+    core: CoreHandle,
+    /// Those whose extension has spoken to the app.
+    browsers: Browsers,
+    last_save: Arc<LastSave>,
+    /// What other processes ask of the window.
+    tasks: Option<UnboundedReceiver<WindowTask>>,
+    links: Vec<Link>,
+    report: Option<Report>,
 }
 
 /// Starts the core, once an app that is still saving has let go of the
@@ -230,43 +289,18 @@ fn core_config(paths: &Paths) -> CoreConfig {
     config
 }
 
-/// Opens the main window, adds the links the app was started with, and
-/// begins to serve other processes.
-fn open_main(
-    started: Started,
-    paths: &Paths,
-    font: &'static str,
-    forced: ThemeChoice,
-    cx: &mut App,
-) {
-    input::bind_keys(cx);
-    let Started {
-        core,
-        claimed,
-        links,
-        report,
-    } = started;
-    let (reception, tasks) = claimed.map(|claimed| claimed.serve(core.clone())).unzip();
-    let browsers = match &reception {
-        Some(reception) => reception.browsers(),
-        // Nobody can speak to this app, but it knows who did before.
-        None => Browsers::of(&paths.data),
-    };
-    let last_save = Arc::new(LastSave::new(core.clone(), QUIT_WAIT).closing(reception));
-    save_on_every_way_out(&last_save, cx);
-    let now = quit::wait_for(core.settings(), SETTINGS_WAIT).and_then(Result::ok);
-    let now = now.unwrap_or_else(|| {
-        warn!("the settings couldn't be read before the window opened");
-        Arc::default()
-    });
-    settings_window::follow_look(&now, forced, cx);
-
+/// How the main window opens: at this place, or in the middle of the screen.
+/// It opens again so after it was closed and the app went on ([`tray`]).
+fn main_window(bounds: Option<WindowBounds>, cx: &App) -> WindowOptions {
     let (width, height) = WINDOW_DEFAULT;
     let (min_width, min_height) = WINDOW_MIN;
     let (lights_x, lights_y) = TRAFFIC_LIGHTS;
-    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+    let bounds = bounds.unwrap_or_else(|| {
+        let middle = Bounds::centered(None, size(px(width), px(height)), cx);
+        WindowBounds::Windowed(middle)
+    });
+    WindowOptions {
+        window_bounds: Some(bounds),
         window_min_size: Some(size(px(min_width), px(min_height))),
         // On macOS the content runs under a transparent title bar and
         // the window buttons sit over the sidebar. Windows and Linux
@@ -281,24 +315,58 @@ fn open_main(
         window_background: WindowBackgroundAppearance::Opaque,
         app_id: Some(APP_ID.into()),
         ..Default::default()
-    };
+    }
+}
+
+/// Opens the main window, shows the icon in the tray, adds the links the app
+/// was started with, and does what other processes ask for.
+fn open_main(
+    running: Running,
+    paths: &Paths,
+    font: &'static str,
+    forced: ThemeChoice,
+    cx: &mut App,
+) {
+    input::bind_keys(cx);
+    let Running {
+        core,
+        browsers,
+        last_save,
+        tasks,
+        links,
+        report,
+    } = running;
+    save_on_every_way_out(&last_save, cx);
+    let now = quit::wait_for(core.settings(), SETTINGS_WAIT).and_then(Result::ok);
+    let now = now.unwrap_or_else(|| {
+        warn!("the settings couldn't be read before the window opened");
+        Arc::default()
+    });
+    settings_window::follow_look(&now, forced, cx);
+
     // Both windows show them, and either can change them.
     let cookies = cx.new(|cx| Cookies::new(core.clone(), cx));
-    let opened = cx.open_window(options, {
+    let opened = cx.open_window(main_window(None, cx), {
         let (core, cookies) = (core.clone(), cookies.clone());
         let downloads = paths.downloads.clone();
         move |window, cx| {
             settings_window::follow_appearance(window, cx);
-            // Closing the main window quits, after saving.
-            window.on_window_should_close(cx, move |_, cx| {
-                quit(last_save.clone(), cx);
-                false
-            });
             cx.new(|cx| MainView::new(core, font, downloads, cookies, window, cx))
         }
     });
-    let window = match opened {
-        Ok(window) => window,
+    let kept = opened.and_then(|window| {
+        let setup = tray::Setup {
+            data: paths.data.clone(),
+            quit: Rc::new(move |cx| quit(last_save.clone(), cx)),
+            reveal: Rc::new(|file, cx| cx.reveal_path(file)),
+            minimise: Rc::new(|window| window.minimize_window()),
+            system: tray::System::here(),
+        };
+        tray::begin(window, setup, cx)?;
+        Ok((window, window.entity(cx)?))
+    });
+    let (window, view) = match kept {
+        Ok(kept) => kept,
         Err(e) => {
             error!("can't open the window: {e:#}");
             cx.quit();
@@ -317,7 +385,8 @@ fn open_main(
         open_path: Rc::new(|path, cx| cx.open_with_system(path)),
         try_folder: settings_window::try_folder(),
     };
-    settings_window::begin(setup, now, window, cx);
+    settings_window::begin(setup, now, view.clone(), cx);
+    tray::show_icon(cx);
     cx.activate(true);
     if let Some(report) = report {
         let in_browser = Rc::new(|link: &str, cx: &mut App| cx.open_url(link));
@@ -327,15 +396,15 @@ fn open_main(
         });
     }
     if let Some(tasks) = tasks {
-        do_for_others(window, tasks, cx);
+        do_for_others(tasks, cx);
     }
 
     // Links passed on the command line (or by "Open with") are added.
     if !links.is_empty() {
         cx.spawn(async move |cx| {
             if let Some(refused) = instance::add_each(&core, links).await {
-                // Without the window there is nobody to tell.
-                let _ = window.update(cx, |view, _, cx| {
+                // Without the app there is nobody to tell.
+                let _ = view.update(cx, |view, cx| {
                     view.opened_links_refused(&refused, cx);
                 });
             }
@@ -345,41 +414,25 @@ fn open_main(
 }
 
 /// Has the window do what comes of the requests of other processes. It comes
-/// to the front whenever the user starts the app again.
-fn do_for_others(
-    window: WindowHandle<MainView>,
-    mut tasks: mpsc::UnboundedReceiver<WindowTask>,
-    cx: &mut App,
-) {
+/// to the front whenever the user starts the app again, and opens for that if
+/// it is closed.
+fn do_for_others(mut tasks: UnboundedReceiver<WindowTask>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(task) = tasks.recv().await {
             match task {
                 WindowTask::Show(answer) => {
-                    let shown = cx.update(|cx| {
-                        cx.activate(true);
-                        window.update(cx, |_, window, _| window.activate_window())
-                    });
+                    let shown = cx.update(|cx| tray::show(cx).is_some());
                     // Without a window the app is ending. The answer is
                     // dropped, and the other process starts in its place.
-                    if matches!(shown, Ok(Ok(()))) {
+                    if matches!(shown, Ok(true)) {
                         answer.accept();
                     }
                 }
                 WindowTask::TakeCookies { site, json, answer } => {
-                    let mut answer = Some(answer);
-                    let _ = window.update(cx, |view, window, cx| {
-                        if let Some(answer) = answer.take() {
-                            view.take_cookies(site, json, answer, window, cx);
-                        }
-                    });
-                    if let Some(answer) = answer {
-                        answer.refuse_with(cookies::words::NO_WINDOW);
-                    }
+                    let _ = cx.update(|cx| tray::take_cookies(site, json, answer, cx));
                 }
                 WindowTask::Tell(refused) => {
-                    let _ = window.update(cx, |view, _, cx| {
-                        view.opened_links_refused(&refused, cx);
-                    });
+                    let _ = cx.update(|cx| tray::tell_refused(&refused, cx));
                 }
             }
         }
@@ -404,6 +457,26 @@ fn save_on_every_way_out(last_save: &Arc<LastSave>, cx: &mut App) {
         last_save.run();
         info!("app stopped");
         async {}
+    })
+    .detach();
+}
+
+/// Leaves the app when a signal asks for it, as our own [`Quit`] does. Without
+/// a last save there is nothing to lose.
+fn quit_on_signals(
+    mut signals: UnboundedReceiver<Signal>,
+    last_save: Option<Arc<LastSave>>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while let Some(signal) = signals.recv().await {
+            info!(?signal, "asked to end");
+            let last_save = last_save.clone();
+            let _ = cx.update(|cx| match last_save {
+                Some(last_save) => quit(last_save, cx),
+                None => cx.quit(),
+            });
+        }
     })
     .detach();
 }

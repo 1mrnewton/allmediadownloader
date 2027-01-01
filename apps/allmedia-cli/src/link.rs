@@ -1,9 +1,71 @@
 //! The link on the command line.
 
+use std::path::Path;
+
 use allmedia_core::Url;
 use allmedia_log::bare_link;
+use allmedia_torrent::Magnet;
 
-use crate::{Result, stop::Stop};
+use crate::{Result, stop::Stop, torrent::OnDisk};
+
+/// What a command is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A link to a page, a file or a torrent file.
+    Link(Url),
+    Magnet(Box<Magnet>),
+    /// A torrent file on the disk.
+    File(OnDisk),
+}
+
+impl Source {
+    /// Stands for it in the name of the record of a download.
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Link(url) => url.as_str().to_owned(),
+            Self::Magnet(magnet) => magnet.to_string(),
+            Self::File(file) => file.key(),
+        }
+    }
+
+    /// Without what must not be in the log. A magnet link is a query from its
+    /// start to its end.
+    pub(crate) fn in_the_log(&self) -> String {
+        match self {
+            Self::Link(url) => bare_link(url.as_str()),
+            Self::Magnet(_) => "magnet:".to_owned(),
+            Self::File(_) => "a torrent file".to_owned(),
+        }
+    }
+}
+
+/// What the user typed behind `amd <command>`: a link that [`parse`] takes, a
+/// magnet link, or the path of a torrent file.
+pub(crate) fn source(text: &str, command: &str, has_options: bool) -> Result<Source> {
+    let start = text.trim().get(.."magnet:".len());
+    if start.is_some_and(|start| start.eq_ignore_ascii_case("magnet:")) {
+        // The words repeat nothing of the link.
+        let magnet = Magnet::parse(text).map_err(|e| Stop::usage(e.to_string()))?;
+        return Ok(Source::Magnet(Box::new(magnet)));
+    }
+    if is_torrent_file(text) {
+        return OnDisk::read(Path::new(text)).map(Source::File);
+    }
+    parse(text, command, has_options).map(Source::Link)
+}
+
+/// Whether this is meant as the path of a torrent file. One that isn't there
+/// is still no `example.com/a.torrent`, and is named only if it can hold no
+/// login.
+fn is_torrent_file(text: &str) -> bool {
+    let end = text.len().checked_sub(".torrent".len());
+    let end = end.and_then(|at| text.get(at..));
+    if text.contains("://") || !end.is_some_and(|end| end.eq_ignore_ascii_case(".torrent")) {
+        return false;
+    }
+    let is_link = text.contains('/') && without_scheme(text).is_some();
+    Path::new(text).exists() || !is_link && !text.contains(['@', '?'])
+}
 
 /// The link the user typed behind `amd <command>`, if this tool can open it.
 /// `has_options` says whether there was more: a header is not repeated, and a
@@ -28,15 +90,14 @@ pub(crate) fn parse(text: &str, command: &str, has_options: bool) -> Result<Url>
         return Err(Stop::usage("`https://` is missing in front of the link").with_next(next));
     }
     match parsed {
-        Ok(url) if url.scheme() == "magnet" => Err(Stop::usage(
-            "magnet links can't be downloaded from the command line yet",
-        )),
         // In `name:password@host` the scheme is the name.
         Ok(url) if !text.contains('@') && !text.contains("%40") => Err(Stop::usage(format!(
-            "only http and https links are supported, not {}",
+            "only http, https and magnet links are supported, not {}",
             url.scheme()
         ))),
-        Ok(_) => Err(Stop::usage("only http and https links are supported")),
+        Ok(_) => Err(Stop::usage(
+            "only http, https and magnet links are supported",
+        )),
         // The words name the part that is wrong, and never what is in it.
         Err(e) if text.contains("://") => {
             let why = match e.to_string() {
@@ -277,13 +338,49 @@ mod tests {
             assert!(!why.contains("t0psecret"), "{text}: {why}");
             assert_eq!(next, None, "{text}");
         }
-        let (why, _) = refused("magnet:?xt=urn:btih:abc");
-        assert_eq!(
-            why,
-            "magnet links can't be downloaded from the command line yet"
-        );
         let (why, _) = refused("http://h.test:x/v");
         assert_eq!(why, "the link can't be used: invalid port number");
+    }
+
+    #[test]
+    fn a_torrent_is_a_magnet_link_or_a_file() {
+        let folder = std::env::current_exe().unwrap().with_file_name("amd-link");
+        std::fs::create_dir_all(&folder).unwrap();
+        let there = folder.join("There.Torrent");
+        std::fs::write(&there, "no torrent").unwrap();
+        for (text, code, want) in [
+            // It is there, and is no torrent.
+            (there.to_str().unwrap(), 1, "is no torrent file, or damaged"),
+            ("a.torrent", 2, "there is no file a.torrent"),
+            ("./a.torrent", 2, "there is no file ./a.torrent"),
+            ("some/a.torrent", 2, "there is no file some/a.torrent"),
+            ("x.test/a.torrent", 2, "`https://` is missing"),
+            ("http//u:t0psecret@h/a.torrent", 2, "this is no link"),
+            (
+                "magnet:?dn=t0psecret",
+                2,
+                "the magnet link names no torrent",
+            ),
+            (
+                "MAGNET:?xt=urn:btih:t0psecret",
+                2,
+                "the magnet link is damaged",
+            ),
+        ] {
+            let stop = source(text, "get", false).unwrap_err();
+            let why = &stop.words().unwrap().why;
+            assert!(why.contains(want) && !why.contains("t0psecret"), "{why}");
+            assert_eq!(stop.code(), code, "{why}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        const HASH: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
+        let link = format!(" Magnet:?xt=urn:btih:{HASH}&tr=http://t.test/t0psecret");
+        let magnet = source(&link, "get", false).unwrap();
+        assert!(matches!(&magnet, Source::Magnet(m) if m.info_hash().to_string() == HASH));
+        assert_eq!(magnet.in_the_log(), "magnet:");
+        let web = source("https://x.test/a.torrent?key=1", "get", false).unwrap();
+        assert_eq!(web.in_the_log(), "https://x.test/a.torrent");
     }
 
     #[test]

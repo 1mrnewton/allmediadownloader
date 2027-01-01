@@ -387,3 +387,27 @@ async fn a_pause_does_not_wait_for_a_server_that_says_nothing() {
     discard(&world.work()).await.expect("removed");
     world.clean_up();
 }
+
+/// In whatever moment of its beginning it is stopped, nothing of it turns up
+/// once it has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assembly_that_is_stopped_as_it_begins_leaves_no_folder() {
+    let world = World::new("begun", 10, Duration::ZERO).await;
+    let gate = world.server.hold("/s/index.m3u8", 0);
+    for spins in 0..400 {
+        let handle = (world.assembler).start(world.merge(vec![world.stream(h264())]), None);
+        for _ in 0..spins * 10 {
+            tokio::task::yield_now().await;
+        }
+        handle.pause();
+        let Ok(Outcome::Paused(record)) = handle.wait().await else {
+            panic!("it was paused");
+        };
+        assert_eq!(record.downloaded(), 0);
+        assert!(!world.work().exists(), "{spins}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!world.work().exists(), "{spins}, a moment later");
+    }
+    gate.open();
+    world.clean_up();
+}

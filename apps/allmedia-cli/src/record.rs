@@ -5,43 +5,24 @@
 use std::{
     ffi::OsStr,
     fs::{File, TryLockError},
-    io::ErrorKind,
+    io::{self, ErrorKind, Write as _},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use allmedia_core::CoreError;
+use allmedia_store::{
+    StoreError,
+    private::{close_to_others, for_owner_only},
+};
 
 use crate::{Result, failure, paths, stop::Stop, ui};
 
 /// How long to wait for the core to close its database.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-/// What SQLite says about a file that is no database, or one that is broken,
-/// and about a database that isn't one of the core's. The last two: the number
-/// of its version is too low, so the core makes again what is there. Of a file
-/// that is in use, that may not be read or that is on a full disk it says
-/// something else.
-const DAMAGED: [&str; 7] = [
-    "file is not a database",
-    "unsupported file format",
-    "malformed",
-    "no such table: ",
-    "no such column: ",
-    " already exists",
-    "duplicate column name: ",
-];
-
-/// What the core says about a database whose version it doesn't know. A newer
-/// `amd` wrote that, or the number is damaged, and nothing tells which.
-const TOO_NEW: &str = "from a newer version of the app";
-
-/// Whether the core failed because its database is damaged. That one fails
-/// every time, so it would be in the way of its download for good.
-pub(crate) fn is_damaged(e: &CoreError) -> bool {
-    let words = e.to_string();
-    matches!(e, CoreError::Store(_)) && DAMAGED.iter().any(|why| words.contains(why))
-}
+/// The end of the name of [`Record::torrents`].
+const TORRENTS: &str = ".torrents";
 
 /// The files of one command, all named after its key.
 #[derive(Debug)]
@@ -73,11 +54,24 @@ impl Record {
         with_end(&self.database, &format!(".{name}"))
     }
 
-    /// Writes a note.
+    /// The folder for what the core saves of a torrent.
+    pub(crate) fn torrents(&self) -> PathBuf {
+        with_end(&self.database, TORRENTS)
+    }
+
+    /// Writes a note, which only its owner can read, as the database.
     pub(crate) fn save_note(&self, name: &str, text: &str) -> Result<()> {
         let path = self.note(name);
-        std::fs::write(&path, text)
-            .map_err(|e| Stop::failed(format!("couldn't write {}: {e}", path.display())))
+        let write = || -> io::Result<()> {
+            let mut options = File::options();
+            options.write(true).create(true).truncate(true);
+            let mut file = for_owner_only(&mut options).open(&path)?;
+            // One of an older version is there with the rights it had. Not
+            // every disk knows any, and the download can do without.
+            let _ = close_to_others(&path);
+            file.write_all(text.as_bytes())
+        };
+        write().map_err(|e| Stop::failed(format!("couldn't write {}: {e}", path.display())))
     }
 
     /// Why the core couldn't start with this database.
@@ -91,7 +85,9 @@ impl Record {
                 "no permission to read the record of this download ({shown})"
             ));
         }
-        if matches!(e, CoreError::Store(_)) && e.to_string().contains(TOO_NEW) {
+        // A newer `amd` wrote that, or the number of its version is damaged,
+        // and nothing tells which.
+        if matches!(e, CoreError::Store(StoreError::TooNew { .. })) {
             let shown = self.database.display();
             return Stop::failed(format!(
                 "the record of this download was made by a newer version of amd, or is damaged \
@@ -113,13 +109,18 @@ impl Record {
     }
 
     /// Deletes the closed database and everything SQLite, the store and this
-    /// tool keep beside it (`-wal`, `-shm`, the lock file, the notes).
+    /// tool keep beside it (`-wal`, `-shm`, the lock file, the notes, the
+    /// folder for a torrent).
     pub(crate) async fn delete(&self) {
         let deadline = Instant::now() + CLOSE_WAIT;
         for path in self.files() {
             // Windows refuses while another program (a virus scanner, mostly)
             // has the file open.
-            while let Err(e) = std::fs::remove_file(&path) {
+            let remove = || match path.is_dir() {
+                true => std::fs::remove_dir_all(&path),
+                false => std::fs::remove_file(&path),
+            };
+            while let Err(e) = remove() {
                 if e.kind() == ErrorKind::NotFound {
                     break;
                 }
@@ -154,7 +155,7 @@ impl Record {
     /// there is to find out what happened.
     pub(crate) fn set_aside(&self) -> Result<PathBuf> {
         let shown = self.database.display();
-        let failed = |e: std::io::Error| {
+        let failed = |e: io::Error| {
             Stop::failed(format!(
                 "the record of this download is damaged and couldn't be set aside ({shown}): {e}"
             ))
@@ -162,10 +163,9 @@ impl Record {
         // The core has let go of the lock it had on this file. In the
         // meantime another run may have found the same damage, have dealt
         // with it and be downloading, with a good record of this name.
-        let lock = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let lock = for_owner_only(&mut options)
             .open(with_end(&self.database, ".lock"))
             .map_err(failed)?;
         match lock.try_lock() {
@@ -176,11 +176,14 @@ impl Record {
         let aside = self.free_name();
         // The database last: with its log still there, SQLite would take that
         // for the one of the next database.
-        for end in ["-wal", "-shm", ".options", ".items", ""] {
-            let from = with_end(&self.database, end);
-            match std::fs::rename(&from, with_end(&aside, end)) {
+        for end in ["-wal", "-shm", ".options", ".items", TORRENTS, ""] {
+            let (from, to) = (with_end(&self.database, end), with_end(&aside, end));
+            match std::fs::rename(&from, &to) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(e)),
-                _ => {}
+                // As for a note: an older version may have written it.
+                _ => {
+                    let _ = close_to_others(&to);
+                }
             }
         }
         Ok(aside)

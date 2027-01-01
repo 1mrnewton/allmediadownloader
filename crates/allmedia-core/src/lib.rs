@@ -269,7 +269,7 @@ use fresh::Adds;
 pub use fresh::{Added, FreshLink};
 pub use link_kind::LinkKind;
 pub use live::{LiveFixes, LiveSources, LiveStatus, PublicKey};
-pub use media::{FormatOffer, Inspection, Offers};
+pub use media::{ExpectedSize, FormatOffer, Inspection, Offers};
 pub use meta::FormatPick;
 pub use preferences::selector_for;
 pub use ranges::JobRange;
@@ -679,8 +679,9 @@ impl AddRequest {
 pub struct JobView {
     pub id: JobId,
     pub url: String,
-    /// Filename if known, otherwise the title of the video, otherwise
-    /// something readable from the URL.
+    /// Filename if known, otherwise the title of the video, otherwise what the
+    /// list it is an item of calls it, otherwise something readable from the
+    /// URL.
     pub name: String,
     pub dest: Option<PathBuf>,
     pub state: JobState,
@@ -736,6 +737,9 @@ pub struct JobDetails {
     pub duration_ms: Option<u64>,
     /// The chosen format in a few words, such as `1080p mp4`.
     pub format: Option<String>,
+    /// The ids of the same, as in [`FormatPick::ids`]: what it is among the
+    /// formats that the page offers. Empty while none is chosen.
+    pub format_ids: Vec<String>,
     /// The other videos on the page that could not be had, and why: the job
     /// is the only one that is left. On the page of a protected film it can be
     /// the trailer, so this belongs beside the title. As the page was when it
@@ -791,6 +795,12 @@ pub struct JobDetails {
     /// until all of it is there. As the last try has found it, so `false` for
     /// a job that has not begun.
     pub total_is_estimate: bool,
+    /// The size of the chosen format by what the page says, of a picture and
+    /// its sound together. For the start of a download that is made of parts:
+    /// its [`JobView::total`] is not known before it runs. As the page was
+    /// when it was last read, so `None` for a job whose page has not been
+    /// read since the start of the app, and where the page says too little.
+    pub expected_size: Option<ExpectedSize>,
     /// The bytes that are still to be written before the file is there, as of
     /// what was last saved. For a download that is put together from parts it
     /// is what is missing of them and all that is made of them, for they stay
@@ -958,6 +968,7 @@ pub(crate) enum Command {
         Vec<(JobId, Choice)>,
         oneshot::Sender<Result<GoesTo, CoreError>>,
     ),
+    GiveUp(JobId, Box<Failure>, oneshot::Sender<Result<(), CoreError>>),
     SetFolder(JobId, PathBuf, oneshot::Sender<Result<(), CoreError>>),
     WaitsForFolder(JobId, oneshot::Sender<Result<bool, CoreError>>),
     Ffmpeg(bool, oneshot::Sender<Ffmpeg>),
@@ -1434,6 +1445,20 @@ impl CoreHandle {
     /// says that the file is of another kind than the page did, that counts.
     pub async fn goes_to(&self, choices: Vec<(JobId, Choice)>) -> Result<GoesTo, CoreError> {
         self.ask(|r| Command::GoesTo(choices, r)).await?
+    }
+
+    /// Ends the wait of a job that waits for a choice nobody can make: the
+    /// page has nothing that could be downloaded, or the link leads to
+    /// something else by now. The job becomes [`JobState::Failed`] with the
+    /// words, the kind and the facts of `why`, which can be those that
+    /// [`CoreHandle::choose`] refused a choice with. It stays so after a
+    /// restart, and is like any other that has failed:
+    /// [`CoreHandle::resume`] has the page read again, and the job asks again.
+    ///
+    /// Not needed where [`CoreHandle::choices`] fails: the job has failed
+    /// then. [`CoreError::NotAllowed`] for a job that doesn't wait.
+    pub async fn give_up(&self, id: JobId, why: Failure) -> Result<(), CoreError> {
+        self.ask(|r| Command::GiveUp(id, Box::new(why), r)).await?
     }
 
     /// Has the file of a job go to another folder, which is made if it is not

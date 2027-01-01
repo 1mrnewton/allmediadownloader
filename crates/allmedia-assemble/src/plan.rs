@@ -88,7 +88,13 @@ pub(crate) fn beforehand(
     router: &MediaRouter,
     assembly: &Assembly,
 ) -> Result<Vec<MediaOp>, Unsupported> {
-    let parts: Vec<Ready> = (0..)
+    let parts = as_said(assembly);
+    operations(router, &parts, &assembly.dest, assembly.finish.container())
+}
+
+/// The parts by what the assembly says of them, without a byte of them.
+fn as_said(assembly: &Assembly) -> Vec<Ready> {
+    (0..)
         .zip(&assembly.parts)
         .map(|(index, part)| match part {
             Part::File { input, .. } => Ready::File {
@@ -101,8 +107,52 @@ pub(crate) fn beforehand(
                 input: input.clone(),
             },
         })
-        .collect();
-    operations(router, &parts, &assembly.dest, assembly.finish.container())
+        .collect()
+}
+
+/// The containers the result may be in, the one that was asked for first.
+pub(crate) fn containers(assembly: &Assembly) -> Vec<Container> {
+    let asked = assembly.finish.container();
+    let others = assembly.options.other_containers.iter().copied();
+    std::iter::once(asked)
+        .chain(others.filter(|other| *other != asked))
+        .collect()
+}
+
+/// Whether a wrong guess of what a part holds is put right with what a
+/// backend found. The parts of a merge are each there for one thing.
+pub(crate) fn is_guessed(assembly: &Assembly) -> bool {
+    assembly.options.guessed && assembly.parts.len() == 1
+}
+
+/// Whether the parts could be put together now that part `index` was found to
+/// be what `holds` says. That is asked before the backends of `router` had a
+/// look at it themselves.
+///
+/// A picture whose codec has no name in the pipeline is none that any backend
+/// is known to bring along. Sound that has none can come with its picture.
+pub(crate) fn has_way_for(
+    router: &MediaRouter,
+    assembly: &Assembly,
+    index: usize,
+    holds: &[StreamDesc],
+) -> bool {
+    let mut parts = as_said(assembly);
+    let Some(part) = parts.get_mut(index) else {
+        return false;
+    };
+    if let Ready::Stream { pieces, .. } = part {
+        pieces.container = holds.iter().find_map(|stream| stream.container);
+    }
+    let mut containers = containers(assembly);
+    match corrected(part, holds, is_guessed(assembly)) {
+        Some(right) => *part = right,
+        // As long as the parts are what they were to be, so is the result.
+        None => containers.truncate(1),
+    }
+    let ways = ways(router, &parts, &assembly.dest, &containers);
+    ways.iter()
+        .any(|way| !way.nameless.contains(&StreamKind::Video))
 }
 
 /// The operations for parts that are complete, the last of which writes

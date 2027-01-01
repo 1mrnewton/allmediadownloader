@@ -187,13 +187,9 @@ fn the_menu_of_what_waits_has_what_helps(cx: &mut TestAppContext) {
     });
     assert!(said.contains("marked “Video + sound”"), "{said}");
     // It has come: nothing is to be set up any more.
-    let has_come = |view: &mut MainView, window: &mut Window, cx: &mut Context<MainView>| {
-        view.ffmpeg_was_looked_for(true, window, cx);
-    };
-    let view = screen.view.clone();
-    screen.cx.update(|window, cx| {
-        view.update(cx, |view, cx| has_come(view, window, cx));
-    });
+    screen
+        .view
+        .update(screen.cx, |view, cx| view.ffmpeg_was_looked_for(true, cx));
     screen.cx.run_until_parked();
     screen.place("hint ffmpeg is there now");
     screen.place("retry joins.zip");

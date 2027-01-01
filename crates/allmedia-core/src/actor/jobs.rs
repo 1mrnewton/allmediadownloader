@@ -27,7 +27,7 @@ use crate::{
     meta::JobMeta,
     naming::{is_empty_file, part_path, work_path},
     pick::{Offered, ids_alone},
-    saved::{FileMark, Finished, Saved},
+    saved::{FileMark, Finished, MadeFolder, Saved},
     torrents::asked::Adding,
 };
 
@@ -365,6 +365,7 @@ impl Actor {
             entry.meta.released = false;
             entry.meta.wanted_name = None;
             entry.meta.part = None;
+            entry.meta.part_was = None;
             entry.meta.home = None;
         }
         let had_parts = old.is_some() && entry.rec.resume.take().is_some();
@@ -400,7 +401,7 @@ impl Actor {
                     // Let the download stop and close its files first; the rest
                     // happens in `finished`.
                     if let Phase::Downloading(control) = &run.phase {
-                        control.pause();
+                        control.cancel();
                     }
                     run.pause_requested = true;
                     entry.removing = Some(delete_files);
@@ -457,7 +458,7 @@ impl Actor {
             // A job that is complete has none. Of a folder that was copied it
             // stays: there it can't be told from another download's.
             let part = part_path(dest);
-            if !is_complete && entry.may_delete(&part) {
+            if !is_complete && entry.may_delete(&part).await {
                 remove_file_quietly(&part);
             }
             remove_work_folder(work).await;
@@ -468,6 +469,19 @@ impl Actor {
                     removed.left = Some(file);
                 }
                 Some((_, Finished::Nothing)) | None => {}
+            }
+        }
+        // Those with something in them are left to a job that has its file
+        // there, and go with that.
+        for folder in MadeFolder::remove(entry.meta.made_folders) {
+            let is_in = |e: &&mut Entry| {
+                let dest = e.rec.dest.as_deref().filter(|_| !e.meta.released);
+                dest.is_some_and(|dest| folder.has(dest)) && e.meta.torrent.is_none()
+            };
+            if let Some(heir) = self.jobs.values_mut().find(is_in) {
+                heir.meta.made_folders.push(folder);
+                let heir = heir.rec.id;
+                self.save_meta(heir).await;
             }
         }
         self.save(id, Part::Removal).await;
@@ -511,6 +525,7 @@ impl Actor {
                 remove_if_empty(&part_path(&dest));
             }
             entry.meta.part = None;
+            entry.meta.part_was = None;
             entry.meta.home = None;
             entry.rec.total = Some(bytes);
             entry.rec.downloaded = bytes;

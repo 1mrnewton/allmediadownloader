@@ -88,6 +88,9 @@ mod rate;
 mod room;
 mod same;
 mod segments;
+#[cfg(feature = "slow-disk")]
+#[doc(hidden)]
+pub mod slow_disk;
 mod source;
 mod synced;
 mod traffic;

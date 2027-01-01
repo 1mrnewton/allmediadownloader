@@ -98,8 +98,8 @@ async fn video_and_sound_that_only_ffmpeg_can_join() {
         let mut sound = mp4("a", 0, file.clone());
         sound.kind = FormatKind::AudioOnly;
         (sound.width, sound.height) = (None, None);
-        (video.ext, video.vcodec) = ("ogv".into(), Some("theora".into()));
-        (sound.ext, sound.acodec) = ("ogg".into(), Some("vorbis".into()));
+        video.vcodec = Some("vp09.00.50.08".into());
+        (sound.ext, sound.acodec) = ("m4a".into(), Some("opus".into()));
         page(url, "Clip", vec![video, sound])
     });
     let (_dir, core, id) = job_for_page("fail-separate", &site).await;

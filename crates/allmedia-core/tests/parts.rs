@@ -1035,10 +1035,9 @@ async fn a_part_one_backend_calls_damaged_is_left_to_the_next() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_only_ffmpeg_can_join_is_passed_over_without_it() {
-    let s = Setup::new("parts-theora", |_| {}).await;
+    let s = Setup::new("parts-vp9", |_| {}).await;
     s.offer_pair(20 * KIB);
-    let ogg = |mut format: Format, codec: &str| {
-        format.ext = "ogg".into();
+    let of = |mut format: Format, codec: &str| {
         if format.vcodec.is_some() {
             format.vcodec = Some(codec.into());
         } else {
@@ -1046,20 +1045,22 @@ async fn what_only_ffmpeg_can_join_is_passed_over_without_it() {
         }
         format
     };
-    let theora = ogg(h264("theora", 2160, s.server.url_for("/v.ogg")), "theora");
-    let vorbis = ogg(aac("vorbis", s.server.url_for("/a.ogg")), "vorbis");
+    // Out of MP4 files.
+    let vp9 = h264("vp9", 2160, s.server.url_for("/v9.mp4"));
+    let vp9 = of(vp9, "vp09.00.50.08");
+    let opus = of(aac("opus", s.server.url_for("/opus.m4a")), "opus");
     let mut offered = s.formats.lock().unwrap().clone();
-    offered.extend([theora.clone(), vorbis.clone()]);
+    offered.extend([vp9.clone(), opus.clone()]);
     s.offer(offered);
     let id = s.add().await;
     let done = s.is_all_there_is(id, &joined()).await;
     assert_eq!(done.details.format.as_deref(), Some("1080p mp4"));
 
-    s.offer(vec![theora, vorbis]);
+    s.offer(vec![vp9, opus]);
     let id = s.add().await;
     let reason = expect_failure(&s.core, id, FailureKind::NeedsFfmpeg).await;
     assert!(reason.contains("ffmpeg"), "{reason}");
-    assert_eq!(s.requests_to("/v.ogg") + s.requests_to("/a.ogg"), 0);
+    assert_eq!(s.requests_to("/v9.mp4") + s.requests_to("/opus.m4a"), 0);
     s.core.shutdown().await.unwrap();
 }
 
