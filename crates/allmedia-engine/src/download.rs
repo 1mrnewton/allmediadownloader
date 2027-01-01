@@ -3,6 +3,7 @@ mod options;
 mod partial;
 mod resume;
 mod shared;
+mod waits;
 
 use std::{
     io,
@@ -29,6 +30,9 @@ use self::answer::Compared;
 use self::answer::{Answer, EtagTrust, FileMeta, strong_etag};
 use self::partial::{Partial, discard, is_there, open_part_file};
 use self::shared::{Shared, Signal, UNKNOWN};
+use self::waits::{
+    asked_wait, asking_for_a_link, changed, nothing_to_claim, retry_wait, stopped, wait_or_stop,
+};
 use crate::{
     EngineError, Packing, ProbeInfo, Progress, RangeProgress, RateLimiter, RateShare, SegmentTable,
     Source, SourceRequest,
@@ -1206,63 +1210,6 @@ async fn without_if_range(ctx: &Ctx, signal: &mut watch::Receiver<Signal>) -> bo
     }
 }
 
-/// How long to wait before retry number `failures` (1 = the first): the
-/// base delay, doubled for each further failure in a row, at most 32 times.
-fn retry_wait(base: Duration, failures: u32) -> Duration {
-    base * 2u32.pow(failures.clamp(1, 6) - 1)
-}
-
-/// The wait a server has asked for that turned a request away. One that is too
-/// long to sit out doesn't get here.
-fn asked_wait(e: &EngineError) -> Duration {
-    match e {
-        EngineError::Net(e) => e.retry_after().unwrap_or_default(),
-        _ => Duration::ZERO,
-    }
-}
-
-/// Resolves once the download is paused or aborted. Drops the watch guard
-/// immediately so the future stays `Send`.
-async fn stopped(rx: &mut watch::Receiver<Signal>) {
-    let _ = rx.wait_for(|s| *s != Signal::Run).await.map(|_| ());
-}
-
-/// Resolves once the table has no range left that another connection could
-/// take.
-async fn nothing_to_claim(rx: &mut watch::Receiver<bool>) {
-    if rx.wait_for(|claimable| !*claimable).await.is_err() {
-        // The download is gone, and so is whoever would have waited.
-        std::future::pending::<()>().await;
-    }
-}
-
-/// Resolves when the watched value changes.
-async fn changed<T>(rx: &mut watch::Receiver<T>) {
-    if rx.changed().await.is_err() {
-        // The download is gone, and so is whoever would have waited.
-        std::future::pending::<()>().await;
-    }
-}
-
-/// Resolves while the source is being asked for a fresh link.
-async fn asking_for_a_link(rx: &mut watch::Receiver<bool>) {
-    if rx.wait_for(|refreshing| *refreshing).await.is_err() {
-        // The download is gone, and so is whoever would have waited.
-        std::future::pending::<()>().await;
-    }
-}
-
-/// Sleeps, but wakes early on pause/abort, and when the server wants no more
-/// requests. Returns `true` if stopped.
-async fn wait_or_stop(shared: &Shared, wait: Duration) -> bool {
-    let mut rx = shared.signal.subscribe();
-    tokio::select! {
-        _ = tokio::time::sleep(wait) => false,
-        _ = stopped(&mut rx) => true,
-        _ = shared.limits.closed() => true,
-    }
-}
-
 /// Says that the source is being asked for a link, for as long as it's alive.
 struct RefreshGuard<'a>(&'a watch::Sender<bool>);
 
@@ -2130,15 +2077,5 @@ mod tests {
         // It is not even waited for.
         let (could_leave, end, _) = away;
         assert_eq!((could_leave, end), (None, 0));
-    }
-
-    #[test]
-    fn retry_waits_double_up_to_a_cap() {
-        let base = Duration::from_millis(500);
-        let waits: Vec<u64> = (1..=8)
-            .map(|n| retry_wait(base, n).as_millis() as u64)
-            .collect();
-        assert_eq!(waits, [500, 1000, 2000, 4000, 8000, 16000, 16000, 16000]);
-        assert_eq!(retry_wait(Duration::from_millis(10), 3).as_millis(), 40);
     }
 }
