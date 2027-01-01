@@ -487,6 +487,112 @@ async fn a_stream_of_raw_sound_is_sound_and_needs_no_ffmpeg() {
     core.shutdown().await.unwrap();
 }
 
+/// A server whose links run out in the middle, or that mixes up its streams: a
+/// piece that is something else is never in a file that counts as complete.
+/// Which one it is and what, is said the same with and without ffmpeg.
+async fn a_foreign_piece_is_named(name: &str, media: Option<MediaRouter>) {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let dir = temp_dir(name);
+    let mut cfg = config(&dir);
+    cfg.extractors = CoreConfig::new("").extractors;
+    cfg.media = media;
+    let core = Core::spawn(cfg).await.unwrap();
+    let page = b"<!DOCTYPE html><title>Your link has expired</title>".to_vec();
+    let ts = fixture("ts/plain-0.ts");
+    let zeros = vec![0; 3000];
+    for (ext, mime, own, others) in [
+        ("aac", "audio/aac", "raw AAC", ("mp3", "MP3")),
+        ("mp3", "audio/mpeg", "MP3", ("aac", "raw AAC")),
+    ] {
+        let good = |index: usize| sound(&format!("{index}.{ext}"));
+        let other = with_time(sound(&format!("1.{}", others.0)));
+        let before = format!("and the ones before it are {own}");
+        let web = "a web page, not media".to_owned();
+        for (case, pieces, is) in [
+            (
+                "middle",
+                [good(0), page.clone(), good(1)],
+                format!("2 of 3 is {web}"),
+            ),
+            (
+                "end",
+                [good(0), good(1), page.clone()],
+                format!("3 of 3 is {web}"),
+            ),
+            (
+                "first",
+                [page.clone(), good(0), good(1)],
+                format!("1 of 3 is {web}"),
+            ),
+            (
+                "codec",
+                [good(0), other, good(1)],
+                format!("2 of 3 is {}, {before}", others.1),
+            ),
+            (
+                "ts",
+                [good(0), good(1), ts.clone()],
+                format!("3 of 3 is MPEG-TS, {before}"),
+            ),
+            (
+                "zeros",
+                [good(0), zeros.clone(), good(1)],
+                format!("2 of 3 is not {own}"),
+            ),
+        ] {
+            let folder = |kind: &str| format!("/{ext}-{case}-{kind}/");
+            for link in [
+                stream_of_sound(&server, &folder("hls"), &format!(".{ext}"), &pieces),
+                dash_of_sound(&server, &folder("dash"), mime, &pieces),
+            ] {
+                let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+                let why = expect_failure(&core, id, FailureKind::Server).await;
+                assert_eq!(
+                    why,
+                    format!("the sound can't be used: piece {is}"),
+                    "{link}"
+                );
+                core.remove(id, true).await.unwrap();
+            }
+        }
+        // The playlist says nothing of a DRM system, and the sound does.
+        let mark = b"com.apple.streaming.audioDescription";
+        let mut locked = with_time(good(1));
+        locked[20..20 + mark.len()].copy_from_slice(mark);
+        for pieces in [vec![good(0), locked.clone()], vec![locked]] {
+            let folder = format!("/{ext}-locked-{}/", pieces.len());
+            let link = stream_of_sound(&server, &folder, &format!(".{ext}"), &pieces);
+            let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+            expect_failure(&core, id, FailureKind::Drm).await;
+            core.remove(id, true).await.unwrap();
+        }
+        // One that holds nothing does no harm.
+        let pieces = [good(0), with_time(Vec::new()), good(1)];
+        let folder = format!("/{ext}-nothing/");
+        let link = stream_of_sound(&server, &folder, &format!(".{ext}"), &pieces);
+        let id = core.add(AddRequest::new(link.as_str())).await.unwrap();
+        wait_for(&core, id, "completion", is(JobState::Completed)).await;
+        core.remove(id, true).await.unwrap();
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_piece_of_raw_sound_is_not_saved() {
+    a_foreign_piece_is_named("foreign-without", config(Path::new("")).media).await;
+    // One that would take anything.
+    let ffmpeg = Tape::default();
+    a_foreign_piece_is_named("foreign-with", Some(ffmpeg.behind_cutlass())).await;
+    let done = ffmpeg.done();
+    assert!(done.iter().all(|op| op.contains("MP3")), "{done:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs ffmpeg"]
+async fn a_foreign_piece_of_raw_sound_is_not_saved_with_a_real_ffmpeg() {
+    a_foreign_piece_is_named("foreign-real", None).await;
+}
+
 /// What becomes of E-AC-3 without a picture. An M4A holds only AAC for every
 /// backend there is, so a stream of it is refused before a byte is downloaded,
 /// by name, and nobody is sent to get ffmpeg. A file that has it is a file.
