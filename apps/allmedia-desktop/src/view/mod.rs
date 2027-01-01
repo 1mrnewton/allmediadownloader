@@ -71,6 +71,7 @@ mod sidebar;
 mod status;
 #[cfg(test)]
 mod tests;
+mod ticks;
 mod toolbar;
 mod words;
 

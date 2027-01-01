@@ -8,16 +8,17 @@
 use std::{sync::Arc, time::Duration};
 
 use allmedia_core::{
-    CoreError, DiskProblem, FilePriority, JobId, TorrentCondition, TorrentDetails,
-    TorrentPeerSource, TorrentProblem, TorrentStage, TorrentTracker,
+    CoreError, FilePriority, JobId, TorrentCondition, TorrentDetails, TorrentPeerSource,
+    TorrentStage, TorrentTracker,
 };
-use gpui::{AnyWindowHandle, AsyncApp, Context, SharedString, Task};
+use gpui::{AnyWindowHandle, AsyncApp, Context, Task};
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::{
     MainView, error_text,
     model::{Row, State},
+    ticks,
 };
 use crate::{
     details::{Download, File, Peer, Tab, Told, Torrent, Tracker, TrackerStatus},
@@ -268,10 +269,10 @@ impl MainView {
         }
         if !on {
             if files.iter().filter(|file| file.ticked).count() == 1 {
-                return self.warn(LAST_FILE, cx);
+                return self.warn(ticks::LAST_FILE, cx);
             }
             if it.done > 0 {
-                let text = stays(&it.name);
+                let text = ticks::stays(&it.name);
                 self.say(text, cx);
             }
         }
@@ -321,7 +322,8 @@ impl MainView {
             Err(e) => {
                 ticks.remove(at);
                 warn!("the files of a torrent stay as they were: {e}");
-                self.complain(not_ticked(&e, name, on), cx);
+                let why = ticks::not_ticked(&e, name, on);
+                self.complain(why.unwrap_or_else(|| error_text(&e)), cx);
                 self.refresh_details(cx);
             }
         }
@@ -425,39 +427,5 @@ impl Sight {
                 let _ = drawn.send(());
             }
         }
-    }
-}
-
-// ---- words ------------------------------------------------------------------
-
-const LAST_FILE: &str =
-    "One file has to stay ticked. To download none of them, pause or remove the torrent.";
-
-/// What is on disk of a file that is left out from now on.
-fn stays(name: &str) -> SharedString {
-    format!("What there is of “{name}” stays on disk. Tick it again to go on from there.").into()
-}
-
-/// Why a tick was taken back.
-fn not_ticked(error: &CoreError, name: &str, on: bool) -> String {
-    let left = match on {
-        true => "stays left out",
-        false => "stays ticked",
-    };
-    match error {
-        CoreError::InvalidItems(_) => LAST_FILE.to_owned(),
-        CoreError::NotAllowed(_) => {
-            "The files of this torrent can’t be changed at the moment.".to_owned()
-        }
-        CoreError::Failed(why) if why.facts.torrent == Some(TorrentProblem::DataDamaged) => {
-            format!(
-                "“{name}” {left}. Files of this torrent have changed on disk, and nothing is written \
-             over them."
-            )
-        }
-        CoreError::Failed(why) if why.facts.disk == Some(DiskProblem::Other) => format!(
-            "“{name}” {left}. Something else is in its place: move that away, then tick it again."
-        ),
-        error => error_text(error),
     }
 }

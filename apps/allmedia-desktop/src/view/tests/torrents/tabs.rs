@@ -86,7 +86,7 @@ fn a_file_is_left_out_in_the_middle_and_goes_on(cx: &mut TestAppContext) {
     assert_eq!(screen.ticked(), [true, false, true]);
     assert_eq!(
         screen.told(),
-        ["What there is of “b.bin” stays on disk. Tick it again to go on from there."]
+        ["What there is stays on disk. To go on, tick “b.bin”."]
     );
     let core = screen.read_core();
     let left_out = |core: &CoreHandle| {
