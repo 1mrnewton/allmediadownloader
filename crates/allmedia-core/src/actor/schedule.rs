@@ -131,13 +131,8 @@ impl Actor {
     async fn start_what_is_ready(&mut self) {
         let mut taken = self.taken_places();
         for id in self.order.clone() {
-            let ready = self.jobs.get(&id).filter(|e| {
-                e.run.is_none()
-                    && e.is_waiting()
-                    && self.has_its_turn(e, &taken)
-                    && e.scheduled(&self.timetable).is_none()
-            });
-            if let Some(queue) = ready.map(|e| e.rec.queue) {
+            let next = self.jobs.get(&id).filter(|e| self.may_start(e, &taken));
+            if let Some(queue) = next.map(|e| e.rec.queue) {
                 self.start(id).await;
                 // A job that could not even be started has failed and
                 // holds no slot: the next one in line gets it now, not at

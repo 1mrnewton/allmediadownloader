@@ -27,6 +27,13 @@ impl Places {
     }
 }
 
+impl Entry {
+    /// It runs, and nobody has told it to pause.
+    pub(super) fn goes_on(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| !run.pause_requested)
+    }
+}
+
 impl Queues {
     /// Whether the queue of a job keeps it from starting, or would if the job
     /// were waiting: it is stopped, and nothing says that this one goes on.
@@ -100,7 +107,7 @@ impl Actor {
         if self.queues.stop(&self.store, id, is_stopped).await? {
             info!(%id, is_stopped, "a queue is stopped or started");
             for entry in self.jobs.values_mut().filter(|e| e.rec.queue == id) {
-                entry.is_to_end = is_stopped && entry.run.is_some();
+                entry.is_to_end = is_stopped && entry.goes_on();
             }
         }
         Ok(())
@@ -126,7 +133,7 @@ impl Actor {
         for id in jobs {
             if let Some(entry) = self.jobs.get_mut(id) {
                 entry.rec.queue = queue;
-                entry.is_to_end = is_stopped && entry.run.is_some();
+                entry.is_to_end = is_stopped && entry.goes_on();
             }
         }
     }
@@ -140,12 +147,30 @@ impl Actor {
         taken
     }
 
-    /// Whether the queue of a waiting job lets it start. One that the user has
-    /// started by hand needs no place, and no queue that runs.
-    pub(super) fn has_its_turn(&self, entry: &Entry, taken: &HashMap<QueueId, usize>) -> bool {
+    /// Whether a job would start now if there were a place for it: it waits,
+    /// and neither for its time nor in a queue that is stopped.
+    pub(super) fn is_ready(&self, entry: &Entry) -> bool {
+        entry.is_waiting()
+            && entry.run.is_none()
+            && !self.queues.holds(entry)
+            && entry.scheduled(&self.timetable).is_none()
+    }
+
+    /// Whether this job may start now, when so many places are `taken`. Whatever
+    /// keeps a job from starting belongs here or in [`Actor::is_ready`], but for
+    /// what keeps all of them, which is asked once ([`Actor::schedule`]).
+    ///
+    /// One that the user has started by hand needs no place.
+    pub(super) fn may_start(&self, entry: &Entry, taken: &HashMap<QueueId, usize>) -> bool {
         let queue = entry.rec.queue;
-        let taken = taken.get(&queue).copied().unwrap_or_default();
-        entry.meta.start_now
-            || (!self.queues.holds(entry) && taken < self.queues.at_once(queue, self.max_active))
+        let has_room = || {
+            let taken = taken.get(&queue).copied().unwrap_or_default();
+            taken < self.queues.at_once(queue, self.max_active)
+        };
+        self.is_ready(entry) && (entry.meta.start_now || has_room())
     }
 }
+
+#[cfg(test)]
+#[path = "actor_tests.rs"]
+mod tests;

@@ -172,8 +172,8 @@
 //! what the core acts on takes effect at once:
 //!
 //! - the speed limit, for what is running too;
-//! - how many downloads of the main queue run at once: more start right away, and none that
-//!   runs is stopped when there are to be fewer;
+//! - how many downloads of the main queue run at once: more start right away,
+//!   and none that runs is stopped when there are to be fewer;
 //! - the folder and the connections, for downloads that are added from then
 //!   on;
 //! - the default quality, for downloads whose format isn't picked yet;
@@ -1262,9 +1262,10 @@ impl CoreHandle {
 
     /// Starts a job right away: outside of the times for downloads
     /// ([`JobDetails::scheduled`]), when its queue is stopped, and also when as
-    /// many run there already as are to run at once. It goes on to its end, whatever time it is by then,
-    /// after a failure and a restart too, unless it is paused. After that it
-    /// goes by the times like the others.
+    /// many run there already as are to run at once. It goes on to its end,
+    /// whatever time it is by then, after a failure and a restart too, unless it
+    /// is paused. After that it goes by the times and by its queue like the
+    /// others.
     ///
     /// The items of a list that is started like this don't go by the times
     /// either. But each waits for its turn, for a list can be long: no more

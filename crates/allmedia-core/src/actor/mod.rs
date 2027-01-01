@@ -31,8 +31,8 @@
 //!    the database can be written to: see there.
 //! 4. A job holds a slot of its queue (`rec.queue`, which always is one that
 //!    exists) exactly while `entry.run` is set. Whatever clears `run` is
-//!    followed by `schedule()` (by the command dispatcher,
-//!    for commands) and, during shutdown, by `check_shutdown()`.
+//!    followed by `schedule()` (by the command dispatcher, for commands) and,
+//!    during shutdown, by `check_shutdown()`.
 //! 5. A job's task may be aborted only in [`Phase::Probing`]. Once the
 //!    download has started it runs in tasks of its own; stop it through its
 //!    control. That of a removed job is stopped with `cancel`, which waits
@@ -190,7 +190,8 @@ struct Entry {
     /// Such jobs are already gone as far as UIs know.
     removing: Option<bool>,
     /// It ran when its queue was stopped, or when it was moved to a stopped
-    /// one, and goes on to its end there ([`crate::queues`]).
+    /// one, and goes on to its end there. When that is over is said in
+    /// [`crate::queues`].
     is_to_end: bool,
     /// The queue position in the last view of this job the UIs were given.
     told_position: Option<usize>,
@@ -1228,6 +1229,8 @@ impl Actor {
         if completed {
             entry.rec.completed_at = Some(now_ms());
         }
+        // It is at its end, or asks its user something and has lost its place.
+        entry.is_to_end &= !completed && state != JobState::Paused;
         entry.fresh.state_is(&state, &entry.meta);
         entry.rec.state = state;
         self.save(id, Part::State).await;

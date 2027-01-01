@@ -26,8 +26,14 @@
 //! A stopped queue starts nothing. What runs in it at that moment is to come to
 //! its end (`Entry::is_to_end`), also if it has to go through the queue again on
 //! its way: after the network was gone, outside of the times for downloads, or
-//! because its link has turned out to be a torrent. That is not saved: after a
-//! restart it waits like the others.
+//! because its link has turned out to be a torrent.
+//!
+//! That is over when the job is complete, when it has failed for another reason
+//! than the network, when it asks its user something, and when the user pauses
+//! it, also if they take that back at once. Whoever puts it in the queue again
+//! after that finds it waiting there like the others. So does a restart, for
+//! nothing of this is saved, and a move to another queue that is stopped, unless
+//! the job runs at that moment.
 
 mod name;
 
