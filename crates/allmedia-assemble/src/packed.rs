@@ -11,7 +11,7 @@ use std::{
 use allmedia_media::{AudioCodec, Container, MediaError, StreamDesc, StreamKind};
 use allmedia_stream::{Container as Found, Holds, PackedSegment};
 
-use crate::{AssembleError, PartId, plan::Ready};
+use crate::{AssembleError, PartId, plan::Ready, record::STREAM};
 
 /// The codec of sound that is in no container, if `container` says that, and
 /// what it is at home in.
@@ -29,6 +29,18 @@ pub(crate) fn home(input: &[StreamDesc]) -> Option<Container> {
         [only] if only.kind() == StreamKind::Audio => packed(only.container).map(|(_, home)| home),
         _ => None,
     }
+}
+
+/// The same by the [shape](crate::Part::shape) of a part, which is all that a
+/// record has.
+pub(crate) fn is_shape_of_it(shape: &str) -> bool {
+    let sound = [
+        (AudioCodec::Aac, Container::Aac),
+        (AudioCodec::Mp3, Container::Mp3),
+    ];
+    let shapes = sound.map(|(codec, of)| StreamDesc::audio(codec).in_container(of));
+    let sound = shape.strip_prefix(STREAM).map(str::trim_start);
+    sound.is_some_and(|sound| shapes.iter().any(|one| one.to_string() == sound))
 }
 
 /// Puts the part right once its pieces turned out to be such sound: they tell

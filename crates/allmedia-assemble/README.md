@@ -72,7 +72,7 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
   keep the total.
 - **Room on the disk.** Before the first piece of any stream, and again when an
   estimate grows, the disk is asked for what is missing, the streams once more
-  if they are joined before a merge, and the result. If that does not fit, the
+  if they are joined before that, and the result. If that does not fit, the
   download ends in `StreamError::NoRoom` with both numbers. No backend lets go
   of an input before its output is complete, so the pieces stay until then.
 - **Finish.** A stream's pieces are joined first, then the parts are merged. A
@@ -132,8 +132,9 @@ async fn run(router: Arc<MediaRouter>) -> Result<(), Box<dyn std::error::Error>>
 - Dropping the handle stops the assembly.
 - Put the work folder on the same disk as the destination or not, as you like:
   the result is written beside the destination either way. Both places need
-  room for the whole download, and a stream that is joined before a merge needs
-  its size once more in the work folder.
+  room for the whole download, and a stream that is joined before a merge, or
+  is AAC or MP3 without a container, needs its size once more in the work
+  folder.
 
 ## Limits
 

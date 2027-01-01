@@ -310,12 +310,7 @@ async fn run(
         folder,
         roles: roles.map(|part| part.role).collect(),
         connections,
-        space: Space::new(
-            &assembly.work,
-            &assembly.dest,
-            assembly.parts.len(),
-            Arc::clone(&shared),
-        ),
+        space: Space::new(&assembly, Arc::clone(&shared)),
         shared: Arc::clone(&shared),
     });
 

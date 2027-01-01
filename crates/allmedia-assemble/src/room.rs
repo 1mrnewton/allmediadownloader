@@ -6,8 +6,9 @@
 //! go of an input before its output is complete. So the disk is asked for all
 //! of that, before the first piece and again when the estimate grows.
 //!
-//! Sound without a container is joined as well when it is alone, which is not
-//! counted here: nobody knows before it is there, and it is small.
+//! Sound without a container is joined as well when it is alone. That counts if
+//! the names of the pieces or the manifest say that it is such sound. Where only
+//! the pieces themselves do, it is not known in time.
 
 use std::{
     collections::HashSet,
@@ -19,7 +20,7 @@ use std::{
 use allmedia_stream::{BoxFuture, NoRoom, Room};
 use tokio::sync::watch;
 
-use crate::{assembly::absolute, folder::blocking, shared::Shared};
+use crate::{Assembly, assembly::absolute, folder::blocking, packed, shared::Shared};
 
 /// Left free on top of what is needed, as the engine does for a file.
 const RESERVE: u64 = 8 * 1024 * 1024;
@@ -29,7 +30,8 @@ const RESERVE: u64 = 8 * 1024 * 1024;
 pub(crate) struct Size {
     pub(crate) total: u64,
     pub(crate) there: u64,
-    pub(crate) is_stream: bool,
+    /// Whether its pieces are put into one file before the result is made.
+    pub(crate) is_joined: bool,
 }
 
 /// What is still to be written for parts of these sizes: beside the finished
@@ -40,10 +42,7 @@ pub(crate) fn to_write(parts: &[Size]) -> (u64, u64) {
         all.fold(0, u64::saturating_add)
     };
     let missing = sum(&|part| part.total.saturating_sub(part.there));
-    let joined = match parts.len() {
-        1 => 0,
-        _ => sum(&|part| if part.is_stream { part.total } else { 0 }),
-    };
+    let joined = sum(&|part| if part.is_joined { part.total } else { 0 });
     (missing.saturating_add(joined), sum(&|part| part.total))
 }
 
@@ -53,6 +52,8 @@ pub(crate) struct Space {
     work: PathBuf,
     dest: PathBuf,
     shared: Arc<Shared>,
+    /// Whether the streams are joined into files of their own.
+    joins: bool,
     /// Of each stream part, how large it said it is.
     said: Mutex<Vec<Option<u64>>>,
     /// See [`Space::expect`].
@@ -69,12 +70,17 @@ pub(crate) struct PartRoom {
 }
 
 impl Space {
-    pub(crate) fn new(work: &Path, dest: &Path, parts: usize, shared: Arc<Shared>) -> Arc<Self> {
+    pub(crate) fn new(assembly: &Assembly, shared: Arc<Shared>) -> Arc<Self> {
+        let joins = match assembly.parts.as_slice() {
+            [only] => packed::home(only.input()).is_some(),
+            _ => true,
+        };
         Arc::new(Self {
-            work: absolute(work),
-            dest: absolute(dest),
+            work: absolute(&assembly.work),
+            dest: absolute(&assembly.dest),
             shared,
-            said: Mutex::new(vec![None; parts]),
+            joins,
+            said: Mutex::new(vec![None; assembly.parts.len()]),
             unheard: watch::Sender::default(),
             free: |path| allmedia_engine::free_space(path),
         })
@@ -121,7 +127,7 @@ impl Space {
                 // A part that has said nothing yet asks when it knows.
                 total: total.or(*said).unwrap_or(there).max(there),
                 there,
-                is_stream,
+                is_joined: is_stream && self.joins,
             }
         };
         said.iter().enumerate().map(known).collect()
@@ -205,7 +211,15 @@ fn is_same_disk(one: &Path, other: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use allmedia_media::{AudioCodec, Container, StreamDesc};
+    use allmedia_net::{Net, NetConfig, Url};
+    use allmedia_stream::StreamRequest;
+
     use super::*;
+    use crate::{
+        Finish, HlsStream, Part,
+        record::{PartRecord, Saved},
+    };
 
     const MIB: u64 = 1024 * 1024;
 
@@ -213,7 +227,14 @@ mod tests {
         Size {
             total: total * MIB,
             there: there * MIB,
-            is_stream: true,
+            is_joined: false,
+        }
+    }
+
+    fn joined(total: u64, there: u64) -> Size {
+        Size {
+            is_joined: true,
+            ..stream(total, there)
         }
     }
 
@@ -234,18 +255,39 @@ mod tests {
 
     #[test]
     fn a_stream_that_is_merged_is_there_once_more() {
-        let sound = Size {
-            is_stream: false,
-            ..stream(10, 5)
-        };
         // Missing 105, joined 100, the result 110, and the reserve.
-        let parts = [stream(100, 0), sound];
+        let parts = [joined(100, 0), stream(10, 5)];
         assert_eq!(needed(&parts, true, [323, 0]), None);
         assert_eq!(needed(&parts, true, [322, 0]), Some((323, 322)));
         // On two disks each has its own.
         assert_eq!(needed(&parts, false, [213, 118]), None);
         assert_eq!(needed(&parts, false, [212, 118]), Some((213, 212)));
         assert_eq!(needed(&parts, false, [213, 117]), Some((118, 117)));
+    }
+
+    #[test]
+    fn sound_without_a_container_is_joined_when_it_is_alone_too() {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/no-such-folder");
+        let request = StreamRequest::new(Url::parse("https://a.example/v.m3u8").expect("a url"));
+        let net = Net::new(&NetConfig::default()).expect("a client");
+        let stream = Arc::new(HlsStream::new(net, request));
+        for (from, needed) in [(Container::Mp3, 308), (Container::Mp4, 208)] {
+            let sound = StreamDesc::audio(AudioCodec::Mp3).in_container(from);
+            let part = Part::stream(stream.clone(), vec![sound]);
+            assert_eq!(packed::is_shape_of_it(&part.shape()), needed == 308);
+            let record = PartRecord {
+                shape: part.shape(),
+                saved: Saved::Nothing,
+            };
+            let finish = Finish::Remux {
+                container: Container::Mp3,
+            };
+            let assembly = Assembly::new(vec![part], finish, home.join("a.mp3"), home.join("work"));
+            let space = Space::new(&assembly, Arc::new(Shared::new(vec![(record, true)])));
+            space.said()[0] = Some(100 * MIB);
+            let (work, result) = to_write(&space.sizes());
+            assert_eq!((work + result + RESERVE) / MIB, needed, "{from}");
+        }
     }
 
     #[test]
