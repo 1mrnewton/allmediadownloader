@@ -3,9 +3,12 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use allmedia_assemble::{Assembler, Assembly, Finish, Part, StreamFetch};
+use allmedia_assemble::{Assembler, Assembly, Finish, Part, SoundChange, StreamFetch};
 use allmedia_engine::{Engine, EngineError, Source, SourceRequest};
-use allmedia_extract::types::{Format, Protocol};
+use allmedia_extract::{
+    manifest::is_sound_by_name,
+    types::{Format, Protocol},
+};
 use allmedia_media::{
     AudioCodec, CancelToken, Codec, Container, MediaBackend, MediaError, MediaOp, MediaOutput,
     MediaRouter, OpSpec, ProgressSink, StreamDesc, StreamKind, Support, Unsupported, VideoCodec,
@@ -289,8 +292,9 @@ impl PartShape {
         Some(Self {
             is_stream: true,
             streams: vec![sound],
-            // That there is no picture goes by the names of the pieces.
-            is_guess: has_picture,
+            // That there is no picture goes by the names of the pieces, unless
+            // the playlist says so too.
+            is_guess: has_picture || is_sound_by_name(format),
             odd_sound: None,
         })
     }
@@ -374,6 +378,21 @@ impl Kit {
             _ => true,
         };
         could.then(|| needs_ffmpeg(assembly.parts.len() > 1))
+    }
+
+    /// The same for a download that is an MP3 which changes part-way.
+    pub(crate) fn why_changing(
+        &self,
+        assembly: &Assembly,
+        part: usize,
+        change: SoundChange,
+    ) -> Option<Failure> {
+        let holds = [StreamDesc::audio(AudioCodec::Mp3).in_container(Container::Mp3)];
+        self.why_unfit(assembly, Some(part), &holds)?;
+        let message = format!(
+            "the sound {change}. ffmpeg can save it: install ffmpeg, or pick another format"
+        );
+        Some(Failure::new(FailureKind::NeedsFfmpeg, message))
     }
 }
 
@@ -514,10 +533,13 @@ pub(crate) fn containers_instead(parts: &[PartShape]) -> Vec<Container> {
     } else {
         (vec![C::M4a, C::Mp3], OPUS_ALONE)
     };
-    let may_be_sound = parts.iter().any(|part| part.is_guess);
-    // At the very last, for pieces that turn out to have no picture.
-    let sound: &[Container] = if may_be_sound { &[C::M4a, C::Mp3] } else { &[] };
-    for other in others.iter().chain(sound) {
+    // At the very last, for pieces that turn out to have no picture, or to have
+    // one where their names said that there is none.
+    let guessed: &[Container] = match parts.iter().any(|part| part.is_guess) {
+        true => &[C::M4a, C::Mp3, C::Mp4, C::Mkv, C::WebM],
+        false => &[],
+    };
+    for other in others.iter().chain(guessed) {
         if !first.contains(other) {
             first.push(*other);
         }

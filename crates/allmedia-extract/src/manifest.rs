@@ -36,8 +36,9 @@
 //!   `mp4` for video, whatever its segments are, `m4a` for sound, `mp3` for
 //!   MP3, `webm` for WebM. Whoever makes the file may know better.
 //! - **Whether it is sound.** Segments that are named as sound without a
-//!   container (`.aac`, `.mp3`) are that, whatever else is not said. Nothing
-//!   is fetched of them to find out.
+//!   container (`.aac`, `.mp3`) are taken for that where nothing else is said.
+//!   Nothing is fetched of them to find out, so it is a guess, and
+//!   [`is_sound_by_name`] tells it from what a playlist states.
 //! - **Its note** is the name the manifest gives it. A video without sound in
 //!   it says [`NO_SOUND`]; a sound track says its channels when they are
 //!   stated. Sound tracks that would still look the same say what tells them
@@ -392,6 +393,18 @@ const PACKED: [(PackedAudio, &str); 4] = [
     (PackedAudio::Eac3, "ec-3"),
 ];
 
+/// Whether only the names of its segments say that this format of an HLS stream
+/// is sound alone. They can be wrong: what is in the segments counts, and that
+/// may have a picture.
+///
+/// A playlist that states it does so with an audio rendition, or with the
+/// names that codecs have there, such as `mp4a.40.2`, and not with these words.
+pub fn is_sound_by_name(format: &Format) -> bool {
+    format.protocol == allmedia_types::Protocol::Hls
+        && format.kind == FormatKind::AudioOnly
+        && packed_in(format).is_some()
+}
+
 /// Makes a format of which nothing was said one of this sound alone.
 fn is_sound(format: &mut Format, sound: PackedAudio) {
     let codec = PACKED.iter().find(|(packed, _)| *packed == sound);
@@ -400,7 +413,7 @@ fn is_sound(format: &mut Format, sound: PackedAudio) {
     format.ext = sound_ext(format.acodec.as_deref()).to_owned();
 }
 
-/// What [`is_sound`] has made the only quality of a playlist.
+/// What [`is_sound`] has made of a format, or of the only quality of a playlist.
 fn packed_in(format: &Format) -> Option<PackedAudio> {
     let codec = format.acodec.as_deref()?;
     let mut all = PACKED.iter();

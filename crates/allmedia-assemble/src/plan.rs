@@ -165,7 +165,9 @@ pub(crate) fn containers_for(assembly: &Assembly, parts: &[Ready]) -> Vec<Contai
     if let [only] = parts
         && has_picture(only)
         && !FOR_VIDEO.contains(&all[0])
-        && let Some(at) = all.iter().position(|other| FOR_VIDEO.contains(other))
+        && let Some(at) = FOR_VIDEO
+            .iter()
+            .find_map(|fit| all.iter().position(|container| container == fit))
     {
         all[..=at].rotate_right(1);
     }

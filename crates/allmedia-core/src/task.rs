@@ -826,6 +826,9 @@ impl JobTask {
                 }
                 why
             }
+            AssembleError::Changes { part, change } => {
+                kit.why_changing(&assembly, part.index, *change)
+            }
             _ => None,
         };
         let were_refused = self.sent.were_refused(&error);

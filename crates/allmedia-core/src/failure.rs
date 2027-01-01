@@ -920,7 +920,9 @@ impl From<AssembleError> for Failure {
                 ref path,
                 ref source,
             } => return Self::disk_at(path, source),
-            AssembleError::Unsupported(_) => FailureKind::Unsupported,
+            AssembleError::Unsupported(_) | AssembleError::Changes { .. } => {
+                FailureKind::Unsupported
+            }
             AssembleError::OutOfStep { .. } => FailureKind::NeedsStreams,
             AssembleError::Invalid(_) => FailureKind::Internal,
             _ => return crashed(&e),
