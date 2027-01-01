@@ -25,6 +25,7 @@ use crate::{
     caught::{likely_name, page_link},
     meta::JobMeta,
     naming::name_from_url,
+    queues::Queues,
     timetable::{Scheduled, Timetable, category, run},
 };
 
@@ -68,11 +69,11 @@ impl Entry {
     }
 
     /// Whether it still has something to do. One that waits for the network
-    /// has: it goes on by itself.
-    fn is_busy(&self) -> bool {
-        let runs = || self.run.as_ref().is_some_and(|run| !run.pause_requested);
+    /// has: it goes on by itself. One that waits in a stopped queue has not: it
+    /// is like one that the user has paused.
+    pub(super) fn is_busy(&self, queues: &Queues) -> bool {
         let waits = || self.is_waiting() || self.awaits_choice() || self.waits_for_network();
-        self.removing.is_none() && (waits() || runs())
+        self.removing.is_none() && (self.goes_on() || waits() && !queues.holds(self))
     }
 }
 
@@ -228,8 +229,8 @@ impl Actor {
         self.check_shutdown().await;
     }
 
-    /// Starts a job whatever the time is and however many run. The caller
-    /// calls `schedule()`.
+    /// Starts a job whatever the time is, however many run, and also if its
+    /// queue is stopped. The caller calls `schedule()`.
     pub(super) async fn start_now(&mut self, id: JobId) -> Result<(), CoreError> {
         let entry = self.visible_mut(id)?;
         let is_stopping = entry.is_stopping();
@@ -246,11 +247,14 @@ impl Actor {
     }
 
     /// The user has paused the job, and with that taken back that they had
-    /// started it, or its list, outside of the times.
+    /// started it, or its list, outside of the times. Nor does it go on by
+    /// itself any more in a stopped queue.
     pub(super) async fn forget_start_now(&mut self, id: JobId) {
-        if let Some(entry) = self.jobs.get_mut(&id)
-            && entry.meta.is_free_of_times()
-        {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        entry.is_to_end = false;
+        if entry.meta.is_free_of_times() {
             entry.meta.start_now = false;
             entry.meta.any_time = false;
             self.save_meta(id).await;
@@ -325,7 +329,7 @@ impl Actor {
         if self.shutdown.is_some() {
             return;
         }
-        let is_busy = self.jobs.values().any(Entry::is_busy);
+        let is_busy = self.jobs.values().any(|e| e.is_busy(&self.queues));
         if let Some(event) = self.timetable.settle(is_busy) {
             self.emit(event);
         }

@@ -14,6 +14,14 @@ The store doesn't know the engine or the core. What they keep about a job is
 JSON that it hands back as it was given (`JobRecord::resume` and `meta`), so
 they can change its form without a change of the schema.
 
+## Queues
+
+`QueueRecord` is a queue that the user made: `load_queues`, `save_queue` and
+`delete_queue`. `JobRecord::queue` says which one a job is in, and `set_queue`
+moves jobs. The main queue is `QueueId::MAIN` and has no row. Whoever reads the
+jobs puts those of a queue that doesn't exist into the main one; deleting a
+queue does so in the same transaction, so no crash leaves half of it.
+
 ## One store per database
 
 `Store::open` takes the operating system's lock on `<database>.lock` and fails
