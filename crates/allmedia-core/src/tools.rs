@@ -439,9 +439,9 @@ fn container_by(assembler: &Assembler, parts: &[PartShape]) -> Result<Container,
 }
 
 /// Where Opus and Vorbis without a picture go. WebM comes first as long as the
-/// Rust backend writes no Ogg: with Ogg in front, the same download would be
-/// another kind of file wherever there is an ffmpeg. Once every backend writes
-/// it, the first two can change places, and nothing else has to.
+/// Rust backend writes no Vorbis into Ogg, only Opus: with Ogg in front, the same
+/// download would be another kind of file wherever there is an ffmpeg. Once every
+/// backend writes both, the first two can change places, and nothing else has to.
 const OPUS_ALONE: &[Container] = &[Container::WebM, Container::Ogg, Container::Mkv];
 
 /// The containers to try for these parts, the one to have first.
@@ -454,9 +454,9 @@ const OPUS_ALONE: &[Container] = &[Container::WebM, Container::Ogg, Container::M
 /// The ones behind the first are for what no backend here can write there. So
 /// the kind is the same on a computer with ffmpeg and on one without, with one
 /// exception: a part that comes in a WebM, where the result has to be MP4, as
-/// VP9 with AAC or H.264 with Opus. The Rust backend puts nothing of a WebM into
-/// an MP4. So it is MP4 with ffmpeg, which plays in more places, and MKV without,
-/// which is better than nothing.
+/// VP9 with AAC or HEVC with Vorbis. The Rust backend puts nothing of a WebM into
+/// an MP4 but Opus. So it is MP4 with ffmpeg, which plays in more places, and MKV
+/// without, which is better than nothing.
 fn wanted(parts: &[PartShape]) -> &'static [Container] {
     use Container as C;
     let all = || parts.iter().flat_map(|part| &part.streams);
@@ -764,6 +764,11 @@ mod tests {
                 vec![vec![picture(h264, C::Mp4)], vec![sound(aac, C::M4a)]],
                 C::Mp4,
             ),
+            // Opus is all that every backend takes out of a WebM for an MP4.
+            (
+                vec![vec![picture(h264, C::Mp4)], vec![sound(opus, C::WebM)]],
+                C::Mp4,
+            ),
             (vec![vec![sound(opus, C::WebM)]], C::WebM),
             (vec![vec![sound(vorbis, C::WebM)]], C::WebM),
             (vec![vec![sound(aac, C::Mp4)]], C::M4a),
@@ -802,10 +807,6 @@ mod tests {
             [
                 picture(VideoCodec::Av1, C::WebM),
                 sound(AudioCodec::Aac, C::M4a),
-            ],
-            [
-                picture(VideoCodec::H264, C::Mp4),
-                sound(AudioCodec::Opus, C::WebM),
             ],
             [
                 picture(VideoCodec::Hevc, C::Ts),
