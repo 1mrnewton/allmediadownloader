@@ -106,9 +106,12 @@ async fn every_wait_is_twice_as_long_as_the_one_before() {
     })
     .await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    // By the time that the test has its answer, everything is noted that was
-    // sent before.
+    // The tracker notes packets in the order they were sent in, so with its
+    // answer to the test it has noted all that the announcer sent before. When
+    // the clock was moved, the test is the first to run again, and the announcer
+    // has yet to send. So the test lets it go first.
     let sent = async || {
+        tokio::task::yield_now().await;
         socket
             .send_to(&ours.to_bytes(), tracker.address)
             .await
