@@ -636,6 +636,45 @@ async fn the_title_of_the_page_names_what_a_link_led_to() {
     s.core.shutdown().await.unwrap();
 }
 
+/// A caught link to a page without a title that has two videos, one of them
+/// under DRM. The other is all there is to have, and its number on the page
+/// says as little as the address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_title_of_the_page_names_the_video_that_is_left() {
+    let s = Setup::new("caught-left").await;
+    let key = "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k/1\",\
+               KEYFORMAT=\"com.apple.streamingkeydelivery\"";
+    let locked =
+        format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n{key}\n#EXTINF:6,\na.ts\n#EXT-X-ENDLIST\n");
+    s.server.add_body("/f.m3u8", locked.into(), "\"f\"");
+    s.server.add_body("/a.mp4", s.body(5), "\"5\"");
+    s.server.set_header("/a.mp4", "Content-Type", "video/mp4");
+
+    let players = r#"<video src="/f.m3u8"></video><video src="/a.mp4"></video>"#;
+    let titled = format!("<title>1984</title>{players}");
+    for (path, page, title, name) in [
+        ("/w/8", players, TITLE, format!("{NAMED}.mp4")),
+        ("/w/", players, TITLE, format!("{NAMED}.mp4")),
+        // What the page says itself stays.
+        ("/w/9", &titled, "1984 (2)", "1984 (2).mp4".into()),
+    ] {
+        s.server.add_body(path, page.into(), "\"w\"");
+        s.server.set_header(path, "Content-Type", "text/html");
+        let mut elsewhere = s.server.url_for(path);
+        elsewhere.set_host(Some("localhost")).unwrap();
+        let led = s.server.redirect("/get/abc", elsewhere.as_str());
+        for link in [s.server.url_for(path), led] {
+            let id = s.add(caught(link, s.server.url_for("/blog/7"))).await;
+            let done = s.completes(id).await;
+            assert_eq!(done.details.title.as_deref(), Some(title), "{path}");
+            assert_eq!(done.name, name, "{path}");
+            assert!(read(&done) == s.body(5), "{path}");
+            s.core.remove(id, true).await.unwrap();
+        }
+    }
+    s.core.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_that_was_wanted_itself_is_taken_as_it_is() {
     let s = Setup::new("caught-wanted").await;

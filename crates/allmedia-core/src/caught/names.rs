@@ -111,10 +111,16 @@ impl PageTitle {
     /// it has none of its own, or only a part of its address that says
     /// nothing. What its page or its site calls it stays, also a film called
     /// `1984`.
+    ///
+    /// One of several videos of a page has its number behind the title. Here
+    /// it is the only one left, and the number says nothing either.
     pub(super) fn put_on(&self, info: &mut MediaInfo) {
         let own = info.title.trim();
-        let is_host = info.webpage_url.host_str() == Some(own);
-        if own.is_empty() || is_host || (is_of_address(own, info) && says_nothing(own)) {
+        let is_none = |title: &str| {
+            let is_host = info.webpage_url.host_str() == Some(title);
+            title.is_empty() || is_host || (is_of_address(title, info) && says_nothing(title))
+        };
+        if is_none(own) || without_number(own).is_some_and(is_none) {
             info.title = (*self.0).to_owned();
         }
     }
@@ -171,6 +177,13 @@ pub(super) fn says_nothing_of(link: &Url) -> bool {
 /// the end of its own address.
 fn is_of_address(title: &str, info: &MediaInfo) -> bool {
     title == info.id || title == name_from_url(&info.webpage_url)
+}
+
+/// What is before the number of `8 (2)`, if there is one.
+fn without_number(title: &str) -> Option<&str> {
+    let (before, number) = title.strip_suffix(')')?.rsplit_once(" (")?;
+    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    is_number.then(|| before.trim_end())
 }
 
 /// Whether nobody would know a file by this name: it is made of words that
@@ -321,6 +334,32 @@ mod tests {
             ("https://site.example/", "/a.mp4", "site.example", true),
             ("https://site.example/watch/7", "/a.mp4", "7", true),
             ("https://site.example/watch/7", "/a.mp4", " ", true),
+            // One of several videos there.
+            ("https://site.example/w/8", "/a.mp4", "8 (2)", true),
+            (
+                "https://site.example/w/8/",
+                "/a.mp4",
+                "site.example (2)",
+                true,
+            ),
+            (
+                "https://site.example/w/",
+                "/a.mp4",
+                "site.example (12)",
+                true,
+            ),
+            ("https://site.example/w/8", "/a.mp4", "(2)", false),
+            ("https://site.example/w/8", "/a.mp4", "8 (two)", false),
+            ("https://site.example/w/8", "/a.mp4", "8 ()", false),
+            ("https://site.example/w/8", "/a.mp4", "1984 (2)", false),
+            (
+                "https://site.example/w/harbour",
+                "/a.mp4",
+                "harbour (2)",
+                false,
+            ),
+            // A file with such a name of its own.
+            ("https://cdn.example/v/7%20(2).mp4", "7 (2)", "7 (2)", true),
             // And with one that an address could have as well.
             ("https://site.example/watch/7", "/a.mp4", "1984", false),
             ("https://site.example/watch/7", "/a.mp4", "Live", false),
