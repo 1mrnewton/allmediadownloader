@@ -50,6 +50,8 @@ pub(crate) struct Ready {
     /// with: that one can have been caught on a page.
     pub(crate) link: SourceRequest,
     pub(crate) sent: Sent,
+    /// Its backends are those of then. The download is made with the ones
+    /// there are when it begins.
     pub(crate) media: Media,
     pub(crate) item: Option<Item>,
     pub(crate) goal: Goal,

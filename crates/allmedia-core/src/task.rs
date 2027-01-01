@@ -417,8 +417,8 @@ impl JobTask {
     }
 
     async fn run(mut self) {
-        let ended = match self.ready.take() {
-            Some(ready) => self.go_on_with(*ready).await,
+        let ended = match self.take_over().await {
+            Some((goal, told)) => self.download(goal, told).await,
             None => match self.read().await {
                 Ok(Some(goal)) if self.only_reads => self.tell_what_was_read(goal).await,
                 Ok(Some(goal)) => self.download(goal, Told::Nothing).await,
@@ -435,11 +435,25 @@ impl JobTask {
         }
     }
 
-    /// Begins where a run that only read has ended.
-    async fn go_on_with(&mut self, ready: Ready) -> Result<Option<Ended>, RunFailure> {
+    /// What a run that only read has found, to begin where that one ended. The
+    /// media backends are those of now: the user may have set another ffmpeg
+    /// since. `None`: there is nothing of the kind, or with these it would be
+    /// another file, or none. Then the link is looked at again.
+    async fn take_over(&mut self) -> Option<(Goal, Told)> {
+        let mut ready = *self.ready.take()?;
+        let tools = self.media.tools().clone();
+        if let Download::Parts { parts, .. } = &ready.goal.download {
+            let shapes: Vec<PartShape> = parts.iter().map(|part| part.shape.clone()).collect();
+            let now = tools.kit().await.container_for(&shapes);
+            let then = ready.media.tools().kit().await.container_for(&shapes);
+            if now.ok() != then.ok() {
+                return None;
+            }
+        }
+        ready.media.set_tools(tools);
         (self.link, self.sent, self.media) = (ready.link, ready.sent, ready.media);
         self.plan.item = ready.item;
-        self.download(ready.goal, ready.told).await
+        Some((ready.goal, ready.told))
     }
 
     /// Looks at the link. `Ok(None)`: the actor was told what becomes of the

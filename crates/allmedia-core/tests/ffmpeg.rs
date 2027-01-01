@@ -10,9 +10,12 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
-use allmedia_core::{AddRequest, Change, Core, CoreHandle, Ffmpeg, FfmpegProgram, JobId, JobState};
+use allmedia_core::{
+    AddRequest, Change, Core, CoreHandle, FailureKind, Ffmpeg, FfmpegProgram, JobId, JobState,
+    JobView,
+};
 use allmedia_extract::types::Format;
-use allmedia_testkit::{ServerConfig, serve};
+use allmedia_testkit::{Server, ServerConfig, serve};
 use support::{av::*, *};
 
 /// Answers as an ffmpeg does, notes how it was started, and writes its own
@@ -74,12 +77,10 @@ impl Program {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn another_ffmpeg_counts_at_once_and_a_running_job_keeps_its_own() {
-    let server = serve(ServerConfig::new(KIB)).await;
+/// A site whose page has a video and its sound, which only ffmpeg can join.
+fn site_with_pair(server: &Server) -> Site {
     server.add_body("/v.mp4", fixture("h264.mp4"), "\"v\"");
     server.add_body("/a.m4a", mp3_in_mp4(), "\"a\"");
-    // Cutlass doesn't join these.
     let pair = [
         h264("v", 720, server.url_for("/v.mp4")),
         Format {
@@ -87,11 +88,17 @@ async fn another_ffmpeg_counts_at_once_and_a_running_job_keeps_its_own() {
             ..aac("a", server.url_for("/a.m4a"))
         },
     ];
+    Site::new(move |url| page(url, "Pair", pair.to_vec()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_ffmpeg_counts_at_once_and_a_running_job_keeps_its_own() {
+    let server = serve(ServerConfig::new(KIB)).await;
     let dir = temp_dir("ffmpeg-setting");
     let (first, second) = (Program::new(&dir, "first"), Program::new(&dir, "second"));
     let mut cfg = config(&dir);
     cfg.media = None;
-    cfg.extractors = Site::new(move |url| page(url, "Pair", pair.to_vec())).registry();
+    cfg.extractors = site_with_pair(&server).registry();
     let core = Core::spawn(cfg).await.unwrap();
     let page = AddRequest::new(format!("{}/watch/1", server.base));
 
@@ -108,6 +115,50 @@ async fn another_ffmpeg_counts_at_once_and_a_running_job_keeps_its_own() {
     second.has_made(&core, next).await;
     let joined = [&first, &second].map(|program| program.starts("-progress"));
     assert_eq!(joined, [1, 1]);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_was_read_before_its_turn_is_made_with_the_ffmpeg_of_its_start() {
+    let server = serve(ServerConfig::new(KIB)).await;
+    let site = site_with_pair(&server);
+    let dir = temp_dir("ffmpeg-waiting");
+    let (first, second) = (Program::new(&dir, "first"), Program::new(&dir, "second"));
+    let mut cfg = config(&dir);
+    cfg.media = None;
+    cfg.ffmpeg_folders = Some(vec![]);
+    cfg.max_active = Some(1);
+    cfg.extractors = site.registry();
+    let core = Core::spawn(cfg).await.unwrap();
+    first.is_set(&core).await;
+
+    // One download has the only place.
+    let gate = server.hold(server.url().path(), 0);
+    let takes_it = core.add(AddRequest::new(server.url())).await.unwrap();
+    wait_for(&core, takes_it, "its place", is(JobState::Downloading)).await;
+    let read = async || {
+        let page = AddRequest::new(format!("{}/watch/1", server.base));
+        let id = core.add(page).await.unwrap();
+        let was_read = |j: &JobView| j.state == JobState::Queued && j.details.title.is_some();
+        wait_for(&core, id, "the page", was_read).await;
+        id
+    };
+    let (one, other) = (read().await, read().await);
+
+    second.is_set(&core).await;
+    fs::remove_file(&first.0).unwrap();
+    core.start_now(one).await.unwrap();
+    second.has_made(&core, one).await;
+    assert_eq!(first.starts("-progress"), 0);
+    assert_eq!(site.extractions(), 2, "what was read is as good as before");
+
+    // Without any there is no use in downloading it.
+    core.change_setting(Change::Ffmpeg(None)).await.unwrap();
+    let asked = server.state.requests_to("/v.mp4").len();
+    core.start_now(other).await.unwrap();
+    expect_failure(&core, other, FailureKind::NeedsFfmpeg).await;
+    assert_eq!(server.state.requests_to("/v.mp4").len(), asked);
+    gate.open();
     core.shutdown().await.unwrap();
 }
 
