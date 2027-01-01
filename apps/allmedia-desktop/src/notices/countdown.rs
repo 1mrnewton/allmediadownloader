@@ -39,6 +39,33 @@ pub(super) struct Countdown {
     ticks: Option<Task<()>>,
 }
 
+/// Why the computer is to stay on after all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StaysOn {
+    /// There is more to do, or there may be.
+    MoreToDo,
+    /// The user has changed what is to follow the last download.
+    OtherWish,
+    /// The user leaves the app.
+    Quit,
+    /// Nobody can be asked.
+    NoQuestion,
+}
+
+impl StaysOn {
+    /// What the user reads who finds the computer on, with the core stopped.
+    fn words(self) -> &'static str {
+        match self {
+            Self::MoreToDo => "There is something new to do, so the computer stays on.",
+            Self::OtherWish => {
+                "The setting “When everything has finished” was changed, so the computer stays on."
+            }
+            // These come before that, or nobody is left to read it.
+            Self::Quit | Self::NoQuestion => STAYS_ON,
+        }
+    }
+}
+
 /// The dialog that asks, in the main window. It may still be fading out when the
 /// answer has been given.
 pub(super) struct Question {
@@ -87,7 +114,7 @@ pub(super) fn begin(wanted: WhenAllDone, cx: &mut App) {
     // asks as soon as it is there ([`ask_in`]).
     if tray::show(cx).is_none() {
         error!("nobody can be asked, so the computer stays as it is");
-        stop(cx);
+        stop(StaysOn::NoQuestion, cx);
     }
 }
 
@@ -166,7 +193,7 @@ pub(super) fn ask_in(window: WindowHandle<MainView>, cx: &mut App) {
         // Nothing happens that the user could not have stopped.
         Err(e) => {
             error!("the question can't be shown: {e:#}");
-            return stop(cx);
+            return stop(StaysOn::NoQuestion, cx);
         }
     };
     let answers = [
@@ -196,14 +223,16 @@ pub(super) fn ask_in(window: WindowHandle<MainView>, cx: &mut App) {
 
 /// There is more to do, or the user wants something else now. Good until the
 /// computer goes off, also while everything is being saved.
-pub(super) fn stop(cx: &mut App) {
+pub(super) fn stop(why: StaysOn, cx: &mut App) {
     let was_counting = with(cx, |notices| {
         let countdown = notices.countdown.take()?;
         notices.question = None;
+        // The first reason is the one that counts.
+        notices.stays_on = Some(why);
         Some(countdown)
     });
     if was_counting.flatten().is_some() {
-        info!("the computer stays as it is");
+        info!("the computer stays as it is: {why:?}");
         redraw(cx);
     }
 }
@@ -244,7 +273,7 @@ fn act(cx: &mut App) {
         let jobs = core.list().await;
         let saved = cx.update(|cx| {
             if jobs.is_ok_and(|jobs| jobs.iter().any(has_more)) {
-                stop(cx);
+                stop(StaysOn::MoreToDo, cx);
             }
             save_if_it_goes_on(cx)
         });
@@ -253,20 +282,23 @@ fn act(cx: &mut App) {
         };
         let is_saved = saved.await;
         let done = cx.update(|cx| {
-            if takes_it_back(&mut heard, end) {
-                stop(cx);
+            if let Some(why) = takes_it_back(&mut heard, end) {
+                stop(why, cx);
             }
-            let goes_on = with(cx, |notices| notices.countdown.take().is_some());
+            let (goes_on, stays_on) = with(cx, |notices| {
+                (notices.countdown.take().is_some(), notices.stays_on.take())
+            })?;
             follow(cx);
-            match goes_on {
-                Some(true) if is_saved => {
-                    info!("everything is saved: {end:?} now");
-                    let system = with(cx, |notices| notices.setup.system.clone())?;
-                    return Some(system.end(end, cx));
-                }
-                Some(true) => complain(NOT_SAVED.to_owned(), cx),
-                _ if has_quit(cx) => {}
-                _ => complain(format!("{STAYS_ON} {}", go_on_later()), cx),
+            if goes_on && is_saved {
+                info!("everything is saved: {end:?} now");
+                let system = with(cx, |notices| notices.setup.system.clone())?;
+                return Some(system.end(end, cx));
+            }
+            if goes_on {
+                complain(NOT_SAVED.to_owned(), cx);
+            } else if !has_quit(cx) {
+                let why = stays_on.map_or(STAYS_ON, StaysOn::words);
+                complain(format!("{why} {}", go_on_later()), cx);
             }
             None
         });
@@ -312,13 +344,17 @@ fn has_more(job: &JobView) -> bool {
 
 /// Whether anything that the core has told since is a reason to leave the
 /// computer on. So is too much to hear all of it: nobody knows then.
-fn takes_it_back(heard: &mut Receiver<CoreEvent>, end: End) -> bool {
+fn takes_it_back(heard: &mut Receiver<CoreEvent>, end: End) -> Option<StaysOn> {
     loop {
         match heard.try_recv() {
-            Ok(CoreEvent::MoreToDo) | Err(TryRecvError::Lagged(_)) => return true,
-            Ok(CoreEvent::Settings(now)) if End::of(now.when_all_done) != Some(end) => return true,
+            Ok(CoreEvent::MoreToDo) | Err(TryRecvError::Lagged(_)) => {
+                return Some(StaysOn::MoreToDo);
+            }
+            Ok(CoreEvent::Settings(now)) if End::of(now.when_all_done) != Some(end) => {
+                return Some(StaysOn::OtherWish);
+            }
             Ok(_) => {}
-            Err(TryRecvError::Empty | TryRecvError::Closed) => return false,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return None,
         }
     }
 }
@@ -333,13 +369,12 @@ fn quit(cx: &mut App) {
     }
 }
 
-const STAYS_ON: &str = "There is something new to do, so the computer stays on.";
-
 /// What is left to do for the user when the core has stopped.
 fn go_on_later() -> String {
     format!("{} the app and open it again to go on.", quit_label())
 }
 
+const STAYS_ON: &str = "The computer stays on.";
 const NOT_SAVED: &str = "Couldn’t save every download, so the computer stays on.";
 
 /// Says why the computer is still on, where the user sees it on coming back. The

@@ -27,7 +27,7 @@ use gpui::{
 };
 
 use self::{
-    countdown::{Countdown, Question},
+    countdown::{Countdown, Question, StaysOn},
     files::Act,
 };
 pub(crate) use self::{
@@ -133,6 +133,8 @@ struct Notices {
     /// To what follows the last download.
     countdown: Option<Countdown>,
     question: Option<Question>,
+    /// Why the last one was taken back.
+    stays_on: Option<StaysOn>,
     /// One was over, and the core has stopped for it or is about to.
     is_ending: bool,
     /// The user leaves the app.
@@ -159,6 +161,7 @@ pub(crate) fn begin(setup: Setup, view: &Entity<MainView>, cx: &mut App) {
         act: None,
         countdown: None,
         question: None,
+        stays_on: None,
         is_ending: false,
         has_quit: false,
         _heard: [
@@ -204,7 +207,7 @@ fn hear(news: &News, cx: &mut App) {
         }
         News::Failed(id) => has_failed(*id, cx),
         News::AllFinished(then) => countdown::begin(*then, cx),
-        News::MoreToDo | News::UserHasMore => countdown::stop(cx),
+        News::MoreToDo | News::UserHasMore => countdown::stop(StaysOn::MoreToDo, cx),
         News::Settings => follow(cx),
     }
 }
@@ -243,9 +246,11 @@ fn follow(cx: &mut App) {
     });
     // The user has changed the setting. Or there is more to do, and nobody has
     // said so, because it was lost among very many news.
-    let is_off = |counts: &Countdown| Some(counts.end) != end || has_more;
-    if with(cx, |notices| notices.countdown.as_ref().is_some_and(is_off)) == Some(true) {
-        countdown::stop(cx);
+    let counts_to = with(cx, |notices| notices.countdown.as_ref().map(|it| it.end)).flatten();
+    if counts_to.is_some_and(|to| Some(to) != end) {
+        countdown::stop(StaysOn::OtherWish, cx);
+    } else if counts_to.is_some() && has_more {
+        countdown::stop(StaysOn::MoreToDo, cx);
     }
 }
 
@@ -264,7 +269,7 @@ pub(crate) fn leave_window(cx: &mut App) {
 /// The user leaves the app, and nothing is to happen to the computer any more.
 pub(crate) fn quits(cx: &mut App) {
     with(cx, |notices| notices.has_quit = true);
-    countdown::stop(cx);
+    countdown::stop(StaysOn::Quit, cx);
 }
 
 /// The user opens something that is to be downloaded, outside of the view: see
