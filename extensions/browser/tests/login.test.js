@@ -4,6 +4,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { Browser, cookie, failing, NAVIGATORS } from "./browser.js";
 import { popup } from "./popup.js";
+import { PROTECTED_HOSTS } from "../lib/hosts.js";
 
 const SECRET = "s3cr3t";
 const APP = "All Media Downloader";
@@ -152,6 +153,38 @@ test("no button where there is no site", async () => {
   expect(await browser.popup(1, { type: "login", site: null })).toEqual({ state: "moved" });
   await browser.visit(1, "https://example.com/");
   expect((await popup(browser)).part("login").hidden).toBe(false);
+});
+
+test("a protected service is not offered the button, and a message for it is refused", async () => {
+  const browser = await site();
+  browser.granted.add("cookies");
+  for (const host of PROTECTED_HOSTS) {
+    for (const name of [host, `www.${host}`]) {
+      browser.cookies = [cookie(name, "own"), cookie(`.${host}`, "parent")];
+      await browser.visit(1, `https://${name}/watch/1`);
+      const page = await popup(browser);
+      expect([name, page.part("login").hidden, page.part("about").textContent]).toEqual([name, true, ""]);
+      // The switch for the site is still there.
+      expect(page.switches()[0][0]).toBe(`Catch videos on ${host}`);
+      expect([name, await browser.popup(1, { type: "login", site: host })]).toEqual([name, { state: "protected" }]);
+    }
+  }
+  expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
+
+  // A name that only looks like one of them is a site like any other.
+  await browser.visit(1, "https://notnetflix.com/");
+  expect((await popup(browser)).part("login").hidden).toBe(false);
+});
+
+test("the button goes when the tab goes on to a protected service", async () => {
+  const browser = await site();
+  const page = await popup(browser);
+  expect(page.part("login").hidden).toBe(false);
+  await browser.visit(1, "https://www.netflix.com/");
+  await browser.settle();
+  expect(page.part("login").hidden).toBe(true);
+  await page.click("send");
+  expect([browser.asked, browser.messages("cookies")]).toEqual([[], []]);
 });
 
 test("a private window has its own cookies, and the popup says what becomes of them", async () => {
