@@ -1123,6 +1123,28 @@ fn no_sheet_opens_for_what_cannot_be_downloaded_at_all(cx: &mut TestAppContext) 
     let sentence = "This video is DRM-protected and can’t be downloaded.";
     assert_eq!(screen.why(id), sentence);
     assert!(!screen.read(|view| view.choosing.is_open()));
+
+    // The core has it so as well, for the tray, the next start and others.
+    let in_core = |screen: &mut Screen| {
+        let jobs = wait_for(screen.read_core().list(), PATIENCE);
+        let jobs = jobs.unwrap().unwrap();
+        let job = jobs.into_iter().find(|job| job.id == id).unwrap();
+        assert!(matches!(job.state, JobState::Failed { .. }), "{job:?}");
+        (job.details.failure, job.details.awaiting_choice)
+    };
+    assert_eq!(in_core(&mut screen), (Some(FailureKind::Drm), false));
+    let ground = screen.quit();
+    let config = site.config(&ground);
+    let mut screen = open_on(ground, config, cx);
+    screen.until_state(id, "Failed");
+    assert_eq!(in_core(&mut screen), (Some(FailureKind::Drm), false));
+    assert_eq!(screen.why(id), sentence);
+
+    // Retry has the page read once more.
+    let whole = screen.server.url_for("/low.mp4");
+    site.offer(vec![format("low", 360, &whole)]);
+    screen.click("retry talk");
+    assert_eq!(screen.until_waits("talk"), id);
 }
 
 #[gpui::test]

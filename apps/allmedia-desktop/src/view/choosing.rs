@@ -17,8 +17,8 @@ use std::{
 };
 
 use allmedia_core::{
-    AskQuality, Change, Choice as CoreChoice, CoreError, CoreEvent, CoreHandle, Failure,
-    FailureKind, Inspection, JobId, JobState, JobView, TorrentInfo,
+    AskQuality, Change, Choice as CoreChoice, CoreError, CoreHandle, Failure, FailureKind,
+    Inspection, JobId, JobView, TorrentInfo,
 };
 use gpui::{
     App, AsyncApp, BackgroundExecutor, Context, DismissEvent, Entity, FocusHandle, Focusable,
@@ -498,23 +498,23 @@ impl MainView {
         }
     }
 
-    /// Has the row say that the download failed. Where the core could not read
-    /// the page it has failed the download itself, for the same reason. Where
-    /// there is nothing on the page to choose from it goes on waiting for an
-    /// answer that nobody can give: it has no call that ends that. So this
-    /// failure is the window's own, and after a restart it is found anew.
+    /// Has the download fail. Where the core could not read the page it has
+    /// failed the download itself, for the same reason. Where there is nothing
+    /// on the page to choose from it waits for an answer that nobody can give,
+    /// until it is told. Until then the row says that it is finding the media.
     fn fail(&mut self, id: JobId, why: Failure, cx: &mut Context<Self>) {
-        let row = self.list.get(id);
-        let Some(row) = row.filter(|row| row.job.details.awaiting_choice) else {
-            return;
-        };
-        let mut job = row.job.clone();
-        job.state = JobState::Failed {
-            reason: why.message,
-        };
-        job.details.failure = Some(why.kind);
-        job.details.facts = why.facts;
-        self.apply(CoreEvent::Changed(job), cx);
+        self.list.leave_to_user(id, false);
+        cx.notify();
+        let core = self.core.clone();
+        let telling = cx.spawn(async move |this, cx| {
+            if core.give_up(id, why).await.is_err() {
+                // It waits for nothing any more, or the app is closing.
+                let _ = this.update(cx, |this, cx| this.leave_to_user(id, cx));
+            }
+        });
+        self.choosing.looks.insert(id, telling);
+        let due = self.choosing.questions.note(id, Stage::Settled);
+        self.look_after_sheets(due, cx);
     }
 
     // ---- opening ------------------------------------------------------------
