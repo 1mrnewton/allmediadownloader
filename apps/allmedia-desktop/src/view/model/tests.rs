@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use allmedia_core::{Change, FailureKind, JobDetails, JobRange, Limit};
+use allmedia_core::{Change, DiskProblem, FailureKind, JobDetails, JobRange, Limit};
 
 use super::{super::needs::tests::only, *};
 
