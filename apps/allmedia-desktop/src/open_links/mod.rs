@@ -32,6 +32,12 @@ pub(crate) type Opened = UnboundedReceiver<Vec<String>>;
 /// an event, for files too, and the first one can come before there is a core
 /// or a window: it waits until [`serve`]. The other systems start the program
 /// once more, and that one hands over its command line ([`instance`]).
+///
+/// On macOS a second process gets no further than that, so **a link it was
+/// started for is lost**: it has handed over its command line, without the
+/// link, and ended before this is called. The running app only shows its
+/// window. macOS starts a second process for a second copy of the bundle, or
+/// for `open -n`. Otherwise it gives the event to the one that runs.
 pub(crate) fn listen(app: &Application) -> Opened {
     let (door, opened) = unbounded_channel();
     app.on_open_urls(move |texts| {

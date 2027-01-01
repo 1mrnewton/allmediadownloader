@@ -75,7 +75,13 @@ Contents/Resources/browser-extension/  the extension, see below
   of `macos/opens/`; `OPENS= packaging/macos/package.sh` makes a bundle without
   them.
 - **`LSMultipleInstancesProhibited` is not set.** The app finds a running one
-  by itself and hands its links over.
+  by itself and hands over what is on its command line. **The limit:** macOS
+  gives a link or a file to an app as an event and not on the command line. If
+  it starts a second process for one, that process ends before the event
+  reaches it. The link is lost, and the running app only shows its window. This
+  happens with a second copy of the bundle, or with `open -n`. With one copy
+  macOS gives the event to the app that runs. This was read in the code and not
+  tried.
 
 ### Links and files
 
