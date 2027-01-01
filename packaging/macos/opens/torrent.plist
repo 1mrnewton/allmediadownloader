@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Torrent files (M6). Off until the app takes them from the system. The type
-  is not one of ours, so it is imported and we are only an alternate.
+  Torrent files. The type is not one of ours, so it is imported, and the app
+  is only an alternate: what opens them now goes on doing so.
 -->
 <plist version="1.0">
 <dict>

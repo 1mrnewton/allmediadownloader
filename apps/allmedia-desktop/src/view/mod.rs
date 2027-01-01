@@ -587,6 +587,31 @@ impl MainView {
         }
     }
 
+    /// Puts a link that was opened outside of the app into the link field, for
+    /// the user to look at and to add. There is room for one, and what is in
+    /// the field already stays.
+    pub(crate) fn offer_links(
+        &mut self,
+        links: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_free = self.input.read(cx).text().trim().is_empty();
+        if let Some(first) = links.first().filter(|_| is_free) {
+            let first = first.clone();
+            self.input.update(cx, |input, cx| input.reset(first, cx));
+        }
+        if !self.has_panel(cx) {
+            self.focus_link(window, cx);
+        }
+        // One that is opened twice is there already.
+        let there = self.input.read(cx).text().trim();
+        if links.iter().any(|link| link != there) {
+            self.warn(words::FIELD_IN_USE, cx);
+        }
+        cx.notify();
+    }
+
     /// Adds what the banner offers, as a link from outside.
     fn add_copied(&mut self, cx: &mut Context<Self>) {
         if let Some(links) = self.copied.update(cx, Watcher::take) {

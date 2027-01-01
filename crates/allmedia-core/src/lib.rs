@@ -254,6 +254,7 @@ mod task;
 mod timetable;
 mod tools;
 mod torrents;
+mod waits;
 
 use std::{
     path::PathBuf,
@@ -312,6 +313,7 @@ pub use torrents::{
     TorrentLimits, TorrentPeer, TorrentStage, TorrentTracker, TorrentTrouble,
 };
 use torrents::{TorrentCommand, asked::Adding};
+pub use waits::Waits;
 
 /// How the core is set up. Built by the app from its config/paths.
 ///
@@ -393,6 +395,8 @@ pub struct CoreConfig {
     pub wait_for_network: bool,
     /// How the core looks at the disks and for the network.
     pub watch: Watch,
+    /// How long it waits for a lock, a refusal or a download that is to stop.
+    pub waits: Waits,
     /// Whether what the user has set to happen by itself does: the schedule,
     /// the folders of the categories, and what follows a download. On, unless
     /// it is turned off. Then downloads run at any time and go to the folder
@@ -448,6 +452,7 @@ impl CoreConfig {
             cookies: true,
             wait_for_network: true,
             watch: Watch::default(),
+            waits: Waits::default(),
             timetable: true,
             clock: Arc::new(SystemClock),
             torrents: TorrentConfig::default(),

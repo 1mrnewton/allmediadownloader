@@ -84,10 +84,28 @@ KNOWN = {
 # may contain it with them. A new version is read again.
 READ = set()
 
-# What a crate brings along and its licence files don't mention.
+# What a crate brings along and its licence files don't mention, and the files
+# of the crate that have the licence of that.
 CONTAINS = {
-    "libsqlite3-sys": "Contains SQLite, which is in the public domain: "
-    "https://sqlite.org/copyright.html",
+    # Built in where the system that builds has no FreeType that is new enough.
+    # Its LICENSE.TXT only names the files with the texts. We take it under the
+    # FTL, which asks for these words with the year of the version. The parts
+    # with a licence of their own that are built are the drivers for BDF and
+    # PCF; zlib's wants no text in a program, and the code of HarfBuzz is off.
+    "freetype-sys": (
+        "Contains FreeType. Portions of this software are copyright © 2023 The"
+        " FreeType Project (https://freetype.org). All rights reserved.",
+        (
+            "freetype2/docs/FTL.TXT",
+            "freetype2/src/bdf/README",
+            "freetype2/src/pcf/README",
+        ),
+    ),
+    "libsqlite3-sys": (
+        "Contains SQLite, which is in the public domain:"
+        " https://sqlite.org/copyright.html",
+        (),
+    ),
 }
 
 # A file with a licence: LICENSE, LICENSE-MIT, LICENSE.txt, COPYING, UNLICENSE…
@@ -272,6 +290,21 @@ def allowed(expression):
     return good, len(good) < len(found)
 
 
+def brought_along(crate):
+    """The licences of what CONTAINS says that `crate` has in it."""
+    folder = os.path.dirname(crate["manifest_path"])
+    texts = []
+    for name in CONTAINS.get(crate["name"], ("", ()))[1]:
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            raise Problem(
+                "has no %s any more: read what it contains now, and write that into"
+                " CONTAINS" % name
+            )
+        texts.append(read(path))
+    return texts
+
+
 def texts_of(crate, apache):
     own, beside = (
         [text for text in map(read, files) if text.strip()] for files in files_of(crate)
@@ -319,7 +352,7 @@ def crates_part(crates, apache):
     problems, listed, texts, users = [], [], [], {}
     for crate in sorted(crates, key=lambda c: (c["name"].lower(), c["version"])):
         try:
-            own = texts_of(crate, apache)
+            own = texts_of(crate, apache) + brought_along(crate)
         except Problem as problem:
             problems.append("%s %s %s" % (crate["name"], crate["version"], problem))
             continue
@@ -345,7 +378,7 @@ def crates_part(crates, apache):
         if taken:
             entry += "\n    In the app under %s" % taken
         if crate["name"] in CONTAINS:
-            entry += "\n    " + CONTAINS[crate["name"]]
+            entry += "\n    " + CONTAINS[crate["name"]][0]
         listed.append(entry)
     if problems:
         raise Problem("\n".join(problems))

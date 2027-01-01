@@ -16,10 +16,10 @@ umask 022
 # one takes no mail.
 MAINTAINER=${MAINTAINER:-1MrNewton <1mrnewton@users.noreply.github.com>}
 
-# What the system may hand to the app, with spaces between them: "magnet
-# torrent" with M6, "amd" with the app's own links. Each one is a promise, so
-# it is added when the app keeps it, together with macos/package.sh.
-OPENS=${OPENS:-}
+# What the system may hand to the app, with spaces between them, the same as in
+# macos/package.sh. The user chooses which app opens a link or a file; this
+# only puts the app on the list. With OPENS set to nothing it is not on it.
+OPENS=${OPENS-magnet torrent allmedia}
 
 # The program that makes an AppImage of a folder.
 APPIMAGETOOL=${APPIMAGETOOL:-$(command -v appimagetool || :)}
@@ -53,8 +53,8 @@ for part in $OPENS; do
     case $part in
         magnet) types="${types}x-scheme-handler/magnet;" ;;
         torrent) types="${types}application/x-bittorrent;" ;;
-        amd) types="${types}x-scheme-handler/amd;" ;;
-        *) fail "unknown word '$part' in OPENS: magnet, torrent or amd" ;;
+        allmedia) types="${types}x-scheme-handler/allmedia;" ;;
+        *) fail "unknown word '$part' in OPENS: magnet, torrent or allmedia" ;;
     esac
 done
 
@@ -136,9 +136,6 @@ cp $linux/AppRun "$appdir/AppRun"
 cp "$desktop" "$appdir/$id.desktop"
 cp $linux/icon/png/256.png "$appdir/$id.png"
 ln -s "$id.png" "$appdir/.DirIcon"
-# appimagetool wants everybody to be able to read it, whatever the umask of
-# this checkout was. deb.py sets the modes itself.
-chmod -R u+w,a+rX "$appdir"
 
 say "Making the .deb"
 
@@ -181,12 +178,17 @@ elif ! libraries=$(python3 $linux/programs.py bring "$arch" "$programs"); then
     # It has said why.
     problem="the AppImage was not made"
 else
-    say "Making the AppImage"
     for library in $libraries; do
         mkdir -p "$appdir/usr/lib/$name/lib"
         cp -L "$programs/lib/$library" "$appdir/usr/lib/$name/lib/$library"
         cp "$programs/lib/$library.copyright" "$appdir/usr/share/doc/$name/$library.copyright"
     done
+fi
+# appimagetool wants everybody to be able to read all of it, whatever the umask
+# of this checkout was and the modes of the libraries. deb.py sets them itself.
+chmod -R u+w,a+rX "$appdir"
+if [ -z "$problem" ]; then
+    say "Making the AppImage"
     # Without a page for software shops, which it would look for: there is none.
     ARCH=$arch "$APPIMAGETOOL" --no-appstream "$appdir" "$new/$image" || {
         problem="appimagetool could not make the AppImage"

@@ -170,15 +170,44 @@ esac'
 fake cargo 'case $1 in pkgid) echo "path+file:///a#0.1.0" ;; *) echo "building"; exit 1 ;; esac'
 stops "a crate without a licence" "licences: a 1.0.0 names no licence"
 
-small
-works "small programs"
-
 # What the made bundle says about itself.
 says() {
     plutil -extract "$1" raw -o - "$result/All Media Downloader.app/Contents/Info.plist" 2>/dev/null
 }
-what="no links and no files, unless they are asked for"
-if says CFBundleURLTypes || says CFBundleDocumentTypes; then wrong "it claims some"; else ok; fi
+
+small
+export OPENS=
+works "no links and no files"
+what="with nothing in OPENS the app claims none"
+if says CFBundleURLTypes || says CFBundleDocumentTypes || says UTImportedTypeDeclarations; then
+    wrong "it claims some"
+else
+    ok
+fi
+unset OPENS
+
+small
+works "small programs"
+what="the links and files that the app can open, each once"
+found="$(says CFBundleURLTypes) $(says CFBundleURLTypes.0.CFBundleURLSchemes.0)"
+found="$found $(says CFBundleURLTypes.1.CFBundleURLSchemes.0) $(says CFBundleDocumentTypes)"
+found="$found $(says CFBundleDocumentTypes.0.LSItemContentTypes.0)"
+found="$found $(says UTImportedTypeDeclarations.0.UTTypeIdentifier)"
+if [ "$found" = "2 magnet allmedia 1 org.bittorrent.torrent org.bittorrent.torrent" ]; then
+    ok
+else
+    wrong "it has $found"
+fi
+what="it does not ask to be the one that opens them"
+found="$(says CFBundleDocumentTypes.0.LSHandlerRank) $(says CFBundleDocumentTypes.0.CFBundleTypeRole)"
+found="$found $(says CFBundleURLTypes.0.CFBundleTypeRole) $(says CFBundleURLTypes.1.CFBundleTypeRole)"
+if [ "$found" = "Alternate Viewer Viewer Viewer" ]; then ok; else wrong "it has $found"; fi
+
+# "Set up..." in the settings starts the native host, and that one the app:
+# each looks for the other in its own folder.
+what="the native host beside the app"
+beside="$result/All Media Downloader.app/Contents/MacOS"
+if [ -x "$beside/allmedia-native-host" ]; then ok; else wrong "there is none"; fi
 
 what="the extension for both kinds of browsers"
 python3 packaging/extension.py "$tests/extension"
@@ -188,15 +217,6 @@ if said=$(diff -r "$tests/extension" \
 else
     wrong "$said"
 fi
-
-export OPENS="magnet torrent amd"
-small
-works "links and files that the app can open"
-what="all of them, and only once"
-found="$(says CFBundleURLTypes) $(says CFBundleURLTypes.0.CFBundleURLSchemes.0)"
-found="$found $(says CFBundleURLTypes.1.CFBundleURLSchemes.0) $(says CFBundleDocumentTypes)"
-found="$found $(says UTImportedTypeDeclarations.0.UTTypeIdentifier)"
-if [ "$found" = "2 magnet amd 1 org.bittorrent.torrent" ]; then ok; else wrong "it has $found"; fi
 
 # Another file is read in the place of opens/magnet.plist.
 other='for word; do
@@ -219,7 +239,7 @@ echo '<plist><dict><key>CFBundleURLTypes</key><string>1</string></dict></plist>'
 stops "a part with something else than a list" \
     "package: CFBundleURLTypes in opens/magnet.plist is not a list"
 fresh
-OPENS=none
+export OPENS=none
 stops "a part that is not there" "package: opens/none.plist does not exist"
 unset OPENS
 

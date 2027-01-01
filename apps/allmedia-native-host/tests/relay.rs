@@ -7,7 +7,7 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -26,6 +26,13 @@ const PART: &str = "HOST_TEST_PART";
 const APP: &str = "app";
 /// It never listens.
 const MUTE: &str = "mute";
+/// It leaves its line and ends: see [`start_the_last`].
+const LAST: &str = "last";
+
+/// The host then gives the app 300 ms instead of 15 s for everything. How long
+/// each of them really is, and that no more passes, is tested in `src/relay.rs`
+/// with a clock that stands still.
+const HURRY: (&str, &str) = ("ALLMEDIA_LIMIT_MS", "300");
 
 /// The helper that the host starts as the app. As a test of its own it does
 /// nothing. It writes a line to `started`, and the links it gets to `got`.
@@ -39,6 +46,9 @@ async fn the_app() {
     println!("this must not reach the browser");
     eprintln!("this must not reach the browser");
     note(&data, "started", "started");
+    if part == LAST {
+        return;
+    }
     if part == MUTE {
         while data.exists() {
             sleep(Duration::from_millis(50));
@@ -85,6 +95,27 @@ fn with_helper(folder: &Folder, part: &str) -> Command {
         .env("HOST_TEST_PROGRAM", env::current_exe().unwrap())
         .env(PART, part);
     command
+}
+
+/// Starts the helper once more, after the host has ended. It leaves a line as
+/// well, some time after it was started, so with that line there the ones that
+/// the host started have had their turn.
+fn start_the_last(folder: &Folder) {
+    let mut last = Command::new(helper());
+    last.env("ALLMEDIA_DATA_DIR", folder.path())
+        .env("HOST_TEST_PROGRAM", env::current_exe().unwrap())
+        .env(PART, LAST)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    assert!(last.status().unwrap().success());
+}
+
+#[track_caller]
+fn assert_says(answer: &Value, words: &str) {
+    assert!(
+        answer["message"].as_str().unwrap().contains(words),
+        "{answer}"
+    );
 }
 
 fn ping(id: i64) -> Value {
@@ -519,8 +550,8 @@ fn a_ping_starts_nothing() {
     let mut host = Host::run(with_helper(&folder, APP));
     assert_eq!(host.ask(&ping(1)), pong(1, false));
     host.finish();
-    sleep(Duration::from_millis(500));
-    assert!(folder.lines("started").is_empty());
+    start_the_last(&folder);
+    assert_eq!(folder.lines("started").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -593,17 +624,23 @@ async fn the_app_outlives_the_process_group_of_the_host() {
 }
 
 #[test]
-fn an_app_that_never_listens_is_not_waited_for_longer_than_promised() {
+fn an_app_that_never_listens_is_started_once_and_not_waited_for_any_longer() {
     let folder = Folder::new();
-    let mut host = Host::run(with_helper(&folder, MUTE));
-    let started = Instant::now();
-    assert_failed(&host.ask(&add(1)), 1, "not_running");
-    let took = started.elapsed();
-    assert!(took >= Duration::from_secs(14), "{took:?}");
-    assert!(took < Duration::from_secs(20), "{took:?}");
-    assert_eq!(folder.lines("started").len(), 1);
+    let mut command = with_helper(&folder, MUTE);
+    command.env(HURRY.0, HURRY.1);
+    let mut host = Host::run(command);
+    let answer = host.ask(&add(1));
+    assert_failed(&answer, 1, "not_running");
+    assert_says(&answer, "was started but is not ready yet");
     let log = host.finish();
     assert_eq!(log.lines().count(), 1, "{log}");
+    start_the_last(&folder);
+    let hangs = Instant::now() + LIMIT;
+    while folder.lines("started").len() < 2 {
+        assert!(Instant::now() < hangs, "not started after 60 s: it hangs");
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(folder.lines("started").len(), 2);
 }
 
 /// The lock is taken and nobody listens: an app that hangs. A second one
@@ -615,15 +652,12 @@ fn an_app_that_hangs_is_not_started_again() {
     fs::create_dir(&ipc).unwrap();
     let lock = fs::File::create(ipc.join("lock")).unwrap();
     lock.lock().unwrap();
-    let mut host = Host::run(with_helper(&folder, APP));
+    let mut command = with_helper(&folder, APP);
+    command.env(HURRY.0, HURRY.1);
+    let mut host = Host::run(command);
     let answer = host.ask(&add(1));
     assert_failed(&answer, 1, "not_running");
-    assert!(
-        answer["message"]
-            .as_str()
-            .unwrap()
-            .contains("does not respond")
-    );
+    assert_says(&answer, "does not respond");
     host.finish();
     assert!(folder.lines("started").is_empty());
 }
@@ -632,9 +666,10 @@ fn an_app_that_hangs_is_not_started_again() {
 fn an_app_that_cannot_be_started_is_said_to_be_so_at_once() {
     let folder = Folder::new();
     let mut host = Host::start(&folder);
-    let started = Instant::now();
-    assert_failed(&host.ask(&add(1)), 1, "not_running");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let answer = host.ask(&add(1));
+    assert_failed(&answer, 1, "not_running");
+    // Not that it is not ready yet, which is what a wait ends in.
+    assert_says(&answer, "could not be started");
     assert_eq!(host.finish().lines().count(), 1);
 }
 
@@ -679,9 +714,16 @@ async fn a_request_with_an_unknown_outcome_is_not_sent_again() {
     let mut listener = folder.listen().await;
     assert_failed(&host.answer(), 1, "unknown_outcome");
     assert!(!answer.accept(), "nobody waits for this any more");
-    let again = timeout(Duration::from_secs(1), listener.next()).await;
-    assert!(again.is_err(), "{again:?}");
     host.finish();
+    // Whatever the host has sent came before this.
+    let client = Client::new(&folder.endpoint());
+    let last = tokio::spawn(async move { client.send(&Request::Show, LIMIT).await });
+    let Some(Event::Request { request, answer }) = listener.next().await else {
+        panic!("nothing more came");
+    };
+    assert_eq!(request, Request::Show);
+    assert!(answer.accept());
+    assert_eq!(last.await.unwrap().unwrap(), Reply::Accepted);
     assert!(folder.lines("started").is_empty());
 }
 

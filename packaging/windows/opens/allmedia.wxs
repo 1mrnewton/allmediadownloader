@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The app's own links: allmedia:add?url=... shows the app with that link in its
+  field, and starts nothing. Nobody else has this scheme, so it gets the key of
+  its name, without which Windows starts nothing for a scheme. The other values
+  are for "Default apps", as with the magnet links.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="OpensAllmedia">
+      <Component Id="OpensAllmedia" Directory="AppFolder" Guid="62C3977D-E5CA-46B1-90A2-980502DF9978">
+        <RegistryValue Root="HKCU" Key="Software\Classes\allmedia"
+                       Type="string" Value="$(Name) link" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\allmedia" Name="URL Protocol"
+                       Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\allmedia\shell\open\command"
+                       Type="string" Value='"[AppFolder]allmedia.exe" "%1"' />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.allmedia"
+                       Type="string" Value="$(Name) link" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.allmedia" Name="URL Protocol"
+                       Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\AllMediaDownloader.allmedia\shell\open\command"
+                       Type="string" Value='"[AppFolder]allmedia.exe" "%1"' />
+        <RegistryValue Root="HKCU" Key="Software\AllMediaDownloader\Capabilities\UrlAssociations" Name="allmedia"
+                       Type="string" Value="AllMediaDownloader.allmedia" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

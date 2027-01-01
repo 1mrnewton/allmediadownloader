@@ -349,6 +349,8 @@ pub(crate) struct JobTask {
     pub(crate) opens_torrents: bool,
     /// See [`crate::CoreConfig::save_interval`].
     pub(crate) sync_every: Duration,
+    /// See [`crate::Waits::retry`].
+    pub(crate) retry_delay: Option<Duration>,
     pub(crate) resume: Option<Saved>,
     /// Where its file was to go in an earlier run.
     pub(crate) dest: Option<PathBuf>,
@@ -648,6 +650,9 @@ impl JobTask {
             let mut request = DownloadRequest::new(source.clone(), dest);
             request.options.connections = self.connections;
             request.options.sync_every = self.sync_every;
+            if let Some(delay) = self.retry_delay {
+                request.options.retry_delay = delay;
+            }
             request.options.part_path = Some(part);
             request.options.replace = replace;
             request.options.check = is_media.then(|| FileCheck::new(not_protected));
@@ -764,6 +769,10 @@ impl JobTask {
         let mut assembly = Assembly::new(inputs, how, dest, work.clone());
         assembly.options.connections = Some(self.connections);
         assembly.options.files.sync_every = self.sync_every;
+        if let Some(delay) = self.retry_delay {
+            assembly.options.files.retry_delay = delay;
+            assembly.options.streams.retry_delay = delay;
+        }
         assembly.options.guessed = guessed;
         assembly.options.other_containers = containers_instead(&shapes);
         assembly.options.overwrite = replace;

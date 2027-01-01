@@ -11,13 +11,14 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use allmedia_net::{Method, Net, NetConfig, NetError, RetryPolicy, SendOptions, StatusCode, Url};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
+    time::Instant,
 };
 
 /// One canned reply: status line + extra headers + body, sent after `delay`.
@@ -57,8 +58,6 @@ impl Reply {
 #[derive(Default)]
 struct Stats {
     requests: AtomicUsize,
-    active: AtomicUsize,
-    max_active: AtomicUsize,
     /// Method of every request, in order.
     methods: Mutex<Vec<String>>,
 }
@@ -93,8 +92,6 @@ fn serve_on(listener: TcpListener, script: Vec<Reply>) -> (Url, Arc<Stats>) {
                 let method = head.split(' ').next().unwrap().to_owned();
                 stats.methods.lock().unwrap().push(method);
                 stats.requests.fetch_add(1, Ordering::SeqCst);
-                let now = stats.active.fetch_add(1, Ordering::SeqCst) + 1;
-                stats.max_active.fetch_max(now, Ordering::SeqCst);
 
                 let reply = {
                     let mut s = script.lock().unwrap();
@@ -116,7 +113,6 @@ fn serve_on(listener: TcpListener, script: Vec<Reply>) -> (Url, Arc<Stats>) {
                     socket.write_all(response.as_bytes()).await.unwrap();
                 }
                 socket.shutdown().await.ok();
-                stats.active.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
@@ -146,6 +142,47 @@ async fn read_request(socket: &mut TcpStream) -> Option<String> {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Ends a wait for something that never comes, and says nothing about how long
+/// anything takes.
+const HANG: Duration = Duration::from_secs(60);
+
+/// The next connection to `listener`, once its request has been read.
+async fn next_request(listener: &TcpListener) -> TcpStream {
+    let (mut socket, _) = tokio::time::timeout(HANG, listener.accept())
+        .await
+        .expect("no request in 60 s: it hangs")
+        .unwrap();
+    read_request(&mut socket).await.unwrap();
+    socket
+}
+
+/// Whether no connection waits for `listener` to take it. They are taken in
+/// the order they came in, so the next one is then the one made here.
+async fn nobody_waits_at(listener: &TcpListener) -> bool {
+    let last = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_, next) = listener.accept().await.unwrap();
+    next == last.local_addr().unwrap()
+}
+
+/// Answers a request with `body` and ends the connection.
+async fn answer(mut socket: TcpStream, body: &str) {
+    let len = body.len();
+    let reply =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}");
+    socket.write_all(reply.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+/// What a GET of `url` brings: the body, or the words of the error.
+async fn failure_or_text(net: &Net, url: Url) -> String {
+    match net.send_builder(net.get(url)).await {
+        Ok(res) => res.text().await.unwrap_or_else(|err| err.to_string()),
+        Err(err) => err.to_string(),
     }
 }
 
@@ -384,31 +421,46 @@ async fn post_is_not_repeated_after_a_redirect() {
 
 #[tokio::test]
 async fn retry_after_date_is_honoured_and_capped() {
-    let (url, stats) = serve(vec![
-        Reply {
-            headers: "Retry-After: Fri, 31 Dec 9999 23:59:59 GMT\r\n",
-            ..Reply::status("503 Service Unavailable")
-        },
-        Reply::ok("back"),
-    ])
-    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
     // No backoff of its own, so any wait comes from the header.
-    let cap = Duration::from_millis(200);
+    let cap = Duration::from_secs(3600);
     let net = Net::new(&NetConfig {
         retry: RetryPolicy {
             max_attempts: 2,
             base_delay: Duration::ZERO,
             max_delay: cap,
         },
+        // However far the clock is taken, a client that has come back stays at
+        // the server's door, and is seen there.
+        connect_timeout: 2 * cap,
+        read_timeout: 2 * cap,
         ..NetConfig::default()
     })
     .unwrap();
+    let sending = tokio::spawn(async move { failure_or_text(&net, url).await });
 
-    let start = Instant::now();
-    let res = net.send_builder(net.get(url)).await.unwrap();
-    assert!(start.elapsed() >= cap, "waited {:?}", start.elapsed());
-    assert_eq!(res.text().await.unwrap(), "back");
-    assert_eq!(stats.requests.load(Ordering::SeqCst), 2);
+    let mut refused = next_request(&listener).await;
+    let busy = b"HTTP/1.1 503 Service Unavailable\r\n\
+        Retry-After: Fri, 31 Dec 9999 23:59:59 GMT\r\n\
+        Content-Length: 0\r\nConnection: close\r\n\r\n";
+    refused.write_all(busy).await.unwrap();
+    refused.shutdown().await.unwrap();
+    // The client hangs up once it has the reply. Then it has nothing under way
+    // any more, and the clock can stop: it goes on only when everybody waits,
+    // and then to where the next wait ends. The client's wait may have begun a
+    // little before that, which is what the last minute is for.
+    let _ = refused.read(&mut [0]).await;
+    let minute = Duration::from_secs(60);
+    tokio::time::pause();
+    tokio::time::sleep(cap - minute).await;
+    tokio::time::resume();
+    assert!(nobody_waits_at(&listener).await, "it came back too soon");
+    tokio::time::pause();
+    tokio::time::sleep(minute).await;
+    tokio::time::resume();
+    answer(next_request(&listener).await, "back").await;
+    assert_eq!(sending.await.unwrap(), "back");
 }
 
 #[tokio::test]
@@ -560,13 +612,8 @@ async fn get_is_repeated_after_server_errors_and_lost_connections() {
 
 #[tokio::test]
 async fn host_limit_caps_concurrent_requests() {
-    let (url, stats) = serve(vec![Reply {
-        status: "200 OK",
-        headers: "",
-        body: "x",
-        delay: Duration::from_millis(100),
-    }])
-    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/file", listener.local_addr().unwrap())).unwrap();
     let config = NetConfig {
         max_connections_per_host: 2,
         ..fast_retry_config()
@@ -575,22 +622,25 @@ async fn host_limit_caps_concurrent_requests() {
 
     let tasks: Vec<_> = (0..6)
         .map(|_| {
-            let net = net.clone();
-            let url = url.clone();
-            // Read the body inside the task so the permit is held until done.
-            tokio::spawn(async move { net.send_builder(net.get(url)).await.unwrap().bytes().await })
+            let (net, url) = (net.clone(), url.clone());
+            // Reads the body inside the task, so that the place is held until
+            // it is done.
+            tokio::spawn(async move { failure_or_text(&net, url).await })
         })
         .collect();
-    for t in tasks {
-        t.await.unwrap().unwrap();
-    }
 
-    assert_eq!(stats.requests.load(Ordering::SeqCst), 6);
-    assert_eq!(
-        stats.max_active.load(Ordering::SeqCst),
-        2,
-        "never more than 2 at once"
-    );
+    // Two are there at once, and never a third before one of them is answered.
+    let mut held = VecDeque::new();
+    for answered in 0..6 {
+        while held.len() < 2.min(6 - answered) {
+            held.push_back(next_request(&listener).await);
+        }
+        assert!(nobody_waits_at(&listener).await, "a third at once");
+        answer(held.pop_front().unwrap(), "x").await;
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), "x");
+    }
 }
 
 #[tokio::test]
@@ -1084,14 +1134,20 @@ async fn chunk_errors_name_the_link() {
 /// is returned, and soon.
 #[tokio::test]
 async fn text_within_takes_what_arrives() {
+    const LONGEST: Duration = Duration::from_secs(20);
     let net = Net::new(&fast_retry_config()).unwrap();
     let read = async |url: Url, limit| {
         let res = net.send_builder_any(net.get(url)).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // The head comes in one piece with all there will be of the body, so
+        // nothing is under way any more and the clock can stop. It goes on
+        // only when there is nothing else to do, to the end of the next wait.
+        tokio::time::pause();
         let start = Instant::now();
-        let text = res.text_within(Duration::from_millis(200), limit).await;
-        assert!(start.elapsed() < Duration::from_secs(5));
-        text
+        let text = res.text_within(LONGEST, limit).await;
+        let took = start.elapsed();
+        tokio::time::resume();
+        (text, took)
     };
 
     // Whole, and longer than wanted.
@@ -1100,13 +1156,15 @@ async fn text_within_takes_what_arrives() {
         ..Reply::status("404 Not Found")
     };
     let (url, _) = serve(vec![whole]).await;
-    assert_eq!(read(url.clone(), 100).await, "removed");
-    assert_eq!(read(url, 3).await, "rem");
+    let (text, took) = read(url.clone(), 100).await;
+    assert_eq!((&*text, took), ("removed", Duration::ZERO));
+    let (text, took) = read(url, 3).await;
+    assert_eq!((&*text, took), ("rem", Duration::ZERO));
 
     // Broken off.
     let cut = b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nhalf";
     let url = Url::parse(&format!("http://{}/f", raw_server(cut).await)).unwrap();
-    assert_eq!(read(url, 100).await, "half");
+    assert_eq!(read(url, 100).await.0, "half");
 
     // Stalled.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1115,9 +1173,12 @@ async fn text_within_takes_what_arrives() {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request(&mut socket).await;
         socket.write_all(cut).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Stays open for as long as the client does.
+        let _ = socket.read(&mut [0]).await;
     });
-    assert_eq!(read(url, 100).await, "half");
+    let (text, took) = read(url, 100).await;
+    // A timer ends on a whole millisecond.
+    assert_eq!((&*text, took.as_secs()), ("half", LONGEST.as_secs()));
 }
 
 #[tokio::test]
