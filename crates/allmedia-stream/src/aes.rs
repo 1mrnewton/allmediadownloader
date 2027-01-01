@@ -337,16 +337,19 @@ impl Keys {
 
     /// Asks the server for the key.
     async fn fetch(&self, link: &Url) -> Result<AesKey, Aes128Error> {
-        // Built like the request for a segment: the same headers, and only
-        // those for every host to another one.
+        let slot = self.sender.slot(link).await.map_err(refused)?;
+        // With the slot in hand: the server may have turned another key away
+        // while this one waited for it.
         if let Some((wait, answer)) = self.closed(link) {
             return Err(Aes128Error::KeyLimited {
                 wait: Some(wait),
                 answer: Arc::new(answer),
             });
         }
+        // Built like the request for a segment: the same headers, and only
+        // those for every host to another one.
         let request = self.sender.piece(link, None);
-        match self.sender.send(request).await {
+        match slot.offer(self.sender.send(request)).await {
             Ok(response) => read_key(response).await,
             Err(error) => {
                 let wait = self.sender.long_wait(&error);

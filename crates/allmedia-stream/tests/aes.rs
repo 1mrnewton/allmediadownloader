@@ -1590,6 +1590,39 @@ async fn a_key_server_that_asks_for_an_hour_is_asked_once() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Each piece has a key of its own, and the host has one slot for all.
+#[tokio::test(start_paused = true)]
+async fn a_key_that_waits_for_a_slot_is_not_asked_for_after_another_was_refused() {
+    let plain = segments(6);
+    let mut text = String::new();
+    for index in 0..plain.len() {
+        text += &format!("#EXT-X-KEY:METHOD=AES-128,URI=\"key-{index}.bin\",IV={IV_TEXT}\n");
+        text += &lines(index..index + 1);
+    }
+    let mut files = one_key(&plain, 0, Some(IV), "key.bin");
+    files[0].1 = media(0, &text);
+    let server = Server::start(move |request| match request.path() {
+        path if path.starts_with("/v/key-") => support::turned_away(429, Some("3600")),
+        _ => answer(&files, request),
+    })
+    .await;
+    let folder = support::folder("aes-slot");
+    let request = StreamRequest::new(server.url("/v/index.m3u8"));
+    let net = support::patient_net();
+    net.limiter().set_max_per_host(1);
+    let options = options(Aes128::new(net.clone(), &request).unwrap());
+    let fetched = fetch(&net, &request, &folder, &options);
+    let ended = support::soon("the end", fetched).await;
+    assert!(
+        matches!(ended, Err(StreamError::RateLimited { wait: Some(_), .. })),
+        "{ended:?}"
+    );
+    let targets = server.targets();
+    let keys = targets.iter().filter(|t| t.starts_with("/v/key-")).count();
+    assert_eq!(keys, 1, "{targets:?}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_key_is_waited_for_when_the_wait_is_short_and_not_for_ever_without_one() {
     let plain = segments(8);
